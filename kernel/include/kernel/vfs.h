@@ -1,0 +1,356 @@
+/*
+ * vfs.h: the virtual file system.
+ *
+ * Objects:
+ *   inode    a file, directory, device or symlink inside one file system
+ *   dentry   a name in the directory tree, cached for the life of the
+ *            system for in-memory file systems; a mount hangs off one
+ *   file     an open file: inode + position + flags, shared by dup/fork
+ *   super    one mounted file system
+ *
+ * Constants and structure layouts that cross the system-call boundary
+ * (open flags, stat, dirent64) are Linux's.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef KERNEL_VFS_H
+#define KERNEL_VFS_H
+
+#include <kernel/deck.h>
+#include <kernel/spinlock.h>
+#include <kernel/types.h>
+#include <kernel/wait.h>
+
+/* ---- Linux ABI constants ---- */
+
+#define O_ACCMODE   0003
+#define O_RDONLY    00
+#define O_WRONLY    01
+#define O_RDWR      02
+#define O_CREAT     0100
+#define O_EXCL      0200
+#define O_NOCTTY    0400
+#define O_TRUNC     01000
+#define O_APPEND    02000
+#define O_NONBLOCK  04000
+#define O_DSYNC     010000
+#define O_DIRECTORY 0200000
+#define O_NOFOLLOW  0400000
+#define O_CLOEXEC   02000000
+#define O_PATH      010000000
+#define O_LARGEFILE 0100000
+
+#define S_IFMT   0170000
+#define S_IFSOCK 0140000
+#define S_IFLNK  0120000
+#define S_IFREG  0100000
+#define S_IFBLK  0060000
+#define S_IFDIR  0040000
+#define S_IFCHR  0020000
+#define S_IFIFO  0010000
+#define S_ISUID  04000
+#define S_ISGID  02000
+#define S_ISVTX  01000
+#define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
+#define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
+#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
+#define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
+#define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
+#define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR        0x200
+#define AT_SYMLINK_FOLLOW   0x400
+#define AT_EMPTY_PATH       0x1000
+
+#define DT_UNKNOWN 0
+#define DT_FIFO    1
+#define DT_CHR     2
+#define DT_DIR     4
+#define DT_BLK     6
+#define DT_REG     8
+#define DT_LNK     10
+#define DT_SOCK    12
+
+#define NAME_MAX 255
+#define PATH_MAX 4096
+#define SYMLOOP_MAX 40
+
+struct linux_stat {                 /* x86-64 struct stat, 144 bytes */
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint64_t st_nlink;
+    uint32_t st_mode;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint32_t pad0;
+    uint64_t st_rdev;
+    int64_t st_size;
+    int64_t st_blksize;
+    int64_t st_blocks;
+    int64_t st_atime, st_atime_nsec;
+    int64_t st_mtime, st_mtime_nsec;
+    int64_t st_ctime, st_ctime_nsec;
+    int64_t reserved[3];
+};
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    uint16_t d_reclen;
+    uint8_t d_type;
+    char d_name[];
+};
+
+/* poll events */
+#define POLLIN   0x001
+#define POLLPRI  0x002
+#define POLLOUT  0x004
+#define POLLERR  0x008
+#define POLLHUP  0x010
+#define POLLNVAL 0x020
+#define POLLRDNORM 0x040
+#define POLLWRNORM 0x100
+
+/* ---- objects ---- */
+
+struct inode;
+struct file;
+struct dentry;
+struct super;
+struct poll_table;
+
+struct inode_ops {
+    /* Find `name` in dir; return a new inode reference or NULL/-errno via *err. */
+    struct inode *(*lookup)(struct inode *dir, const char *name, int *err);
+    int (*create)(struct inode *dir, const char *name, uint32_t mode, uint64_t rdev,
+                  struct inode **out);
+    int (*mkdir)(struct inode *dir, const char *name, uint32_t mode, struct inode **out);
+    int (*symlink)(struct inode *dir, const char *name, const char *target, struct inode **out);
+    int (*link)(struct inode *dir, const char *name, struct inode *target);
+    int (*unlink)(struct inode *dir, const char *name, struct inode *victim);
+    int (*rmdir)(struct inode *dir, const char *name, struct inode *victim);
+    int (*rename)(struct inode *odir, const char *oname, struct inode *ndir,
+                  const char *nname, struct inode *victim);
+    int64_t (*readlink)(struct inode *ino, char *buf, uint64_t len);
+    int (*truncate)(struct inode *ino, uint64_t size);
+    int (*sync_inode)(struct inode *ino);   /* write metadata back */
+};
+
+struct file_ops {
+    int (*open)(struct inode *ino, struct file *f);
+    int (*release)(struct inode *ino, struct file *f);
+    int64_t (*read)(struct file *f, void *buf, uint64_t len, uint64_t *pos, bool user);
+    int64_t (*write)(struct file *f, const void *buf, uint64_t len, uint64_t *pos, bool user);
+    int64_t (*lseek)(struct file *f, int64_t off, int whence);
+    /* Emit linux_dirent64 records from f->pos on into a kernel buffer;
+     * return bytes written (0 at the end).  Called with f->pos_lock held. */
+    int64_t (*getdents)(struct file *f, void *kbuf, uint64_t len);
+    int64_t (*ioctl)(struct file *f, uint32_t cmd, uint64_t arg);
+    /* Current readiness; register on wait queues through pt if non-NULL. */
+    uint32_t (*poll)(struct file *f, struct poll_table *pt);
+    int (*fsync)(struct file *f);
+};
+
+struct inode {
+    uint64_t ino;
+    uint32_t mode;
+    uint32_t uid, gid;
+    uint32_t nlink;
+    uint64_t size;
+    uint64_t rdev;                  /* device number for S_IFCHR/S_IFBLK */
+    int64_t atime, mtime, ctime;    /* seconds */
+    uint64_t blocks;                /* 512-byte units */
+    int refs;
+    struct super *sb;
+    const struct inode_ops *iops;
+    const struct file_ops *fops;
+    struct mutex lock;
+    void *priv;                     /* file system private data */
+    struct deck_node sb_node;       /* super's inode list */
+    struct wait_queue *pipe_wq;     /* FIFOs */
+    void *pipe;
+};
+
+struct super_ops {
+    void (*evict)(struct inode *ino);   /* last reference dropped, nlink 0 */
+    int (*sync)(struct super *sb);
+    int (*statfs)(struct super *sb, uint64_t *blocks, uint64_t *bfree, uint64_t *files,
+                  uint64_t *ffree, uint32_t *bsize);
+};
+
+struct super {
+    const char *type;
+    uint64_t dev;
+    struct inode *root;
+    const struct super_ops *ops;
+    void *priv;
+    uint64_t next_ino;
+    bool readonly;
+    spinlock_t inodes_lock;
+    struct deck inodes;
+};
+
+struct mount {
+    struct dentry *mountpoint;      /* where it hangs in the parent tree */
+    struct dentry *root;            /* root dentry of the mounted fs */
+    struct super *sb;
+    struct deck_node node;
+    char source[64];
+};
+
+struct dentry {
+    char name[NAME_MAX + 1];
+    struct dentry *parent;          /* self for the global root */
+    struct inode *inode;            /* NULL: negative (cached "not found") */
+    struct deck children;
+    struct deck_node sibling;
+    struct mount *mounted;          /* a file system is mounted on this dentry */
+    struct mount *mnt_root;         /* this dentry is the root of that mount */
+    int refs;
+};
+
+struct file {
+    int refs;
+    struct inode *inode;
+    struct dentry *dentry;
+    const struct file_ops *fops;
+    uint32_t flags;                 /* O_* (access mode, append, nonblock) */
+    uint64_t pos;
+    struct mutex pos_lock;
+    void *priv;
+};
+
+/* Per-process state */
+struct fs_ctx {
+    int refs;
+    struct dentry *root, *cwd;
+    uint32_t umask;
+};
+
+#define FD_MAX 1024
+struct files {
+    int refs;
+    spinlock_t lock;
+    int count;                      /* slots in fd[] */
+    struct file **fd;
+    uint64_t *cloexec;              /* bitmap */
+};
+
+/* ---- API ---- */
+
+void vfs_init(void);
+struct dentry *vfs_root(void);
+
+/* inode lifetime */
+struct inode *inode_new(struct super *sb, uint32_t mode);
+struct inode *inode_get(struct inode *ino);
+void inode_put(struct inode *ino);
+void inode_touch(struct inode *ino, bool m, bool c);
+
+/* dentries */
+struct dentry *dget(struct dentry *d);
+void dput(struct dentry *d);
+
+/* path lookup */
+#define LOOKUP_FOLLOW    1      /* follow a symlink in the last component */
+#define LOOKUP_DIRECTORY 2      /* last component must be a directory */
+#define LOOKUP_PARENT    4      /* stop at the parent, return the last name */
+int vfs_lookup_at(struct dentry *start, const char *path, int flags,
+                  struct dentry **out, char *last /* NAME_MAX+1, for PARENT */);
+int vfs_lookup(const char *path, int flags, struct dentry **out);
+/* Absolute path of d into buf; returns its length or -ERANGE. */
+int vfs_path_of(struct dentry *d, char *buf, size_t len);
+
+/* operations (kernel pointers) */
+int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t mode,
+                struct file **out);
+int vfs_open(const char *path, uint32_t flags, uint32_t mode, struct file **out);
+struct file *file_open_inode(struct inode *ino, struct dentry *d, uint32_t flags);
+struct file *file_get(struct file *f);
+void file_put(struct file *f);
+int vfs_mkdir_at(struct dentry *base, const char *path, uint32_t mode);
+int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t dev);
+int vfs_unlink_at(struct dentry *base, const char *path, bool dir);
+int vfs_symlink_at(struct dentry *base, const char *target, const char *path);
+int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
+                const char *npath, int flags);
+int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
+                  const char *npath);
+int64_t vfs_readlink_at(struct dentry *base, const char *path, char *buf, uint64_t len);
+int vfs_truncate(struct inode *ino, uint64_t size);
+void vfs_fill_stat(struct inode *ino, struct linux_stat *st);
+int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
+              const void *data);
+
+int64_t vfs_read(struct file *f, void *buf, uint64_t len, bool user);
+int64_t vfs_write(struct file *f, const void *buf, uint64_t len, bool user);
+int64_t vfs_pread(struct file *f, void *buf, uint64_t len, uint64_t off, bool user);
+int64_t vfs_pwrite(struct file *f, const void *buf, uint64_t len, uint64_t off, bool user);
+int64_t vfs_lseek(struct file *f, int64_t off, int whence);
+/* getdents64: bytes, 0 at the end, -EINVAL if not even one entry fits. */
+int64_t vfs_getdents(struct file *f, void *buf, uint64_t len, bool user);
+
+/* Helpers for file systems: copy into a kernel or user buffer. */
+int vfs_copy_out(void *dst, const void *src, uint64_t n, bool user);
+int vfs_copy_in(void *dst, const void *src, uint64_t n, bool user);
+/* Append one dirent64 to buf if it fits; returns bytes used or 0. */
+size_t dirent_emit(void *buf, size_t space, uint64_t ino, int64_t next_off,
+                   uint8_t type, const char *name);
+uint8_t mode_to_dtype(uint32_t mode);
+
+/* file systems */
+struct fs_type {
+    const char *name;
+    int (*mount)(const char *source, const void *data, struct super **out);
+    struct deck_node node;
+};
+void fs_register(struct fs_type *t);
+struct super *super_new(const char *type);
+
+/* fd tables */
+struct files *files_new(void);
+struct files *files_dup(struct files *f);
+void files_put(struct files *f);
+int fd_install(struct files *fs, struct file *f, int min_fd, bool cloexec);
+struct file *fd_get(int fd);                /* new reference, or NULL */
+int fd_close(struct files *fs, int fd);
+int fd_dup(int oldfd, int newfd, int min, bool cloexec, bool exact);
+void fd_set_cloexec(int fd, bool on);
+bool fd_get_cloexec(int fd);
+void files_close_on_exec(struct files *fs);
+
+struct fs_ctx *fs_ctx_new(void);
+struct fs_ctx *fs_ctx_dup(struct fs_ctx *c);
+void fs_ctx_put(struct fs_ctx *c);
+
+/* character devices */
+#define MKDEV(ma, mi) (((uint64_t)(ma) << 8) | (mi))
+#define MAJOR(d) ((uint32_t)((d) >> 8))
+#define MINOR(d) ((uint32_t)((d) & 0xFF))
+int chrdev_register(uint32_t major, const char *name, const struct file_ops *fops);
+const struct file_ops *chrdev_fops(uint64_t rdev);
+/* Create /dev/<name> */
+int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
+void devfs_init(void);
+
+/* poll support */
+struct poll_table {
+    void (*add)(struct poll_table *pt, struct wait_queue *wq);
+    void *priv;
+};
+static inline void poll_wait(struct poll_table *pt, struct wait_queue *wq)
+{
+    if (pt && wq) pt->add(pt, wq);
+}
+
+/* ramfs and initramfs */
+void ramfs_register(void);
+int initramfs_unpack(const void *data, uint64_t len);
+
+#endif

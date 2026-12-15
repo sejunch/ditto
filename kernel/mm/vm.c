@@ -1,0 +1,517 @@
+/*
+ * vm.c: user address spaces (mmap, munmap, mprotect, brk, fork, faults).
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <kernel/vm.h>
+#include <kernel/errno.h>
+#include <kernel/mm.h>
+#include <kernel/pmm.h>
+#include <kernel/printk.h>
+#include <kernel/sched.h>
+#include <kernel/slab.h>
+#include <kernel/vmm.h>
+#include <arch/cpu.h>
+#include <arch/layout.h>
+#include <arch/paging.h>
+#include <lib/format.h>
+#include <lib/string.h>
+
+#define PG PAGE_SIZE
+
+/* Software bit: a page whose VMA is PROT_NONE, kept but not present. */
+#define PTE_PROTNONE (1ULL << 11)
+
+static inline bool pte_has_page(pte_t e) { return (e & PTE_P) || (e & PTE_PROTNONE); }
+
+/* ---- page table helpers ---- */
+
+static paddr_t alloc_table(void) { return pt_alloc_page(); }
+
+static pte_t prot_to_pte(uint32_t prot, uint32_t vflags)
+{
+    pte_t f = PTE_P | PTE_U;
+    if (prot == PROT_NONE) return 0;
+    if (prot & PROT_WRITE) f |= PTE_W;
+    if (!(prot & PROT_EXEC) && cpu_features.nx) f |= PTE_NX;
+    if (vflags & VM_SHARED) f |= PTE_SHARED;
+    return f;
+}
+
+static bool mm_is_live(struct mm *mm)
+{
+    return (read_cr3() & PTE_ADDR_MASK) == mm->root;
+}
+
+static void flush_page(struct mm *mm, uint64_t va)
+{
+    if (mm_is_live(mm)) invlpg(va);
+}
+
+/* Leaf PTE for va, or NULL if the tables are not there. */
+static pte_t *pte_of(struct mm *mm, uint64_t va, bool create)
+{
+    uint64_t ps;
+    pte_t *e = pt_walk(mm->root, va, &ps, create ? alloc_table : NULL);
+    if (e && ps != PG) return NULL;     /* user space only uses 4 KiB pages */
+    return e;
+}
+
+/* Free a range of leaf pages: drop page references, clear entries. */
+static void zap_range(struct mm *mm, uint64_t start, uint64_t end)
+{
+    for (uint64_t va = start; va < end; va += PG) {
+        pte_t *e = pte_of(mm, va, false);
+        if (!e || !pte_has_page(*e)) {
+            /* Skip whole empty page tables quickly. */
+            if (!e) {
+                uint64_t next = ALIGN_UP(va + 1, 2ULL << 20);
+                if (next > va + PG) va = next - PG;
+            }
+            continue;
+        }
+        struct page *p = phys_to_page(PTE_ADDR(*e));
+        *e = 0;
+        flush_page(mm, va);
+        page_put(p);
+        mm->rss_pages--;
+    }
+}
+
+/* Free the page tables of the user half (leaves must be gone). */
+static void free_tables(paddr_t table, int level)
+{
+    pte_t *t = phys_to_virt(table);
+    int n = level == 4 ? 256 : 512;     /* top level: user half only */
+    for (int i = 0; i < n; i++) {
+        if (!pte_has_page(t[i])) continue;
+        if (level > 1) free_tables(PTE_ADDR(t[i]), level - 1);
+        else {
+            /* A leaf left behind would leak; drop it. */
+            page_put(phys_to_page(PTE_ADDR(t[i])));
+        }
+        t[i] = 0;
+    }
+    if (level != 4) free_page_phys(table);
+}
+
+/* ---- creation and teardown ---- */
+
+struct mm *mm_create(void)
+{
+    struct mm *mm = kzalloc(sizeof *mm);
+    if (!mm) return NULL;
+    mm->root = alloc_page_phys(GFP_ZERO);
+    if (!mm->root) { kfree(mm); return NULL; }
+    pte_t *dst = phys_to_virt(mm->root);
+    const pte_t *src = phys_to_virt(kernel_root);
+    for (int i = 256; i < 512; i++) dst[i] = src[i];   /* shared kernel half */
+    deck_init(&mm->vmas);
+    mutex_init(&mm->lock);
+    mm->users = 1;
+    mm->mmap_base = USER_MMAP_BASE;
+    mm->stack_top = USER_STACK_TOP;
+    return mm;
+}
+
+void mm_get(struct mm *mm) { __atomic_add_fetch(&mm->users, 1, __ATOMIC_RELAXED); }
+
+static void vma_free(struct vma *v)
+{
+    if (v->file) file_put(v->file);
+    kfree(v);
+}
+
+void mm_clear(struct mm *mm)
+{
+    while (!deck_empty(&mm->vmas)) {
+        struct vma *v = deck_entry(deck_pop_front(&mm->vmas), struct vma, node);
+        zap_range(mm, v->start, v->end);
+        vma_free(v);
+    }
+    free_tables(mm->root, 4);
+    if (mm_is_live(mm)) write_cr3(mm->root);    /* flush the whole user TLB */
+    mm->brk_start = mm->brk = 0;
+    mm->rss_pages = 0;
+}
+
+void mm_put(struct mm *mm)
+{
+    if (__atomic_sub_fetch(&mm->users, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (mm_is_live(mm)) write_cr3(kernel_root);
+    mm_clear(mm);
+    free_page_phys(mm->root);
+    kfree(mm);
+}
+
+void mm_activate(struct mm *mm)
+{
+    paddr_t root = mm ? mm->root : kernel_root;
+    if ((read_cr3() & PTE_ADDR_MASK) != root) write_cr3(root);
+}
+
+void arch_switch_mm(struct task *prev, struct task *next)
+{
+    /* Kernel threads borrow whatever is loaded: the kernel half is the
+     * same everywhere.  Only user tasks need their own tables. */
+    if (next->mm && next->mm != prev->mm) mm_activate(next->mm);
+}
+
+/* ---- VMAs ---- */
+
+struct vma *vma_find(struct mm *mm, uint64_t addr)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (addr < v->end) return addr >= v->start ? v : NULL;
+    }
+    return NULL;
+}
+
+/* Insert keeping the deck sorted by address. */
+static void vma_insert(struct mm *mm, struct vma *nv)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->start >= nv->end) {
+            deck_insert_before(&mm->vmas, &v->node, &nv->node);
+            return;
+        }
+    }
+    deck_push_back(&mm->vmas, &nv->node);
+}
+
+/* Split v at `at` (page aligned, strictly inside); returns the upper part. */
+static struct vma *vma_split(struct mm *mm, struct vma *v, uint64_t at)
+{
+    struct vma *hi = kmalloc(sizeof *hi);
+    if (!hi) return NULL;
+    *hi = *v;
+    deck_node_init(&hi->node);
+    hi->start = at;
+    if (hi->file) {
+        file_get(hi->file);
+        hi->pgoff = v->pgoff + (at - v->start);
+    }
+    v->end = at;
+    vma_insert(mm, hi);
+    return hi;
+}
+
+static bool range_free(struct mm *mm, uint64_t start, uint64_t end)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->start < end && start < v->end) return false;
+    }
+    return true;
+}
+
+/* Highest free gap of `len` bytes below `below`, top-down like Linux. */
+static uint64_t find_gap(struct mm *mm, uint64_t len, uint64_t below)
+{
+    uint64_t top = below;
+    struct deck_node *pos, *tmp;
+    deck_for_each_reverse(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->start >= top) continue;
+        if (v->end <= top && top - v->end >= len) return top - len;
+        if (v->start < top) top = v->start;
+    }
+    if (top >= USER_BASE + len) return top - len;
+    return 0;
+}
+
+int mm_unmap(struct mm *mm, uint64_t addr, uint64_t len)
+{
+    if (!IS_ALIGNED(addr, PG) || len == 0) return -EINVAL;
+    uint64_t end = addr + ALIGN_UP(len, PG);
+    if (end < addr || end > USER_TOP) return -EINVAL;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->end <= addr || v->start >= end) continue;
+        /* The iterator already holds the old next node, so a split-off
+         * part must be handled here rather than left for the loop. */
+        if (v->start < addr) {          /* keep the low part */
+            v = vma_split(mm, v, addr);
+            if (!v) return -ENOMEM;
+        }
+        if (v->end > end) {             /* keep the high part */
+            if (!vma_split(mm, v, end)) return -ENOMEM;
+        }
+        zap_range(mm, v->start, v->end);
+        deck_remove(&mm->vmas, &v->node);
+        vma_free(v);
+    }
+    return 0;
+}
+
+int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
+               uint32_t mflags, struct file *file, uint64_t off)
+{
+    if (len == 0) return -EINVAL;
+    len = ALIGN_UP(len, PG);
+    if (len == 0 || len > USER_TOP - USER_BASE) return -ENOMEM;
+    if (!IS_ALIGNED(off, PG)) return -EINVAL;
+    uint32_t type = mflags & 0x03;
+    if (type != MAP_SHARED && type != MAP_PRIVATE) return -EINVAL;
+    if (!(mflags & MAP_ANONYMOUS) && !file) return -EBADF;
+    if ((mflags & MAP_ANONYMOUS)) file = NULL;
+    /* Without a page cache a shared writable file mapping cannot be kept
+     * coherent with the file; refuse it rather than lose writes. */
+    if (file && type == MAP_SHARED && (prot & PROT_WRITE)) return -ENODEV;
+
+    if (mflags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (!IS_ALIGNED(addr, PG)) return -EINVAL;
+        if (addr < USER_BASE || addr + len > USER_TOP || addr + len < addr) return -ENOMEM;
+        if (!range_free(mm, addr, addr + len)) {
+            if (mflags & MAP_FIXED_NOREPLACE) return -EEXIST;
+            int r = mm_unmap(mm, addr, len);
+            if (r) return r;
+        }
+    } else {
+        /* A hint is honoured when the range is free. */
+        addr = ALIGN_DOWN(addr, PG);
+        if (!(addr >= USER_BASE && addr + len <= USER_TOP && addr + len > addr &&
+              range_free(mm, addr, addr + len))) {
+            addr = find_gap(mm, len, mm->mmap_base);
+            if (!addr) return -ENOMEM;
+        }
+    }
+
+    struct vma *v = kzalloc(sizeof *v);
+    if (!v) return -ENOMEM;
+    deck_node_init(&v->node);
+    v->start = addr;
+    v->end = addr + len;
+    v->prot = prot & (PROT_READ | PROT_WRITE | PROT_EXEC);
+    v->flags = (type == MAP_SHARED && !file) ? VM_SHARED : 0;
+    if (mflags & (MAP_GROWSDOWN | MAP_STACK)) v->flags |= VM_STACK;
+    if (file) {
+        v->file = file_get(file);
+        v->pgoff = off;
+    }
+    vma_insert(mm, v);
+
+    if (mflags & MAP_POPULATE)
+        mm_populate(mm, addr, len, prot & PROT_WRITE);
+    return (int64_t)addr;
+}
+
+int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
+{
+    if (!IS_ALIGNED(addr, PG)) return -EINVAL;
+    if (len == 0) return 0;
+    uint64_t end = addr + ALIGN_UP(len, PG);
+    if (end < addr || end > USER_TOP) return -ENOMEM;
+    /* The whole range must be mapped. */
+    for (uint64_t a = addr; a < end;) {
+        struct vma *v = vma_find(mm, a);
+        if (!v) return -ENOMEM;
+        a = v->end;
+    }
+    prot &= PROT_READ | PROT_WRITE | PROT_EXEC;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->end <= addr || v->start >= end) continue;
+        if (v->start < addr) {          /* see mm_unmap */
+            v = vma_split(mm, v, addr);
+            if (!v) return -ENOMEM;
+        }
+        if (v->end > end && !vma_split(mm, v, end)) return -ENOMEM;
+        v->prot = prot;
+        /* Rewrite the PTEs of pages already there.  COW pages stay
+         * read-only until written; PROT_NONE pages keep their frame in a
+         * not-present entry so a later mprotect brings the data back. */
+        pte_t want = prot_to_pte(prot, v->flags);
+        for (uint64_t va = v->start; va < v->end; va += PG) {
+            pte_t *e = pte_of(mm, va, false);
+            if (!e || !pte_has_page(*e)) continue;
+            pte_t keep = *e & (PTE_ADDR_MASK | PTE_COW | PTE_A | PTE_D);
+            if (!want) {
+                *e = keep | PTE_PROTNONE;
+            } else {
+                pte_t nf = want;
+                if (*e & PTE_COW) nf &= ~PTE_W;
+                *e = keep | nf;
+            }
+            flush_page(mm, va);
+        }
+    }
+    return 0;
+}
+
+uint64_t mm_brk(struct mm *mm, uint64_t want)
+{
+    uint64_t cur = mm->brk;
+    if (want < mm->brk_start) return cur;
+    uint64_t old_end = ALIGN_UP(cur, PG), new_end = ALIGN_UP(want, PG);
+    if (new_end > old_end) {
+        if (!range_free(mm, old_end, new_end)) return cur;
+        struct vma *heap = old_end > mm->brk_start ? vma_find(mm, old_end - 1) : NULL;
+        if (heap && (heap->flags & VM_HEAP) && heap->end == old_end) {
+            heap->end = new_end;
+        } else {
+            int64_t r = mm_map(mm, old_end, new_end - old_end, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, NULL, 0);
+            if (r < 0) return cur;
+            vma_find(mm, old_end)->flags |= VM_HEAP;
+        }
+    } else if (new_end < old_end) {
+        mm_unmap(mm, new_end, old_end - new_end);
+    }
+    mm->brk = want;
+    return want;
+}
+
+/* ---- fork ---- */
+
+static int copy_tables(struct mm *dst, struct mm *src, struct vma *v)
+{
+    for (uint64_t va = v->start; va < v->end; va += PG) {
+        pte_t *se = pte_of(src, va, false);
+        if (!se) {
+            uint64_t next = ALIGN_UP(va + 1, 2ULL << 20);
+            if (next > va + PG) va = next - PG;
+            continue;
+        }
+        if (!*se) continue;
+        pte_t *de = pte_of(dst, va, true);
+        if (!de) return -ENOMEM;
+        struct page *p = phys_to_page(PTE_ADDR(*se));
+        /* Every private page becomes copy-on-write, writable or not:
+         * a later mprotect(PROT_WRITE) must not hand both processes the
+         * same frame. */
+        if (pte_has_page(*se) && !(v->flags & VM_SHARED)) {
+            bool was_writable = *se & PTE_W;
+            *se = (*se & ~PTE_W) | PTE_COW;
+            if (was_writable) flush_page(src, va);
+        }
+        *de = *se;
+        page_get(p);
+        dst->rss_pages++;
+    }
+    return 0;
+}
+
+struct mm *mm_dup(struct mm *src)
+{
+    struct mm *dst = mm_create();
+    if (!dst) return NULL;
+    dst->brk_start = src->brk_start;
+    dst->brk = src->brk;
+    dst->mmap_base = src->mmap_base;
+    dst->stack_top = src->stack_top;
+    dst->arg_start = src->arg_start; dst->arg_end = src->arg_end;
+    dst->env_start = src->env_start; dst->env_end = src->env_end;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &src->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        struct vma *nv = kmalloc(sizeof *nv);
+        if (!nv) goto fail;
+        *nv = *v;
+        deck_node_init(&nv->node);
+        if (nv->file) file_get(nv->file);
+        deck_push_back(&dst->vmas, &nv->node);  /* same order */
+        if (copy_tables(dst, src, v) < 0) goto fail;
+    }
+    return dst;
+fail:
+    mm_put(dst);
+    return NULL;
+}
+
+/* ---- faults ---- */
+
+static int fill_page(struct vma *v, uint64_t va, void *kpage)
+{
+    if (!v->file) return 0;             /* already zero */
+    uint64_t off = v->pgoff + (va - v->start);
+    uint64_t want = PG;
+    if (v->file_limit && va + PG > v->file_limit)
+        want = v->file_limit > va ? v->file_limit - va : 0;
+    if (!want) return 0;
+    int64_t n = file_read_at(v->file, kpage, want, off);
+    /* Past end of file reads as zeros (SIGBUS in Linux; zeros is kinder). */
+    return n < 0 ? (int)n : 0;
+}
+
+int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec)
+{
+    uint64_t va = ALIGN_DOWN(addr, PG);
+    struct vma *v = vma_find(mm, addr);
+    if (!v) return -EFAULT;
+    if (write && !(v->prot & PROT_WRITE)) return -EFAULT;
+    if (exec && !(v->prot & PROT_EXEC)) return -EFAULT;
+    if (!write && !exec && !(v->prot & (PROT_READ | PROT_EXEC | PROT_WRITE))) return -EFAULT;
+
+    pte_t *e = pte_of(mm, va, true);
+    if (!e) return -ENOMEM;
+    pte_t want = prot_to_pte(v->prot, v->flags);
+    if (*e & PTE_PROTNONE) return -EFAULT;
+
+    if (*e & PTE_P) {
+        if (!write) return 0;           /* spurious (another thread got here) */
+        if (!(*e & PTE_COW)) return (*e & PTE_W) ? 0 : -EFAULT;
+        struct page *old = phys_to_page(PTE_ADDR(*e));
+        if (__atomic_load_n(&old->refcount, __ATOMIC_ACQUIRE) == 1) {
+            *e = (*e & ~PTE_COW) | PTE_W;   /* last user: just take it */
+        } else {
+            struct page *np = alloc_pages(0, 0);
+            if (!np) return -ENOMEM;
+            memcpy(page_address(np), page_address(old), PG);
+            np->flags |= PG_USER;
+            *e = page_to_phys(np) | want;
+            page_put(old);
+        }
+        flush_page(mm, va);
+        return 0;
+    }
+
+    /* Not present: first touch. */
+    struct page *np = alloc_pages(0, GFP_ZERO);
+    if (!np) return -ENOMEM;
+    int r = fill_page(v, va, page_address(np));
+    if (r < 0) { free_pages(np, 0); return r; }
+    np->flags |= PG_USER;
+    *e = page_to_phys(np) | want;
+    mm->rss_pages++;
+    flush_page(mm, va);
+    return 0;
+}
+
+int mm_populate(struct mm *mm, uint64_t addr, uint64_t len, bool write)
+{
+    uint64_t end = ALIGN_UP(addr + len, PG);
+    for (uint64_t va = ALIGN_DOWN(addr, PG); va < end; va += PG) {
+        pte_t *e = pte_of(mm, va, false);
+        if (e && (*e & PTE_P) && (!write || (*e & PTE_W))) continue;
+        int r = mm_fault(mm, va, write, false);
+        if (r) return r;
+    }
+    return 0;
+}
+
+size_t mm_describe(struct mm *mm, char *buf, size_t len)
+{
+    size_t n = 0;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        const char *name = v->file ? file_path_hint(v->file)
+                         : (v->flags & VM_HEAP) ? "[heap]"
+                         : (v->flags & VM_STACK) ? "[stack]" : "";
+        int k = snprintf(buf + n, n < len ? len - n : 0,
+                         "%012lx-%012lx %c%c%c%c %08lx %s\n", v->start, v->end,
+                         v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
+                         v->prot & PROT_EXEC ? 'x' : '-', v->flags & VM_SHARED ? 's' : 'p',
+                         v->file ? v->pgoff : 0, name ? name : "");
+        if (k > 0) n += (size_t)k;
+    }
+    return n < len ? n : len;
+}

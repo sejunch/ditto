@@ -1,0 +1,101 @@
+/*
+ * vm.h: user address spaces.
+ *
+ * An mm is one page table root plus a deck of VMAs (virtual memory areas)
+ * kept sorted by address.  Pages are filled in on first touch: zeros for
+ * anonymous memory, file contents for file mappings.  fork() shares every
+ * private page copy-on-write.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef KERNEL_VM_H
+#define KERNEL_VM_H
+
+#include <kernel/deck.h>
+#include <kernel/types.h>
+#include <kernel/wait.h>
+
+/* Linux mmap flag values (the ABI). */
+#define PROT_NONE  0x0
+#define PROT_READ  0x1
+#define PROT_WRITE 0x2
+#define PROT_EXEC  0x4
+
+#define MAP_SHARED    0x01
+#define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
+#define MAP_ANONYMOUS 0x20
+#define MAP_GROWSDOWN 0x0100
+#define MAP_DENYWRITE 0x0800
+#define MAP_EXECUTABLE 0x1000
+#define MAP_NORESERVE 0x4000
+#define MAP_POPULATE  0x8000
+#define MAP_STACK     0x20000
+#define MAP_FIXED_NOREPLACE 0x100000
+
+/* vma->flags */
+#define VM_SHARED  (1u << 0)
+#define VM_STACK   (1u << 1)
+#define VM_HEAP    (1u << 2)
+
+struct file;
+
+struct vma {
+    struct deck_node node;
+    uint64_t start, end;            /* [start, end), page aligned */
+    uint32_t prot;
+    uint32_t flags;
+    struct file *file;              /* NULL: anonymous */
+    uint64_t pgoff;                 /* file offset that maps to `start` */
+    uint64_t file_limit;            /* addresses at or past this read as zero (0: none) */
+};
+
+struct mm {
+    paddr_t root;
+    struct deck vmas;
+    int users;
+    struct mutex lock;
+    uint64_t brk_start, brk;
+    uint64_t mmap_base;
+    uint64_t stack_top;
+    uint64_t arg_start, arg_end, env_start, env_end;
+    uint64_t rss_pages;
+};
+
+#define USER_STACK_TOP   0x00007FFFFF000000ULL
+#define USER_STACK_SIZE  (8ULL << 20)
+#define USER_MMAP_BASE   0x00007F0000000000ULL
+
+struct mm *mm_create(void);
+void mm_get(struct mm *mm);
+void mm_put(struct mm *mm);             /* destroys on the last reference */
+struct mm *mm_dup(struct mm *mm);       /* fork: copy-on-write duplicate */
+void mm_clear(struct mm *mm);           /* drop every mapping (execve) */
+
+struct vma *vma_find(struct mm *mm, uint64_t addr);
+
+/* mmap/munmap/mprotect/brk with Linux semantics; addresses or -errno. */
+int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
+               uint32_t mflags, struct file *file, uint64_t off);
+int mm_unmap(struct mm *mm, uint64_t addr, uint64_t len);
+int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot);
+uint64_t mm_brk(struct mm *mm, uint64_t want);
+
+/* Resolve a fault; 0, -EFAULT (bad access: SIGSEGV) or -ENOMEM. */
+int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec);
+/* Fault pages in ahead of a kernel access (MAP_POPULATE, ptrace). */
+int mm_populate(struct mm *mm, uint64_t addr, uint64_t len, bool write);
+
+/* Switch CR3 when the address space changes. */
+void mm_activate(struct mm *mm);
+
+/* Text for /proc/<pid>/maps. */
+size_t mm_describe(struct mm *mm, char *buf, size_t len);
+
+/* Filled in by the VFS. */
+int64_t file_read_at(struct file *f, void *kbuf, uint64_t len, uint64_t off);
+struct file *file_get(struct file *f);
+void file_put(struct file *f);
+const char *file_path_hint(struct file *f);
+
+#endif

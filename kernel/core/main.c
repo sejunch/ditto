@@ -8,6 +8,9 @@
 #include <arch/trap.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
+#include <kernel/mm.h>
+#include <kernel/random.h>
+#include <kernel/vfs.h>
 #include <kernel/serial.h>
 #include <kernel/term.h>
 #include <kernel/version.h>
@@ -59,8 +62,24 @@ static void banner(void)
 }
 
 /* The rest of boot runs as a thread, so it may sleep. */
+static void mount_initial_filesystems(void)
+{
+    vfs_init();
+    devfs_init();
+    vfs_mkdir_at(vfs_root(), "/tmp", 01777);
+    vfs_mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+    for (int i = 0; i < boot_info.mod_count; i++) {
+        struct boot_module *m = &boot_info.mods[i];
+        printk("initramfs: module %d \"%s\" (%lu KiB)\n", i, m->name,
+               (unsigned long)((m->end - m->start) / 1024));
+        initramfs_unpack(phys_to_virt(m->start), m->end - m->start);
+    }
+}
+
 static void kernel_init(void *arg)
 {
+    random_init();
+    mount_initial_filesystems();
     if (boot_cmdline_has("ktest")) {
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);

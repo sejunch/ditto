@@ -1,0 +1,821 @@
+/*
+ * vfs.c: the directory tree, path lookup, mounts and name operations.
+ *
+ * All changes to the tree (and lookups, which may add dentries) are made
+ * under one mutex.  That is coarse, but it makes rename, unlink and mount
+ * easy to get right; file data I/O does not take it.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <kernel/vfs.h>
+#include <kernel/errno.h>
+#include <kernel/printk.h>
+#include <kernel/sched.h>
+#include <kernel/slab.h>
+#include <kernel/time.h>
+#include <kernel/uaccess.h>
+#include <lib/format.h>
+#include <lib/string.h>
+
+static struct mutex ns_lock = MUTEX_INIT(ns_lock);
+static struct dentry *root_dentry;
+static struct deck fs_types = DECK_INIT(fs_types);
+static struct deck mounts = DECK_INIT(mounts);
+
+/* ---- inodes ---- */
+
+static int64_t now_sec(void)
+{
+    struct timespec_k ts;
+    clock_realtime(&ts);
+    return ts.sec;
+}
+
+struct inode *inode_new(struct super *sb, uint32_t mode)
+{
+    struct inode *ino = kzalloc(sizeof *ino);
+    if (!ino) return NULL;
+    ino->sb = sb;
+    ino->mode = mode;
+    ino->nlink = 1;
+    ino->refs = 1;
+    ino->ino = sb ? ++sb->next_ino : 0;
+    ino->atime = ino->mtime = ino->ctime = now_sec();
+    mutex_init(&ino->lock);
+    deck_node_init(&ino->sb_node);
+    if (sb) {
+        spin_lock(&sb->inodes_lock);
+        deck_push_back(&sb->inodes, &ino->sb_node);
+        spin_unlock(&sb->inodes_lock);
+    }
+    return ino;
+}
+
+struct inode *inode_get(struct inode *ino)
+{
+    if (ino) __atomic_add_fetch(&ino->refs, 1, __ATOMIC_RELAXED);
+    return ino;
+}
+
+void inode_put(struct inode *ino)
+{
+    if (!ino) return;
+    if (__atomic_sub_fetch(&ino->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (ino->nlink == 0) {
+        if (ino->sb && ino->sb->ops && ino->sb->ops->evict) ino->sb->ops->evict(ino);
+        if (ino->sb) {
+            spin_lock(&ino->sb->inodes_lock);
+            if (deck_node_linked(&ino->sb_node)) deck_remove(&ino->sb->inodes, &ino->sb_node);
+            spin_unlock(&ino->sb->inodes_lock);
+        }
+        kfree(ino);
+    }
+    /* Linked inodes of in-memory file systems live as long as their names;
+     * disk file systems keep them cached in their super's list. */
+}
+
+void inode_touch(struct inode *ino, bool m, bool c)
+{
+    int64_t t = now_sec();
+    if (m) ino->mtime = t;
+    if (c || m) ino->ctime = t;
+    if (ino->iops && ino->iops->sync_inode) ino->iops->sync_inode(ino);
+}
+
+struct super *super_new(const char *type)
+{
+    struct super *sb = kzalloc(sizeof *sb);
+    if (!sb) return NULL;
+    sb->type = type;
+    deck_init(&sb->inodes);
+    sb->inodes_lock = (spinlock_t)SPINLOCK_INIT("super inodes");
+    static uint64_t next_dev = 1;
+    sb->dev = next_dev++;
+    return sb;
+}
+
+/* ---- dentries ---- */
+
+struct dentry *dget(struct dentry *d)
+{
+    if (d) __atomic_add_fetch(&d->refs, 1, __ATOMIC_RELAXED);
+    return d;
+}
+
+static void dentry_free(struct dentry *d)
+{
+    if (d->inode) inode_put(d->inode);
+    kfree(d);
+}
+
+void dput(struct dentry *d)
+{
+    if (!d) return;
+    if (__atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    /* Only unlinked dentries (no parent link) reach zero. */
+    if (!deck_node_linked(&d->sibling) && d != root_dentry) {
+        struct dentry *parent = d->parent;
+        dentry_free(d);
+        if (parent && parent != d) dput(parent);
+    }
+}
+
+/* A new dentry linked under parent; it holds one reference from the tree
+ * (dropped when unlinked) and one for the caller. */
+static struct dentry *d_alloc(struct dentry *parent, const char *name, struct inode *ino)
+{
+    struct dentry *d = kzalloc(sizeof *d);
+    if (!d) return NULL;
+    strlcpy(d->name, name, sizeof d->name);
+    d->inode = ino;
+    deck_init(&d->children);
+    deck_node_init(&d->sibling);
+    d->refs = 2;
+    if (parent) {
+        d->parent = dget(parent);
+        deck_push_back(&parent->children, &d->sibling);
+    } else {
+        d->parent = d;
+    }
+    return d;
+}
+
+static void d_unlink(struct dentry *d)
+{
+    if (deck_node_linked(&d->sibling)) {
+        deck_remove(&d->parent->children, &d->sibling);
+        dput(d);                        /* the tree's reference */
+    }
+}
+
+static struct dentry *d_find(struct dentry *dir, const char *name)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &dir->children) {
+        struct dentry *c = deck_entry(pos, struct dentry, sibling);
+        if (strcmp(c->name, name) == 0) return c;
+    }
+    return NULL;
+}
+
+/* Child of dir by name, asking the file system on a cache miss. */
+static int d_lookup(struct dentry *dir, const char *name, struct dentry **out)
+{
+    struct dentry *c = d_find(dir, name);
+    if (c) { *out = dget(c); return 0; }
+    struct inode *di = dir->inode;
+    if (!di->iops || !di->iops->lookup) return -ENOENT;
+    int err = -ENOENT;
+    struct inode *ino = di->iops->lookup(di, name, &err);
+    if (!ino) return err;
+    c = d_alloc(dir, name, ino);
+    if (!c) { inode_put(ino); return -ENOMEM; }
+    *out = c;
+    return 0;
+}
+
+struct dentry *vfs_root(void) { return root_dentry; }
+
+static struct dentry *proc_root(void)
+{
+    struct task *t = current;
+    if (t && t->fs && t->fs->root) return t->fs->root;
+    return root_dentry;
+}
+
+static struct dentry *proc_cwd(void)
+{
+    struct task *t = current;
+    if (t && t->fs && t->fs->cwd) return t->fs->cwd;
+    return root_dentry;
+}
+
+/* Follow mounts downward: a dentry with something mounted on it stands
+ * for that file system's root. */
+static struct dentry *follow_mounts(struct dentry *d)
+{
+    while (d->mounted) {
+        struct dentry *r = dget(d->mounted->root);
+        dput(d);
+        d = r;
+    }
+    return d;
+}
+
+/* ---- path walk ---- */
+
+static int walk(struct dentry *start, const char *path, int flags,
+                struct dentry **out, char *last, int depth);
+
+static int follow_link(struct dentry *dir, struct dentry **link, int depth)
+{
+    if (depth >= 8) return -ELOOP;
+    struct inode *li = (*link)->inode;
+    if (!li->iops || !li->iops->readlink) return -EINVAL;
+    char *target = kmalloc(PATH_MAX);
+    if (!target) return -ENOMEM;
+    int64_t n = li->iops->readlink(li, target, PATH_MAX - 1);
+    if (n < 0) { kfree(target); return (int)n; }
+    target[n] = 0;
+    struct dentry *res;
+    int r = walk(dir, target, LOOKUP_FOLLOW, &res, NULL, depth + 1);
+    kfree(target);
+    if (r) return r;
+    dput(*link);
+    *link = res;
+    return 0;
+}
+
+static int walk(struct dentry *start, const char *path, int flags,
+                struct dentry **out, char *last, int depth)
+{
+    if (!*path) return -ENOENT;
+    size_t plen = strnlen(path, PATH_MAX);
+    if (plen >= PATH_MAX) return -ENAMETOOLONG;
+    bool trailing_slash = plen > 0 && path[plen - 1] == '/';
+
+    struct dentry *cur = dget(*path == '/' ? proc_root() : start);
+    cur = follow_mounts(cur);
+    const char *p = path;
+
+    for (;;) {
+        while (*p == '/') p++;
+        if (!*p) {
+            /* Ran out of components (path was "/" or ended in slashes). */
+            if (flags & LOOKUP_PARENT) {
+                if (last) last[0] = 0;
+            }
+            break;
+        }
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        size_t n = (size_t)(e - p);
+        if (n > NAME_MAX) { dput(cur); return -ENAMETOOLONG; }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, n);
+        comp[n] = 0;
+        const char *rest = e;
+        while (*rest == '/') rest++;
+        bool is_last = *rest == 0;
+
+        if (!S_ISDIR(cur->inode->mode)) { dput(cur); return -ENOTDIR; }
+
+        if (is_last && (flags & LOOKUP_PARENT)) {
+            if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
+                /* "dir/." or "dir/..": not a creatable name. */
+                if (last) strlcpy(last, comp, NAME_MAX + 1);
+            } else if (last) {
+                strlcpy(last, comp, NAME_MAX + 1);
+            }
+            break;
+        }
+
+        if (strcmp(comp, ".") == 0) {
+            /* nothing */
+        } else if (strcmp(comp, "..") == 0) {
+            if (cur != proc_root()) {
+                /* Climb out of mounted roots first. */
+                while (cur->mnt_root && cur != proc_root()) {
+                    struct dentry *mp = dget(cur->mnt_root->mountpoint);
+                    dput(cur);
+                    cur = mp;
+                }
+                if (cur != proc_root()) {
+                    struct dentry *up = dget(cur->parent);
+                    dput(cur);
+                    cur = follow_mounts(up);
+                }
+            }
+        } else {
+            struct dentry *child;
+            int r = d_lookup(cur, comp, &child);
+            if (r) { dput(cur); return r; }
+            child = follow_mounts(child);
+            if (S_ISLNK(child->inode->mode) &&
+                (!is_last || (flags & LOOKUP_FOLLOW) || trailing_slash)) {
+                r = follow_link(cur, &child, depth);
+                if (r) { dput(child); dput(cur); return r; }
+                child = follow_mounts(child);
+            }
+            dput(cur);
+            cur = child;
+        }
+        p = rest;
+    }
+
+    if (!(flags & LOOKUP_PARENT) && (trailing_slash || (flags & LOOKUP_DIRECTORY)) &&
+        !S_ISDIR(cur->inode->mode)) {
+        dput(cur);
+        return -ENOTDIR;
+    }
+    *out = cur;
+    return 0;
+}
+
+int vfs_lookup_at(struct dentry *start, const char *path, int flags,
+                  struct dentry **out, char *last)
+{
+    mutex_lock(&ns_lock);
+    int r = walk(start ? start : proc_cwd(), path, flags, out, last, 0);
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
+int vfs_lookup(const char *path, int flags, struct dentry **out)
+{
+    return vfs_lookup_at(NULL, path, flags, out, NULL);
+}
+
+int vfs_path_of(struct dentry *d, char *buf, size_t len)
+{
+    if (len < 2) return -ERANGE;
+    mutex_lock(&ns_lock);
+    struct dentry *root = proc_root();
+    char *end = buf + len - 1;
+    char *p = end;
+    *p = 0;
+    struct dentry *cur = d;
+    while (cur != root) {
+        if (cur->mnt_root) {            /* cross back to the parent tree */
+            cur = cur->mnt_root->mountpoint;
+            continue;
+        }
+        if (cur->parent == cur) break;  /* global root (outside a chroot) */
+        size_t n = strlen(cur->name);
+        if ((size_t)(p - buf) < n + 1) { mutex_unlock(&ns_lock); return -ERANGE; }
+        p -= n;
+        memcpy(p, cur->name, n);
+        *--p = '/';
+        cur = cur->parent;
+    }
+    if (p == end) *--p = '/';
+    size_t n = (size_t)(end - p);
+    memmove(buf, p, n + 1);
+    mutex_unlock(&ns_lock);
+    return (int)n;
+}
+
+/* ---- creating and removing names ---- */
+
+static int parent_and_name(struct dentry *base, const char *path, struct dentry **dir, char *name)
+{
+    int r = walk(base ? base : proc_cwd(), path, LOOKUP_PARENT, dir, name, 0);
+    if (r) return r;
+    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        dput(*dir);
+        return -EEXIST;
+    }
+    if (!S_ISDIR((*dir)->inode->mode)) { dput(*dir); return -ENOTDIR; }
+    return 0;
+}
+
+static bool sb_readonly(struct dentry *d) { return d->inode->sb && d->inode->sb->readonly; }
+
+int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t mode,
+                struct file **out)
+{
+    mutex_lock(&ns_lock);
+    struct dentry *d = NULL;
+    int r;
+    if (flags & O_CREAT) {
+        struct dentry *dir;
+        char name[NAME_MAX + 1];
+        r = walk(base ? base : proc_cwd(), path, LOOKUP_PARENT, &dir, name, 0);
+        if (r) goto out;
+        if (!name[0]) { dput(dir); r = -EISDIR; goto out; }
+        r = d_lookup(dir, name, &d);
+        if (r == 0) {
+            d = follow_mounts(d);
+            if (flags & O_EXCL) { dput(d); dput(dir); r = -EEXIST; goto out; }
+            if (S_ISLNK(d->inode->mode) && !(flags & O_NOFOLLOW)) {
+                r = follow_link(dir, &d, 0);
+                if (r == -ENOENT) {
+                    /* Dangling symlink with O_CREAT: Linux creates the target;
+                     * keep it simple and refuse. */
+                }
+                if (r) { dput(d); dput(dir); goto out; }
+            }
+            dput(dir);
+        } else if (r == -ENOENT) {
+            if (sb_readonly(dir)) { dput(dir); r = -EROFS; goto out; }
+            struct inode *di = dir->inode, *ni;
+            if (!di->iops || !di->iops->create) { dput(dir); r = -EPERM; goto out; }
+            uint32_t um = current && current->fs ? current->fs->umask : 022;
+            r = di->iops->create(di, name, S_IFREG | (mode & 07777 & ~um), 0, &ni);
+            if (r) { dput(dir); goto out; }
+            inode_touch(di, true, true);
+            d = d_alloc(dir, name, ni);
+            dput(dir);
+            if (!d) { r = -ENOMEM; goto out; }
+            flags &= ~O_TRUNC;
+        } else {
+            dput(dir);
+            goto out;
+        }
+    } else {
+        int lf = (flags & O_NOFOLLOW) ? 0 : LOOKUP_FOLLOW;
+        if (flags & O_DIRECTORY) lf |= LOOKUP_DIRECTORY;
+        r = walk(base ? base : proc_cwd(), path, lf, &d, NULL, 0);
+        if (r) goto out;
+    }
+
+    struct inode *ino = d->inode;
+    if ((flags & O_NOFOLLOW) && S_ISLNK(ino->mode) && !(flags & O_PATH)) { r = -ELOOP; goto fail; }
+    if ((flags & O_DIRECTORY) && !S_ISDIR(ino->mode)) { r = -ENOTDIR; goto fail; }
+    uint32_t acc = flags & O_ACCMODE;
+    if (S_ISDIR(ino->mode) && (acc != O_RDONLY || (flags & O_TRUNC)) && !(flags & O_PATH)) {
+        r = -EISDIR;
+        goto fail;
+    }
+    if (acc != O_RDONLY && sb_readonly(d) && S_ISREG(ino->mode)) { r = -EROFS; goto fail; }
+    mutex_unlock(&ns_lock);
+
+    if ((flags & O_TRUNC) && S_ISREG(ino->mode) && acc != O_RDONLY) {
+        r = vfs_truncate(ino, 0);
+        if (r) { dput(d); return r; }
+    }
+    struct file *f = file_open_inode(ino, d, flags);
+    dput(d);
+    if (IS_ERR(f)) return (int)PTR_ERR(f);
+    *out = f;
+    return 0;
+fail:
+    dput(d);
+out:
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
+int vfs_open(const char *path, uint32_t flags, uint32_t mode, struct file **out)
+{
+    return vfs_open_at(NULL, path, flags, mode, out);
+}
+
+static int make_node(struct dentry *base, const char *path, uint32_t mode, uint64_t dev,
+                     const char *link_target)
+{
+    mutex_lock(&ns_lock);
+    struct dentry *dir;
+    char name[NAME_MAX + 1];
+    int r = parent_and_name(base, path, &dir, name);
+    if (r) goto out;
+    struct dentry *existing = d_find(dir, name);
+    struct inode *probe = NULL;
+    if (!existing && dir->inode->iops && dir->inode->iops->lookup) {
+        int e;
+        probe = dir->inode->iops->lookup(dir->inode, name, &e);
+    }
+    if (existing || probe) {
+        if (probe) inode_put(probe);
+        r = -EEXIST;
+        goto put;
+    }
+    if (sb_readonly(dir)) { r = -EROFS; goto put; }
+    struct inode *di = dir->inode, *ni = NULL;
+    uint32_t um = current && current->fs ? current->fs->umask : 022;
+    if (link_target) {
+        r = di->iops && di->iops->symlink ? di->iops->symlink(di, name, link_target, &ni) : -EPERM;
+    } else if (S_ISDIR(mode)) {
+        r = di->iops && di->iops->mkdir ? di->iops->mkdir(di, name, S_IFDIR | (mode & 07777 & ~um), &ni) : -EPERM;
+    } else {
+        r = di->iops && di->iops->create ? di->iops->create(di, name, (mode & S_IFMT) | (mode & 07777 & ~um), dev, &ni) : -EPERM;
+    }
+    if (r) goto put;
+    inode_touch(di, true, true);
+    struct dentry *nd = d_alloc(dir, name, ni);
+    if (nd) dput(nd);
+    else r = -ENOMEM;
+put:
+    dput(dir);
+out:
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
+int vfs_mkdir_at(struct dentry *base, const char *path, uint32_t mode)
+{
+    return make_node(base, path, S_IFDIR | mode, 0, NULL);
+}
+
+int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t dev)
+{
+    uint32_t type = mode & S_IFMT;
+    if (type == 0) mode |= S_IFREG;
+    else if (type == S_IFDIR || type == S_IFLNK) return -EINVAL;
+    return make_node(base, path, mode, dev, NULL);
+}
+
+int vfs_symlink_at(struct dentry *base, const char *target, const char *path)
+{
+    if (!*target) return -ENOENT;
+    return make_node(base, path, S_IFLNK | 0777, 0, target);
+}
+
+static bool is_mountpoint_or_root(struct dentry *d)
+{
+    return d->mounted || d->mnt_root || d == root_dentry;
+}
+
+int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
+{
+    mutex_lock(&ns_lock);
+    struct dentry *dir, *victim;
+    char name[NAME_MAX + 1];
+    int r = parent_and_name(base, path, &dir, name);
+    if (r) {
+        if (r == -EEXIST) r = want_dir ? -EBUSY : -EISDIR;  /* ".", "..", "/" */
+        goto out;
+    }
+    r = d_lookup(dir, name, &victim);
+    if (r) goto put_dir;
+    struct inode *vi = victim->inode, *di = dir->inode;
+    if (is_mountpoint_or_root(victim)) { r = -EBUSY; goto put; }
+    if (sb_readonly(dir)) { r = -EROFS; goto put; }
+    if (want_dir) {
+        if (!S_ISDIR(vi->mode)) { r = -ENOTDIR; goto put; }
+        r = di->iops && di->iops->rmdir ? di->iops->rmdir(di, name, vi) : -EPERM;
+    } else {
+        if (S_ISDIR(vi->mode)) { r = -EISDIR; goto put; }
+        r = di->iops && di->iops->unlink ? di->iops->unlink(di, name, vi) : -EPERM;
+    }
+    if (r == 0) {
+        inode_touch(di, true, true);
+        d_unlink(victim);
+    }
+put:
+    dput(victim);
+put_dir:
+    dput(dir);
+out:
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
+int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
+                const char *npath, int flags)
+{
+    mutex_lock(&ns_lock);
+    struct dentry *src, *dir;
+    char name[NAME_MAX + 1];
+    int r = walk(obase ? obase : proc_cwd(), opath,
+                 (flags & AT_SYMLINK_FOLLOW) ? LOOKUP_FOLLOW : 0, &src, NULL, 0);
+    if (r) goto out;
+    if (S_ISDIR(src->inode->mode)) { r = -EPERM; goto put_src; }
+    r = parent_and_name(nbase, npath, &dir, name);
+    if (r) goto put_src;
+    if (dir->inode->sb != src->inode->sb) { r = -EXDEV; goto put_dir; }
+    struct dentry *ex;
+    if (d_lookup(dir, name, &ex) == 0) { dput(ex); r = -EEXIST; goto put_dir; }
+    struct inode *di = dir->inode;
+    r = di->iops && di->iops->link ? di->iops->link(di, name, src->inode) : -EPERM;
+    if (r == 0) {
+        inode_touch(src->inode, false, true);
+        struct dentry *nd = d_alloc(dir, name, inode_get(src->inode));
+        if (nd) dput(nd);
+    }
+put_dir:
+    dput(dir);
+put_src:
+    dput(src);
+out:
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
+static bool is_ancestor(struct dentry *a, struct dentry *d)
+{
+    for (struct dentry *c = d; ; c = c->parent) {
+        if (c == a) return true;
+        if (c->parent == c) return false;
+    }
+}
+
+int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
+                  const char *npath)
+{
+    mutex_lock(&ns_lock);
+    struct dentry *odir, *ndir, *src, *dst = NULL;
+    char oname[NAME_MAX + 1], nname[NAME_MAX + 1];
+    int r = parent_and_name(obase, opath, &odir, oname);
+    if (r) { if (r == -EEXIST) r = -EBUSY; goto out; }
+    r = parent_and_name(nbase, npath, &ndir, nname);
+    if (r) { if (r == -EEXIST) r = -EBUSY; goto put_odir; }
+    r = d_lookup(odir, oname, &src);
+    if (r) goto put_ndir;
+    if (is_mountpoint_or_root(src)) { r = -EBUSY; goto put_src; }
+    if (odir->inode->sb != ndir->inode->sb) { r = -EXDEV; goto put_src; }
+    if (S_ISDIR(src->inode->mode) && is_ancestor(src, ndir)) { r = -EINVAL; goto put_src; }
+    if (d_lookup(ndir, nname, &dst) == 0) {
+        if (dst == src) { r = 0; goto put_dst; }     /* same file: no-op */
+        if (is_mountpoint_or_root(dst)) { r = -EBUSY; goto put_dst; }
+        if (S_ISDIR(src->inode->mode) && !S_ISDIR(dst->inode->mode)) { r = -ENOTDIR; goto put_dst; }
+        if (!S_ISDIR(src->inode->mode) && S_ISDIR(dst->inode->mode)) { r = -EISDIR; goto put_dst; }
+    } else {
+        dst = NULL;
+    }
+    struct inode *oi = odir->inode;
+    r = oi->iops && oi->iops->rename
+        ? oi->iops->rename(oi, oname, ndir->inode, nname, dst ? dst->inode : NULL) : -EPERM;
+    if (r == 0) {
+        if (dst) d_unlink(dst);
+        /* Move the dentry: unlink from the old parent, relink under the new. */
+        deck_remove(&odir->children, &src->sibling);
+        strlcpy(src->name, nname, sizeof src->name);
+        struct dentry *oldp = src->parent;
+        src->parent = dget(ndir);
+        deck_push_back(&ndir->children, &src->sibling);
+        dput(oldp);
+        inode_touch(oi, true, true);
+        if (ndir->inode != oi) inode_touch(ndir->inode, true, true);
+    }
+put_dst:
+    if (dst) dput(dst);
+put_src:
+    dput(src);
+put_ndir:
+    dput(ndir);
+put_odir:
+    dput(odir);
+out:
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
+int64_t vfs_readlink_at(struct dentry *base, const char *path, char *buf, uint64_t len)
+{
+    struct dentry *d;
+    int r = vfs_lookup_at(base, path, 0, &d, NULL);
+    if (r) return r;
+    struct inode *ino = d->inode;
+    int64_t n = -EINVAL;
+    if (S_ISLNK(ino->mode) && ino->iops && ino->iops->readlink)
+        n = ino->iops->readlink(ino, buf, len);
+    dput(d);
+    return n;
+}
+
+int vfs_truncate(struct inode *ino, uint64_t size)
+{
+    if (S_ISDIR(ino->mode)) return -EISDIR;
+    if (!S_ISREG(ino->mode)) return -EINVAL;
+    if (ino->sb && ino->sb->readonly) return -EROFS;
+    if (!ino->iops || !ino->iops->truncate) return -EPERM;
+    mutex_lock(&ino->lock);
+    int r = ino->iops->truncate(ino, size);
+    mutex_unlock(&ino->lock);
+    if (r == 0) inode_touch(ino, true, true);
+    return r;
+}
+
+void vfs_fill_stat(struct inode *ino, struct linux_stat *st)
+{
+    memset(st, 0, sizeof *st);
+    st->st_dev = ino->sb ? ino->sb->dev : 0;
+    st->st_ino = ino->ino;
+    st->st_nlink = ino->nlink;
+    st->st_mode = ino->mode;
+    st->st_uid = ino->uid;
+    st->st_gid = ino->gid;
+    st->st_rdev = ino->rdev;
+    st->st_size = (int64_t)ino->size;
+    st->st_blksize = 4096;
+    st->st_blocks = ino->blocks ? (int64_t)ino->blocks : (int64_t)((ino->size + 511) / 512);
+    st->st_atime = ino->atime;
+    st->st_mtime = ino->mtime;
+    st->st_ctime = ino->ctime;
+}
+
+/* ---- mounting ---- */
+
+void fs_register(struct fs_type *t)
+{
+    deck_node_init(&t->node);
+    deck_push_back(&fs_types, &t->node);
+}
+
+static struct fs_type *fs_find(const char *name)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &fs_types) {
+        struct fs_type *t = deck_entry(pos, struct fs_type, node);
+        if (strcmp(t->name, name) == 0) return t;
+    }
+    return NULL;
+}
+
+int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
+              const void *data)
+{
+    struct fs_type *t = fs_find(fstype);
+    if (!t) return -ENODEV;
+    struct super *sb;
+    int r = t->mount(source, data, &sb);
+    if (r) return r;
+    if (flags & 1) sb->readonly = true;         /* MS_RDONLY */
+
+    struct mount *m = kzalloc(sizeof *m);
+    if (!m) return -ENOMEM;
+    m->sb = sb;
+    strlcpy(m->source, source ? source : fstype, sizeof m->source);
+    deck_node_init(&m->node);
+
+    mutex_lock(&ns_lock);
+    if (!root_dentry) {
+        /* The first mount becomes "/". */
+        m->root = d_alloc(NULL, "/", inode_get(sb->root));
+        m->root->refs = 1;
+        root_dentry = m->root;
+        m->mountpoint = m->root;
+    } else {
+        struct dentry *mp;
+        r = walk(proc_cwd(), target, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &mp, NULL, 0);
+        if (r) { mutex_unlock(&ns_lock); kfree(m); return r; }
+        m->root = d_alloc(NULL, "/", inode_get(sb->root));
+        m->root->refs = 1;
+        m->root->mnt_root = m;
+        m->mountpoint = mp;             /* keeps the reference */
+        /* Stack on whatever is mounted there already. */
+        struct dentry *top = mp;
+        while (top->mounted) top = top->mounted->root;
+        top->mounted = m;
+        m->mountpoint = top;
+        if (top != mp) { dget(top); dput(mp); }
+    }
+    deck_push_back(&mounts, &m->node);
+    mutex_unlock(&ns_lock);
+    return 0;
+}
+
+size_t vfs_describe_mounts(char *buf, size_t len);
+size_t vfs_describe_mounts(char *buf, size_t len)
+{
+    size_t n = 0;
+    mutex_lock(&ns_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mounts) {
+        struct mount *m = deck_entry(pos, struct mount, node);
+        char path[256];
+        mutex_unlock(&ns_lock);
+        if (vfs_path_of(m->mountpoint, path, sizeof path) < 0) strlcpy(path, "?", sizeof path);
+        mutex_lock(&ns_lock);
+        int k = snprintf(buf + n, n < len ? len - n : 0, "%s %s %s %s 0 0\n", m->source, path,
+                         m->sb->type, m->sb->readonly ? "ro" : "rw");
+        if (k > 0) n += (size_t)k;
+    }
+    mutex_unlock(&ns_lock);
+    return n < len ? n : len;
+}
+
+/* ---- helpers for file systems ---- */
+
+int vfs_copy_out(void *dst, const void *src, uint64_t n, bool user)
+{
+    if (user) return copy_to_user(dst, src, n);
+    memcpy(dst, src, n);
+    return 0;
+}
+
+int vfs_copy_in(void *dst, const void *src, uint64_t n, bool user)
+{
+    if (user) return copy_from_user(dst, src, n);
+    memcpy(dst, src, n);
+    return 0;
+}
+
+uint8_t mode_to_dtype(uint32_t mode)
+{
+    switch (mode & S_IFMT) {
+    case S_IFREG: return DT_REG;
+    case S_IFDIR: return DT_DIR;
+    case S_IFLNK: return DT_LNK;
+    case S_IFCHR: return DT_CHR;
+    case S_IFBLK: return DT_BLK;
+    case S_IFIFO: return DT_FIFO;
+    case S_IFSOCK: return DT_SOCK;
+    default: return DT_UNKNOWN;
+    }
+}
+
+size_t dirent_emit(void *buf, size_t space, uint64_t ino, int64_t next_off,
+                   uint8_t type, const char *name)
+{
+    size_t nlen = strlen(name);
+    size_t rec = ALIGN_UP(__builtin_offsetof(struct linux_dirent64, d_name) + nlen + 1, 8);
+    if (rec > space) return 0;
+    struct linux_dirent64 *d = buf;
+    memset(d, 0, rec);
+    d->d_ino = ino;
+    d->d_off = next_off;
+    d->d_reclen = (uint16_t)rec;
+    d->d_type = type;
+    memcpy(d->d_name, name, nlen + 1);
+    return rec;
+}
+
+void vfs_init(void)
+{
+    ramfs_register();
+    int r = vfs_mount("rootfs", "/", "ramfs", 0, NULL);
+    if (r) panic("vfs: cannot mount the root ramfs (%d)", r);
+    printk("vfs: root file system is ramfs\n");
+}

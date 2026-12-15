@@ -88,7 +88,7 @@ void cpu_init_bsp(void)
     cr4 &= ~CR4_PCE;
     if (cpu_features.pge) cr4 |= CR4_PGE;
     if (cpu_features.smep) cr4 |= CR4_SMEP;
-    if (cpu_features.smap) cr4 |= CR4_SMAP;
+    if (cpu_features.smap) { cr4 |= CR4_SMAP; extern bool smap_enabled; smap_enabled = true; }
     if (cpu_features.umip) cr4 |= CR4_UMIP;
     write_cr4(cr4);
 

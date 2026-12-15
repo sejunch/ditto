@@ -45,6 +45,10 @@ SECTIONS
         KEEP(*(.ktest))
         __ktest_end = .;
         . = ALIGN(8);
+        __ex_table_start = .;
+        KEEP(*(__ex_table))
+        __ex_table_end = .;
+        . = ALIGN(8);
         __ksymtab_start = .;
         KEEP(*(.ksymtab))
         __ksymtab_end = .;
