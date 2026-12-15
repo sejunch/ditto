@@ -1,0 +1,5 @@
+처음이라면:
+  help              셸에 들어 있는 명령
+  ditto-cmd --list  Ditto 명령어 목록 (각 명령: 명령 --help)
+  poweroff          끄기        reboot  다시 시작
+

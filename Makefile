@@ -1,7 +1,9 @@
 # Ditto build.
 #
 #   make            kernel (build/ditto.bin) and user programs
-#   make run        boot in QEMU with the screen and serial console
+#   make run        boot Ditto in QEMU with the screen and serial console
+#   make run-serial boot Ditto with the console in this terminal
+#   make check-boot boot Ditto, type commands at it, power it off
 #   make test       boot with /sbin/utest as PID 1 and run every user test
 #
 # SPDX-License-Identifier: MIT
@@ -26,7 +28,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: all kernel user run run-serial check test clean
+.PHONY: all kernel user image run run-serial check check-boot test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -159,13 +161,33 @@ $(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD) $(SH_TES
 	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
 	        $(foreach a,$(BUSYBOX_APPLETS),'opt/busybox/bin/$(a)@busybox'))
 
+# The Ditto image: init, the shell, Ditto's commands and /etc.  This is
+# what `make run` boots, and nothing in it comes from anywhere else.
+DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
+$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DSH) $(DCMD) $(ROOTFS_FILES) tools/mkcpio.py
+	$(call msg,CPIO,$@)
+	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ \
+	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
+	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
+	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd')
+
+image: $(DITTO_CPIO)
+
 QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 
-run: kernel
-	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -serial stdio
+# Boot Ditto with the screen and the serial line both showing the console.
+run: kernel $(DITTO_CPIO)
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio
 
-run-serial: kernel
-	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -append console=ttyS0 -serial stdio -display none
+# Boot Ditto in this terminal only (the console on the serial line).
+run-serial: kernel $(DITTO_CPIO)
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -append console=ttyS0 \
+	    -serial stdio -display none
+
+# Boot the real image, type commands into its console and check the
+# answers, ending with poweroff.  See tools/boottest.py.
+check-boot: kernel $(DITTO_CPIO)
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

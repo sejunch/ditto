@@ -840,6 +840,19 @@ char *edit_readline(const char *prompt)
                     tmp[have++] = (char)d;
                 }
                 insert(&e, tmp, (size_t)have);
+                /* Typing at the end of a line that still fits needs no
+                 * redraw: the character itself is the whole change.  On
+                 * a serial console this is the difference between one
+                 * byte and the whole line per key. */
+                e.cols = term_cols();
+                int avail = e.cols - e.prompt_w - 1;
+                if (avail < 8) avail = 8;
+                if (e.pos == e.buf.len && c >= 32 && c != 127 &&
+                    str_width(e.buf.s, e.buf.len) <= avail - 4) {
+                    out(tmp, (size_t)have);
+                    e.last_key = c;
+                    continue;
+                }
             }
         }
         e.last_key = c;

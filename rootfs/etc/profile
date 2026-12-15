@@ -1,0 +1,7 @@
+# /etc/profile: read by login shells (the console shell, or sh -l).
+export PATH=/bin:/sbin:/usr/bin
+# Korean first; set LANG=en_US.UTF-8 for English messages.
+export LANG=${LANG:-ko_KR.UTF-8}
+# Korea Standard Time, nine hours ahead of UTC.
+export TZ=${TZ:-KST-9}
+export PAGER=more

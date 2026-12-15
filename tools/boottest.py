@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""boottest.py: boot the Ditto image and use it like a person would.
+
+QEMU runs with the console on the serial line, which is our stdin and
+stdout.  We wait for the shell's prompt, type commands, and read the
+answers.  Every answer is printed as <...> around a $(...) so the
+terminal echoing what we type can never be mistaken for the answer.
+The run ends with poweroff, which must stop QEMU by itself.
+
+usage: boottest.py KERNEL INITRD   (QEMU and QEMU_FLAGS from the environment)
+
+SPDX-License-Identifier: MIT
+"""
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import time
+
+kernel, initrd = sys.argv[1], sys.argv[2]
+qemu = os.environ.get("QEMU", "qemu-system-x86_64")
+flags = shlex.split(os.environ.get("QEMU_FLAGS", "-m 512M -no-reboot"))
+log_path = os.path.join(os.path.dirname(kernel), "boottest.log")
+
+proc = subprocess.Popen(
+    [qemu, *flags, "-kernel", kernel, "-initrd", initrd, "-append", "console=ttyS0",
+     "-display", "none", "-serial", "stdio", "-monitor", "none"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+log = open(log_path, "wb")
+seen = b""          # everything so far
+pos = 0             # where the next wait starts looking
+passed = failed = 0
+
+
+def pump(timeout):
+    global seen
+    r, _, _ = select.select([proc.stdout], [], [], timeout)
+    if not r:
+        return False
+    chunk = os.read(proc.stdout.fileno(), 65536)
+    if not chunk:
+        return False
+    seen += chunk
+    log.write(chunk)
+    log.flush()
+    return True
+
+
+def wait_for(pattern, timeout=60):
+    """Wait for a regex (bytes) after pos; move pos past it; return the match."""
+    global pos
+    rx = re.compile(pattern)
+    deadline = time.time() + timeout
+    while True:
+        m = rx.search(seen, pos)
+        if m:
+            pos = m.end()
+            return m
+        if proc.poll() is not None and not pump(0.1):
+            return None
+        if time.time() > deadline:
+            return None
+        pump(min(0.5, max(0.0, deadline - time.time())))
+
+
+def send(line):
+    # type slowly enough for a 16550 without flow control
+    for i in range(0, len(line), 8):
+        proc.stdin.write(line[i:i + 8].encode())
+        proc.stdin.flush()
+        time.sleep(0.01)
+    proc.stdin.write(b"\r")
+    proc.stdin.flush()
+
+
+def check(name, ok, detail=""):
+    global passed, failed
+    if ok:
+        passed += 1
+        print(f"    ok   boot.{name}")
+    else:
+        failed += 1
+        print(f"    FAIL boot.{name} {detail}")
+
+
+
+
+def prompt(timeout=60):
+    return wait_for(rb"[#$] ", timeout)
+
+
+def ask(name, cmd, expect, timeout=30):
+    """Run `echo "<$(cmd)>"` and compare what is between < and >."""
+    send(f'echo "<$({cmd})>"')
+    m = wait_for(rb"\r?\n<([^\r\n]*)>\r?\n", timeout)
+    got = m.group(1).decode("utf-8", "replace") if m else None
+    ok = got is not None and (re.fullmatch(expect, got) is not None)
+    check(name, ok, f"expected /{expect}/, got {got!r}")
+    prompt(10)
+
+
+print("boot: Ditto 이미지로 부팅해서 콘솔에 명령을 쳐 봅니다")
+check("banner", wait_for("천세준이 설계한 OS".encode(), 90) is not None)
+check("motd", wait_for("ditto-cmd --list".encode(), 30) is not None)
+check("prompt", prompt(60) is not None)
+
+ask("arith", "echo $((6*7))", r"42")
+ask("uname", "uname -s", r"Ditto")
+ask("hostname", "hostname", r"ditto")
+ask("home", "pwd", r"/root")
+ask("login_profile", "echo $LANG $TZ", r"ko_KR\.UTF-8 KST-9")
+ask("time_zone", "date +%Z", r"KST")
+ask("commands", "ls /bin | wc -l", r"[6-9][0-9]|[1-9][0-9][0-9]")
+ask("hangul_sed", "echo 안녕 | sed s/안녕/반가워/", r"반가워")
+ask("pipeline", "seq 1 100 | grep 7 | wc -l", r"19")
+ask("pid1", "cat /proc/1/comm", r"init")
+ask("ps_sees_init", "ps -e | grep -c init", r"[1-9]")
+ask("controlling_tty", "tty", r"/dev/console|/dev/ttyS0")
+send("sleep 50 &")
+prompt(10)
+send("jobs > /tmp/jobs")
+prompt(10)
+ask("job_control", "grep -c 'sleep 50' /tmp/jobs", r"1")
+ask("files", "mkdir -p /tmp/t && echo 저장 > /tmp/t/f && cat /tmp/t/f", r"저장")
+
+# A shell that ends is replaced by a new one.
+send("exit")
+check("respawn", prompt(30) is not None)
+ask("respawned_works", "echo again", r"again")
+
+# poweroff: init asks every program to end, then QEMU must stop.
+send("poweroff")
+check("poweroff_message", wait_for("전원을 끕니다".encode(), 30) is not None)
+try:
+    code = proc.wait(timeout=30)
+    check("qemu_stopped", True)
+except subprocess.TimeoutExpired:
+    check("qemu_stopped", False, "QEMU still running 30 s after poweroff")
+    proc.kill()
+    proc.wait()
+
+print(f"boot: {passed + failed}개 중 {passed}개 통과, {failed}개 실패 (기록: {log_path})")
+sys.exit(1 if failed else 0)
