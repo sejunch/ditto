@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/pipe.h>
 #include <kernel/time.h>
 #include <lib/string.h>
 
@@ -536,6 +537,30 @@ int64_t sys_getdents64(int fd, void *buf, uint64_t len)
 
 /* ---- descriptors ---- */
 
+/* ---- pipes ---- */
+
+int64_t sys_pipe2(int *ufds, uint32_t flags)
+{
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK | 040000 /* O_DIRECT */)) return -EINVAL;
+    struct file *rd, *wr;
+    int r = pipe_create(&rd, &wr, flags);
+    if (r) return r;
+    bool cloexec = flags & O_CLOEXEC;
+    int fds[2] = { -1, -1 };
+    fds[0] = fd_install(current->files, rd, 0, cloexec);
+    if (fds[0] < 0) { file_put(rd); file_put(wr); return fds[0]; }
+    fds[1] = fd_install(current->files, wr, 0, cloexec);
+    if (fds[1] < 0) { fd_close(current->files, fds[0]); file_put(wr); return fds[1]; }
+    if (copy_to_user(ufds, fds, sizeof fds)) {
+        fd_close(current->files, fds[0]);
+        fd_close(current->files, fds[1]);
+        return -EFAULT;
+    }
+    return 0;
+}
+
+int64_t sys_pipe(int *ufds) { return sys_pipe2(ufds, 0); }
+
 int64_t sys_dup(int fd) { return fd_dup(fd, 0, 0, false, false); }
 
 int64_t sys_dup3(int oldfd, int newfd, int flags)
@@ -567,7 +592,6 @@ int64_t sys_dup2(int oldfd, int newfd)
 #define F_SETOWN 8
 #define F_GETOWN 9
 #define F_DUPFD_CLOEXEC 1030
-#define F_GETPIPE_SZ 1032
 #define F_OFD_GETLK 36
 #define F_OFD_SETLK 37
 #define F_OFD_SETLKW 38
@@ -615,7 +639,8 @@ int64_t sys_fcntl(int fd, int cmd, uint64_t arg)
         break;
     case F_GETOWN: r = 0; break;
     case F_SETOWN: r = 0; break;
-    case F_GETPIPE_SZ: r = S_ISFIFO(f->inode->mode) ? 65536 : -EBADF; break;
+    case F_GETPIPE_SZ:
+    case F_SETPIPE_SZ: r = pipe_fcntl(f, cmd, arg); break;
     default: r = -EINVAL;
     }
     file_put(f);

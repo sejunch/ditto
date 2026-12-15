@@ -36,18 +36,45 @@ void finish_wait(struct wait_queue *wq)
     spin_unlock_irqrestore(&wq->lock, f);
 }
 
+/*
+ * Waiters that sleep (wait_event, mutexes, completions) leave the queue
+ * when woken, and wake_up_one() wakes only the first of them.  Entries
+ * with `keep` (poll and select watching several queues) are told about
+ * every wake-up and stay queued until their owner removes them.
+ */
 static int wake(struct wait_queue *wq, int max)
 {
     int n = 0;
     uint64_t f = spin_lock_irqsave(&wq->lock);
-    while (n < max && !deck_empty(&wq->waiters)) {
-        struct wait_entry *e = deck_entry(deck_pop_front(&wq->waiters), struct wait_entry, node);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &wq->waiters) {
+        struct wait_entry *e = deck_entry(pos, struct wait_entry, node);
+        if (e->keep) {
+            e->wake(e);
+            continue;
+        }
+        if (n == max) continue;
+        deck_remove(&wq->waiters, pos);
         if (e->wake) e->wake(e);
         else wake_up_task(e->task);
         n++;
     }
     spin_unlock_irqrestore(&wq->lock, f);
     return n;
+}
+
+void wait_add(struct wait_queue *wq, struct wait_entry *e)
+{
+    uint64_t f = spin_lock_irqsave(&wq->lock);
+    deck_push_back(&wq->waiters, &e->node);
+    spin_unlock_irqrestore(&wq->lock, f);
+}
+
+void wait_remove(struct wait_queue *wq, struct wait_entry *e)
+{
+    uint64_t f = spin_lock_irqsave(&wq->lock);
+    if (deck_node_linked(&e->node)) deck_remove(&wq->waiters, &e->node);
+    spin_unlock_irqrestore(&wq->lock, f);
 }
 
 int wake_up(struct wait_queue *wq) { return wake(wq, 1 << 30); }

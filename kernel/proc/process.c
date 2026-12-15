@@ -23,7 +23,6 @@ spinlock_t tasklist_lock = SPINLOCK_INIT("tasklist");
 struct task *init_task;
 
 /* Hooks filled in by other parts of the kernel. */
-__attribute__((weak)) int futex_wake(uint64_t uaddr, int n) { (void)uaddr; (void)n; return 0; }
 __attribute__((weak)) void tty_session_exit(struct tgroup *g) { (void)g; }
 
 /* ---- thread groups ---- */
@@ -378,6 +377,7 @@ __noreturn void do_exit(int status)
     struct task *t = current;
     if (!t->group) task_exit(status);
 
+    futex_exit_robust_list(t);
     if (t->clear_child_tid && t->mm && t->mm->users > 1) {
         int zero = 0;
         copy_to_user((void *)t->clear_child_tid, &zero, sizeof zero);

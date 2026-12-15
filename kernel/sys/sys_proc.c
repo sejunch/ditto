@@ -564,6 +564,35 @@ int64_t sys_set_robust_list(uint64_t head, uint64_t len)
     return 0;
 }
 
+/*
+ * get_robust_list(tid, &head, &len).  musl calls it with tid 0 once, to
+ * find out whether the kernel handles robust mutexes at all.  Another
+ * thread's list is visible only inside the same thread group or to root.
+ */
+int64_t sys_get_robust_list(int tid, uint64_t *head_out, uint64_t *len_out)
+{
+    uint64_t head;
+    if (tid < 0) return -EINVAL;
+    if (tid == 0) {
+        head = current->robust_list;
+    } else {
+        uint64_t f = spin_lock_irqsave(&tasklist_lock);
+        struct task *t = task_by_tid(tid);
+        if (!t) { spin_unlock_irqrestore(&tasklist_lock, f); return -ESRCH; }
+        bool same_group = t->group && t->group == current->group;
+        if (!same_group && current->group->cred.euid != 0) {
+            spin_unlock_irqrestore(&tasklist_lock, f);
+            return -EPERM;
+        }
+        head = t->robust_list;
+        spin_unlock_irqrestore(&tasklist_lock, f);
+    }
+    uint64_t len = 24;
+    if (copy_to_user(head_out, &head, sizeof head)) return -EFAULT;
+    if (copy_to_user(len_out, &len, sizeof len)) return -EFAULT;
+    return 0;
+}
+
 #define PR_SET_PDEATHSIG 1
 #define PR_GET_PDEATHSIG 2
 #define PR_GET_DUMPABLE 3

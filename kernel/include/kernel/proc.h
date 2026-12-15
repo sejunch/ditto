@@ -155,6 +155,11 @@ struct tgroup *tgroup_new(void);
 void tgroup_put(struct tgroup *g);
 uint64_t rlimit_cur(int which);
 
+/* futex.c */
+void futex_init(void);
+void futex_wake(uint64_t uaddr, int nr);         /* CLONE_CHILD_CLEARTID at exit */
+void futex_exit_robust_list(struct task *t);
+
 /* The pgid/sid of a process (by pid); -ESRCH if none. */
 int proc_pgid(int pid);
 bool pgrp_exists_in_session(int pgid, int sid);

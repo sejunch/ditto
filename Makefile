@@ -50,6 +50,12 @@ $(BUILD)/%.o: %.S
 	$(call msg,AS,$<)
 	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $< -o $@
 
+# The system-call table lists every sys_* handler; regenerate it when any
+# kernel source changes (the file is only rewritten if its contents change).
+kernel/sys/syscall_list.inc: $(filter-out kernel/sys/syscall.c,$(KERNEL_C)) tools/syscall_names.txt tools/gen_syscall_list.py
+	$(Q)python3 tools/gen_syscall_list.py tools/syscall_names.txt $@ $(KERNEL_C)
+$(BUILD)/kernel/sys/syscall.o: kernel/sys/syscall_list.inc
+
 KLD := $(LD) -nostdlib -z max-page-size=4096 -T kernel/arch/x86_64/kernel.ld
 
 # Two-pass link: pass 1 with an empty symbol table, then the real table.

@@ -88,6 +88,12 @@ int mm_populate(struct mm *mm, uint64_t addr, uint64_t len, bool write);
 
 /* Switch CR3 when the address space changes. */
 void mm_activate(struct mm *mm);
+/* Fault in the page holding `addr` (writable if `write`) and return it
+ * with a reference (page_put it), or ERR_PTR.  The futex code reads and
+ * updates user words through the kernel's direct map with it.  `shared`
+ * (optional) says whether the mapping is MAP_SHARED. */
+struct page;
+struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *shared);
 
 /* Text for /proc/<pid>/maps. */
 size_t mm_describe(struct mm *mm, char *buf, size_t len);

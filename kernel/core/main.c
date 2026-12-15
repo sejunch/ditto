@@ -62,6 +62,7 @@ static void mount_initial_filesystems(void)
 {
     vfs_init();
     devfs_init();
+    futex_init();
     vfs_mkdir_at(vfs_root(), "/tmp", 01777);
     vfs_mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
     for (int i = 0; i < boot_info.mod_count; i++) {

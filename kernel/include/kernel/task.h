@@ -41,6 +41,7 @@ struct wait_entry {
     struct task *task;
     void (*wake)(struct wait_entry *e);     /* NULL: wake_up_task(task) */
     void *data;
+    bool keep;      /* stays queued when woken (poll); never counts toward wake_up_one */
 };
 
 struct task {

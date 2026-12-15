@@ -498,6 +498,25 @@ int mm_populate(struct mm *mm, uint64_t addr, uint64_t len, bool write)
     return 0;
 }
 
+struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *shared)
+{
+    uint64_t va = ALIGN_DOWN(addr, PG);
+    mutex_lock(&mm->lock);
+    struct vma *v = vma_find(mm, addr);
+    if (!v) { mutex_unlock(&mm->lock); return ERR_PTR(-EFAULT); }
+    if (shared) *shared = v->flags & VM_SHARED;
+    pte_t *e = pte_of(mm, va, false);
+    if (!e || !(*e & PTE_P) || (write && !(*e & PTE_W))) {
+        int r = mm_fault(mm, addr, write, false);
+        if (r) { mutex_unlock(&mm->lock); return ERR_PTR(r); }
+        e = pte_of(mm, va, false);
+    }
+    struct page *pg = phys_to_page(PTE_ADDR(*e));
+    page_get(pg);
+    mutex_unlock(&mm->lock);
+    return pg;
+}
+
 size_t mm_describe(struct mm *mm, char *buf, size_t len)
 {
     size_t n = 0;

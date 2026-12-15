@@ -28,6 +28,10 @@ struct wait_queue {
 void wait_queue_init(struct wait_queue *wq);
 void prepare_to_wait(struct wait_queue *wq, int state);
 void finish_wait(struct wait_queue *wq);
+/* Queue or dequeue a caller-owned entry (poll, select, epoll). */
+struct wait_entry;
+void wait_add(struct wait_queue *wq, struct wait_entry *e);
+void wait_remove(struct wait_queue *wq, struct wait_entry *e);
 /* Wake every waiter (or the first, for wake_up_one); returns how many. */
 int wake_up(struct wait_queue *wq);
 int wake_up_one(struct wait_queue *wq);

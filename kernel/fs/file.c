@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/vfs.h>
+#include <kernel/pipe.h>
 #include <kernel/vm.h>
 #include <kernel/errno.h>
 #include <kernel/printk.h>
@@ -24,6 +25,7 @@ struct file *file_open_inode(struct inode *ino, struct dentry *d, uint32_t flags
     f->flags = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_CLOEXEC);
     mutex_init(&f->pos_lock);
     f->fops = ino->fops;
+    if (S_ISFIFO(ino->mode)) f->fops = pipe_file_ops(ino);
     if (S_ISCHR(ino->mode)) {
         f->fops = chrdev_fops(ino->rdev);
         if (!f->fops) { file_put(f); return ERR_PTR(-ENXIO); }
