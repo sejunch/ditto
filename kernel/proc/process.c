@@ -315,6 +315,8 @@ fail:
 static void reparent_children(struct task *leader)
 {
     struct task *reaper = init_task;
+    /* init itself is exiting (the system stops next): nobody adopts. */
+    if (reaper == leader) reaper = NULL;
     bool zombies = false;
     while (!deck_empty(&leader->children)) {
         struct task *c = deck_entry(deck_pop_front(&leader->children), struct task, sibling);
