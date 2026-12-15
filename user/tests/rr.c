@@ -16,7 +16,11 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -202,6 +206,54 @@ static void demo_tree(void)
     printf("random %02x%02x%02x%02x\n", r[0], r[1], r[2], r[3]);
 }
 
+/* A client of a server that exists only while recording: the replay
+ * gets every byte the server sent from the trace, with no server. */
+#define NET_PORT 7307
+
+static void demo_net(void)
+{
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(NET_PORT) };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
+        printf("connect failed %d\n", errno);
+        return;
+    }
+    struct sockaddr_in me;
+    socklen_t ml = sizeof me;
+    getsockname(s, (struct sockaddr *)&me, &ml);
+    printf("my port %d\n", ntohs(me.sin_port));
+    char line[64];
+    uint8_t r[8];
+    getrandom(r, sizeof r, 0);
+    int n = snprintf(line, sizeof line, "hello %02x%02x%02x%02x\n", r[0], r[1], r[2], r[3]);
+    write(s, line, (size_t)n);
+    shutdown(s, SHUT_WR);
+    char buf[4096];
+    size_t have = 0;
+    for (;;) {
+        struct pollfd p = { s, POLLIN, 0 };
+        poll(&p, 1, 5000);
+        ssize_t k = read(s, buf + have, sizeof buf - 1 - have);
+        if (k <= 0) break;
+        have += (size_t)k;
+    }
+    buf[have] = 0;
+    printf("got %zu bytes:\n%s", have, buf);
+    close(s);
+    /* and a datagram round trip on a socketpair-free UDP pair */
+    int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in b = { .sin_family = AF_INET };
+    b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(u2, (struct sockaddr *)&b, sizeof b);
+    socklen_t bl = sizeof b;
+    getsockname(u2, (struct sockaddr *)&b, &bl);
+    sendto(u1, r, sizeof r, 0, (struct sockaddr *)&b, sizeof b);
+    uint8_t back[8] = { 0 };
+    ssize_t k = recv(u2, back, sizeof back, 0);
+    printf("udp %zd %s\n", k, memcmp(back, r, sizeof r) ? "different" : "same");
+}
+
 static int demo(const char *mode)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -210,6 +262,7 @@ static int demo(const char *mode)
     else if (!strcmp(mode, "threads")) demo_threads();
     else if (!strcmp(mode, "pipes")) demo_pipes();
     else if (!strcmp(mode, "tree")) demo_tree();
+    else if (!strcmp(mode, "net")) demo_net();
     else if (!strcmp(mode, "exit")) return 42;
     else return 2;
     return 0;
@@ -254,6 +307,9 @@ static void show(const char *what, const char *file)
     printf("    --- %s ---\n%s", what, slurp(file, NULL));
 }
 
+/* Called between the recording and the replay, when set. */
+static void (*between)(void);
+
 /* Record "/test/rr demo mode", replay it, and compare the two outputs. */
 static bool record_and_replay(const char *mode, int want_exit)
 {
@@ -267,6 +323,7 @@ static bool record_and_replay(const char *mode, int want_exit)
         show("record stderr", "/tmp/rec.err");
         return false;
     }
+    if (between) between();
     char *rep[] = { "/bin/ditto-rr", "replay", trace, NULL };
     st = run(rep, "/tmp/rep.out", "/tmp/rep.err");
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
@@ -330,6 +387,55 @@ T(info_and_dump)
     CHECK(strstr(slurp("/tmp/dump.out", NULL), "#0") != NULL);
 }
 
+/* The server: answers each connection with a random token and what it
+ * was sent, upper-cased.  It is gone before the replay starts. */
+static pid_t net_server;
+
+static void stop_server(void)
+{
+    kill(net_server, SIGKILL);
+    waitpid(net_server, NULL, 0);
+}
+
+T(network_replays_offline)
+{
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(NET_PORT) };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(l, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(listen(l, 4) == 0);
+    net_server = fork();
+    if (net_server == 0) {
+        for (;;) {
+            int c = accept(l, NULL, NULL);
+            if (c < 0) continue;
+            char in[256];
+            ssize_t n = 0, k;
+            while ((k = read(c, in + n, sizeof in - 1 - (size_t)n)) > 0) n += k;
+            for (ssize_t i = 0; i < n; i++)
+                if (in[i] >= 'a' && in[i] <= 'z') in[i] = (char)(in[i] - 32);
+            uint8_t r[6];
+            getrandom(r, sizeof r, 0);
+            dprintf(c, "token %02x%02x%02x%02x%02x%02x\n%.*s", r[0], r[1], r[2], r[3], r[4], r[5], (int)n, in);
+            close(c);
+        }
+    }
+    close(l);
+    between = stop_server;
+    CHECK(record_and_replay("net", 0));
+    between = NULL;
+    char *o = slurp("/tmp/rep.out", NULL);
+    CHECK(strstr(o, "token ") != NULL);
+    CHECK(strstr(o, "HELLO ") != NULL);
+    CHECK(strstr(o, "udp 8 same") != NULL);
+    /* and the server really is gone: a live run cannot connect */
+    char *live[] = { "/test/rr", "demo", "net", NULL };
+    run(live, "/tmp/live.out", "/tmp/live.err");
+    CHECK(strstr(slurp("/tmp/live.out", NULL), "connect failed") != NULL);
+}
+
 /* Change one syscall's number in a trace: the replay must notice. */
 T(divergence)
 {
@@ -379,7 +485,7 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "demo")) return demo(argv[2]);
     unlink("/tmp/rr-stamp");
     static const struct t_case cases[] = {
-        TCASE(basic), TCASE(signals), TCASE(threads), TCASE(pipes), TCASE(process_tree), TCASE(exit_status),
+        TCASE(basic), TCASE(signals), TCASE(threads), TCASE(pipes), TCASE(process_tree), TCASE(exit_status), TCASE(network_replays_offline),
         TCASE(info_and_dump), TCASE(divergence), TCASE(bad_file),
     };
     return t_run("rr", cases, (int)(sizeof cases / sizeof cases[0]));

@@ -13,7 +13,7 @@
 const char *prog = "ditto-cmd";
 static const struct command *current;
 
-static const struct command *const tables[] = { files_commands, text_commands, sys_commands, util_commands };
+static const struct command *const tables[] = { files_commands, text_commands, sys_commands, util_commands, net_commands };
 
 static const struct command *find(const char *name)
 {

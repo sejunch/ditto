@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-das check-dld check-hanlang all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
+.PHONY: check-net check-das check-dld check-hanlang all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -371,13 +371,17 @@ image: $(DITTO_CPIO)
 QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 
 # Boot Ditto with the screen and the serial line both showing the console.
+# A virtio-net card on QEMU's user network; the host's 127.0.0.1:8080 is
+# forwarded to Ditto's port 8080.  RUN_NET= boots without a card.
+RUN_NET ?= -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0
+
 run: kernel $(DITTO_CPIO)
-	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio $(RUN_NET)
 
 # Boot Ditto in this terminal only (the console on the serial line).
 run-serial: kernel $(DITTO_CPIO)
 	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -append console=ttyS0 \
-	    -serial stdio -display none
+	    -serial stdio -display none $(RUN_NET)
 
 # Boot the real image, type commands into its console and check the
 # answers, ending with poweroff.  See tools/boottest.py.
@@ -411,3 +415,8 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(KERNEL_OBJ:.o=.d)
+
+# Boot with a virtio-net card on QEMU's user network and use it: DHCP,
+# ping, HTTP both ways, nc, UDP.  See tools/nettest.py.
+check-net: kernel $(DITTO_CPIO)
+	@timeout 400 env QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/nettest.py $(BUILD)/ditto.bin $(DITTO_CPIO)

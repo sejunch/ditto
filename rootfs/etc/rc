@@ -1,0 +1,10 @@
+# /etc/rc: init runs this once at boot, before the login shell.
+#
+# Network: every card found gets an address from DHCP (QEMU's user
+# network answers at once; with no card nothing happens).
+for dev in $(ifconfig -l); do
+    case "$dev" in
+        lo) ;;
+        *) dhcp -q -t 5 "$dev" ;;
+    esac
+done

@@ -94,6 +94,6 @@ char *read_line(FILE *f, size_t *len);
 int sed_main(int argc, char **argv);
 
 /* The tables, one per file. */
-extern const struct command files_commands[], text_commands[], sys_commands[], util_commands[];
+extern const struct command files_commands[], text_commands[], sys_commands[], util_commands[], net_commands[];
 
 #endif
