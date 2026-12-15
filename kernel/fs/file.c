@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/vfs.h>
+#include <kernel/eventpoll.h>
 #include <kernel/pipe.h>
 #include <kernel/vm.h>
 #include <kernel/errno.h>
@@ -51,6 +52,7 @@ void file_put(struct file *f)
 {
     if (!f) return;
     if (__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (f->ep_links) eventpoll_release(f);
     if (f->fops && f->fops->release) f->fops->release(f->inode, f);
     if (f->inode) inode_put(f->inode);
     if (f->dentry) dput(f->dentry);

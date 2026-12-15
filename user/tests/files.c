@@ -9,6 +9,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/syscall.h>
+#include <poll.h>
 
 #define D "/tmp/files-test"
 
@@ -263,8 +265,73 @@ T(dev_null_and_zero)
     close(fd);
 }
 
+T(sendfile_copies)
+{
+    /* 300 KB, so the copy takes several kernel chunks. */
+    int f = open("big.bin", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    static char data[300 * 1024];
+    for (size_t i = 0; i < sizeof data; i++) data[i] = (char)(i * 7 + i / 1000);
+    CHECK_EQ(write(f, data, sizeof data), (ssize_t)sizeof data);
+    int g = open("copy.bin", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    lseek(f, 1000, SEEK_SET);
+    CHECK_EQ(syscall(SYS_sendfile, g, f, NULL, 5000), 5000);
+    CHECK_EQ(lseek(f, 0, SEEK_CUR), 6000);              /* the input position moved */
+    long off = 6000;
+    CHECK_EQ(syscall(SYS_sendfile, g, f, &off, sizeof data), (long)sizeof data - 6000);
+    CHECK_EQ(off, (long)sizeof data);
+    CHECK_EQ(lseek(f, 0, SEEK_CUR), 6000);              /* with an offset it did not */
+    static char back[300 * 1024];
+    CHECK_EQ(pread(g, back, sizeof back, 0), (ssize_t)sizeof data - 1000);
+    CHECK_EQ(memcmp(back, data + 1000, sizeof data - 1000), 0);
+    off = sizeof data;
+    CHECK_EQ(syscall(SYS_sendfile, g, f, &off, 10), 0);  /* at the end */
+    /* Into a pipe, as a web server sends a file to a socket. */
+    int p[2];
+    pipe(p);
+    off = 0;
+    CHECK_EQ(syscall(SYS_sendfile, p[1], f, &off, 4096), 4096);
+    char b[4096];
+    CHECK_EQ(read(p[0], b, sizeof b), 4096);
+    CHECK_EQ(memcmp(b, data, 4096), 0);
+    /* Errors */
+    int ro = open("copy.bin", O_RDONLY);
+    CHECK_ERR(syscall(SYS_sendfile, ro, f, NULL, 1), EBADF);
+    int ap = open("copy.bin", O_WRONLY | O_APPEND);
+    CHECK_ERR(syscall(SYS_sendfile, ap, f, NULL, 1), EINVAL);
+    off = -1;
+    CHECK_ERR(syscall(SYS_sendfile, g, f, &off, 1), EINVAL);
+    close(ro); close(ap); close(p[0]); close(p[1]); close(f); close(g);
+}
+
+T(copy_file_range_copies)
+{
+    put("src.txt", "0123456789abcdef");
+    int a = open("src.txt", O_RDONLY), b = open("dst.txt", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    long oi = 4, oo = 2;
+    CHECK_EQ(syscall(SYS_copy_file_range, a, &oi, b, &oo, 6, 0), 6);
+    CHECK_EQ(oi, 10);
+    CHECK_EQ(oo, 8);
+    CHECK_EQ(lseek(a, 0, SEEK_CUR), 0);
+    char buf[32] = { 0 };
+    CHECK_EQ(pread(b, buf, sizeof buf, 0), 8);
+    CHECK_EQ(memcmp(buf, "\0\0" "456789", 8), 0);
+    CHECK_EQ(syscall(SYS_copy_file_range, a, NULL, b, NULL, 100, 0), 16);   /* to the end */
+    CHECK_EQ(lseek(b, 0, SEEK_CUR), 16);
+    CHECK_ERR(syscall(SYS_copy_file_range, a, NULL, b, NULL, 1, 1), EINVAL);
+    int p[2];
+    pipe(p);
+    CHECK_ERR(syscall(SYS_copy_file_range, a, NULL, p[1], NULL, 1, 0), EINVAL);
+    int c = open("dst.txt", O_RDWR);
+    oi = 0, oo = 4;
+    CHECK_ERR(syscall(SYS_copy_file_range, c, &oi, c, &oo, 8, 0), EINVAL);   /* overlap */
+    oo = 8;
+    CHECK_EQ(syscall(SYS_copy_file_range, c, &oi, c, &oo, 8, 0), 8);
+    close(a); close(b); close(c); close(p[0]); close(p[1]);
+}
+
 T_MAIN("files",
        TCASE(setup), TCASE(create_read_write), TCASE(append_and_trunc),
        TCASE(readv_writev), TCASE(excl_and_errors), TCASE(directories),
        TCASE(rename_and_link), TCASE(symlinks), TCASE(dup_and_fcntl),
-       TCASE(cwd_and_dotdot), TCASE(chmod_and_umask), TCASE(dev_null_and_zero))
+       TCASE(cwd_and_dotdot), TCASE(chmod_and_umask), TCASE(dev_null_and_zero),
+       TCASE(sendfile_copies), TCASE(copy_file_range_copies))

@@ -177,7 +177,7 @@ static int64_t do_poll(struct pollfd_k *ufds, uint64_t nfds, uint64_t deadline)
     return count;
 }
 
-static uint64_t deadline_after(uint64_t ns)
+uint64_t deadline_after(uint64_t ns)
 {
     uint64_t now = clock_monotonic_ns();
     return ns > UINT64_MAX - now ? UINT64_MAX - 1 : now + ns;
@@ -195,7 +195,7 @@ int64_t sys_poll(struct pollfd_k *ufds, uint64_t nfds, int timeout_ms)
 
 /* Install a temporary signal mask for ppoll/pselect; the old one comes
  * back on return, or after the handler if a signal interrupted us. */
-static int set_temp_mask(const sigset_t *umask, uint64_t size, bool *installed)
+int set_temp_mask(const sigset_t *umask, uint64_t size, bool *installed)
 {
     *installed = false;
     if (!umask) return 0;
@@ -208,14 +208,14 @@ static int set_temp_mask(const sigset_t *umask, uint64_t size, bool *installed)
     return 0;
 }
 
-static void end_temp_mask(bool installed, int64_t r)
+void end_temp_mask(bool installed, int64_t r)
 {
     if (!installed) return;
     if (r == -ERESTARTNOHAND || r == -EINTR) current->restore_mask = true;
     else set_blocked(current->saved_mask);
 }
 
-static int timeout_from_ts(const struct timespec_k *uts, uint64_t *deadline)
+int timeout_from_ts(const struct timespec_k *uts, uint64_t *deadline)
 {
     *deadline = UINT64_MAX;
     if (!uts) return 0;

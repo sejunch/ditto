@@ -178,6 +178,10 @@ void set_blocked(sigset_t mask);
 int signal_dequeue(sigset_t mask, struct ksiginfo *info);
 int signal_set_action(int sig, const struct k_sigaction *act, struct k_sigaction *old);
 sigset_t signal_pending_set(void);   /* pending and blocked (sigpending) */
+sigset_t signal_pending_all(void);   /* pending, blocked or not */
+/* Woken whenever a signal is queued to any task (signalfd waits here). */
+struct wait_queue;
+extern struct wait_queue signalfd_wait;
 
 /* Job control: stop/continue the group of `t`. */
 void do_signal_stop(int sig);

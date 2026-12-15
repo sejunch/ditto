@@ -803,3 +803,16 @@ int64_t sys_reboot(int magic1, int magic2, uint32_t cmd, void *arg)
     default: return -EINVAL;
     }
 }
+
+int64_t sys_waitid(int idtype, int id, struct ksiginfo *uinfo, int options, void *urusage)
+{
+    return do_waitid(idtype, id, uinfo, options, urusage);
+}
+
+/* Restartable sequences: not provided.  C libraries check for ENOSYS and
+ * carry on without them, so this answers quietly instead of logging. */
+int64_t sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig)
+{
+    (void)rseq; (void)len; (void)flags; (void)sig;
+    return -ENOSYS;
+}

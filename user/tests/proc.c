@@ -253,6 +253,43 @@ T(groups_and_sessions)
 }
 
 /* Re-executed modes, entered through argv[1]. */
+T(waitid_reports_state_changes)
+{
+    siginfo_t si;
+    pid_t c = fork();
+    if (c == 0) { for (;;) pause(); }
+    /* Nothing yet: WNOHANG leaves si_pid 0. */
+    memset(&si, 0xff, sizeof si);
+    CHECK_EQ(waitid(P_PID, c, &si, WEXITED | WSTOPPED | WNOHANG), 0);
+    CHECK_EQ(si.si_pid, 0);
+    kill(c, SIGSTOP);
+    CHECK_EQ(waitid(P_PID, c, &si, WSTOPPED), 0);
+    CHECK_EQ(si.si_signo, SIGCHLD);
+    CHECK_EQ(si.si_code, CLD_STOPPED);
+    CHECK_EQ(si.si_status, SIGSTOP);
+    CHECK_EQ(si.si_pid, c);
+    kill(c, SIGCONT);
+    CHECK_EQ(waitid(P_ALL, 0, &si, WCONTINUED), 0);
+    CHECK_EQ(si.si_code, CLD_CONTINUED);
+    kill(c, SIGTERM);
+    /* WNOWAIT peeks: the child stays a zombie for the next wait. */
+    CHECK_EQ(waitid(P_PID, c, &si, WEXITED | WNOWAIT), 0);
+    CHECK_EQ(si.si_code, CLD_KILLED);
+    CHECK_EQ(si.si_status, SIGTERM);
+    CHECK_EQ(waitid(P_PGID, 0, &si, WEXITED), 0);
+    CHECK_EQ(si.si_pid, c);
+    CHECK_ERR(waitid(P_ALL, 0, &si, WEXITED), ECHILD);
+
+    c = fork();
+    if (c == 0) _exit(42);
+    CHECK_EQ(waitid(P_PID, c, &si, WEXITED), 0);
+    CHECK_EQ(si.si_code, CLD_EXITED);
+    CHECK_EQ(si.si_status, 42);
+    CHECK_ERR(waitid(P_ALL, 0, &si, WNOHANG), EINVAL);      /* no state asked for */
+    CHECK_ERR(waitid(P_PID, 0, &si, WEXITED), EINVAL);
+    CHECK_ERR(waitid(7, 0, &si, WEXITED), EINVAL);
+}
+
 static int child_mode(int argc, char **argv)
 {
     if (!strcmp(argv[1], "child-exec")) {
@@ -282,7 +319,7 @@ int main(int argc, char **argv)
         TCASE(many_children), TCASE(wnohang_and_rusage), TCASE(getppid_and_orphans),
         TCASE(killed_by_signal), TCASE(stop_and_continue), TCASE(vfork_shares_until_exec),
         TCASE(execve_runs_program), TCASE(exec_closes_cloexec), TCASE(shebang_script),
-        TCASE(groups_and_sessions),
+        TCASE(groups_and_sessions), TCASE(waitid_reports_state_changes),
     };
     return t_run("proc", cases, sizeof cases / sizeof cases[0]);
 }

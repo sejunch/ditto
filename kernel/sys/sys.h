@@ -37,4 +37,14 @@ int dirfd_base(int dirfd, const char *path, struct dentry **base);
  * time in *left_ns. */
 int sleep_ns(uint64_t ns, uint64_t *left_ns);
 
+/* Shared by poll, select and epoll (sys_poll.c).  Deadlines are
+ * CLOCK_MONOTONIC nanoseconds; UINT64_MAX means none. */
+struct timespec_k;
+uint64_t deadline_after(uint64_t ns);
+int timeout_from_ts(const struct timespec_k *uts, uint64_t *deadline);
+/* ppoll/pselect/epoll_pwait: install a temporary signal mask; end_temp_mask
+ * restores it now, or after the handler when r says a signal interrupted. */
+int set_temp_mask(const sigset_t *umask, uint64_t size, bool *installed);
+void end_temp_mask(bool installed, int64_t r);
+
 #endif

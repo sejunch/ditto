@@ -142,6 +142,9 @@ static bool parent_wants_no_zombies(struct task *parent)
     return a->handler == SIG_IGN || (a->flags & SA_NOCLDWAIT);
 }
 
+/* Kernel ticks to the clock ticks (USER_HZ, 100 a second) siginfo carries. */
+static int64_t clock_ticks(uint64_t ticks) { return (int64_t)(ticks * 100 / HZ); }
+
 static void fill_chld_info(struct ksiginfo *info, struct task *leader, int code, int status)
 {
     memset(info, 0, sizeof *info);
@@ -149,8 +152,9 @@ static void fill_chld_info(struct ksiginfo *info, struct task *leader, int code,
     info->si_code = code;
     info->chld.pid = leader->tgid;
     info->chld.status = status;
-    info->chld.utime = (int64_t)leader->group->dead_utime;
-    info->chld.stime = (int64_t)leader->group->dead_stime;
+    info->chld.uid = leader->group->cred.uid;
+    info->chld.utime = clock_ticks(leader->group->dead_utime);   /* siginfo uses USER_HZ */
+    info->chld.stime = clock_ticks(leader->group->dead_stime);
 }
 
 void notify_parent_stop(struct task *leader, int why, int sig)
@@ -522,18 +526,22 @@ static bool wait_matches(struct task *c, int pid, struct tgroup *me)
     return c->group->pgid == -pid;
 }
 
-int64_t do_wait4(int pid, int *ustatus, int options, void *urusage)
+/*
+ * The engine behind wait4 and waitid.  `pid` selects children as wait4
+ * does (>0 one process, -1 any, 0 my process group, <-1 group -pid);
+ * `options` are waitid's (WEXITED, WSTOPPED, WCONTINUED, WNOHANG,
+ * WNOWAIT, __WALL, __WCLONE).  Returns the child's pid, 0 for WNOHANG with
+ * nothing to report, or -ECHILD / -ERESTARTSYS.
+ */
+static int64_t do_wait(int pid, int options, struct wait_result *res)
 {
-    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED | WNOWAIT | __WALL | __WCLONE | __WNOTHREAD))
-        return -EINVAL;
     struct task *me = current->group->leader;
     struct tgroup *mg = current->group;
     for (;;) {
         prepare_to_wait(&mg->child_wait, TASK_SLEEPING);
         uint64_t fl = spin_lock_irqsave(&tasklist_lock);
         bool any = false;
-        int status = 0, found = 0;
-        uint64_t cu = 0, cs = 0;
+        struct wait_result r = { 0 };
         struct deck_node *pos, *tmp;
         deck_for_each(pos, tmp, &me->children) {
             struct task *c = deck_entry(pos, struct task, sibling);
@@ -542,52 +550,123 @@ int64_t do_wait4(int pid, int *ustatus, int options, void *urusage)
             if ((c->exit_signal != SIGCHLD) != !!(options & __WCLONE) && !(options & __WALL)) continue;
             any = true;
             struct tgroup *g = c->group;
-            if (c->state == TASK_ZOMBIE && g->nr_threads == 0) {
-                status = g->exit_status;
-                found = c->tgid;
-                cu = g->dead_utime + g->child_utime;
-                cs = g->dead_stime + g->child_stime;
+            if ((options & WEXITED) && c->state == TASK_ZOMBIE && g->nr_threads == 0) {
+                r.status = g->exit_status;
+                r.pid = c->tgid;
+                r.uid = g->cred.uid;
+                r.why = WAIT_EXITED;
+                r.cu = g->dead_utime + g->child_utime;
+                r.cs = g->dead_stime + g->child_stime;
                 if (!(options & WNOWAIT)) {
-                    mg->child_utime += cu;
-                    mg->child_stime += cs;
+                    mg->child_utime += r.cu;
+                    mg->child_stime += r.cs;
                     deck_remove(&me->children, &c->sibling);
                     release_task(c);
                 }
                 break;
             }
-            if ((options & WUNTRACED) && g->stop_unreported && g->stop_signal) {
-                status = W_STOPCODE(g->stop_signal);
-                found = c->tgid;
+            if ((options & WSTOPPED) && g->stop_unreported && g->stop_signal) {
+                r.status = W_STOPCODE(g->stop_signal);
+                r.pid = c->tgid;
+                r.uid = g->cred.uid;
+                r.why = WAIT_STOPPED;
                 if (!(options & WNOWAIT)) g->stop_unreported = false;
                 break;
             }
             if ((options & WCONTINUED) && g->cont_unreported) {
-                status = W_CONTINUED;
-                found = c->tgid;
+                r.status = W_CONTINUED;
+                r.pid = c->tgid;
+                r.uid = g->cred.uid;
+                r.why = WAIT_CONTINUED;
                 if (!(options & WNOWAIT)) g->cont_unreported = false;
                 break;
             }
         }
         spin_unlock_irqrestore(&tasklist_lock, fl);
-        if (found || !any || (options & WNOHANG) || signal_pending(current)) {
+        if (r.pid || !any || (options & WNOHANG) || signal_pending(current)) {
             finish_wait(&mg->child_wait);
-            if (found) {
-                if (ustatus && copy_to_user(ustatus, &status, sizeof status)) return -EFAULT;
-                if (urusage) {
-                    struct rusage_k ru;
-                    memset(&ru, 0, sizeof ru);
-                    ticks_to_tv(cu, &ru.utime_sec, &ru.utime_usec);
-                    ticks_to_tv(cs, &ru.stime_sec, &ru.stime_usec);
-                    if (copy_to_user(urusage, &ru, sizeof ru)) return -EFAULT;
-                }
-                return found;
-            }
+            *res = r;
+            if (r.pid) return r.pid;
             if (!any) return -ECHILD;
             if (options & WNOHANG) return 0;
             return -ERESTARTSYS;
         }
         schedule();
     }
+}
+
+static int put_rusage(void *urusage, const struct wait_result *r)
+{
+    if (!urusage) return 0;
+    struct rusage_k ru;
+    memset(&ru, 0, sizeof ru);
+    ticks_to_tv(r->cu, &ru.utime_sec, &ru.utime_usec);
+    ticks_to_tv(r->cs, &ru.stime_sec, &ru.stime_usec);
+    return copy_to_user(urusage, &ru, sizeof ru) ? -EFAULT : 0;
+}
+
+int64_t do_wait4(int pid, int *ustatus, int options, void *urusage)
+{
+    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED | WNOWAIT | __WALL | __WCLONE | __WNOTHREAD))
+        return -EINVAL;
+    struct wait_result r;
+    int64_t got = do_wait(pid, options | WEXITED, &r);
+    if (got <= 0) return got;
+    if (ustatus && copy_to_user(ustatus, &r.status, sizeof r.status)) return -EFAULT;
+    if (put_rusage(urusage, &r)) return -EFAULT;
+    return got;
+}
+
+#define P_ALL  0
+#define P_PID  1
+#define P_PGID 2
+
+/*
+ * waitid: as wait4, but the caller says which state changes it wants
+ * (WEXITED, WSTOPPED, WCONTINUED) and gets a siginfo instead of a status
+ * word.  Returns 0; with WNOHANG and nothing to report, the siginfo is
+ * zeroed (si_pid 0), as Linux does.
+ */
+int64_t do_waitid(int idtype, int id, struct ksiginfo *uinfo, int options, void *urusage)
+{
+    if (options & ~(WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT | __WALL | __WCLONE | __WNOTHREAD))
+        return -EINVAL;
+    if (!(options & (WEXITED | WSTOPPED | WCONTINUED))) return -EINVAL;
+    int pid;
+    switch (idtype) {
+    case P_ALL:  pid = -1; break;
+    case P_PID:  if (id <= 0) return -EINVAL; pid = id; break;
+    case P_PGID: if (id < 0) return -EINVAL; pid = id ? -id : 0; break;
+    default:     return -EINVAL;   /* P_PIDFD: no pidfds yet */
+    }
+    struct wait_result r;
+    int64_t got = do_wait(pid, options, &r);
+    if (got < 0) return got;
+    struct ksiginfo info;
+    memset(&info, 0, sizeof info);
+    if (got > 0) {
+        info.si_signo = SIGCHLD;
+        info.chld.pid = r.pid;
+        info.chld.uid = r.uid;
+        if (r.why == WAIT_STOPPED) {
+            info.si_code = CLD_STOPPED;
+            info.chld.status = (r.status >> 8) & 0xff;
+        } else if (r.why == WAIT_CONTINUED) {
+            info.si_code = CLD_CONTINUED;
+            info.chld.status = SIGCONT;
+        } else if ((r.status & 0x7f) == 0) {
+            info.si_code = CLD_EXITED;
+            info.chld.status = (r.status >> 8) & 0xff;
+        } else {
+            info.si_code = (r.status & WCOREFLAG) ? CLD_DUMPED : CLD_KILLED;
+            info.chld.status = r.status & 0x7f;
+        }
+        info.chld.utime = clock_ticks(r.cu);
+        info.chld.stime = clock_ticks(r.cs);
+    }
+    if (uinfo && copy_to_user(uinfo, &info, sizeof info)) return -EFAULT;
+    if (got > 0 && put_rusage(urusage, &r)) return -EFAULT;
+    return 0;
 }
 
 /* ---- PID 1 ---- */

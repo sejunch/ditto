@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "procfs.h"
+#include <kernel/eventpoll.h>
 
 #include <kernel/errno.h>
 #include <kernel/signal.h>
@@ -498,6 +499,17 @@ int proc_show_fdinfo(struct pctx *c, struct sbuf *s)
     if (!f) return -ENOENT;
     uint32_t flags = f->flags | (cloexec ? O_CLOEXEC : 0);
     sb_printf(s, "pos:\t%lu\nflags:\t0%o\nmnt_id:\t0\nino:\t%lu\n", f->pos, flags, f->inode->ino);
+    uint64_t count;
+    if (eventfd_count(f, &count)) sb_printf(s, "eventfd-count: %16lx\n", count);
+    size_t need = eventpoll_fdinfo(f, NULL, 0);
+    if (need) {
+        char *buf = kmalloc(need + 1);
+        if (buf) {
+            size_t got = eventpoll_fdinfo(f, buf, need + 1);
+            sb_put(s, buf, got < need ? got : need);
+            kfree(buf);
+        }
+    }
     file_put(f);
     return 0;
 }

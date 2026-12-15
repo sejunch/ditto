@@ -125,6 +125,7 @@ struct file;
 struct dentry;
 struct super;
 struct poll_table;
+struct epitem;
 
 struct inode_ops {
     /* Find `name` in dir; return a new inode reference or NULL/-errno via *err. */
@@ -231,6 +232,7 @@ struct file {
     uint64_t pos;
     struct mutex pos_lock;
     void *priv;
+    struct epitem *ep_links;        /* epoll items watching this file (epmutex) */
 };
 
 /* Per-process state */

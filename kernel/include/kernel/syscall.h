@@ -201,12 +201,14 @@
 #define SYS_get_robust_list 274
 #define SYS_utimensat 280
 #define SYS_epoll_pwait 281
+#define SYS_signalfd 282
 #define SYS_timerfd_create 283
 #define SYS_eventfd 284
 #define SYS_fallocate 285
 #define SYS_timerfd_settime 286
 #define SYS_timerfd_gettime 287
 #define SYS_accept4 288
+#define SYS_signalfd4 289
 #define SYS_eventfd2 290
 #define SYS_epoll_create1 291
 #define SYS_dup3 292
@@ -229,6 +231,7 @@
 #define SYS_clone3 435
 #define SYS_close_range 436
 #define SYS_faccessat2 439
+#define SYS_epoll_pwait2 441
 #define SYS_ditto_rr 1000
 #define SYS_ditto_info 1001
 

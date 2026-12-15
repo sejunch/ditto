@@ -11,6 +11,7 @@
 #include <kernel/slab.h>
 #include <kernel/syscall.h>
 #include <kernel/uaccess.h>
+#include <kernel/wait.h>
 #include <arch/cpu.h>
 #include <arch/fpu.h>
 #include <arch/layout.h>
@@ -21,6 +22,9 @@
 /* ---- default actions ---- */
 
 enum { ACT_TERM, ACT_CORE, ACT_IGN, ACT_STOP, ACT_CONT };
+
+/* signalfd readers and pollers: woken whenever any signal is queued. */
+struct wait_queue signalfd_wait = WAIT_QUEUE_INIT(signalfd_wait);
 
 static int default_action(int sig)
 {
@@ -258,6 +262,7 @@ static int send_locked(struct task *t, int sig, const struct ksiginfo *info, boo
     }
     p->set |= SIGBIT(sig);
     complete_signal(t, sig, group);
+    wake_up(&signalfd_wait);
     return 0;
 }
 
@@ -700,6 +705,16 @@ int signal_set_action(int sig, const struct k_sigaction *act, struct k_sigaction
     }
     spin_unlock_irqrestore(&t->sighand->lock, f);
     return 0;
+}
+
+/* Every signal pending for the current thread, blocked or not. */
+sigset_t signal_pending_all(void)
+{
+    struct task *t = current;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    sigset_t s = t->pending.set | t->group->shared_pending.set;
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+    return s;
 }
 
 sigset_t signal_pending_set(void)

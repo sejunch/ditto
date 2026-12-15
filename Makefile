@@ -2,7 +2,7 @@
 #
 #   make            kernel (build/ditto.bin) and user programs
 #   make run        boot in QEMU with the screen and serial console
-#   make test       automated boot tests (tests/run.py)
+#   make test       boot with /sbin/utest as PID 1 and run every user test
 #
 # SPDX-License-Identifier: MIT
 

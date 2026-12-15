@@ -147,6 +147,16 @@ int do_execve(const char *path, char *const *argv, char *const *envp, bool user,
 __noreturn void do_exit(int status);
 __noreturn void do_group_exit(int status);
 int64_t do_wait4(int pid, int *ustatus, int options, void *urusage);
+struct ksiginfo;
+int64_t do_waitid(int idtype, int id, struct ksiginfo *uinfo, int options, void *urusage);
+
+/* What do_wait found. */
+enum { WAIT_EXITED, WAIT_STOPPED, WAIT_CONTINUED };
+struct wait_result {
+    int pid, status, why;
+    uint32_t uid;
+    uint64_t cu, cs;                /* the child's user and system ticks */
+};
 
 /* Called with tasklist_lock held when a group stops or continues. */
 void notify_parent_stop(struct task *leader, int why, int sig);
