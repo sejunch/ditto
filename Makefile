@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-das all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
+.PHONY: check-das check-dld all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -121,14 +121,69 @@ $(DAS_HOST): user/tc/das.c
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $< -o $@
 
+# dld (user/tc): the Ditto linker, for Ditto and for the build machine.
+DLD      := $(BUILD)/user/bin/dld
+DLD_HOST := $(BUILD)/host/dld
+DLD_BIN  := $(BUILD)/host/dldbin
+
+$(DLD): user/tc/dld.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
+
+$(DLD_HOST): user/tc/dld.c
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $< -o $@
+
+# gcc -B$(DLD_BIN)/ links with dld instead of GNU ld.
+$(DLD_BIN)/ld: $(DLD_HOST)
+	@mkdir -p $(dir $@)
+	$(Q)ln -sf ../dld $@
+
+# User programs are linked with dld; make USER_LD=gnu links them with GNU ld.
+USER_LD ?= dld
+ifeq ($(USER_LD),dld)
+USER_CFLAGS += -B$(abspath $(DLD_BIN))/
+USER_PROGRAMS_LINK_DEP := $(DLD_BIN)/ld
+endif
+
+# For the toolchain test in Ditto: the dld test programs as assembly, next
+# to what they print when built and run on this machine.
+TC_TESTS_SRC := $(sort $(wildcard user/tc/tests/dld/*.c))
+TC_TESTS     := $(patsubst user/tc/tests/dld/%.c,$(BUILD)/tc-tests/%.s,$(TC_TESTS_SRC)) \
+	$(patsubst user/tc/tests/dld/%.c,$(BUILD)/tc-tests/%.expected,$(TC_TESTS_SRC))
+TC_TEST_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -pthread -O2 -fno-asynchronous-unwind-tables
+
+$(BUILD)/tc-tests/%.s: user/tc/tests/dld/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$@)
+	$(Q)$(USER_CC) $(TC_TEST_CFLAGS) -S $< -o $@
+
+$(BUILD)/tc-tests/%.expected: user/tc/tests/dld/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,RUN,$@)
+	$(Q)musl-gcc $(TC_TEST_CFLAGS) $< -o $(BUILD)/tc-tests/$*.host -lm
+	$(Q)(cd $(BUILD)/tc-tests && ./$*.host > $*.expected 2>&1; echo "exit $$?" >> $*.expected)
+
+# musl's start files and C library, for linking inside Ditto.
+MUSL_LIB  := /usr/lib/x86_64-linux-musl
+MUSL_CPIO := usr/ usr/lib/ usr/lib/musl/ $(foreach f,crt1.o crti.o crtn.o libc.a,usr/lib/musl/$(f)=$(MUSL_LIB)/$(f))
+
+# dld against GNU ld: link C programs both ways and compare what they do.
+check-dld: $(DLD_HOST)
+	@sh tools/dldtest.sh $(DLD_HOST)
+
 # das against GNU as, byte for byte: hand-written cases, then gcc's output
 # for every C file of Ditto at three optimisation levels (tools/dastest.py).
 check-das: $(DAS_HOST)
 	@python3 tools/dastest.py $(DAS_HOST) --cflags "-fno-asynchronous-unwind-tables -ffreestanding \
 	    -Ikernel/include -Iuser/lib -Ikernel/include/uapi" user/tc/tests/*.s \
-	    $(sort $(wildcard kernel/*/*.c kernel/*/*/*.c user/*/*.c))
+	    $(sort $(wildcard kernel/*/*.c kernel/*/*/*.c user/*/*.c user/tc/tests/dld/*.c))
 
-user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS)
+user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD)
+
+$(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD): | $(USER_PROGRAMS_LINK_DEP)
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)
@@ -231,29 +286,30 @@ FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FO
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
+	    bin/das=$(DAS) bin/dld=$(DLD) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
+	    test/tc/ $(foreach t,$(TC_TESTS),test/tc/$(notdir $(t))=$(t)) $(MUSL_CPIO) \
 	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
 	        $(foreach a,$(BUSYBOX_APPLETS),'opt/busybox/bin/$(a)@busybox'))
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS)
+	    bin/das=$(DAS) bin/dld=$(DLD) $(MUSL_CPIO)
 
 image: $(DITTO_CPIO)
 

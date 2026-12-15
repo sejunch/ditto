@@ -526,8 +526,36 @@ static Expr parse_primary(void)
     return e_const(0);
 }
 
+/* An expression that is already a number: an absolute symbol, or the
+ * distance between two labels in the same fixed-size piece of a section. */
+static Expr fold(Expr e)
+{
+    if (e.reloc) return e;
+    if (e.add && syms[e.add].defined && syms[e.add].sec == SEC_ABS) {
+        e.c += syms[e.add].off;
+        e.add = 0;
+    }
+    if (e.sub && syms[e.sub].defined && syms[e.sub].sec == SEC_ABS) {
+        e.c -= syms[e.sub].off;
+        e.sub = 0;
+    }
+    if (e.add && e.sub) {
+        Sym *a = &syms[e.add], *b = &syms[e.sub];
+        if (a->defined && b->defined && a->sec >= 0 && a->sec == b->sec && a->frag == b->frag &&
+            !a->is_set && !b->is_set) {
+            e.c += a->off - b->off;
+            e.add = e.sub = 0;
+        }
+    }
+    return e;
+}
+
 static Expr combine(Expr a, Expr b, int op)
 {
+    if (op != '+' && op != '-') {
+        a = fold(a);
+        b = fold(b);
+    }
     if (op == '+') {
         if (a.add && b.add) err("기호 두 개를 더할 수 없음");
         Expr r = { a.c + b.c, a.add ? a.add : b.add, a.sub ? a.sub : b.sub, a.reloc | b.reloc };
@@ -610,7 +638,7 @@ static Expr parse_expr(void)
 /* ---------------------------------------------------------------- */
 /* registers and operands                                            */
 
-enum { R_GPR, R_XMM, R_RIP, R_SEG, R_CR, R_DR };
+enum { R_GPR, R_XMM, R_RIP, R_SEG, R_CR, R_DR, R_ST };
 
 typedef struct { const char *name; int num, size, cls; } RegName;
 
@@ -706,6 +734,23 @@ static int parse_operand(Op *o)
         while (isalnum((unsigned char)*p) && i + 1 < sizeof name) name[i++] = *p++;
         name[i] = 0;
         int num, size, cls;
+        if (!strcmp(name, "st")) {         /* x87: %st is %st(0) */
+            num = 0;
+            if (*p == '(') {
+                p++;
+                skip_ws();
+                if (*p < '0' || *p > '7') { err("x87 레지스터는 %%st(0)부터 %%st(7)까지"); return 0; }
+                num = *p++ - '0';
+                skip_ws();
+                if (*p != ')') { err("')' 가 필요함"); return 0; }
+                p++;
+            }
+            o->kind = O_REG;
+            o->reg = num;
+            o->size = 10;
+            o->cls = R_ST;
+            return 1;
+        }
         if (!parse_reg(name, &num, &size, &cls)) {
             err("모르는 레지스터 '%%%s'", name);
             return 0;
@@ -963,6 +1008,121 @@ static void finish_insn(Insn *in)
     emit_bytes(in->b, (size_t)in->n);
 }
 
+/* ---------------------------------------------------------------- */
+/* x87 floating point (long double, and what C compilers use around it)  */
+
+static int x87(Insn *in, const char *m, Op *ops, int nops)
+{
+    /* Memory forms: mnemonic, opcode, /digit. */
+    static const struct { const char *n; uint8_t op, ext; } mem[] = {
+        { "flds", 0xD9, 0 }, { "fldl", 0xDD, 0 }, { "fldt", 0xDB, 5 },
+        { "filds", 0xDF, 0 }, { "fildl", 0xDB, 0 }, { "fildq", 0xDF, 5 }, { "fildll", 0xDF, 5 },
+        { "fsts", 0xD9, 2 }, { "fstl", 0xDD, 2 }, { "fstps", 0xD9, 3 }, { "fstpl", 0xDD, 3 },
+        { "fstpt", 0xDB, 7 }, { "fists", 0xDF, 2 }, { "fistl", 0xDB, 2 }, { "fistps", 0xDF, 3 },
+        { "fistpl", 0xDB, 3 }, { "fistpq", 0xDF, 7 }, { "fistpll", 0xDF, 7 }, { "fisttps", 0xDF, 1 },
+        { "fisttpl", 0xDB, 1 }, { "fisttpq", 0xDD, 1 }, { "fisttpll", 0xDD, 1 },
+        { "fadds", 0xD8, 0 }, { "faddl", 0xDC, 0 }, { "fmuls", 0xD8, 1 }, { "fmull", 0xDC, 1 },
+        { "fcoms", 0xD8, 2 }, { "fcoml", 0xDC, 2 }, { "fcomps", 0xD8, 3 }, { "fcompl", 0xDC, 3 },
+        { "fsubs", 0xD8, 4 }, { "fsubl", 0xDC, 4 }, { "fsubrs", 0xD8, 5 }, { "fsubrl", 0xDC, 5 },
+        { "fdivs", 0xD8, 6 }, { "fdivl", 0xDC, 6 }, { "fdivrs", 0xD8, 7 }, { "fdivrl", 0xDC, 7 },
+        { "fiadds", 0xDE, 0 }, { "fiaddl", 0xDA, 0 }, { "fimuls", 0xDE, 1 }, { "fimull", 0xDA, 1 },
+        { "ficoms", 0xDE, 2 }, { "ficoml", 0xDA, 2 }, { "ficomps", 0xDE, 3 }, { "ficompl", 0xDA, 3 },
+        { "fisubs", 0xDE, 4 }, { "fisubl", 0xDA, 4 }, { "fisubrs", 0xDE, 5 }, { "fisubrl", 0xDA, 5 },
+        { "fidivs", 0xDE, 6 }, { "fidivl", 0xDA, 6 }, { "fidivrs", 0xDE, 7 }, { "fidivrl", 0xDA, 7 },
+        { "fnsave", 0xDD, 6 }, { "frstor", 0xDD, 4 }, { "fbld", 0xDF, 4 }, { "fbstp", 0xDF, 6 },
+    };
+    if (nops == 1 && ops[0].kind == O_MEM)
+        for (size_t i = 0; i < sizeof mem / sizeof mem[0]; i++)
+            if (!strcmp(mem[i].n, m)) {
+                enc_modrm(in, 0, 0, 0, &mem[i].op, 1, mem[i].ext, 0, &ops[0], 0);
+                finish_insn(in);
+                return 1;
+            }
+    /* No operands. */
+    static const struct { const char *n; uint8_t b[2]; } none[] = {
+        { "fldz", { 0xD9, 0xEE } }, { "fld1", { 0xD9, 0xE8 } }, { "fldpi", { 0xD9, 0xEB } },
+        { "fldl2e", { 0xD9, 0xEA } }, { "fldl2t", { 0xD9, 0xE9 } }, { "fldlg2", { 0xD9, 0xEC } },
+        { "fldln2", { 0xD9, 0xED } }, { "fchs", { 0xD9, 0xE0 } }, { "fabs", { 0xD9, 0xE1 } },
+        { "ftst", { 0xD9, 0xE4 } }, { "fxam", { 0xD9, 0xE5 } }, { "fsqrt", { 0xD9, 0xFA } },
+        { "frndint", { 0xD9, 0xFC } }, { "fscale", { 0xD9, 0xFD } }, { "fprem", { 0xD9, 0xF8 } },
+        { "fprem1", { 0xD9, 0xF5 } }, { "fsin", { 0xD9, 0xFE } }, { "fcos", { 0xD9, 0xFF } },
+        { "fsincos", { 0xD9, 0xFB } }, { "fpatan", { 0xD9, 0xF3 } }, { "fptan", { 0xD9, 0xF2 } },
+        { "fyl2x", { 0xD9, 0xF1 } }, { "fyl2xp1", { 0xD9, 0xF9 } }, { "f2xm1", { 0xD9, 0xF0 } },
+        { "fxtract", { 0xD9, 0xF4 } }, { "fdecstp", { 0xD9, 0xF6 } }, { "fincstp", { 0xD9, 0xF7 } },
+        { "fninit", { 0xDB, 0xE3 } }, { "fnclex", { 0xDB, 0xE2 } }, { "fucompp", { 0xDA, 0xE9 } },
+        { "fcompp", { 0xDE, 0xD9 } }, { "fnop", { 0xD9, 0xD0 } },
+        { "faddp", { 0xDE, 0xC1 } }, { "fmulp", { 0xDE, 0xC9 } }, { "fsubp", { 0xDE, 0xE1 } },
+        { "fsubrp", { 0xDE, 0xE9 } }, { "fdivp", { 0xDE, 0xF1 } }, { "fdivrp", { 0xDE, 0xF9 } },
+        { "fxch", { 0xD9, 0xC9 } }, { "fucom", { 0xDD, 0xE1 } }, { "fucomp", { 0xDD, 0xE9 } },
+        { "fcom", { 0xD8, 0xD1 } }, { "fcomp", { 0xD8, 0xD9 } },
+    };
+    if (nops == 0)
+        for (size_t i = 0; i < sizeof none / sizeof none[0]; i++)
+            if (!strcmp(none[i].n, m)) {
+                ib(in, none[i].b[0]);
+                ib(in, none[i].b[1]);
+                finish_insn(in);
+                return 1;
+            }
+    if (!strcmp(m, "fwait") || !strcmp(m, "wait")) {
+        ib(in, 0x9B);
+        finish_insn(in);
+        return 1;
+    }
+    for (int i = 0; i < nops; i++)
+        if (ops[i].kind != O_REG || ops[i].cls != R_ST) return 0;
+    if (nops == 0) return 0;
+    /* One %st(i) operand, or %st(i) and %st. */
+    static const struct { const char *n; uint8_t op, base; } one[] = {
+        { "fld", 0xD9, 0xC0 }, { "fst", 0xDD, 0xD0 }, { "fstp", 0xDD, 0xD8 }, { "fxch", 0xD9, 0xC8 },
+        { "fucom", 0xDD, 0xE0 }, { "fucomp", 0xDD, 0xE8 }, { "fcom", 0xD8, 0xD0 }, { "fcomp", 0xD8, 0xD8 },
+        { "ffree", 0xDD, 0xC0 }, { "fucomi", 0xDB, 0xE8 }, { "fucomip", 0xDF, 0xE8 },
+        { "fcomi", 0xDB, 0xF0 }, { "fcomip", 0xDF, 0xF0 }, { "fcmovb", 0xDA, 0xC0 }, { "fcmove", 0xDA, 0xC8 },
+        { "fcmovbe", 0xDA, 0xD0 }, { "fcmovu", 0xDA, 0xD8 }, { "fcmovnb", 0xDB, 0xC0 },
+        { "fcmovne", 0xDB, 0xC8 }, { "fcmovnbe", 0xDB, 0xD0 }, { "fcmovnu", 0xDB, 0xD8 },
+    };
+    for (size_t i = 0; i < sizeof one / sizeof one[0]; i++)
+        if (!strcmp(one[i].n, m)) {
+            if (nops == 2 && ops[1].reg != 0) return 0;
+            ib(in, one[i].op);
+            ib(in, one[i].base + ops[0].reg);
+            finish_insn(in);
+            return 1;
+        }
+    /* Arithmetic between %st and %st(i).  As in GNU as (and the System V
+     * assembler before it), fsub/fdiv with %st(i) as the destination use
+     * the same second-byte base as with %st as the destination. */
+    static const struct { const char *n; uint8_t base; } ar[] = {
+        { "fadd", 0xC0 }, { "fmul", 0xC8 }, { "fsub", 0xE0 }, { "fsubr", 0xE8 },
+        { "fdiv", 0xF0 }, { "fdivr", 0xF8 },
+    };
+    size_t ml = strlen(m);
+    int pop = ml > 2 && m[ml - 1] == 'p';
+    for (size_t i = 0; i < sizeof ar / sizeof ar[0]; i++) {
+        size_t al = strlen(ar[i].n);
+        if (strncmp(ar[i].n, m, al) || ml != al + (size_t)pop) continue;
+        int sti;
+        uint8_t op;
+        if (nops == 1) {                    /* fadd %st(i): %st(i) to %st */
+            sti = ops[0].reg;
+            op = pop ? 0xDE : 0xD8;
+        } else if (ops[1].reg == 0 && !pop) {
+            sti = ops[0].reg;               /* %st(i), %st */
+            op = 0xD8;
+        } else if (ops[0].reg == 0) {
+            sti = ops[1].reg;               /* %st, %st(i) */
+            op = pop ? 0xDE : 0xDC;
+        } else {
+            return 0;
+        }
+        ib(in, op);
+        ib(in, ar[i].base + sti);
+        finish_insn(in);
+        return 1;
+    }
+    return 0;
+}
+
 /* ALU group: add or adc sbb and sub xor cmp. */
 static int alu_index(const char *m)
 {
@@ -1093,7 +1253,10 @@ static void encode(const char *mn, Op *ops, int nops)
         { "movsb", { 0xA4 }, 1 }, { "movsw", { 0x66, 0xA5 }, 2 }, { "movsl", { 0xA5 }, 1 },
         { "movsq", { 0x48, 0xA5 }, 2 }, { "stosb", { 0xAA }, 1 }, { "stosw", { 0x66, 0xAB }, 2 },
         { "stosl", { 0xAB }, 1 }, { "stosq", { 0x48, 0xAB }, 2 }, { "lodsb", { 0xAC }, 1 },
-        { "lodsq", { 0x48, 0xAD }, 2 }, { "cmpsb", { 0xA6 }, 1 }, { "scasb", { 0xAE }, 1 },
+        { "lodsq", { 0x48, 0xAD }, 2 }, { "cmpsb", { 0xA6 }, 1 }, { "cmpsw", { 0x66, 0xA7 }, 2 },
+        { "cmpsl", { 0xA7 }, 1 }, { "cmpsq", { 0x48, 0xA7 }, 2 }, { "scasb", { 0xAE }, 1 },
+        { "scasw", { 0x66, 0xAF }, 2 }, { "scasl", { 0xAF }, 1 }, { "scasq", { 0x48, 0xAF }, 2 },
+        { "lodsw", { 0x66, 0xAD }, 2 }, { "lodsl", { 0xAD }, 1 },
         { "cli", { 0xFA }, 1 }, { "sti", { 0xFB }, 1 }, { "pushfq", { 0x9C }, 1 }, { "pushf", { 0x9C }, 1 },
         { "popfq", { 0x9D }, 1 }, { "popf", { 0x9D }, 1 }, { "rdmsr", { 0x0F, 0x32 }, 2 },
         { "wrmsr", { 0x0F, 0x30 }, 2 }, { "lretq", { 0x48, 0xCB }, 2 }, { "lret", { 0xCB }, 1 },
@@ -1228,6 +1391,34 @@ static void encode(const char *mn, Op *ops, int nops)
         enc_modrm(&in, pfx, 0, sz == 8, opc, 2, ops[1].reg, 0, &ops[0], 0);
         finish_insn(&in);
         return;
+    }
+    {
+        /* SSE compares: cmpss/cmpsd/cmpps/cmppd $pred, and the named forms
+         * cmp<pred>ss ... with the predicate in the mnemonic.  A plain
+         * cmpsd with no xmm operands is the string compare, handled later. */
+        static const char *const preds[] = { "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord" };
+        size_t ml2 = strlen(m);
+        if (ml2 >= 5 && !strncmp(m, "cmp", 3) && (m[ml2 - 2] == 's' || m[ml2 - 2] == 'p') &&
+            (m[ml2 - 1] == 's' || m[ml2 - 1] == 'd') && nops >= 2 && ops[nops - 1].kind == O_REG &&
+            ops[nops - 1].cls == R_XMM) {
+            int pred = -1;
+            size_t plen = ml2 - 5;
+            if (plen == 0) {
+                if (nops == 3 && ops[0].kind == O_IMM) pred = (int)ops[0].imm.c;
+            } else {
+                for (int k = 0; k < 8; k++)
+                    if (strlen(preds[k]) == plen && !strncmp(m + 3, preds[k], plen)) pred = k;
+            }
+            if (pred >= 0 && nops == (plen == 0 ? 3 : 2)) {
+                char t = m[ml2 - 2], w = m[ml2 - 1];
+                int pfx = t == 'p' ? (w == 'd' ? 0x66 : 0) : (w == 'd' ? 0xF2 : 0xF3);
+                uint8_t opc[2] = { 0x0F, 0xC2 };
+                enc_modrm(&in, pfx, 0, 0, opc, 2, ops[nops - 1].reg, 0, &ops[nops - 2], 1);
+                ib(&in, pred);
+                finish_insn(&in);
+                return;
+            }
+        }
     }
     if (!strcmp(m, "pinsrw") || !strcmp(m, "pextrw") || !strcmp(m, "pshufd") || !strcmp(m, "shufps") ||
         !strcmp(m, "shufpd")) {
@@ -1367,6 +1558,7 @@ static void encode(const char *mn, Op *ops, int nops)
             finish_insn(&in);
             return;
         }
+    if (m[0] == 'f' && x87(&in, m, ops, nops)) return;
     if (!strcmp(m, "fnstsw") && nops == 1) {
         if (ops[0].kind == O_REG) { ib(&in, 0xDF); ib(&in, 0xE0); }
         else { uint8_t opc = 0xDD; enc_modrm(&in, 0, 0, 0, &opc, 1, 7, 0, &ops[0], 0); }
@@ -1940,7 +2132,7 @@ static int directive(const char *d)
         int i = sym_get(name);
         skip_ws();
         if (*p == ',') p++;
-        Expr e = parse_expr();
+        Expr e = fold(parse_expr());
         syms[i].is_set = 1;
         syms[i].set_expr = expr_save(e);
         syms[i].defined = 1;
@@ -2392,6 +2584,31 @@ static void layout(void)
         Frag *last = &s->frags[s->nfrags - 1];
         s->size = last->addr + (int64_t)last->len + last->vsize;
     }
+    /* Symbols in thread-local sections are thread-local symbols. */
+    for (int i = 1; i < nsyms; i++) {
+        Sym *s = &syms[i];
+        if (s->defined && s->sec >= 0 && (secs[s->sec].flags & SHF_TLS) &&
+            (s->type == STT_NOTYPE || s->type == STT_OBJECT))
+            s->type = STT_TLS;
+    }
+    /* `.set len, . - msg`: a difference of two labels in one section is a
+     * plain number once the section is laid out, also where it was used
+     * before the .set. */
+    for (int pass = 0; pass < 8; pass++)
+        for (int i = 1; i < nsyms; i++) {
+            Sym *s = &syms[i];
+            if (!s->is_set || s->set_expr < 0 || s->sec == SEC_ABS) continue;
+            Expr e = exprs[s->set_expr];
+            if (!e.add || !e.sub || e.reloc) continue;
+            Sym *a = &syms[e.add], *b = &syms[e.sub];
+            if (!a->defined || !b->defined) continue;
+            int64_t v;
+            if (a->sec == SEC_ABS && b->sec == SEC_ABS) v = a->off - b->off;
+            else if (a->sec >= 0 && a->sec == b->sec) v = sym_addr(e.add) - sym_addr(e.sub);
+            else continue;
+            s->sec = SEC_ABS;
+            s->off = v + e.c;
+        }
 }
 
 /* ---------------------------------------------------------------- */
@@ -2487,10 +2704,21 @@ static void apply_fixup(int si, Frag *f, Fixup *x)
         int64_t add = v - x->size;
         uint32_t type;
         if (e.reloc == R_X86_64_GOTPCREL) {
-            /* mov/lea through the GOT: the relaxable forms, as GNU as emits them. */
-            uint8_t *insn_rex = d - 3;
-            int has_rex = (int64_t)at >= 3 && (insn_rex[0] & 0xF0) == 0x40;
-            type = has_rex ? R_X86_64_REX_GOTPCRELX : R_X86_64_GOTPCRELX;
+            /* Loads through the GOT that a linker may relax get the X forms,
+             * as GNU as gives them: mov, test and the ALU ops reading the
+             * slot into a register, and call/jmp through it.  Everything
+             * else (lea, cmp $imm, two-byte opcodes) keeps GOTPCREL. */
+            int64_t pos = f->addr + x->off;     /* offset of the field in its section */
+            uint8_t opc = pos >= 2 ? d[-2] : 0, modrm = pos >= 1 ? d[-1] : 0;
+            int two_byte = pos >= 3 && d[-3] == 0x0F;
+            int has_rex = pos >= 3 && (d[-3] & 0xF0) == 0x40;
+            int ext = (modrm >> 3) & 7;
+            if (!two_byte && opc == 0xFF && (ext == 2 || ext == 4))
+                type = R_X86_64_GOTPCRELX;
+            else if (!two_byte && (opc == 0x8B || opc == 0x85 || (opc & 0xC7) == 0x03))
+                type = has_rex ? R_X86_64_REX_GOTPCRELX : R_X86_64_GOTPCRELX;
+            else
+                type = R_X86_64_GOTPCREL;
         } else if (e.reloc) {
             type = e.reloc;
         } else {

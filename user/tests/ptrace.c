@@ -319,7 +319,8 @@ static int trap_code(pid_t c, siginfo_t *si)
 /* Replay to `event` and return the state there. */
 static struct drr_state state_at(uint64_t event, uint64_t *rip)
 {
-    struct drr_state s = { 0, 0 };
+    struct drr_state s;
+    memset(&s, 0, sizeof s);
     pid_t c = traced_replay();
     CHECK(c > 0);
     if (c <= 0) return s;
