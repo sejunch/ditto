@@ -117,6 +117,7 @@ struct task {
 
     /* -- record/replay -- */
     struct rr_task *rr;
+    bool rr_reap;                   /* replayed child process: reap at exit */
 
     /* kernel thread entry */
     void (*kfn)(void *);

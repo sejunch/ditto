@@ -82,15 +82,17 @@ struct rr_session {
     uint8_t *buf;
     size_t len;
     int err;                    /* first write error: the trace is incomplete */
-    uint32_t last_type;         /* type of the last event, for DRR_END */
-    uint64_t last_nr;
-    int status;                 /* wait status of the last thread to exit */
+    struct file *std[2];        /* the program's first stdout and stderr */
+    int status;                 /* wait status of the first process */
+    bool root_natural;          /* it ended by an event (exit, a signal) */
+    uint32_t root_pid;          /* its pid in the recording */
 
     /* replay */
     uint8_t *trace;
     size_t trace_len;
     size_t pos;                 /* offset of the next event */
     bool diverged;
+    struct file *echo[2];       /* where the replay shows recorded output */
 };
 
 struct rr_task {
@@ -98,6 +100,11 @@ struct rr_task {
     struct task *task;
     int state;
     uint32_t rec_tid;           /* this thread's id in the recording */
+    uint32_t rec_pid;           /* its process's id in the recording */
+    uint32_t parent_rec;        /* the thread that cloned it */
+    bool real_wait;             /* replay: a vfork running for real */
+    uint32_t last_type;         /* recording: its last event */
+    uint64_t last_nr;
     bool in_sys;                /* recording a system call's memory writes */
     bool at_exit;               /* returning from a system call: signals allowed */
     sigset_t sync;              /* faults raised by the program itself */
@@ -204,9 +211,6 @@ static void emit(struct rr_session *s, const void *ev, size_t size)
             s->len += size;
         }
         s->events++;
-        const struct drr_event *h = ev;
-        s->last_type = h->type;
-        if (h->type == DRR_SYSCALL) s->last_nr = ((const struct drr_syscall *)ev)->nr;
     }
     mutex_unlock(&s->io);
 }
@@ -218,6 +222,7 @@ static void emit_small(struct rr_task *rt, uint32_t type, void *ev, size_t size,
     h->tid = rt->rec_tid;
     h->size = (uint32_t)size;
     h->flags = flags;
+    rt->last_type = type;
     emit(rt->s, ev, size);
 }
 
@@ -293,6 +298,23 @@ static void ev_add_write(struct rr_task *rt, uint64_t addr, const void *src, siz
     }
 }
 
+/* Did this call write to the program's own standard output or error? */
+static uint32_t out_flags(struct rr_task *rt, int64_t ret)
+{
+    switch (rt->nr) {
+    case SYS_write: case SYS_writev: case SYS_pwrite64: case SYS_pwritev:
+        break;
+    default:
+        return 0;
+    }
+    if (ret <= 0) return 0;
+    struct file *f = fd_get((int)rt->args[0]);
+    if (!f) return 0;
+    uint32_t fl = f == rt->s->std[0] ? DRR_SYS_OUT : f == rt->s->std[1] ? DRR_SYS_ERR : 0;
+    file_put(f);
+    return fl;
+}
+
 static void ev_commit_syscall(struct rr_task *rt, int64_t ret)
 {
     if (!rt->ev_len || rt->s->err) return;
@@ -300,9 +322,11 @@ static void ev_commit_syscall(struct rr_task *rt, int64_t ret)
     e->h.type = DRR_SYSCALL;
     e->h.tid = rt->rec_tid;
     e->h.size = (uint32_t)rt->ev_len;
-    e->h.flags = 0;
+    e->h.flags = out_flags(rt, ret);
     e->ret = ret;
     e->nwrites = rt->nwrites;
+    rt->last_type = DRR_SYSCALL;
+    rt->last_nr = e->nr;
     emit(rt->s, rt->ev, rt->ev_len);
     rt->ev_len = 0;
 }
@@ -526,12 +550,41 @@ static bool runs_real(struct rr_task *rt, const struct drr_syscall *e)
     case SYS_rt_sigaction: case SYS_rt_sigprocmask: case SYS_sigaltstack:
     case SYS_arch_prctl: case SYS_set_tid_address: case SYS_set_robust_list:
         return e->ret >= 0;
-    case SYS_clone:
-        return e->ret > 0 && (rt->args[0] & CLONE_THREAD);
-    case SYS_clone3:
-        return e->ret > 0 && (clone3_flags(rt->args[0]) & CLONE_THREAD);
+    case SYS_clone: case SYS_clone3: case SYS_fork: case SYS_vfork:
+        return e->ret > 0;          /* the new thread or process is replayed too */
     }
     return false;
+}
+
+static bool is_vfork(const struct rr_task *rt)
+{
+    switch (rt->nr) {
+    case SYS_vfork: return true;
+    case SYS_clone: return rt->args[0] & CLONE_VFORK;
+    case SYS_clone3: return clone3_flags(rt->args[0]) & CLONE_VFORK;
+    }
+    return false;
+}
+
+/* vfork in a replay: the child's events come before the parent's own
+ * (the parent waited for it), so wait for the child's start instead. */
+static bool gate_for_child(struct rr_task *rt)
+{
+    struct rr_session *s = rt->s;
+    bool ok;
+    for (;;) {
+        prepare_to_wait(&s->wq, TASK_SLEEPING);
+        uint64_t f = spin_lock_irqsave(&s->lock);
+        struct drr_event *e = cur(s);
+        ok = !s->holder && e && e->type == DRR_START &&
+             ((struct drr_start *)e)->parent_tid == rt->rec_tid;
+        spin_unlock_irqrestore(&s->lock, f);
+        if (ok || dying(current)) break;
+        if (!e || e->tid == rt->rec_tid) break;     /* it will never come */
+        schedule();
+    }
+    finish_wait(&s->wq);
+    return ok;
 }
 
 static bool is_err(int64_t r) { return r < 0 && r >= -4095; }
@@ -580,9 +633,8 @@ static void replay_temp_mask(struct rr_task *rt, const struct drr_syscall *e)
 static void echo(struct rr_task *rt, const struct drr_syscall *e)
 {
     if (!(rt->s->flags & DRR_REPLAY_ECHO) || e->ret <= 0) return;
-    int fd = (int)rt->args[0];
-    if (fd != 1 && fd != 2) return;
-    struct file *f = fd_get(fd);
+    struct file *f = (e->h.flags & DRR_SYS_OUT) ? rt->s->echo[0] :
+                     (e->h.flags & DRR_SYS_ERR) ? rt->s->echo[1] : NULL;
     if (!f) return;
     uint64_t left = (uint64_t)e->ret;
     if (e->nr == SYS_write || e->nr == SYS_pwrite64) {
@@ -596,7 +648,6 @@ static void echo(struct rr_task *rt, const struct drr_syscall *e)
             left -= n;
         }
     }
-    file_put(f);
 }
 
 bool rr_syscall_enter(struct trap_frame *f, int64_t *ret)
@@ -619,6 +670,14 @@ bool rr_syscall_enter(struct trap_frame *f, int64_t *ret)
     if (rt->state != RR_REPLAYING) return false;
 
     gate_leave(rt);
+    if (is_vfork(rt)) {
+        if (gate_for_child(rt)) {
+            rt->real_wait = true;
+            return false;
+        }
+        if (dying(current)) { *ret = -EINTR; return true; }
+        /* No child in the recording: the call failed there; replay it below. */
+    }
     struct drr_event *ev = gate(rt);
     if (!ev) { *ret = -EINTR; return true; }       /* being killed */
     if (ev->type == DRR_RANDOM && (rt->nr == SYS_execve || rt->nr == SYS_execveat))
@@ -679,7 +738,7 @@ int64_t rr_syscall_exit(struct trap_frame *f, int64_t ret)
     case RR_ARMED_RECORD:
         if ((rt->nr == SYS_execve || rt->nr == SYS_execveat) && ret == 0) {
             rt->state = RR_RECORDING;
-            rt->rec_tid = (uint32_t)current->tid;
+            rt->rec_tid = rt->rec_pid = s->root_pid = (uint32_t)current->tid;
             token_take(rt);
             struct drr_begin b = { .tsc_hz = tsc_hz() };
             emit_small(rt, DRR_BEGIN, &b, sizeof b, 0);
@@ -691,6 +750,7 @@ int64_t rr_syscall_exit(struct trap_frame *f, int64_t ret)
     case RR_ARMED_REPLAY:
         if ((rt->nr == SYS_execve || rt->nr == SYS_execveat) && ret == 0) {
             rt->state = RR_REPLAYING;
+            rt->rec_pid = s->root_pid = rt->rec_tid;
             uint64_t fl = spin_lock_irqsave(&s->lock);
             s->holder = rt;
             spin_unlock_irqrestore(&s->lock, fl);
@@ -704,11 +764,16 @@ int64_t rr_syscall_exit(struct trap_frame *f, int64_t ret)
         ev_commit_syscall(rt, ret);
         return ret;
     case RR_REPLAYING: {
+        if (rt->real_wait) {
+            rt->real_wait = false;
+            if (!gate(rt)) return ret;
+        }
         /* A call that ran for real: its event comes after it. */
         struct drr_syscall *e = (struct drr_syscall *)expect(rt, DRR_SYSCALL,
                                                              "시스템 호출을 마침");
         check_call(rt, e);
-        bool own_id = rt->nr == SYS_clone || rt->nr == SYS_clone3 || rt->nr == SYS_set_tid_address;
+        bool own_id = rt->nr == SYS_clone || rt->nr == SYS_clone3 || rt->nr == SYS_fork ||
+                      rt->nr == SYS_vfork || rt->nr == SYS_set_tid_address;
         if (!own_id && ret != e->ret)
             diverge(rt, "%s의 결과가 %ld (녹화: %ld)", syscall_name(rt->nr), ret, e->ret);
         apply_writes(rt, e);
@@ -777,14 +842,32 @@ void rr_exec_random(uint8_t bytes[16])
 void rr_clone(struct task *parent, struct task *child, uint64_t flags)
 {
     struct rr_task *prt = parent->rr;
-    if (!prt || !(flags & CLONE_THREAD)) return;     /* forks are not followed */
+    if (!prt) return;
+    bool thread = flags & CLONE_THREAD;
+    struct rr_task *rt;
     if (prt->state == RR_RECORDING) {
-        child->rr = rr_task_new(prt->s, child, RR_RECORDING, (uint32_t)child->tid);
+        rt = rr_task_new(prt->s, child, RR_RECORDING, (uint32_t)child->tid);
+        if (!rt) {
+            prt->s->err = -ENOMEM;  /* the trace would miss a thread */
+            return;
+        }
     } else if (prt->state == RR_REPLAYING) {
+        /* The child's id in the recording: the parent's result, or for a
+         * vfork the next event, which is the child starting. */
         struct drr_event *e = cur(prt->s);
-        uint32_t tid = e && e->type == DRR_SYSCALL ? (uint32_t)((struct drr_syscall *)e)->ret : 0;
-        child->rr = rr_task_new(prt->s, child, RR_REPLAYING, tid);
+        uint32_t tid = 0;
+        if (e && e->type == DRR_SYSCALL) tid = (uint32_t)((struct drr_syscall *)e)->ret;
+        else if (e && e->type == DRR_START) tid = e->tid;
+        rt = rr_task_new(prt->s, child, RR_REPLAYING, tid);
+        if (!rt) return;
+        /* Its parent's wait is replayed, not real: nobody reaps it. */
+        if (!thread) child->rr_reap = true;
+    } else {
+        return;
     }
+    rt->rec_pid = thread ? prt->rec_pid : rt->rec_tid;
+    rt->parent_rec = prt->rec_tid;
+    child->rr = rt;
 }
 
 void rr_child_start(struct trap_frame *f)
@@ -795,8 +878,8 @@ void rr_child_start(struct trap_frame *f)
     rt->at_exit = true;
     if (rt->state == RR_RECORDING) {
         if (!token_take(rt)) return;
-        struct drr_start st = { .parent_tid = 0 };
-        emit_small(rt, DRR_START, &st, sizeof st, 0);
+        struct drr_start st = { .parent_tid = rt->parent_rec };
+        emit_small(rt, DRR_START, &st, sizeof st, rt->rec_pid == rt->rec_tid ? DRR_START_PROC : 0);
     } else if (rt->state == RR_REPLAYING) {
         if (!gate(rt)) return;
         expect(rt, DRR_START, "시작함");
@@ -825,9 +908,7 @@ static void session_end(struct rr_session *s)
                     .status = s->status,
                     .events = s->events,
                 };
-                bool natural = s->last_type == DRR_SIGNAL ||
-                    (s->last_type == DRR_SYSCALL && (s->last_nr == SYS_exit_group || s->last_nr == SYS_exit));
-                e.how = natural ? DRR_END_EXITED : DRR_END_KILLED;
+                e.how = s->root_natural ? DRR_END_EXITED : DRR_END_KILLED;
                 if (s->len + sizeof e > RR_OUTBUF) out_flush(s);
                 memcpy(s->buf + s->len, &e, sizeof e);
                 s->len += sizeof e;
@@ -837,6 +918,7 @@ static void session_end(struct rr_session *s)
             mutex_unlock(&s->io);
             file_put(s->out);
         }
+        for (int i = 0; i < 2; i++) if (s->std[i]) file_put(s->std[i]);
         vfree(s->buf);
     } else {
         if (!s->diverged) {
@@ -847,6 +929,7 @@ static void session_end(struct rr_session *s)
                 set_result("녹화가 남음: 사건 #%lu부터 재생되지 않음", s->events);
         }
         vfree(s->trace);
+        for (int i = 0; i < 2; i++) if (s->echo[i]) file_put(s->echo[i]);
     }
     kfree(s);
 }
@@ -859,7 +942,12 @@ void rr_task_exit(struct task *t, int status)
     token_give(rt);
     t->rr = NULL;
     uint64_t f = spin_lock_irqsave(&s->lock);
-    s->status = status;
+    if (rt->rec_pid == s->root_pid) {
+        s->status = status;
+        if (rt->last_type == DRR_SIGNAL ||
+            (rt->last_type == DRR_SYSCALL && (rt->last_nr == SYS_exit_group || rt->last_nr == SYS_exit)))
+            s->root_natural = true;
+    }
     bool last = --s->refs == 0;
     spin_unlock_irqrestore(&s->lock, f);
     if (rt->ev) vfree(rt->ev);
@@ -1004,6 +1092,8 @@ static int arm_record(int fd)
         return -ENOMEM;
     }
     s->out = f;
+    s->std[0] = fd_get(1);
+    s->std[1] = fd_get(2);
     t->rr = rt;
     return 0;
 }
@@ -1076,6 +1166,8 @@ static int arm_replay(int fd, uint32_t flags)
     struct rr_session *s = session_new(true);
     if (!s) { vfree(buf); r = -ENOMEM; goto out; }
     s->flags = flags;
+    s->echo[0] = fd_get(1);
+    s->echo[1] = fd_get(2);
     s->trace = buf;
     s->trace_len = len;
     struct drr_event *b = (struct drr_event *)buf;

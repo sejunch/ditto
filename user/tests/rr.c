@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -178,6 +179,29 @@ static void demo_pipes(void)
     printf("pipe %zu %llx\n", have, (unsigned long long)fnv(1469598103934665603ull, got_, have));
 }
 
+/* A process tree: fork and exec, a pipeline in a shell, posix_spawn
+ * (which is vfork underneath). */
+static void demo_tree(void)
+{
+    pid_t c = fork();
+    if (c == 0) {
+        execl("/bin/dsh", "dsh", "-c", "echo child; ls /etc | wc -l; exit 3", (char *)NULL);
+        _exit(127);
+    }
+    int st;
+    waitpid(c, &st, 0);
+    printf("child exited %d\n", WEXITSTATUS(st));
+    pid_t s;
+    char *argv[] = { "dsh", "-c", "echo spawned; sleep 0", NULL };
+    extern char **environ;
+    printf("spawn %d\n", posix_spawn(&s, "/bin/dsh", NULL, NULL, argv, environ));
+    waitpid(s, &st, 0);
+    printf("spawned exited %d\n", WEXITSTATUS(st));
+    uint8_t r[4];
+    getrandom(r, sizeof r, 0);
+    printf("random %02x%02x%02x%02x\n", r[0], r[1], r[2], r[3]);
+}
+
 static int demo(const char *mode)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -185,6 +209,7 @@ static int demo(const char *mode)
     else if (!strcmp(mode, "signals")) demo_signals();
     else if (!strcmp(mode, "threads")) demo_threads();
     else if (!strcmp(mode, "pipes")) demo_pipes();
+    else if (!strcmp(mode, "tree")) demo_tree();
     else if (!strcmp(mode, "exit")) return 42;
     else return 2;
     return 0;
@@ -280,6 +305,15 @@ T(basic)
 T(signals) { CHECK(record_and_replay("signals", 0)); }
 T(threads) { CHECK(record_and_replay("threads", 0)); }
 T(pipes) { CHECK(record_and_replay("pipes", 0)); }
+T(process_tree)
+{
+    CHECK(record_and_replay("tree", 0));
+    /* The children's output came back too, in the same order. */
+    char *o = slurp("/tmp/rep.out", NULL);
+    CHECK(strstr(o, "child\n") != NULL);
+    CHECK(strstr(o, "spawned\n") != NULL);
+    CHECK(strstr(o, "child exited 3\n") != NULL);
+}
 T(exit_status) { CHECK(record_and_replay("exit", 42)); }
 
 T(info_and_dump)
@@ -345,7 +379,7 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "demo")) return demo(argv[2]);
     unlink("/tmp/rr-stamp");
     static const struct t_case cases[] = {
-        TCASE(basic), TCASE(signals), TCASE(threads), TCASE(pipes), TCASE(exit_status),
+        TCASE(basic), TCASE(signals), TCASE(threads), TCASE(pipes), TCASE(process_tree), TCASE(exit_status),
         TCASE(info_and_dump), TCASE(divergence), TCASE(bad_file),
     };
     return t_run("rr", cases, (int)(sizeof cases / sizeof cases[0]));

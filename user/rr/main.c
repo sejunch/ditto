@@ -262,12 +262,15 @@ static int cmd_info(int argc, char **argv)
     if (argc != 1) { usage(stderr); return 2; }
     struct trace t;
     if (trace_load(argv[0], &t) < 0) return 1;
-    uint64_t count[8] = { 0 }, writes = 0, wbytes = 0, threads = 1;
+    uint64_t count[8] = { 0 }, writes = 0, wbytes = 0, threads = 1, procs = 1;
     static uint64_t calls[1002];
     for (size_t pos = t.first; pos < t.end;) {
         const struct drr_event *e = trace_ev(&t, pos);
         if (e->type < 8) count[e->type]++;
-        if (e->type == DRR_START) threads++;
+        if (e->type == DRR_START) {
+            if (e->flags & DRR_START_PROC) procs++;
+            else threads++;
+        }
         if (e->type == DRR_SYSCALL) {
             const struct drr_syscall *s = (const void *)e;
             if (s->nr < 1002) calls[s->nr]++;
@@ -296,7 +299,8 @@ static int cmd_info(int argc, char **argv)
     printf("작업 폴더   %s\n", t.hdr->cwd);
     printf("녹화 시각   %04d-%02d-%02d %02d:%02d:%02d UTC\n", tm.tm_year + 1900, tm.tm_mon + 1,
            tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    printf("스레드      %llu개\n", (unsigned long long)threads);
+    printf("프로세스    %llu개 (스레드 %llu개)\n", (unsigned long long)procs,
+           (unsigned long long)(procs + threads - 1));
     printf("사건        %llu개: 시스템 호출 %llu, 시그널 %llu, RDTSC %llu, 기타 %llu\n",
            (unsigned long long)t.nevents, (unsigned long long)count[DRR_SYSCALL],
            (unsigned long long)count[DRR_SIGNAL], (unsigned long long)count[DRR_RDTSC],
@@ -364,7 +368,8 @@ void print_event(const struct trace *t, size_t pos, uint64_t index)
         printf("execve 난수 16바이트\n");
         break;
     case DRR_START:
-        printf("스레드 시작\n");
+        printf("%s 시작 (%u번이 만듦)\n", (e->flags & DRR_START_PROC) ? "프로세스" : "스레드",
+               ((const struct drr_start *)e)->parent_tid);
         break;
     case DRR_END: {
         char how[64];

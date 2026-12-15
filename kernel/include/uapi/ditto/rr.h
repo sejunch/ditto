@@ -83,6 +83,11 @@ struct drr_write {
 
 #define DRR_SIGINFO_SIZE 128
 
+/* DRR_SYSCALL: h.flags says a write went to the recording's own standard
+ * output or error, which a replay shows again (ditto-rr replay). */
+#define DRR_SYS_OUT 1u
+#define DRR_SYS_ERR 2u
+
 /* DRR_SIGNAL: h.flags & DRR_SIG_SYNC means the program caused it itself
  * (a fault); replay expects the same fault rather than injecting it. */
 #define DRR_SIG_SYNC 1u
@@ -106,6 +111,8 @@ struct drr_random {
     uint8_t bytes[16];
 };
 
+/* DRR_START: h.flags & DRR_START_PROC means a new process, not a thread. */
+#define DRR_START_PROC 1u
 struct drr_start {
     struct drr_event h;
     uint32_t parent_tid;

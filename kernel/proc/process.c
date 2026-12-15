@@ -349,7 +349,7 @@ static void exit_notify(struct task *leader)
     reparent_children(leader);
     struct task *parent = leader->parent;
     int status = g->exit_status;
-    if (parent && leader->exit_signal == SIGCHLD && parent_wants_no_zombies(parent)) {
+    if (parent && (leader->rr_reap || (leader->exit_signal == SIGCHLD && parent_wants_no_zombies(parent)))) {
         /* Nobody will wait: reap at once. */
         deck_remove(&parent->children, &leader->sibling);
         leader->parent = NULL;
