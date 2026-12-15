@@ -314,8 +314,15 @@ static uint64_t state_hash(struct task *t)
         for (uint64_t va = v->start; va < v->end; va += PAGE_SIZE) {
             paddr_t pa = pt_translate(mm->root, va);
             if (pa == (paddr_t)-1) continue;        /* never touched: still zero */
+            /* A page of zeros counts as never touched: a debugger that
+             * merely reads a variable (PEEKDATA) maps its page in, and
+             * that must not make the moment a different one. */
+            const uint64_t *w = phys_to_virt(pa & ~(paddr_t)(PAGE_SIZE - 1));
+            size_t i = 0;
+            while (i < PAGE_SIZE / 8 && !w[i]) i++;
+            if (i == PAGE_SIZE / 8) continue;
             h = mix(h, &va, sizeof va);
-            h = mix(h, phys_to_virt(pa & ~(paddr_t)(PAGE_SIZE - 1)), PAGE_SIZE);
+            h = mix(h, w, PAGE_SIZE);
         }
     }
     mutex_unlock(&mm->lock);

@@ -582,6 +582,24 @@ static void show_where(void)
 static void fmt_value(char *buf, size_t len, uint64_t v, unsigned size)
 {
     int64_t sv = size == 8 ? (int64_t)v : size == 4 ? (int32_t)v : size == 2 ? (int16_t)v : (int8_t)v;
+    /* Bytes that read as text (a char array watched 8 bytes at a time):
+     * printable ASCII, then only NULs, at least two characters. */
+    char text[9];
+    unsigned n = 0;
+    bool is_text = size >= 2;
+    for (unsigned i = 0; i < size && is_text; i++) {
+        unsigned char c = (unsigned char)(v >> (8 * i));
+        if (c == 0) { if (n == 0) is_text = false; else break; }
+        else if (c < 0x20 || c > 0x7e || n != i) is_text = false;
+        else text[n++] = (char)c;
+    }
+    for (unsigned i = n; i < size && is_text; i++)
+        if ((unsigned char)(v >> (8 * i))) is_text = false;
+    if (is_text && n >= 2) {
+        text[n] = 0;
+        snprintf(buf, len, "\"%s\" (%#llx)", text, (unsigned long long)v);
+        return;
+    }
     snprintf(buf, len, "%lld (%#llx)", (long long)sv, (unsigned long long)v);
 }
 
@@ -869,10 +887,8 @@ static void cmd_reverse_step(enum rev kind)
     here(&p);
     struct walk w = { 0 };
     w.line0 = p.end ? NULL : row_at(&D.prog, p.rip);
-    if (kind != R_INSN && !p.end && !w.line0) {
-        printf("이곳에는 소스 줄 정보가 없어 명령 하나만 되돌립니다\n");
-        kind = R_INSN;
-    }
+    /* With no line here (a library without line tables), the line found
+     * is the first one going back: the caller's, usually. */
     struct steps v = { 0 };
     struct pos found = { 0 };
     long found_idx = -1;

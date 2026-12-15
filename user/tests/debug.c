@@ -27,7 +27,7 @@ __attribute__((noinline, optimize("O0"))) static long bump(long by)
     return counter;
 }
 
-enum { L_LOOP = __LINE__ + 10, L_CALL = __LINE__ + 11, L_DOUBLE = __LINE__ + 12 };
+enum { L_READ = __LINE__ + 7, L_LOOP = __LINE__ + 10, L_CALL = __LINE__ + 11, L_DOUBLE = __LINE__ + 12 };
 __attribute__((noinline, optimize("O0"))) static int demo(void)
 {
     unsigned r = 0;
@@ -197,10 +197,13 @@ T(watch_and_reverse_continue)
 
 T(watch_sees_replayed_system_call_writes)
 {
-    EXPECT(debug("w buf\nc\np buf\nq\n"));
+    EXPECT(debug("w buf\nc\np buf\nrs\nq\n"));
     /* read() wrote buf: the recorded bytes, not today's file. */
-    EXPECT(has("감시점 1 (buf (앞부분)): 0 (0) → "));
+    EXPECT(has("감시점 1 (buf (앞부분)): 0 (0) → \"recorded\" (0x646564726f636572)"));
     EXPECT(has("buf = \"recorded\""));
+    /* The stop is inside the C library, which has no line table: a step
+     * back goes to the line that called it. */
+    EXPECT(reply_has("rs", 1, "demo+") && reply_has("rs", 1, "(debug.c:%d)", L_READ));
 }
 
 T(step_and_next_by_lines)
@@ -236,6 +239,16 @@ T(reverse_step_by_lines_and_instructions)
     EXPECT(reply_has("rn", 2, "(debug.c:%d)", L_CALL));
 }
 
+T(reading_a_variable_does_not_move_the_start)
+{
+    /* Reading counter (its page not yet touched by the program) maps the
+     * page in; the start must still be the same moment, so stepping back
+     * from it stays there instead of running on to the end. */
+    EXPECT(debug("w counter\nrestart\nrsi\nrs\nq\n"));
+    EXPECT(count("처음까지 되감았습니다") == 2);
+    EXPECT(count("결과 30") == 0);
+}
+
 T(goto_events_and_restart)
 {
     EXPECT(debug("goto 4\nev\ngoto 2\nrestart\nrc\nq\n"));
@@ -266,6 +279,7 @@ static const struct t_case cases[] = {
     TCASE(breakpoints_and_values), TCASE(runs_to_the_end_with_the_recorded_input),
     TCASE(watch_and_reverse_continue), TCASE(watch_sees_replayed_system_call_writes),
     TCASE(step_and_next_by_lines), TCASE(reverse_step_by_lines_and_instructions),
+    TCASE(reading_a_variable_does_not_move_the_start),
     TCASE(goto_events_and_restart), TCASE(reverse_from_the_end_without_breakpoints),
     TCASE(bad_commands),
 };
