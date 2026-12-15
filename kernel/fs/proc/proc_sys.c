@@ -6,6 +6,8 @@
  */
 #include "procfs.h"
 
+#include <kernel/block.h>
+#include <kernel/pci.h>
 #include <kernel/errno.h>
 #include <kernel/multiboot.h>
 #include <kernel/pmm.h>
@@ -344,13 +346,27 @@ static int show_ditto_version(struct pctx *c, struct sbuf *s)
 
 extern int proc_show_mounts(struct pctx *c, struct sbuf *s);
 
+static int show_partitions(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    blk_describe_partitions(s);
+    return 0;
+}
+
+static int show_pci(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    pci_describe(s);
+    return 0;
+}
+
 /* The tree.  Each entry names its directory by index, so keep the order. */
 enum {
     D_ROOT, E_SELF, E_THREAD_SELF, E_MEMINFO, E_UPTIME, E_LOADAVG, E_CPUINFO, E_VERSION,
     E_STAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
-    D_DITTO, E_DITTO_VERSION,
+    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI,
     N_FIXED
 };
 
@@ -382,5 +398,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_ENTROPY] = { "entropy_avail", D_RANDOM, FK_FILE, 0444, show_entropy, NULL, NULL },
     [D_DITTO] = { "ditto", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
     [E_DITTO_VERSION] = { "version", D_DITTO, FK_FILE, 0444, show_ditto_version, NULL, NULL },
+    [E_PARTITIONS] = { "partitions", D_ROOT, FK_FILE, 0444, show_partitions, NULL, NULL },
+    [E_DITTO_PCI] = { "pci", D_DITTO, FK_FILE, 0444, show_pci, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

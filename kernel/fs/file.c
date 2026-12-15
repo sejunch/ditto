@@ -4,6 +4,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/block.h>
 #include <kernel/vfs.h>
 #include <kernel/eventpoll.h>
 #include <kernel/pipe.h>
@@ -31,6 +32,10 @@ struct file *file_open_inode(struct inode *ino, struct dentry *d, uint32_t flags
     if (S_ISFIFO(ino->mode)) f->fops = pipe_file_ops(ino);
     if (S_ISCHR(ino->mode)) {
         f->fops = chrdev_fops(ino->rdev);
+        if (!f->fops) { file_put(f); return ERR_PTR(-ENXIO); }
+    }
+    if (S_ISBLK(ino->mode)) {
+        f->fops = blkdev_fops(ino->rdev);
         if (!f->fops) { file_put(f); return ERR_PTR(-ENXIO); }
     }
     if (!(flags & O_PATH) && f->fops && f->fops->open) {

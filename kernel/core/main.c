@@ -6,6 +6,8 @@
 #include <arch/cpu.h>
 #include <arch/percpu.h>
 #include <arch/trap.h>
+#include <kernel/block.h>
+#include <kernel/pci.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
 #include <kernel/mm.h>
@@ -68,6 +70,8 @@ static void kernel_init(void *arg)
 {
     random_init();
     mount_initial_filesystems();
+    pci_init();                     /* finds the disks, which appear in /dev */
+    virtio_blk_init();
     if (boot_cmdline_has("ktest")) {
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);
