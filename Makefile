@@ -1,0 +1,93 @@
+# Ditto build.
+#
+#   make            kernel (build/ditto.bin) and user programs
+#   make run        boot in QEMU with the screen and serial console
+#   make test       automated boot tests (tests/run.py)
+#
+# SPDX-License-Identifier: MIT
+
+BUILD   ?= build
+CC      := clang
+LD      := ld.lld
+OBJCOPY := llvm-objcopy
+NM      := llvm-nm
+QEMU    ?= qemu-system-x86_64
+
+KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
+	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-80387 -mcmodel=kernel \
+	-fno-pic -fno-pie -fno-stack-protector -fno-omit-frame-pointer \
+	-fno-asynchronous-unwind-tables -fno-common \
+	-O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wstrict-prototypes \
+	-Ikernel/include -MMD -MP
+KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
+
+KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/net/*.c kernel/proc/*.c))
+KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
+KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
+
+.PHONY: all kernel run run-serial check test clean
+all: kernel
+
+kernel: $(BUILD)/ditto.bin
+
+# `make V=1` prints full command lines.
+ifeq ($(V),1)
+Q :=
+msg = @true
+else
+Q := @
+msg = @printf '  %-8s %s\n' $(1) $(2)
+endif
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(call msg,CC,$<)
+	$(Q)$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(BUILD)/%.o: %.S
+	@mkdir -p $(dir $@)
+	$(call msg,AS,$<)
+	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $< -o $@
+
+KLD := $(LD) -nostdlib -z max-page-size=4096 -T kernel/arch/x86_64/kernel.ld
+
+# Two-pass link: pass 1 with an empty symbol table, then the real table.
+# The table section comes after all code, so pass 1 addresses are final.
+$(BUILD)/ditto.elf: $(KERNEL_OBJ) kernel/arch/x86_64/kernel.ld tools/gen_kallsyms.py
+	$(call msg,LD,$@)
+	$(Q)python3 tools/gen_kallsyms.py > $(BUILD)/kallsyms0.S
+	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/kallsyms0.S -o $(BUILD)/kallsyms0.o
+	$(Q)$(KLD) -o $(BUILD)/ditto.pass1.elf $(KERNEL_OBJ) $(BUILD)/kallsyms0.o
+	$(Q)$(NM) -n $(BUILD)/ditto.pass1.elf > $(BUILD)/ditto.pass1.nm
+	$(Q)python3 tools/gen_kallsyms.py $(BUILD)/ditto.pass1.nm > $(BUILD)/kallsyms.S
+	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/kallsyms.S -o $(BUILD)/kallsyms.o
+	$(Q)$(KLD) -o $@ $(KERNEL_OBJ) $(BUILD)/kallsyms.o
+	$(Q)$(NM) -n $@ | grep -i ' t ' > $(BUILD)/ditto.nm.check; \
+	    grep -i ' t ' $(BUILD)/ditto.pass1.nm | cmp -s - $(BUILD)/ditto.nm.check \
+	    || { echo "kallsyms: function addresses moved between passes" >&2; rm -f $@; exit 1; }
+
+$(BUILD)/ditto.bin: $(BUILD)/ditto.elf
+	$(call msg,OBJCOPY,$@)
+	$(Q)$(OBJCOPY) -O binary $< $@
+
+QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
+
+run: kernel
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -serial stdio
+
+run-serial: kernel
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -serial stdio -display none
+
+# Run the in-kernel unit tests; exit status 0 means every test passed.
+# isa-debug-exit turns the kernel's code c into (c << 1) | 1.
+check: kernel
+	@$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -append ktest \
+	    -display none -serial file:$(BUILD)/ktest.log; st=$$?; \
+	    grep -E '^ktest:|FAILED|    ' $(BUILD)/ktest.log; \
+	    test $$st -eq 1
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(KERNEL_OBJ:.o=.d)

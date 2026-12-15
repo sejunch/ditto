@@ -1,0 +1,96 @@
+/*
+ * main.c: kernel entry and start-up order.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <arch/cpu.h>
+#include <arch/percpu.h>
+#include <arch/trap.h>
+#include <kernel/multiboot.h>
+#include <kernel/printk.h>
+#include <kernel/serial.h>
+#include <kernel/term.h>
+#include <kernel/version.h>
+#include <kernel/pmm.h>
+#include <kernel/vmm.h>
+#include <kernel/slab.h>
+#include <kernel/ktest.h>
+#include <arch/io.h>
+
+void vmm_enable_buddy(void);
+
+/* QEMU's isa-debug-exit device: exit status = (value << 1) | 1. */
+static __noreturn void qemu_exit(int code)
+{
+    outl(0xF4, (uint32_t)code);
+    for (;;) hlt();
+}
+
+struct screen *vga_text_screen(void);
+
+static struct term boot_term;
+
+static void serial_console_write(struct console *c, const char *s, size_t n)
+{
+    (void)c;
+    serial_write(COM1, s, n);
+}
+
+static void screen_console_write(struct console *c, const char *s, size_t n)
+{
+    (void)c;
+    term_write(&boot_term, s, n);
+}
+
+static struct console serial_console = { .name = "serial", .write = serial_console_write };
+static struct console screen_console = { .name = "screen", .write = screen_console_write };
+
+static void banner(void)
+{
+    printk("\033[1;36m" DITTO_NAME " " DITTO_VERSION "\033[0m  " DITTO_TAGLINE "\n");
+    printk(DITTO_CREDIT "\n\n");
+}
+
+void kmain(uint32_t magic, paddr_t mbi)
+{
+    /* Consoles first, so everything after can report problems. */
+    serial_init(COM1);
+    console_register(&serial_console);
+    term_init(&boot_term, vga_text_screen());
+    console_register(&screen_console);
+
+    banner();
+
+    multiboot_parse(magic, mbi);
+    cpu_detect();
+    printk("cpu: %s (%s) family %u model %u\n",
+           cpu_features.brand[0] ? cpu_features.brand : "unknown", cpu_features.vendor,
+           cpu_features.family, cpu_features.model);
+
+    cpus[0].id = 0;
+    gdt_init_cpu(&cpus[0]);
+    idt_init();
+    cpu_init_bsp();
+
+    printk("boot: loader \"%s\", command line \"%s\"\n", boot_info.loader, boot_info.cmdline);
+    for (int i = 0; i < boot_info.mmap_count; i++) {
+        const struct boot_mem_region *r = &boot_info.mmap[i];
+        printk("  mem %016lx-%016lx %s\n", r->base, r->base + r->len - 1,
+               r->type == 1 ? "usable" : r->type == 3 ? "ACPI" : r->type == 4 ? "ACPI NVS" : "reserved");
+    }
+
+    pmm_early_init();
+    vmm_init();
+    pmm_init();
+    vmm_enable_buddy();
+    slab_init();
+    pmm_dump();
+
+    if (boot_cmdline_has("ktest")) {
+        int failed = ktest_run_all(boot_cmdline_get("ktest"));
+        qemu_exit(failed ? 1 : 0);
+    }
+
+    printk("boot complete\n");
+    for (;;) hlt();
+}

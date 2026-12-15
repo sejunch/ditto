@@ -1,0 +1,72 @@
+/*
+ * percpu.h: per-CPU data, reached through the GS base.
+ *
+ * In kernel mode GS points at the running CPU's `struct cpu`; the first
+ * field points at itself so `this_cpu()` is one load.  On entry from user
+ * mode the trap and syscall paths `swapgs` to get here.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef ARCH_PERCPU_H
+#define ARCH_PERCPU_H
+
+#include <kernel/types.h>
+
+struct task;
+
+struct tss {
+    uint32_t reserved0;
+    uint64_t rsp[3];
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} __packed;
+
+#define GDT_ENTRIES 9   /* null, kcode, kdata, ucode32, udata, ucode64, tss(2), spare */
+
+struct cpu {
+    struct cpu *self;           /* offset 0: used by this_cpu() */
+    uint64_t kernel_rsp;        /* offset 8: syscall entry loads this */
+    uint64_t user_rsp;          /* offset 16: syscall entry saves user rsp here */
+    struct task *current;       /* offset 24 */
+    uint32_t id;                /* 0 = bootstrap CPU */
+    uint32_t apic_id;
+    bool online;
+    uint64_t ticks;             /* timer interrupts taken on this CPU */
+    uint64_t idle_ticks;
+    int preempt_count;          /* >0: no rescheduling */
+    bool need_resched;
+    struct task *idle_task;
+    void *runq;                 /* struct runq * (sched.c) */
+    uint64_t gdt[GDT_ENTRIES] __aligned(16);
+    struct tss tss __aligned(16);
+};
+
+#define CPU_OFF_KERNEL_RSP 8
+#define CPU_OFF_USER_RSP   16
+#define CPU_OFF_CURRENT    24
+
+#define MAX_CPUS 64
+
+extern struct cpu cpus[MAX_CPUS];
+extern int cpu_count;
+
+static inline struct cpu *this_cpu(void)
+{
+    struct cpu *c;
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(c));
+    return c;
+}
+
+#define SEL_KCODE   0x08
+#define SEL_KDATA   0x10
+#define SEL_UCODE32 0x1B
+#define SEL_UDATA   0x23
+#define SEL_UCODE   0x2B
+#define SEL_TSS     0x30
+
+void gdt_init_cpu(struct cpu *c);
+
+#endif
