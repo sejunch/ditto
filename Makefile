@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-net check-das check-dld check-hanlang all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
+.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -415,6 +415,40 @@ clean:
 	rm -rf $(BUILD)
 
 -include $(KERNEL_OBJ:.o=.d)
+
+# ---------------------------------------------------------------- disk image
+# Ditto's own BIOS boot loader (boot/) and a bootable disk image: write
+# build/ditto.img to a USB stick and a PC boots it.  See docs/booting.md.
+BOOT_MBR    := $(BUILD)/boot/mbr.bin
+BOOT_LOADER := $(BUILD)/boot/loader.bin
+DISK_IMG    := $(BUILD)/ditto.img
+DISK_CMDLINE ?=
+DISK_TIMEOUT ?= 3
+
+$(BUILD)/boot/%.o: boot/%.S
+	@mkdir -p $(dir $@)
+	@echo "  AS16     $<"
+	@$(CC) --target=i386-unknown-none -c $< -o $@
+
+$(BOOT_MBR): $(BUILD)/boot/mbr.o
+	@$(LD) -m elf_i386 -Ttext=0x7C00 -e _start --oformat=binary $< -o $@
+
+$(BOOT_LOADER): $(BUILD)/boot/loader.o boot/boot.ld
+	@$(LD) -m elf_i386 -T boot/boot.ld --oformat=binary $< -o $@
+
+disk: $(DISK_IMG)
+$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/mkdisk.py
+	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
+	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) -o $@
+
+# Boot the disk image the way a PC would: BIOS, MBR, Ditto's loader.
+run-disk: $(DISK_IMG)
+	$(QEMU) $(QEMU_FLAGS) -drive file=$(DISK_IMG),format=raw,if=virtio,snapshot=on -serial stdio $(RUN_NET)
+
+# The boot test again, but through the BIOS and the boot loader, setting
+# the command line in the loader's editor over the serial line.
+check-boot-disk: $(DISK_IMG)
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py --disk $(DISK_IMG)
 
 # Boot with a virtio-net card on QEMU's user network and use it: DHCP,
 # ping, HTTP both ways, nc, UDP.  See tools/nettest.py.

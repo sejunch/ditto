@@ -1,0 +1,679 @@
+/*
+ * loader.S: Ditto's own boot loader (BIOS, second stage).
+ *
+ * boot/mbr.S loads these 64 sectors at 0x8000 and jumps here in 16-bit
+ * real mode with DL = the boot drive.  The loader then
+ *
+ *   1. greets on the screen and on the first serial port (so a machine
+ *      with no screen can be booted, and so tests can watch),
+ *   2. waits a moment for a key: Enter boots at once, E edits the kernel
+ *      command line (keys from the keyboard or the serial line),
+ *   3. turns on the A20 line and asks the BIOS for the memory map (E820),
+ *   4. reads the kernel and the initramfs from the disk with INT 13h and
+ *      copies them above 1 MiB through "unreal mode" (real mode with the
+ *      4 GiB segment limits left over from a trip into protected mode),
+ *   5. builds a Multiboot information block and jumps to the kernel in
+ *      32-bit protected mode, exactly as GRUB or QEMU's -kernel would.
+ *
+ * The header at offset 8 says where things are; tools/mkdisk.py fills it
+ * in when it builds the disk image.  The kernel's own Multiboot header is
+ * read by mkdisk.py too, so the loader only copies bytes where it is told.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+    .code16
+    .text
+    .global _start
+_start:
+    jmp     real_start
+    .org    8
+
+/* ---- the header (filled in by tools/mkdisk.py) ---- */
+hdr_magic:      .ascii "DTOLDR01"
+kernel_lba:     .quad 0             /* first sector of the kernel's bytes */
+kernel_bytes:   .long 0             /* how many bytes to load */
+load_addr:      .long 0             /* where they go */
+bss_end:        .long 0             /* zero from the end of them to here */
+kernel_entry:   .long 0             /* where to jump */
+initrd_lba:     .quad 0
+initrd_bytes:   .long 0
+timeout:        .long 3             /* seconds to wait for a key */
+cmdline:        .space 256          /* the kernel command line, NUL-ended */
+/* ---- end of the header ---- */
+
+real_start:
+    cli
+    xorw    %ax, %ax
+    movw    %ax, %ds
+    movw    %ax, %es
+    movw    %ax, %ss
+    movw    $0x7C00, %sp
+    sti
+    cld
+    movb    %dl, drive
+
+    call    serial_init
+    movw    $msg_hello, %si
+    call    puts
+
+    call    countdown
+    call    enable_a20
+    call    memory_map
+
+    /* The kernel: its bytes, then its zeroed bss. */
+    movw    $msg_kernel, %si
+    call    puts
+    movl    kernel_lba, %eax
+    movl    %eax, dap_lba
+    movl    kernel_lba+4, %eax
+    movl    %eax, dap_lba+4
+    movl    load_addr, %edi
+    movl    kernel_bytes, %ebp
+    call    read_to_memory
+    movl    load_addr, %edi
+    addl    kernel_bytes, %edi
+    movl    bss_end, %ecx
+    subl    %edi, %ecx
+    jbe     1f
+    call    zero_memory
+1:  call    newline
+
+    /* The initramfs, on the next page after the kernel. */
+    movl    initrd_bytes, %eax
+    testl   %eax, %eax
+    jz      2f
+    movw    $msg_initrd, %si
+    call    puts
+    movl    bss_end, %edi
+    addl    $4095, %edi
+    andl    $~4095, %edi
+    movl    %edi, mod_start
+    movl    %edi, %eax
+    addl    initrd_bytes, %eax
+    movl    %eax, mod_end
+    cmpl    mem_top, %eax           /* will it fit in the memory there is? */
+    ja      too_big
+    movl    initrd_lba, %eax
+    movl    %eax, dap_lba
+    movl    initrd_lba+4, %eax
+    movl    %eax, dap_lba+4
+    movl    initrd_bytes, %ebp
+    call    read_to_memory
+    call    newline
+    movl    $1, mbi_mods_count
+    orl     $(1 << 3), mbi_flags
+2:
+    movw    $msg_go, %si
+    call    puts
+    jmp     enter_kernel
+
+too_big:
+    movw    $msg_too_big, %si
+    jmp     die
+
+/* ------------------------------------------------------------------ */
+/* Output: the screen (BIOS teletype) and COM1 together.               */
+
+serial_init:
+    movw    $0x3F9, %dx
+    xorb    %al, %al
+    outb    %al, %dx                /* no interrupts */
+    movw    $0x3FB, %dx
+    movb    $0x80, %al
+    outb    %al, %dx                /* divisor latch */
+    movw    $0x3F8, %dx
+    movb    $1, %al
+    outb    %al, %dx                /* 115200 baud */
+    movw    $0x3F9, %dx
+    xorb    %al, %al
+    outb    %al, %dx
+    movw    $0x3FB, %dx
+    movb    $0x03, %al
+    outb    %al, %dx                /* 8N1 */
+    movw    $0x3FA, %dx
+    movb    $0xC7, %al
+    outb    %al, %dx                /* FIFO on */
+    movw    $0x3FC, %dx
+    movb    $0x03, %al
+    outb    %al, %dx                /* DTR, RTS */
+    ret
+
+/* Print the character in AL. */
+putc:
+    pushw   %ax
+    pushw   %bx
+    pushw   %cx
+    pushw   %dx
+    movb    %al, %cl
+    movb    $0x0E, %ah
+    movw    $0x0007, %bx
+    int     $0x10
+    movw    $0x3FD, %dx             /* wait (a while) for the UART */
+    movw    $0xFFFF, %bx
+1:  inb     %dx, %al
+    testb   $0x20, %al
+    jnz     2f
+    decw    %bx
+    jnz     1b
+2:  movw    $0x3F8, %dx
+    movb    %cl, %al
+    outb    %al, %dx
+    popw    %dx
+    popw    %cx
+    popw    %bx
+    popw    %ax
+    ret
+
+/* Print the NUL-terminated string at SI. */
+puts:
+    pushw   %ax
+1:  lodsb
+    testb   %al, %al
+    jz      2f
+    call    putc
+    jmp     1b
+2:  popw    %ax
+    ret
+
+newline:
+    pushw   %si
+    movw    $msg_nl, %si
+    call    puts
+    popw    %si
+    ret
+
+/* Print EAX in decimal. */
+put_dec:
+    pushal
+    movl    $10, %ebx
+    xorw    %cx, %cx
+1:  xorl    %edx, %edx
+    divl    %ebx
+    pushw   %dx
+    incw    %cx
+    testl   %eax, %eax
+    jnz     1b
+2:  popw    %ax
+    addb    $'0', %al
+    call    putc
+    loop    2b
+    popal
+    ret
+
+die:
+    call    puts
+    movw    $msg_stop, %si
+    call    puts
+1:  hlt
+    jmp     1b
+
+/* ------------------------------------------------------------------ */
+/* Input: a key from the keyboard or COM1, without waiting.            */
+/* Returns CF=1 and AL = the character if there was one.               */
+
+getkey:
+    movb    $0x01, %ah
+    int     $0x16
+    jz      1f
+    xorb    %ah, %ah
+    int     $0x16
+    stc
+    ret
+1:  pushw   %dx
+    movw    $0x3FD, %dx
+    inb     %dx, %al
+    testb   $0x01, %al
+    jz      2f
+    movw    $0x3F8, %dx
+    inb     %dx, %al
+    popw    %dx
+    stc
+    ret
+2:  popw    %dx
+    clc
+    ret
+
+/* The BIOS tick count (18.2 per second) at 0040:006C. */
+#define TICKS 0x46C
+
+/* Wait up to `timeout` seconds for a key.  Enter boots, e or E edits. */
+countdown:
+    movl    timeout, %ecx
+    testl   %ecx, %ecx
+    jz      9f
+    movw    $msg_cmdline, %si
+    call    puts
+    movw    $cmdline, %si
+    call    puts
+    call    newline
+1:  movw    $msg_wait, %si
+    call    puts
+    movl    %ecx, %eax
+    call    put_dec
+    movl    TICKS, %ebx
+    addl    $18, %ebx
+2:  call    getkey
+    jc      3f
+    cmpl    TICKS, %ebx
+    ja      2b
+    loop    1b
+    jmp     8f
+3:  cmpb    $'e', %al
+    je      edit
+    cmpb    $'E', %al
+    je      edit
+8:  call    newline
+9:  ret
+
+/* Edit the command line in place. */
+edit:
+    call    newline
+    movw    $msg_edit, %si
+    call    puts
+    movw    $cmdline, %si
+    call    puts
+    movw    $cmdline, %di           /* DI = the end of the text */
+1:  cmpb    $0, (%di)
+    je      2f
+    incw    %di
+    jmp     1b
+2:  call    getkey
+    jnc     2b
+    cmpb    $13, %al
+    je      5f
+    cmpb    $10, %al
+    je      5f
+    cmpb    $8, %al
+    je      3f
+    cmpb    $0x7F, %al
+    je      3f
+    cmpb    $21, %al                /* Ctrl-U: clear the line */
+    je      4f
+    cmpb    $0x20, %al
+    jb      2b
+    cmpb    $0x7E, %al
+    ja      2b
+    cmpw    $cmdline+255, %di
+    jae     2b
+    movb    %al, (%di)
+    incw    %di
+    movb    $0, (%di)
+    call    putc
+    jmp     2b
+3:  cmpw    $cmdline, %di
+    je      2b
+    decw    %di
+    movb    $0, (%di)
+    movw    $msg_rubout, %si
+    call    puts
+    jmp     2b
+4:  cmpw    $cmdline, %di
+    je      2b
+    decw    %di
+    movb    $0, (%di)
+    movw    $msg_rubout, %si
+    call    puts
+    jmp     4b
+5:  call    newline
+    ret
+
+/* ------------------------------------------------------------------ */
+/* The A20 line: without it every odd megabyte is a copy of the even.  */
+
+enable_a20:
+    call    a20_check
+    jnz     9f
+    movw    $0x2401, %ax            /* ask the BIOS */
+    int     $0x15
+    call    a20_check
+    jnz     9f
+    inb     $0x92, %al              /* "fast A20" */
+    testb   $2, %al
+    jnz     1f
+    orb     $2, %al
+    andb    $0xFE, %al
+    outb    %al, $0x92
+1:  call    a20_check
+    jnz     9f
+    cli                             /* the keyboard controller, the old way */
+    call    kbc_wait
+    movb    $0xD1, %al
+    outb    %al, $0x64
+    call    kbc_wait
+    movb    $0xDF, %al
+    outb    %al, $0x60
+    call    kbc_wait
+    sti
+    call    a20_check
+    jnz     9f
+    movw    $msg_a20, %si
+    jmp     die
+9:  ret
+
+kbc_wait:
+    inb     $0x64, %al
+    testb   $2, %al
+    jnz     kbc_wait
+    ret
+
+/* ZF=0 if A20 is on: 0000:0500 and FFFF:0510 are different bytes. */
+a20_check:
+    pushw   %ds
+    pushw   %es
+    pushw   %si
+    pushw   %di
+    pushw   %ax
+    xorw    %ax, %ax
+    movw    %ax, %ds
+    notw    %ax
+    movw    %ax, %es
+    movw    $0x0500, %di
+    movw    $0x0510, %si
+    movb    (%di), %al
+    pushw   %ax
+    movb    %es:(%si), %al
+    pushw   %ax
+    movb    $0x00, (%di)
+    movb    $0xFF, %es:(%si)
+    cmpb    $0xFF, (%di)
+    popw    %ax
+    movb    %al, %es:(%si)
+    popw    %ax
+    movb    %al, (%di)
+    popw    %ax
+    popw    %di
+    popw    %si
+    popw    %es
+    popw    %ds
+    ret
+
+/* ------------------------------------------------------------------ */
+/* The memory map, in Multiboot's format: [size=20][base][length][type] */
+
+#define MAX_MMAP 32
+#define SMAP 0x534D4150
+
+memory_map:
+    int     $0x12                   /* KiB below 640 KiB */
+    movzwl  %ax, %eax
+    movl    %eax, mbi_mem_lower
+    xorl    %ebx, %ebx
+    movw    $mmap_buf, %di
+    xorw    %bp, %bp                /* entries kept */
+1:  movl    $0xE820, %eax
+    movl    $24, %ecx
+    movl    $SMAP, %edx
+    movl    $1, 24(%di)             /* "valid", for BIOSes that answer 20 bytes */
+    pushw   %di
+    addw    $4, %di
+    int     $0x15
+    popw    %di
+    jc      5f
+    cmpl    $SMAP, %eax
+    jne     5f
+    cmpl    $24, %ecx               /* an ACPI 3 entry marked "ignore me" */
+    jb      2f
+    testb   $1, 24(%di)
+    jz      4f
+2:  movl    12(%di), %eax           /* length 0: skip */
+    orl     16(%di), %eax
+    jz      4f
+    movl    $20, (%di)
+    /* mem_upper: the usable block that starts at 1 MiB */
+    cmpl    $0x100000, 4(%di)
+    jne     3f
+    cmpl    $0, 8(%di)
+    jne     3f
+    cmpl    $1, 20(%di)
+    jne     3f
+    movl    12(%di), %eax
+    cmpl    $0, 16(%di)
+    je      7f
+    movl    $0xFFF00000, %eax       /* more than 4 GiB: say "a lot" */
+7:  movl    %eax, %edx
+    addl    $0x100000, %edx
+    jc      8f
+    movl    %edx, mem_top
+8:  shrl    $10, %eax
+    movl    %eax, mbi_mem_upper
+3:  addw    $24, %di
+    incw    %bp
+    cmpw    $MAX_MMAP, %bp
+    jae     5f
+4:  testl   %ebx, %ebx
+    jnz     1b
+5:  testw   %bp, %bp
+    jz      6f
+    movw    %bp, %ax
+    movw    $24, %cx
+    mulw    %cx
+    movzwl  %ax, %eax
+    movl    %eax, mbi_mmap_length
+    orl     $(1 << 6), mbi_flags
+    ret
+6:  /* no E820: E801 gives the size above 1 MiB in two pieces */
+    movw    $0xE801, %ax
+    int     $0x15
+    jc      no_memory
+    testw   %ax, %ax
+    jnz     1f
+    movw    %cx, %ax
+    movw    %dx, %bx
+1:  movzwl  %ax, %eax               /* KiB from 1 to 16 MiB */
+    movzwl  %bx, %ebx               /* 64 KiB blocks above 16 MiB */
+    shll    $6, %ebx
+    addl    %ebx, %eax
+    movl    %eax, mbi_mem_upper
+    shll    $10, %eax
+    addl    $0x100000, %eax
+    movl    %eax, mem_top
+    ret
+no_memory:
+    movw    $msg_memory, %si
+    jmp     die
+
+/* ------------------------------------------------------------------ */
+/* Disk to memory: EBP bytes from the sector in dap_lba to address EDI. */
+
+#define BOUNCE_SEG 0x2000               /* 0x20000: 32 KiB per read */
+#define BOUNCE     0x20000
+#define CHUNK      64
+
+read_to_memory:
+    xorw    %bx, %bx                /* reads since the last dot */
+1:  testl   %ebp, %ebp
+    jz      9f
+    movl    %ebp, %eax
+    addl    $511, %eax
+    shrl    $9, %eax                /* sectors left */
+    cmpl    $CHUNK, %eax
+    jbe     2f
+    movl    $CHUNK, %eax
+2:  movw    %ax, dap_count
+    movw    $3, %cx                 /* tries */
+3:  pushw   %cx
+    movw    $dap, %si
+    movb    $0x42, %ah
+    movb    drive, %dl
+    int     $0x13
+    popw    %cx
+    jnc     4f
+    xorb    %ah, %ah                /* reset the drive and try again */
+    movb    drive, %dl
+    int     $0x13
+    loop    3b
+    movw    $msg_read, %si
+    jmp     die
+4:  movzwl  dap_count, %ecx
+    shll    $9, %ecx                /* bytes read */
+    pushl   %ecx
+    movl    $BOUNCE, %esi
+    call    copy_memory             /* ESI -> EDI, ECX bytes; EDI moves on */
+    popl    %ecx
+    movzwl  dap_count, %eax
+    addl    %eax, dap_lba
+    adcl    $0, dap_lba+4
+    cmpl    %ecx, %ebp
+    jbe     5f
+    subl    %ecx, %ebp
+    jmp     6f
+5:  xorl    %ebp, %ebp
+6:  incw    %bx
+    cmpw    $16, %bx                /* a dot every 512 KiB */
+    jb      1b
+    xorw    %bx, %bx
+    movb    $'.', %al
+    call    putc
+    jmp     1b
+9:  ret
+
+/* Unreal mode: load DS and ES with a 4 GiB flat segment in protected
+ * mode, come straight back, and keep the limits (the CPU caches them).
+ * BIOS calls may undo it, so every copy enters it again. */
+unreal:
+    cli
+    pushw   %ds
+    pushw   %es
+    lgdt    gdt_desc
+    movl    %cr0, %eax
+    orb     $1, %al
+    movl    %eax, %cr0
+    jmp     1f
+1:  movw    $0x10, %bx
+    movw    %bx, %ds
+    movw    %bx, %es
+    andb    $0xFE, %al
+    movl    %eax, %cr0
+    jmp     2f
+2:  popw    %es
+    popw    %ds
+    ret
+
+/* Copy ECX bytes (a multiple of 4) from ESI to EDI, anywhere in 4 GiB. */
+copy_memory:
+    pushw   %bx
+    call    unreal
+    shrl    $2, %ecx
+    .byte   0x67                    /* addr32: use ESI, EDI, ECX */
+    rep movsl
+    sti
+    popw    %bx
+    ret
+
+/* Zero ECX bytes at EDI (rounded up to 4). */
+zero_memory:
+    pushw   %bx
+    call    unreal
+    addl    $3, %ecx
+    shrl    $2, %ecx
+    xorl    %eax, %eax
+    .byte   0x67
+    rep stosl
+    sti
+    popw    %bx
+    ret
+
+/* ------------------------------------------------------------------ */
+/* Into 32-bit protected mode and the kernel, the Multiboot way.       */
+
+enter_kernel:
+    cli
+    movl    $cmdline, mbi_cmdline
+    movl    $mbi_module, mbi_mods_addr
+    movl    $mmap_buf, mbi_mmap_addr
+    movl    $loader_name, mbi_loader_name
+    movzbl  drive, %eax
+    shll    $24, %eax
+    orl     $0x00FFFFFF, %eax
+    movl    %eax, mbi_boot_device
+    lgdt    gdt_desc
+    movl    %cr0, %eax
+    orb     $1, %al
+    movl    %eax, %cr0
+    ljmpl   $0x08, $pm32
+
+    .code32
+pm32:
+    movw    $0x10, %ax
+    movw    %ax, %ds
+    movw    %ax, %es
+    movw    %ax, %fs
+    movw    %ax, %gs
+    movw    %ax, %ss
+    movl    $0x7C00, %esp
+    movl    kernel_entry, %ecx
+    movl    $0x2BADB002, %eax
+    movl    $mbi, %ebx
+    jmp     *%ecx
+    .code16
+
+/* ------------------------------------------------------------------ */
+
+    .data
+    .balign 8
+gdt:
+    .quad   0
+    .quad   0x00CF9A000000FFFF      /* 0x08: 32-bit code, 4 GiB */
+    .quad   0x00CF92000000FFFF      /* 0x10: data, 4 GiB */
+gdt_desc:
+    .word   gdt_desc - gdt - 1
+    .long   gdt
+
+    .balign 4
+dap:
+    .byte   16, 0
+dap_count:
+    .word   0
+    .word   0, BOUNCE_SEG
+dap_lba:
+    .quad   0
+
+drive:      .byte 0
+    .balign 4
+mem_top:    .long 0x100000      /* the end of usable memory above 1 MiB */
+
+/* The Multiboot information block. */
+    .balign 4
+mbi:
+mbi_flags:          .long (1 << 0) | (1 << 1) | (1 << 2) | (1 << 9)
+mbi_mem_lower:      .long 0
+mbi_mem_upper:      .long 0
+mbi_boot_device:    .long 0
+mbi_cmdline:        .long 0
+mbi_mods_count:     .long 0
+mbi_mods_addr:      .long 0
+                    .long 0, 0, 0, 0
+mbi_mmap_length:    .long 0
+mbi_mmap_addr:      .long 0
+                    .long 0, 0, 0       /* drives, config table */
+mbi_loader_name:    .long 0
+                    .long 0             /* APM */
+                    .space 40           /* VBE and framebuffer: none */
+
+mbi_module:
+mod_start:  .long 0
+mod_end:    .long 0
+            .long mod_name
+            .long 0
+
+loader_name:    .asciz "Ditto boot loader"
+mod_name:       .asciz "initramfs"
+
+msg_hello:   .asciz "\r\nDitto boot loader (Ditto OS, designed by Sejun Cheon)\r\n"
+msg_cmdline: .asciz "Kernel command line: "
+msg_wait:    .asciz "\rEnter: boot now   E: edit the command line   ... "
+msg_edit:    .asciz "Command line (Enter to boot, Ctrl-U to clear): "
+msg_rubout:  .asciz "\b \b"
+msg_kernel:  .asciz "Loading the kernel "
+msg_initrd:  .asciz "Loading the initramfs "
+msg_go:      .asciz "Starting Ditto.\r\n"
+msg_nl:      .asciz "\r\n"
+msg_a20:     .asciz "Cannot turn on the A20 line"
+msg_memory:  .asciz "The BIOS gave no memory map"
+msg_read:    .asciz "\r\nDisk read error"
+msg_too_big: .asciz "\r\nNot enough memory for the initramfs"
+msg_stop:    .asciz ". Stopped.\r\n"
+
+    .bss
+    .balign 8
+mmap_buf:   .space MAX_MMAP * 24 + 8

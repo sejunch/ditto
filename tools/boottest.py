@@ -8,6 +8,9 @@ terminal echoing what we type can never be mistaken for the answer.
 The run ends with poweroff, which must stop QEMU by itself.
 
 usage: boottest.py KERNEL INITRD   (QEMU and QEMU_FLAGS from the environment)
+       boottest.py --disk IMAGE    (boot a disk made by tools/mkdisk.py through
+                                    the BIOS and Ditto's own boot loader, and
+                                    set the command line in its editor)
 
 SPDX-License-Identifier: MIT
 """
@@ -19,14 +22,19 @@ import subprocess
 import sys
 import time
 
-kernel, initrd = sys.argv[1], sys.argv[2]
+disk = sys.argv[2] if sys.argv[1] == "--disk" else None
 qemu = os.environ.get("QEMU", "qemu-system-x86_64")
 flags = shlex.split(os.environ.get("QEMU_FLAGS", "-m 512M -no-reboot"))
-log_path = os.path.join(os.path.dirname(kernel), "boottest.log")
+if disk:
+    log_path = os.path.join(os.path.dirname(disk), "boottest-disk.log")
+    boot = ["-drive", f"file={disk},format=raw,if=virtio,snapshot=on"]
+else:
+    kernel, initrd = sys.argv[1], sys.argv[2]
+    log_path = os.path.join(os.path.dirname(kernel), "boottest.log")
+    boot = ["-kernel", kernel, "-initrd", initrd, "-append", "console=ttyS0"]
 
 proc = subprocess.Popen(
-    [qemu, *flags, "-kernel", kernel, "-initrd", initrd, "-append", "console=ttyS0",
-     "-display", "none", "-serial", "stdio", "-monitor", "none"],
+    [qemu, *flags, *boot, "-display", "none", "-serial", "stdio", "-monitor", "none"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 log = open(log_path, "wb")
 seen = b""          # everything so far
@@ -101,7 +109,21 @@ def ask(name, cmd, expect, timeout=30):
     prompt(10)
 
 
-print("boot: Ditto 이미지로 부팅해서 콘솔에 명령을 쳐 봅니다")
+print("boot: Ditto 이미지로 부팅해서 콘솔에 명령을 쳐 봅니다" + (" (디스크, 자체 부트로더)" if disk else ""))
+if disk:
+    # The loader talks on the serial line too: wait for its countdown,
+    # open the editor, clear the line and type our own.
+    check("loader_greets", wait_for(rb"Ditto boot loader", 30) is not None)
+    check("loader_countdown", wait_for(rb"E: edit the command line", 10) is not None)
+    proc.stdin.write(b"e")
+    proc.stdin.flush()
+    check("loader_editor", wait_for(rb"Command line \(Enter to boot", 10) is not None)
+    proc.stdin.write(b"\x15")
+    proc.stdin.flush()
+    time.sleep(0.2)
+    send("console=ttyS0 hello=disk")
+    check("loader_loads", wait_for(rb"Starting Ditto", 60) is not None)
+    check("loader_cmdline", wait_for(rb'command line "console=ttyS0 hello=disk"', 30) is not None)
 check("banner", wait_for("천세준이 설계한 OS".encode(), 90) is not None)
 check("motd", wait_for("ditto-cmd --list".encode(), 30) is not None)
 check("prompt", prompt(60) is not None)
