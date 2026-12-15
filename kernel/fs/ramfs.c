@@ -11,6 +11,8 @@
 #include <kernel/printk.h>
 #include <kernel/slab.h>
 #include <kernel/uaccess.h>
+#include <kernel/proc.h>
+#include <kernel/sched.h>
 #include <lib/string.h>
 
 struct rentry {
@@ -27,6 +29,7 @@ struct rdir {
 struct rfile {
     struct page **pages;
     uint64_t cap;               /* slots in pages[] */
+    char name[64];              /* memfd_create's name, for /proc/<pid>/fd */
 };
 
 static const struct inode_ops ramfs_dir_iops, ramfs_file_iops, ramfs_link_iops;
@@ -285,7 +288,8 @@ static int r_truncate(struct inode *ino, uint64_t size)
     struct rfile *rf = ino->priv;
     uint64_t keep = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     for (uint64_t i = keep; i < rf->cap; i++) {
-        if (rf->pages[i]) { free_pages(rf->pages[i], 0); rf->pages[i] = NULL; }
+        /* A shared mapping may still hold the page; it goes with its last user. */
+        if (rf->pages[i]) { page_put(rf->pages[i]); rf->pages[i] = NULL; }
     }
     /* Zero the tail of the last kept page so a later extension reads zeros. */
     if (size % PAGE_SIZE && keep && keep - 1 < rf->cap && rf->pages[keep - 1])
@@ -343,6 +347,28 @@ static int64_t r_write(struct file *f, const void *buf, uint64_t len, uint64_t *
     return done ? (int64_t)done : err;
 }
 
+/* MAP_SHARED: the file's own page, so every mapping, read() and write()
+ * see the same bytes. */
+static int r_map_page(struct file *f, uint64_t off, bool write, struct map_frame *out)
+{
+    struct inode *ino = f->inode;
+    struct rfile *rf = ino->priv;
+    mutex_lock(&ino->lock);
+    if (off >= ALIGN_UP(ino->size, PAGE_SIZE)) { mutex_unlock(&ino->lock); return -EFAULT; }
+    uint64_t pi = off / PAGE_SIZE;
+    int err = ensure_cap(rf, pi + 1);
+    if (!err && !rf->pages[pi]) {
+        rf->pages[pi] = alloc_pages(0, GFP_ZERO);
+        if (!rf->pages[pi]) err = -ENOMEM;
+    }
+    if (!err) {
+        page_get(rf->pages[pi]);
+        out->page = rf->pages[pi];
+    }
+    mutex_unlock(&ino->lock);
+    return err;
+}
+
 static int64_t r_readlink(struct inode *ino, char *buf, uint64_t len)
 {
     const char *t = ino->priv;
@@ -387,7 +413,8 @@ static const struct inode_ops ramfs_dir_iops = {
 static const struct inode_ops ramfs_file_iops = { .truncate = r_truncate };
 static const struct inode_ops ramfs_link_iops = { .readlink = r_readlink };
 static const struct file_ops ramfs_dir_fops = { .getdents = r_getdents };
-static const struct file_ops ramfs_file_fops = { .read = r_read, .write = r_write };
+static const struct file_ops ramfs_file_fops = { .read = r_read, .write = r_write,
+                                                 .map_page = r_map_page };
 static const struct super_ops ramfs_sops = { .evict = r_evict, .statfs = r_statfs };
 
 static int ramfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
@@ -408,4 +435,56 @@ void ramfs_register(void)
 {
     fs_register(&ramfs_type);
     fs_register(&tmpfs_type);
+}
+
+/* ---- memfd_create: a file in memory with no name anywhere ---- */
+
+static struct super *memfd_sb;
+static struct mutex memfd_lock = MUTEX_INIT(memfd_lock);
+
+struct file *ramfs_memfd(const char *name, uint32_t flags)
+{
+    mutex_lock(&memfd_lock);
+    if (!memfd_sb) {
+        struct super *sb = super_new("memfd");
+        if (sb) sb->ops = &ramfs_sops;
+        memfd_sb = sb;
+    }
+    mutex_unlock(&memfd_lock);
+    if (!memfd_sb) return ERR_PTR(-ENOMEM);
+    struct inode *ino = ramfs_inode(memfd_sb, S_IFREG | 0777);
+    if (!ino) return ERR_PTR(-ENOMEM);
+    ino->nlink = 0;                         /* goes with its last file */
+    struct rfile *rf = ino->priv;
+    strlcpy(rf->name, name, sizeof rf->name);
+    if (current->group) {
+        ino->uid = current->group->cred.fsuid;
+        ino->gid = current->group->cred.fsgid;
+    }
+    struct file *f = file_open_inode(ino, NULL, O_RDWR | (flags & O_CLOEXEC));
+    inode_put(ino);
+    return f;
+}
+
+const char *ramfs_memfd_name(struct inode *ino)
+{
+    if (!memfd_sb || ino->sb != memfd_sb || !S_ISREG(ino->mode)) return NULL;
+    return ((struct rfile *)ino->priv)->name;
+}
+
+#define MFD_CLOEXEC       0x0001u
+#define MFD_ALLOW_SEALING 0x0002u
+
+int64_t sys_memfd_create(const char *uname, unsigned int flags)
+{
+    if (flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
+    char name[250];             /* Linux's limit: 249 bytes; /proc shows the first 63 */
+    long n = strncpy_from_user(name, uname, sizeof name);
+    if (n == -ENAMETOOLONG || n >= (long)sizeof name) return -EINVAL;
+    if (n < 0) return n;
+    struct file *f = ramfs_memfd(name, (flags & MFD_CLOEXEC) ? O_CLOEXEC : 0);
+    if (IS_ERR(f)) return PTR_ERR(f);
+    int fd = fd_install(current->files, f, 0, flags & MFD_CLOEXEC);
+    if (fd < 0) file_put(f);
+    return fd;
 }

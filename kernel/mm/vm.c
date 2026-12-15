@@ -10,6 +10,7 @@
 #include <kernel/printk.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
+#include <kernel/vfs.h>
 #include <kernel/vmm.h>
 #include <arch/cpu.h>
 #include <arch/layout.h>
@@ -70,10 +71,10 @@ static void zap_range(struct mm *mm, uint64_t start, uint64_t end)
             }
             continue;
         }
-        struct page *p = phys_to_page(PTE_ADDR(*e));
+        pte_t old = *e;
         *e = 0;
         flush_page(mm, va);
-        page_put(p);
+        if (!(old & PTE_NOREF)) page_put(phys_to_page(PTE_ADDR(old)));
         mm->rss_pages--;
     }
 }
@@ -88,7 +89,7 @@ static void free_tables(paddr_t table, int level)
         if (level > 1) free_tables(PTE_ADDR(t[i]), level - 1);
         else {
             /* A leaf left behind would leak; drop it. */
-            page_put(phys_to_page(PTE_ADDR(t[i])));
+            if (!(t[i] & PTE_NOREF)) page_put(phys_to_page(PTE_ADDR(t[i])));
         }
         t[i] = 0;
     }
@@ -272,7 +273,9 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
     if ((mflags & MAP_ANONYMOUS)) file = NULL;
     /* Without a page cache a shared writable file mapping cannot be kept
      * coherent with the file; refuse it rather than lose writes. */
-    if (file && type == MAP_SHARED && (prot & PROT_WRITE)) return -ENODEV;
+    bool fileshared = file && type == MAP_SHARED && file->fops && file->fops->map_page;
+    if (file && type == MAP_SHARED && (prot & PROT_WRITE) && !fileshared) return -ENODEV;
+    if (fileshared && (prot & PROT_WRITE) && !(file->flags & O_ACCMODE)) return -EACCES;
 
     if (mflags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (!IS_ALIGNED(addr, PG)) return -EINVAL;
@@ -301,6 +304,7 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
     v->flags = (type == MAP_SHARED && !file) ? VM_SHARED : 0;
     if (mflags & (MAP_GROWSDOWN | MAP_STACK)) v->flags |= VM_STACK;
     if (type == MAP_SHARED) v->flags |= VM_MAYSHARE;
+    if (fileshared) v->flags |= VM_SHARED | VM_FILESHARED;
     if (file) {
         v->file = file_get(file);
         v->pgoff = off;
@@ -326,6 +330,14 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
         a = v->end;
     }
     prot &= PROT_READ | PROT_WRITE | PROT_EXEC;
+    /* A shared file mapping may only become writable if the file is. */
+    if (prot & PROT_WRITE) {
+        for (uint64_t a = addr; a < end;) {
+            struct vma *v = vma_find(mm, a);
+            if ((v->flags & VM_FILESHARED) && !(v->file->flags & O_ACCMODE)) return -EACCES;
+            a = v->end;
+        }
+    }
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &mm->vmas) {
         struct vma *v = deck_entry(pos, struct vma, node);
@@ -343,7 +355,8 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
         for (uint64_t va = v->start; va < v->end; va += PG) {
             pte_t *e = pte_of(mm, va, false);
             if (!e || !pte_has_page(*e)) continue;
-            pte_t keep = *e & (PTE_ADDR_MASK | PTE_COW | PTE_A | PTE_D);
+            pte_t keep = *e & (PTE_ADDR_MASK | PTE_COW | PTE_A | PTE_D | PTE_NOREF);
+            if (*e & PTE_NOREF) keep |= *e & (PTE_PWT | PTE_PCD | PTE_PAT);
             if (!want) {
                 *e = keep | PTE_PROTNONE;
             } else {
@@ -395,7 +408,6 @@ static int copy_tables(struct mm *dst, struct mm *src, struct vma *v)
         if (!*se) continue;
         pte_t *de = pte_of(dst, va, true);
         if (!de) return -ENOMEM;
-        struct page *p = phys_to_page(PTE_ADDR(*se));
         /* Every private page becomes copy-on-write, writable or not:
          * a later mprotect(PROT_WRITE) must not hand both processes the
          * same frame. */
@@ -405,7 +417,7 @@ static int copy_tables(struct mm *dst, struct mm *src, struct vma *v)
             if (was_writable) flush_page(src, va);
         }
         *de = *se;
-        page_get(p);
+        if (!(*se & PTE_NOREF)) page_get(phys_to_page(PTE_ADDR(*se)));
         dst->rss_pages++;
         if (dst->rss_pages > dst->hiwater_rss) dst->hiwater_rss = dst->rss_pages;
     }
@@ -493,6 +505,16 @@ int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec)
     }
 
     /* Not present: first touch. */
+    if (v->flags & VM_FILESHARED) {
+        struct map_frame mf = { 0 };
+        int r = v->file->fops->map_page(v->file, v->pgoff + (va - v->start), write, &mf);
+        if (r < 0) return r;
+        if (mf.page) *e = page_to_phys(mf.page) | want;
+        else *e = (mf.phys & PTE_ADDR_MASK) | want | mf.cache | PTE_NOREF;
+        if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
+        flush_page(mm, va);
+        return 0;
+    }
     struct page *np = alloc_pages(0, GFP_ZERO);
     if (!np) return -ENOMEM;
     int r = fill_page(v, va, page_address(np));
@@ -529,6 +551,7 @@ struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *sh
         if (r) { mutex_unlock(&mm->lock); return ERR_PTR(r); }
         e = pte_of(mm, va, false);
     }
+    if (*e & PTE_NOREF) { mutex_unlock(&mm->lock); return ERR_PTR(-EFAULT); }
     struct page *pg = phys_to_page(PTE_ADDR(*e));
     page_get(pg);
     mutex_unlock(&mm->lock);
@@ -573,6 +596,10 @@ static struct page *own_page(struct mm *mm, struct vma *v, uint64_t va)
     if (!e) return NULL;
     pte_t want = prot_to_pte(v->prot, v->flags);
     if (!want) want = PTE_PROTNONE;
+    if (!pte_has_page(*e) && (v->flags & VM_FILESHARED)) {
+        if (mm_fault(mm, va, false, false) < 0) return NULL;
+    }
+    if (*e & PTE_NOREF) return NULL;       /* device memory */
     if (!pte_has_page(*e)) {
         struct page *np = alloc_pages(0, GFP_ZERO);
         if (!np) return NULL;

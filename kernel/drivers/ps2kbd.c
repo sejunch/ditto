@@ -265,6 +265,7 @@ void ps2kbd_init(void)
     cmd(0x60);
     wait_write();
     outb(I8042_DATA, cfg);
+    ps2mouse_init();                            /* the second port, while it is quiet */
 
     if (irq_request_isa(1, kbd_irq, NULL, "keyboard") < 0) {
         printk("ps2kbd: 인터럽트를 받지 못함\n");

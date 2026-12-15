@@ -36,6 +36,7 @@
 #include <kernel/multiboot.h>
 #include <lib/format.h>
 #include <lib/string.h>
+#include <uapi/linux/kd.h>
 
 const struct termios_k tty_std_termios = {
     .c_iflag = ICRNL | IXON | IUTF8,
@@ -389,6 +390,12 @@ static int put_int(uint64_t arg, int v)
     return copy_to_user((void *)arg, &v, sizeof v) ? -EFAULT : 0;
 }
 
+__attribute__((weak)) int64_t vt_kd_ioctl(struct tty *t, uint32_t cmd, uint64_t arg)
+{
+    (void)t; (void)cmd; (void)arg;
+    return -ENOTTY;
+}
+
 __attribute__((weak)) int64_t pty_ioctl(struct tty *t, struct file *f, uint32_t cmd, uint64_t arg)
 {
     return -ENOTTY;
@@ -508,6 +515,8 @@ static int64_t tty_ioctl(struct file *f, uint32_t cmd, uint64_t arg)
         return -EIO;
     case TIOCGPTN: case TIOCSPTLCK: case TIOCGPTLCK: case TIOCGPTPEER:
         return pty_ioctl(t, f, cmd, arg);
+    case KDGKBTYPE: case KDGETMODE: case KDSETMODE: case KDGKBMODE: case KDSKBMODE:
+        return vt_kd_ioctl(t, cmd, arg);
     default:
         return -ENOTTY;
     }

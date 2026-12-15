@@ -84,7 +84,8 @@ static void kernel_init(void *arg)
     struct screen *scr = fbcon_init();
     if (scr) vt_switch_screen(scr);
     tty_devices_init();
-    ps2kbd_init();
+    fbdev_init();                   /* /dev/fb0 on the same pixels */
+    ps2kbd_init();                  /* and the mouse, /dev/input/mice */
 
     /* Become PID 1: the program named by init= (default /sbin/init). */
     static char path[128] = "/sbin/init";

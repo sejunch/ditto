@@ -75,6 +75,7 @@ static bool can_write(struct file *f) { return (f->flags & O_ACCMODE) != O_RDONL
 static bool seekable(struct file *f)
 {
     uint32_t m = f->inode->mode;
+    if (S_ISCHR(m)) return f->fops && f->fops->lseek;     /* /dev/fb0, /dev/zero */
     return S_ISREG(m) || S_ISDIR(m) || S_ISBLK(m) || S_ISLNK(m);
 }
 

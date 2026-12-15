@@ -147,6 +147,13 @@ struct inode_ops {
     int (*sync_inode)(struct inode *ino);   /* write metadata back */
 };
 
+struct page;
+struct map_frame {
+    struct page *page;      /* referenced page, or NULL for device memory */
+    uint64_t phys;          /* device memory: physical address */
+    uint64_t cache;         /* device memory: PTE cache bits (PTE_CACHE_*) */
+};
+
 struct file_ops {
     int (*open)(struct inode *ino, struct file *f);
     int (*release)(struct inode *ino, struct file *f);
@@ -160,6 +167,12 @@ struct file_ops {
     /* Current readiness; register on wait queues through pt if non-NULL. */
     uint32_t (*poll)(struct file *f, struct poll_table *pt);
     int (*fsync)(struct file *f);
+    /* Shared mappings (MAP_SHARED).  Give the frame behind byte offset off
+     * of the file: either a page, with a reference the mapping now owns,
+     * or device memory (page NULL, phys and cache bits set) that has no
+     * struct page and is never freed through a mapping.  Files without
+     * this hook only allow private or read-only shared mappings. */
+    int (*map_page)(struct file *f, uint64_t off, bool write, struct map_frame *out);
 };
 
 struct inode {
@@ -366,6 +379,8 @@ int chrdev_register(uint32_t major, const char *name, const struct file_ops *fop
 const struct file_ops *chrdev_fops(uint64_t rdev);
 const char *chrdev_name(uint32_t major);    /* NULL if none */
 /* Create /dev/<name> */
+struct file *ramfs_memfd(const char *name, uint32_t flags);
+const char *ramfs_memfd_name(struct inode *ino);  /* NULL unless a memfd */
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
 void devfs_init(void);
 

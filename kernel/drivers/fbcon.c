@@ -45,9 +45,15 @@ struct fb {
     uint32_t width, height, pitch, bpp;
     uint8_t rpos, gpos, bpos;
     uint32_t xoff, yoff;        /* where the text area starts */
+    uint64_t phys;              /* physical address of vram */
 };
 
 static struct fb fb;
+static bool fb_ready;
+/* A program owns the picture (KD_GRAPHICS): the console keeps drawing
+ * into the shadow copy only, and shows it again when the mode goes back
+ * to text.  Changed with the console lock held. */
+static volatile bool gfx;
 
 /* ---- the font ---- */
 
@@ -137,6 +143,7 @@ static uint32_t native(uint32_t rgb)
 /* Copy rows [y0, y1) of the picture, columns [x0, x1), to the framebuffer. */
 static void flush(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
+    if (gfx) return;
     for (uint32_t y = y0; y < y1; y++) {
         const uint32_t *src = fb.shadow + (uint64_t)y * fb.width;
         uint8_t *dst = fb.vram + (uint64_t)y * fb.pitch;
@@ -190,6 +197,7 @@ static void fb_move_rows(struct screen *s, int dst, int src, int n)
 }
 
 static int cur_x = -1, cur_y, cur_w;
+static struct screen fb_screen;
 
 static void fb_cursor(struct screen *s, int x, int y, bool visible, int width)
 {
@@ -199,6 +207,10 @@ static void fb_cursor(struct screen *s, int x, int y, bool visible, int width)
         cur_x = -1;
     }
     if (!visible) return;
+    cur_x = x;
+    cur_y = y;
+    cur_w = width;
+    if (gfx) return;
     uint32_t px = fb.xoff + (uint32_t)x * CELL_W, py = fb.yoff + (uint32_t)y * CELL_H;
     uint32_t c = native(palette[7]);
     uint32_t h = s->cursor_tall ? CELL_H / 2 : 2;
@@ -214,9 +226,37 @@ static void fb_cursor(struct screen *s, int x, int y, bool visible, int width)
             }
         }
     }
-    cur_x = x;
-    cur_y = y;
-    cur_w = width;
+}
+
+bool fbcon_get_info(struct fbcon_info *out)
+{
+    if (!fb_ready) return false;
+    out->phys = fb.phys;
+    out->vram = fb.vram;
+    out->width = fb.width;
+    out->height = fb.height;
+    out->pitch = fb.pitch;
+    out->bpp = fb.bpp;
+    out->rpos = fb.rpos;
+    out->gpos = fb.gpos;
+    out->bpos = fb.bpos;
+    return true;
+}
+
+void fbcon_set_graphics(bool on)
+{
+    if (!fb_ready || gfx == on) return;
+    if (on) {
+        gfx = true;
+        return;
+    }
+    gfx = false;
+    flush(0, 0, fb.width, fb.height);
+    if (cur_x >= 0) {
+        int x = cur_x, y = cur_y, w = cur_w;
+        cur_x = -1;
+        fb_cursor(&fb_screen, x, y, true, w);
+    }
 }
 
 static struct screen fb_screen = {
@@ -293,6 +333,7 @@ static bool std_vga_mode(void)
     fb.rpos = 16;
     fb.gpos = 8;
     fb.bpos = 0;
+    fb.phys = lfb;
     fb.vram = ioremap(lfb, (uint64_t)fb.pitch * h, PTE_CACHE_WC);
     return fb.vram != NULL;
 }
@@ -307,6 +348,7 @@ static bool boot_fb(void)
     fb.rpos = boot_info.fb_red_pos;
     fb.gpos = boot_info.fb_green_pos;
     fb.bpos = boot_info.fb_blue_pos;
+    fb.phys = boot_info.fb_addr;
     fb.vram = ioremap(boot_info.fb_addr, (uint64_t)fb.pitch * fb.height, PTE_CACHE_WC);
     return fb.vram != NULL;
 }
@@ -334,6 +376,7 @@ struct screen *fbcon_init(void)
     flush(0, 0, fb.width, fb.height);
     fb_screen.cols = cols;
     fb_screen.rows = rows;
+    fb_ready = true;
     printk("fbcon: %ux%u, %u비트, 글자 %dx%d칸, 글꼴 %u구간\n", fb.width, fb.height, fb.bpp,
            cols, rows, font.nranges);
     return &fb_screen;

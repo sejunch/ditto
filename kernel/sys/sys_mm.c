@@ -164,7 +164,7 @@ int64_t sys_mremap(uint64_t old, uint64_t oldlen, uint64_t newlen, uint32_t flag
     /* Grow in place when the next pages are free. */
     if (old + oldlen == v->end) {
         int64_t m = mm_map(mm, old + oldlen, newlen - oldlen, v->prot,
-                           MAP_PRIVATE | MAP_FIXED_NOREPLACE | (v->file ? 0 : MAP_ANONYMOUS),
+                           ((v->flags & VM_MAYSHARE) ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED_NOREPLACE | (v->file ? 0 : MAP_ANONYMOUS),
                            v->file, v->file ? v->pgoff + (old + oldlen - v->start) : 0);
         if (m >= 0) { r = (int64_t)old; goto out; }
     }

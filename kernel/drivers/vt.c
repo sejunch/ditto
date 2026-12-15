@@ -30,6 +30,9 @@
 #include <kernel/vfs.h>
 #include <lib/hangul.h>
 #include <lib/utf8.h>
+#include <kernel/errno.h>
+#include <kernel/uaccess.h>
+#include <uapi/linux/kd.h>
 
 struct screen *vga_text_screen(void);
 
@@ -246,4 +249,50 @@ void vt_tty_init(void)
     vt_term.reply = vt_reply;
     vt_tty_ready = true;
     tty_register(&vt_tty);
+}
+
+/* ---- console mode: text, or a program's picture (KDSETMODE) ---- */
+
+static int vt_mode;             /* KD_TEXT or KD_GRAPHICS */
+
+static void set_mode_locked(void *p)
+{
+    int m = *(int *)p;
+    vt_mode = m;
+    fbcon_set_graphics(m == KD_GRAPHICS);
+}
+
+int vt_get_mode(void) { return vt_mode; }
+
+void vt_set_mode(int mode)
+{
+    if (mode != KD_TEXT && mode != KD_GRAPHICS) return;
+    console_run_locked(set_mode_locked, &mode);
+}
+
+int64_t vt_kd_ioctl(struct tty *t, uint32_t cmd, uint64_t arg)
+{
+    if (t != &vt_tty) return -ENOTTY;           /* only the screen has modes */
+    switch (cmd) {
+    case KDGKBTYPE: {
+        uint8_t k = KB_101;
+        return copy_to_user((void *)arg, &k, 1) ? -EFAULT : 0;
+    }
+    case KDGETMODE: {
+        int m = vt_mode;
+        return copy_to_user((void *)arg, &m, sizeof m) ? -EFAULT : 0;
+    }
+    case KDSETMODE:
+        if (arg != KD_TEXT && arg != KD_GRAPHICS) return -EINVAL;
+        vt_set_mode((int)arg);
+        return 0;
+    case KDGKBMODE: {
+        int m = K_UNICODE;
+        return copy_to_user((void *)arg, &m, sizeof m) ? -EFAULT : 0;
+    }
+    case KDSKBMODE:
+        /* The keyboard always sends text (UTF-8, Hangul composed). */
+        return arg == K_UNICODE || arg == K_XLATE ? 0 : -EINVAL;
+    }
+    return -ENOTTY;
 }

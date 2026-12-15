@@ -18,6 +18,25 @@ struct screen;
  * with the console font, or NULL (no framebuffer, no font, fb=off). */
 struct screen *fbcon_init(void);
 
+/* The framebuffer behind the console, for /dev/fb0. */
+struct fbcon_info {
+    uint64_t phys;
+    uint8_t *vram;
+    uint32_t width, height, pitch, bpp;
+    uint8_t rpos, gpos, bpos;
+};
+bool fbcon_get_info(struct fbcon_info *out);
+/* KD_GRAPHICS (on) or KD_TEXT; call with the console lock held. */
+void fbcon_set_graphics(bool on);
+
+/* The console's mode, KD_TEXT or KD_GRAPHICS (see <uapi/linux/kd.h>). */
+int vt_get_mode(void);
+void vt_set_mode(int mode);
+struct tty;
+int64_t vt_kd_ioctl(struct tty *t, uint32_t cmd, uint64_t arg);
+void fbdev_init(void);
+void ps2mouse_init(void);
+
 /* Move the console and tty1 onto `scr`, drawing the kernel log again. */
 void vt_switch_screen(struct screen *scr);
 

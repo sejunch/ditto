@@ -191,7 +191,9 @@ void proc_describe_file(struct file *f, char *buf, size_t len)
         return;
     }
     const char *type = ino->sb ? ino->sb->type : "";
-    if (S_ISFIFO(ino->mode)) snprintf(buf, len, "pipe:[%lu]", ino->ino);
+    const char *memfd = ramfs_memfd_name(ino);
+    if (memfd) snprintf(buf, len, "/memfd:%s (deleted)", memfd);
+    else if (S_ISFIFO(ino->mode)) snprintf(buf, len, "pipe:[%lu]", ino->ino);
     else if (S_ISSOCK(ino->mode)) snprintf(buf, len, "socket:[%lu]", ino->ino);
     else snprintf(buf, len, "anon_inode:[%s]", *type ? type : "unknown");
 }

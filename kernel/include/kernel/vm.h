@@ -38,6 +38,7 @@
 #define VM_STACK   (1u << 1)
 #define VM_HEAP    (1u << 2)
 #define VM_MAYSHARE (1u << 3)    /* mapped MAP_SHARED (shown as 's' in maps) */
+#define VM_FILESHARED (1u << 4)  /* shared file mapping through file_ops.map_page */
 
 struct file;
 

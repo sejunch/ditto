@@ -83,7 +83,7 @@ $(BUILD)/ditto.bin: $(BUILD)/ditto.elf
 # ---- user programs: static Linux binaries built against musl ----
 USER_CC     ?= musl-gcc
 USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-	-Wno-sign-compare -Iuser/lib
+	-Wno-sign-compare -Iuser/lib -Ikernel/include/uapi
 USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
 USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
 USER_LIB_H  := $(wildcard user/lib/*.h)

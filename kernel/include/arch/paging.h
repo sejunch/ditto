@@ -23,6 +23,7 @@ typedef uint64_t pte_t;
 /* Software bits, ignored by the MMU. */
 #define PTE_COW   (1ULL << 9)   /* copy-on-write: writable once copied */
 #define PTE_SHARED (1ULL << 10) /* not copied on fork (MAP_SHARED, MMIO) */
+#define PTE_NOREF (1ULL << 52)  /* device memory: no struct page to count */
 #define PTE_NX    (1ULL << 63)  /* no execute */
 
 #define PTE_ADDR_MASK 0x000FFFFFFFFFF000ULL
