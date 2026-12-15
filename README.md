@@ -1,0 +1,149 @@
+# Ditto
+
+**모든 실행을 다시 돌릴 수 있는 운영체제.** 천세준이 설계한 OS.
+
+Ditto는 x86-64용 운영체제입니다. 부트로더부터 커널, 셸, 명령어, 어셈블러와
+링커까지 처음부터 새로 만들었고, 리눅스 프로그램을 고치지 않고 그대로
+돌립니다. 그리고 다른 운영체제에 없는 것이 하나 있습니다.
+
+> **어떤 프로그램이든 실행을 녹화해 두었다가, 똑같이 다시 돌리고, 거꾸로
+> 되감아 볼 수 있습니다.** 커널이 직접 합니다.
+
+```
+root@ditto:~# ditto-rr record -o run.drr fetch http://10.0.2.2:8000/small.txt
+ditto-rr: /bin/fetch 녹화를 시작합니다 → run.drr
+안녕, Ditto! 호스트에서 왔습니다
+ditto-rr: 녹화 끝: 사건 14개, 1.8KiB, 프로그램은 종료 코드 0
+
+root@ditto:~# fetch http://10.0.2.2:8000/small.txt       # 서버를 끈 뒤
+fetch: 10.0.2.2:8000에 연결하지 못했습니다: 연결을 거부당했습니다
+
+root@ditto:~# ditto-rr replay run.drr                    # 그래도 재생은 똑같이
+ditto-rr: /bin/fetch 재생을 시작합니다 (사건 14개)
+안녕, Ditto! 호스트에서 왔습니다
+ditto-rr: 재생 끝: 일치: 사건 14개를 녹화대로 재생함; 프로그램은 종료 코드 0 (녹화: 종료 코드 0)
+
+root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
+```
+
+(실제 출력입니다. 포트 번호만 읽기 쉽게 바꿨습니다.)
+
+한 번만 일어나는 버그, 다시 일으키기 힘든 버그를 녹화 한 번으로 붙잡아 두고
+원하는 만큼 앞뒤로 들여다볼 수 있습니다. 리눅스에서는 rr 같은 도구가 성능
+카운터와 seccomp를 빌려 힘들게 하는 일을, Ditto는 커널이 처음부터 그것을
+염두에 두고 만들어졌기 때문에 시스템 호출 입구 한 곳에서 해결합니다.
+
+## 무엇이 들어 있나
+
+| | |
+|---|---|
+| **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
+| **리눅스 호환** | 리눅스 시스템 호출 200여 개, ELF 실행, `/proc`. 우분투의 BusyBox 바이너리가 고치지 않고 돌아가고, musl로 정적 링크한 프로그램은 그대로 실행 |
+| **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
+| **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`), ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk |
+| **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
+| **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
+| **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
+| **부팅** | 자체 BIOS 부트로더와 USB에 쓸 수 있는 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
+| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 70여 개가 든 `ditto-cmd` |
+
+## 빠르게 해 보기
+
+필요한 것: `clang`, `ld.lld`, `musl-gcc`, `python3`, `qemu-system-x86_64`.
+
+```sh
+make            # 커널, 명령어, 이미지
+make run        # QEMU 창에서 부팅 (한글 화면, 네트워크 카드 포함)
+make run-serial # 이 터미널에서 부팅
+make disk       # build/ditto.img: USB에 쓰면 PC에서 부팅
+```
+
+부팅하면 한국어 로그인 셸이 뜹니다. `ditto-cmd --list`가 명령어 목록이고,
+모든 명령은 `--help`로 한국어 도움말을 보여 줍니다. `LANG`을 영어로 두면
+영어로 말합니다.
+
+## 덱(deque)으로 짠 커널
+
+Ditto 커널의 중심 자료 구조는 양쪽 끝에서 넣고 뺄 수 있는 큐, **덱**입니다.
+천세준이 설계한 덱 기반 CPU와 DeckOS에서 온 생각으로, 어느 끝에 넣느냐로
+급함과 "온도"를 표현합니다.
+
+- **스케줄러**: I/O에서 막 깬 작업은 앞에(다음에 바로 실행), 시간을 다 쓴
+  작업은 뒤에. 한가한 CPU는 바쁜 CPU 덱의 **뒤**에서 훔쳐 옵니다(캐시에서
+  가장 식은 작업).
+- **페이지 할당기**: 방금 풀린 페이지는 캐시에 따뜻하므로 앞에, 부팅 후
+  한 번도 안 쓴 페이지는 뒤에.
+- **녹화 기록**: 녹화는 뒤에 붙이고, 되감기 커서는 양쪽으로 걷습니다.
+- **TCP**: 순서가 뒤바뀐 세그먼트를 덱에 모았다 이어 붙입니다.
+
+덱은 객체 안에 노드를 품는 방식이라 넣을 때 메모리를 할당하지 않습니다
+([kernel/include/kernel/deck.h](kernel/include/kernel/deck.h)).
+
+## 시험
+
+Ditto는 시험으로 지켜집니다. 모두 QEMU에서 진짜로 부팅해서 돌립니다.
+
+```sh
+make check            # 커널 단위 시험 54개
+make test             # 사용자 공간 시험 20묶음 216개 (make test T=net 처럼 하나만)
+make check-boot       # 부팅해서 사람처럼 명령을 쳐 보기
+make check-boot-disk  # BIOS와 자체 부트로더로 부팅해서 같은 시험
+make check-net        # 네트워크 카드로 DHCP, ping, HTTP 양방향, nc, UDP
+make check-screen     # 화면에 한글을 쳐서 화면 픽셀을 글꼴과 맞춰 읽기
+make check-fs check-disk check-das check-dld check-hanlang
+```
+
+## 소스 둘러보기
+
+```
+boot/          BIOS 부트로더 (MBR, 2단계)
+kernel/arch    x86-64: 부팅, GDT/IDT, 페이지 테이블, APIC, 시스템 호출 입구
+kernel/core    시작, 시간, 인터럽트, 부팅 정보, 커널 시험
+kernel/mm      물리·가상 메모리, 힙
+kernel/proc    프로세스, 스레드, 시그널, ELF, 덱 스케줄러
+kernel/fs      VFS, ramfs, devfs, procfs, DittoFS, 파이프, 블록 캐시
+kernel/net     인터페이스, ARP, IPv4, ICMP, UDP, TCP, 유닉스 소켓
+kernel/rr      녹화·재생과 되감기
+kernel/drivers PCI, virtio-blk/net, 직렬, PS/2, 프레임버퍼, 터미널
+user/sh        셸 dsh            user/cmd   ditto-cmd 명령어들
+user/rr        ditto-rr          user/tc    das, dld, ditto-link, han
+user/fs        mkfs/fsck         user/tests 사용자 공간 시험
+tools/         이미지 만들기와 시험 도구
+```
+
+커널 약 3만 7천 줄, 사용자 공간 약 3만 2천 줄입니다(C와 어셈블리).
+
+## 아직 없는 것
+
+SMP(여러 CPU), UEFI 부트로더, IPv6, TLS, 그래픽 창 시스템, 동적 링크.
+창 관리자는 다음 차례입니다.
+
+---
+
+## English
+
+**Ditto is an x86-64 operating system where every run can be replayed.**
+Designed by Sejun Cheon (천세준).
+
+Written from scratch (boot loader, kernel, shell, commands, assembler and
+linker), Ditto runs unmodified Linux binaries (BusyBox, static musl
+programs) through a Linux-compatible system call layer. Its distinctive
+feature is deterministic record and replay built into the kernel: record
+any process tree once, replay it exactly (time, randomness, file contents,
+signals, thread interleaving, network input), and step backwards through it
+in a rewind debugger with watchpoints and reverse-continue.
+
+It also has a TCP/IP stack with the Linux socket API and a virtio-net
+driver, the DittoFS journaling file system, a Hangul framebuffer console
+with Korean input, its own BIOS boot loader, a self-hosting toolchain (`das`
+assembler, `dld` linker) and the Korean programming language hanlang as its
+scripting language. Messages and help are Korean-first and switch to
+English with `LANG`.
+
+`make run` boots it in QEMU; `make disk` makes a USB-bootable image; `make
+check`, `make test` and the `check-*` targets run the test suites in QEMU.
+
+## 라이선스
+
+MIT. [LICENSE](LICENSE)를 보세요. 글꼴은 GNU Unifont에서 고른 것이며 그
+라이선스는 [fonts/README.md](fonts/README.md)에 있습니다.
