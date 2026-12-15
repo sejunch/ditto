@@ -1,0 +1,20 @@
+	.text
+	.globl foo
+	.type foo,@function
+foo:	ret
+	jmp foo
+	call foo
+	je foo
+	jmp foo@PLT
+	.hidden hid
+	.globl hid
+hid: nop
+	jmp hid
+	.weak wk
+wk: nop
+	jmp wk
+	.fill 200,1,0x90
+	jmp foo
+	je foo
+	jmp hid
+	leaq foo(%rip),%rax
