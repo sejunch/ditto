@@ -350,10 +350,30 @@ struct fs_ctx *fs_ctx_dup(struct fs_ctx *src)
     struct fs_ctx *c = kzalloc(sizeof *c);
     if (!c) return NULL;
     c->refs = 1;
+    spin_lock(&src->lock);
     c->root = dget(src->root);
     c->cwd = dget(src->cwd);
+    spin_unlock(&src->lock);
     c->umask = src->umask;
     return c;
+}
+
+struct dentry *fs_ctx_dir(struct fs_ctx *c, bool root)
+{
+    spin_lock(&c->lock);
+    struct dentry *d = dget(root ? c->root : c->cwd);
+    spin_unlock(&c->lock);
+    return d;
+}
+
+void fs_ctx_set_dir(struct fs_ctx *c, bool root, struct dentry *d)
+{
+    spin_lock(&c->lock);
+    struct dentry **slot = root ? &c->root : &c->cwd;
+    struct dentry *old = *slot;
+    *slot = d;
+    spin_unlock(&c->lock);
+    dput(old);
 }
 
 void fs_ctx_put(struct fs_ctx *c)
@@ -376,6 +396,11 @@ int chrdev_register(uint32_t major, const char *name, const struct file_ops *fop
     chrdevs[major].name = name;
     chrdevs[major].fops = fops;
     return 0;
+}
+
+const char *chrdev_name(uint32_t major)
+{
+    return major < 256 && chrdevs[major].fops ? chrdevs[major].name : NULL;
 }
 
 const struct file_ops *chrdev_fops(uint64_t rdev)

@@ -360,11 +360,7 @@ static int set_dir(struct dentry *d, bool root)
 {
     if (!S_ISDIR(d->inode->mode)) { dput(d); return -ENOTDIR; }
     if (!(d->inode->mode & 0111)) { dput(d); return -EACCES; }
-    struct fs_ctx *c = current->fs;
-    struct dentry **slot = root ? &c->root : &c->cwd;
-    struct dentry *old = *slot;
-    *slot = d;
-    if (old) dput(old);
+    fs_ctx_set_dir(current->fs, root, d);
     return 0;
 }
 

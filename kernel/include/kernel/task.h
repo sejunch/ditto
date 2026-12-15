@@ -14,6 +14,7 @@
 #include <kernel/timer.h>
 #include <kernel/types.h>
 #include <kernel/signal.h>
+#include <kernel/spinlock.h>
 
 enum task_state {
     TASK_RUNNING,       /* running, or ready on a run queue */
@@ -55,6 +56,10 @@ struct task {
     uint32_t flags;
     uint64_t runtime_ticks;
     uint64_t switches;
+
+    /* -- lifetime -- */
+    int usage;                      /* references (get_task/put_task); memory freed at 0 */
+    spinlock_t alloc_lock;          /* task_lock(): mm, files, fs, group, sighand, name change under it */
 
     /* -- identity -- */
     int tid, tgid;
@@ -129,5 +134,10 @@ static inline struct task *current_task(void)
     return t;
 }
 #define current current_task()
+
+/* task_lock guards the pointers other tasks read through /proc: mm, files,
+ * fs, group, sighand and name.  It is a leaf lock (nothing is taken inside it). */
+static inline void task_lock(struct task *t) { spin_lock(&t->alloc_lock); }
+static inline void task_unlock(struct task *t) { spin_unlock(&t->alloc_lock); }
 
 #endif

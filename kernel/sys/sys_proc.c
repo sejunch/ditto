@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/uts.h>
 #include <kernel/pmm.h>
 #include <kernel/power.h>
 #include <kernel/printk.h>
@@ -611,7 +612,9 @@ int64_t sys_prctl(int op, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
         long n = strncpy_from_user(name, (const char *)a2, sizeof name);
         if (n < 0) return n;
         name[15] = 0;
+        task_lock(t);
         strlcpy(t->name, name, sizeof t->name < 16 ? sizeof t->name : 16);
+        task_unlock(t);
         return 0;
     }
     case PR_GET_NAME: {
@@ -669,8 +672,37 @@ int64_t sys_getcpu(uint32_t *cpu, uint32_t *node, void *unused)
 
 /* ---- the system ---- */
 
-static char hostname[65] = "ditto";
-static char domainname[65] = "(none)";
+static char hostname[UTS_LEN + 1] = "ditto";
+static char domainname[UTS_LEN + 1] = "(none)";
+static spinlock_t uts_lock = SPINLOCK_INIT("uts");
+
+static void uts_copy(char *out, const char *src)
+{
+    uint64_t f = spin_lock_irqsave(&uts_lock);
+    strlcpy(out, src, UTS_LEN + 1);
+    spin_unlock_irqrestore(&uts_lock, f);
+}
+
+static void uts_store(char *dst, const char *k)
+{
+    uint64_t f = spin_lock_irqsave(&uts_lock);
+    strlcpy(dst, k, UTS_LEN + 1);
+    spin_unlock_irqrestore(&uts_lock, f);
+}
+
+void uts_get_hostname(char out[UTS_LEN + 1]) { uts_copy(out, hostname); }
+void uts_get_domainname(char out[UTS_LEN + 1]) { uts_copy(out, domainname); }
+
+int uts_set_name(bool domain, const char *k, size_t len)
+{
+    if (cred()->euid != 0) return -EPERM;
+    if (len > UTS_LEN) return -EINVAL;
+    char tmp[UTS_LEN + 1];
+    memcpy(tmp, k, len);
+    tmp[len] = 0;
+    uts_store(domain ? domainname : hostname, tmp);
+    return 0;
+}
 
 struct utsname_k { char sysname[65], nodename[65], release[65], version[65], machine[65], domain[65]; };
 
@@ -678,30 +710,27 @@ int64_t sys_uname(struct utsname_k *ubuf)
 {
     struct utsname_k u;
     memset(&u, 0, sizeof u);
-    strlcpy(u.sysname, "Ditto", 65);
-    strlcpy(u.nodename, hostname, 65);
+    strlcpy(u.sysname, UTS_SYSNAME, 65);
+    uts_get_hostname(u.nodename);
     /* Programs compare this with Linux versions to pick features; we
      * report the Linux ABI level the system calls follow. */
-    strlcpy(u.release, "6.6.0-ditto", 65);
-    strlcpy(u.version, "#1 Ditto 0.1 (designed by Sejun Cheon)", 65);
-    strlcpy(u.machine, "x86_64", 65);
-    strlcpy(u.domain, domainname, 65);
+    strlcpy(u.release, UTS_RELEASE, 65);
+    strlcpy(u.version, UTS_VERSION, 65);
+    strlcpy(u.machine, UTS_MACHINE, 65);
+    uts_get_domainname(u.domain);
     return copy_to_user(ubuf, &u, sizeof u) ? -EFAULT : 0;
 }
 
-static int64_t set_name(char *dst, const char *usrc, int len)
+static int64_t set_name(bool domain, const char *usrc, int len)
 {
-    if (cred()->euid != 0) return -EPERM;
-    if (len < 0 || len > 64) return -EINVAL;
-    char k[65];
+    if (len < 0 || len > UTS_LEN) return -EINVAL;
+    char k[UTS_LEN + 1];
     if (copy_from_user(k, usrc, (size_t)len)) return -EFAULT;
-    k[len] = 0;
-    strlcpy(dst, k, 65);
-    return 0;
+    return uts_set_name(domain, k, (size_t)len);
 }
 
-int64_t sys_sethostname(const char *name, int len) { return set_name(hostname, name, len); }
-int64_t sys_setdomainname(const char *name, int len) { return set_name(domainname, name, len); }
+int64_t sys_sethostname(const char *name, int len) { return set_name(false, name, len); }
+int64_t sys_setdomainname(const char *name, int len) { return set_name(true, name, len); }
 
 struct sysinfo_k {
     int64_t uptime;
@@ -724,6 +753,9 @@ int64_t sys_sysinfo(struct sysinfo_k *ubuf)
     s.totalram = ps.total_pages;
     s.freeram = ps.free_pages;
     s.procs = (uint16_t)task_count();
+    uint64_t avg[3];
+    get_loadavg(avg);
+    for (int i = 0; i < 3; i++) s.loads[i] = avg[i] << (16 - FSHIFT);   /* SI_LOAD_SHIFT */
     s.mem_unit = 4096;
     return copy_to_user(ubuf, &s, sizeof s) ? -EFAULT : 0;
 }

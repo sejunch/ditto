@@ -48,6 +48,7 @@ struct cpu {
     bool online;
     uint64_t ticks;             /* timer interrupts taken on this CPU */
     uint64_t idle_ticks;
+    uint64_t user_ticks, system_ticks;  /* split of the busy ticks (/proc/stat) */
     int preempt_count;          /* >0: no rescheduling */
     bool need_resched;
     struct task *idle_task;

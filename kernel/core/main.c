@@ -61,6 +61,7 @@ static void mount_initial_filesystems(void)
                (unsigned long)((m->end - m->start) / 1024));
         initramfs_unpack(phys_to_virt(m->start), m->end - m->start);
     }
+    procfs_init();
 }
 
 static void kernel_init(void *arg)

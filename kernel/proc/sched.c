@@ -54,7 +54,6 @@ static struct runq runqs[MAX_CPUS];
 
 /* ---- pids and the task table ---- */
 
-#define PID_MAX 32768
 #define PID_HASH 64
 
 static uint64_t pid_bitmap[PID_MAX / 64];
@@ -108,6 +107,60 @@ static void hash_del(struct task *t)
     spin_unlock_irqrestore(&tasks_lock, f);
 }
 
+struct task *get_task(struct task *t)
+{
+    if (t) __atomic_add_fetch(&t->usage, 1, __ATOMIC_RELAXED);
+    return t;
+}
+
+void put_task(struct task *t)
+{
+    if (!t || __atomic_sub_fetch(&t->usage, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (t->kstack) vfree(t->kstack);
+    if (t->fpu) kfree(t->fpu);
+    kfree(t);
+}
+
+struct task *get_task_by_tid(int tid)
+{
+    struct task *found = NULL;
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &pid_hash[tid % PID_HASH]) {
+        struct task *t = deck_entry(pos, struct task, pid_node);
+        if (t->tid == tid) { found = get_task(t); break; }
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+    return found;
+}
+
+static struct task *find_locked(int tid)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &pid_hash[tid % PID_HASH]) {
+        struct task *t = deck_entry(pos, struct task, pid_node);
+        if (t->tid == tid) return t;
+    }
+    return NULL;
+}
+
+int next_process_pid(int from)
+{
+    if (from < 1) from = 1;
+    int found = -1;
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    for (int pid = from; pid < PID_MAX && found < 0; pid++) {
+        if (!(pid_bitmap[pid / 64] >> (pid % 64))) { pid |= 63; continue; }
+        if (!(pid_bitmap[pid / 64] & (1ULL << (pid % 64)))) continue;
+        struct task *t = find_locked(pid);
+        if (t && t->tid == t->tgid) found = pid;
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+    return found;
+}
+
+int last_pid_allocated(void) { return last_pid; }
+
 struct task *task_by_tid(int tid)
 {
     struct task *found = NULL;
@@ -145,6 +198,8 @@ struct task *task_alloc(const char *name)
     t->kstack_top = (uint64_t)t->kstack + KSTACK_SIZE;
     strlcpy(t->name, name, sizeof t->name);
     t->state = TASK_SLEEPING;       /* not runnable until woken */
+    t->usage = 1;
+    t->alloc_lock = (spinlock_t)SPINLOCK_INIT("task");
     t->slice = SLICE_TICKS;
     t->cpu = 0;
     deck_node_init(&t->rq_node);
@@ -159,15 +214,14 @@ struct task *task_alloc(const char *name)
 /* Processes drop their group and signal-handler references here. */
 __attribute__((weak)) void process_free(struct task *t) { (void)t; }
 
+/* The task is gone: it can no longer be found or scheduled.  Its memory
+ * stays until the last get_task() reference is dropped (/proc readers). */
 void task_free(struct task *t)
 {
-    process_free(t);
     hash_del(t);
-    if (t->tid > 0 && t->tid == t->tgid) free_pid(t->tid);
-    else if (t->tid > 0) free_pid(t->tid);
-    if (t->kstack) vfree(t->kstack);
-    if (t->fpu) kfree(t->fpu);
-    kfree(t);
+    process_free(t);
+    if (t->tid > 0) free_pid(t->tid);
+    put_task(t);
 }
 
 /* The first switch into a task pops these and returns into the trampoline.
@@ -345,14 +399,79 @@ void cond_resched(void)
 }
 
 /* Timer tick, interrupts off. */
+/* ---- load average ----
+ *
+ * The classic exponentially decaying averages of the number of tasks
+ * running, waiting to run or in uninterruptible sleep, sampled every five
+ * seconds, in fixed point (Linux's constants, so `uptime` reads the same).
+ */
+
+uint64_t total_forks;
+static uint64_t loadavg[3];
+#define LOAD_FREQ (5 * HZ + 1)
+#define EXP_1  1884     /* FIXED_1 / exp(5s / 1 min) */
+#define EXP_5  2014
+#define EXP_15 2037
+
+int nr_running(void)
+{
+    int n = 0;
+    for (int c = 0; c < cpu_count; c++) {
+        n += (int)deck_count(&runqs[c].queue);
+        struct task *cur = cpus[c].curr;
+        if (cur && !(cur->flags & TF_IDLE)) n++;
+    }
+    return n;
+}
+
+int nr_uninterruptible(void)
+{
+    int n = 0;
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    for (int b = 0; b < PID_HASH; b++) {
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &pid_hash[b]) {
+            struct task *t = deck_entry(pos, struct task, pid_node);
+            if (t->state == TASK_UNINTERRUPTIBLE && !(t->flags & TF_KTHREAD)) n++;
+        }
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+    return n;
+}
+
+static uint64_t calc_load(uint64_t load, uint64_t exp, uint64_t active)
+{
+    uint64_t newload = load * exp + active * (FIXED_1 - exp);
+    if (active >= load) newload += FIXED_1 - 1;
+    return newload / FIXED_1;
+}
+
+static void sample_load(void)
+{
+    uint64_t active = (uint64_t)(nr_running() + nr_uninterruptible()) * FIXED_1;
+    loadavg[0] = calc_load(loadavg[0], EXP_1, active);
+    loadavg[1] = calc_load(loadavg[1], EXP_5, active);
+    loadavg[2] = calc_load(loadavg[2], EXP_15, active);
+}
+
+void get_loadavg(uint64_t avg[3])
+{
+    for (int i = 0; i < 3; i++) avg[i] = __atomic_load_n(&loadavg[i], __ATOMIC_RELAXED);
+}
+
 void scheduler_tick(bool user)
 {
     struct cpu *c = this_cpu();
+    static uint64_t next_sample = LOAD_FREQ;
+    if (c->id == 0 && jiffies >= next_sample) {
+        next_sample = jiffies + LOAD_FREQ;
+        sample_load();
+    }
     struct task *t = c->curr;
     if (!t) return;
     t->runtime_ticks++;
-    if (user) t->utime_ticks++;
-    else if (!(t->flags & TF_IDLE)) t->stime_ticks++;
+    if (user) { t->utime_ticks++; c->user_ticks++; }
+    else if (!(t->flags & TF_IDLE)) { t->stime_ticks++; c->system_ticks++; }
     if (t->flags & TF_IDLE) {
         c->idle_ticks++;
         if (!deck_empty(&runqs[c->id].queue)) c->need_resched = true;

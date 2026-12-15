@@ -140,6 +140,7 @@ void mm_put(struct mm *mm)
     if (__atomic_sub_fetch(&mm->users, 1, __ATOMIC_ACQ_REL) > 0) return;
     if (mm_is_live(mm)) write_cr3(kernel_root);
     mm_clear(mm);
+    if (mm->exe_file) file_put(mm->exe_file);
     free_page_phys(mm->root);
     kfree(mm);
 }
@@ -251,6 +252,13 @@ int mm_unmap(struct mm *mm, uint64_t addr, uint64_t len)
     return 0;
 }
 
+/* Remember the largest the address space has been (VmPeak). */
+static void note_size(struct mm *mm)
+{
+    uint64_t n = mm_total_pages(mm);
+    if (n > mm->hiwater_vm) mm->hiwater_vm = n;
+}
+
 int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
                uint32_t mflags, struct file *file, uint64_t off)
 {
@@ -292,11 +300,13 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
     v->prot = prot & (PROT_READ | PROT_WRITE | PROT_EXEC);
     v->flags = (type == MAP_SHARED && !file) ? VM_SHARED : 0;
     if (mflags & (MAP_GROWSDOWN | MAP_STACK)) v->flags |= VM_STACK;
+    if (type == MAP_SHARED) v->flags |= VM_MAYSHARE;
     if (file) {
         v->file = file_get(file);
         v->pgoff = off;
     }
     vma_insert(mm, v);
+    note_size(mm);
 
     if (mflags & MAP_POPULATE)
         mm_populate(mm, addr, len, prot & PROT_WRITE);
@@ -357,6 +367,7 @@ uint64_t mm_brk(struct mm *mm, uint64_t want)
         struct vma *heap = old_end > mm->brk_start ? vma_find(mm, old_end - 1) : NULL;
         if (heap && (heap->flags & VM_HEAP) && heap->end == old_end) {
             heap->end = new_end;
+            note_size(mm);
         } else {
             int64_t r = mm_map(mm, old_end, new_end - old_end, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, NULL, 0);
@@ -396,6 +407,7 @@ static int copy_tables(struct mm *dst, struct mm *src, struct vma *v)
         *de = *se;
         page_get(p);
         dst->rss_pages++;
+        if (dst->rss_pages > dst->hiwater_rss) dst->hiwater_rss = dst->rss_pages;
     }
     return 0;
 }
@@ -408,8 +420,14 @@ struct mm *mm_dup(struct mm *src)
     dst->brk = src->brk;
     dst->mmap_base = src->mmap_base;
     dst->stack_top = src->stack_top;
+    dst->start_stack = src->start_stack;
     dst->arg_start = src->arg_start; dst->arg_end = src->arg_end;
     dst->env_start = src->env_start; dst->env_end = src->env_end;
+    dst->start_code = src->start_code; dst->end_code = src->end_code;
+    dst->start_data = src->start_data; dst->end_data = src->end_data;
+    dst->hiwater_vm = src->hiwater_vm;
+    dst->hiwater_rss = src->hiwater_rss;
+    dst->exe_file = file_get(src->exe_file);
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &src->vmas) {
         struct vma *v = deck_entry(pos, struct vma, node);
@@ -481,7 +499,7 @@ int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec)
     if (r < 0) { free_pages(np, 0); return r; }
     np->flags |= PG_USER;
     *e = page_to_phys(np) | want;
-    mm->rss_pages++;
+    if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
     flush_page(mm, va);
     return 0;
 }
@@ -517,21 +535,30 @@ struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *sh
     return pg;
 }
 
-size_t mm_describe(struct mm *mm, char *buf, size_t len)
+uint64_t mm_total_pages(struct mm *mm)
 {
-    size_t n = 0;
+    uint64_t n = 0;
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &mm->vmas) {
         struct vma *v = deck_entry(pos, struct vma, node);
-        const char *name = v->file ? file_path_hint(v->file)
-                         : (v->flags & VM_HEAP) ? "[heap]"
-                         : (v->flags & VM_STACK) ? "[stack]" : "";
-        int k = snprintf(buf + n, n < len ? len - n : 0,
-                         "%012lx-%012lx %c%c%c%c %08lx %s\n", v->start, v->end,
-                         v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
-                         v->prot & PROT_EXEC ? 'x' : '-', v->flags & VM_SHARED ? 's' : 'p',
-                         v->file ? v->pgoff : 0, name ? name : "");
-        if (k > 0) n += (size_t)k;
+        n += (v->end - v->start) / PG;
     }
-    return n < len ? n : len;
+    return n;
+}
+
+size_t mm_read_remote(struct mm *mm, uint64_t addr, void *kbuf, size_t len)
+{
+    size_t done = 0;
+    while (done < len) {
+        uint64_t a = addr + done;
+        if (a < addr) break;                    /* wrapped */
+        struct page *pg = mm_get_user_page(mm, a, false, NULL);
+        if (IS_ERR(pg)) break;
+        size_t off = a & (PG - 1), n = PG - off;
+        if (n > len - done) n = len - done;
+        memcpy((char *)kbuf + done, (char *)page_address(pg) + off, n);
+        page_put(pg);
+        done += n;
+    }
+    return done;
 }

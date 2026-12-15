@@ -242,9 +242,8 @@ static void count_open(struct pipe *p, uint32_t acc, int delta)
 
 static int pipe_release(struct inode *ino, struct file *f)
 {
+    mutex_lock(&fifo_lock);
     struct pipe *p = ino->pipe;
-    bool fifo = ino->sb != pipefs;
-    if (fifo) mutex_lock(&fifo_lock);
     mutex_lock(&p->lock);
     count_open(p, f->flags & O_ACCMODE, -1);
     bool last = !p->readers && !p->writers;
@@ -256,7 +255,7 @@ static int pipe_release(struct inode *ino, struct file *f)
         ino->pipe = NULL;
         pipe_free(p);
     }
-    if (fifo) mutex_unlock(&fifo_lock);
+    mutex_unlock(&fifo_lock);
     return 0;
 }
 
@@ -300,7 +299,10 @@ static int fifo_open(struct inode *ino, struct file *f)
     return 0;
 }
 
+/* An anonymous pipe opens like a FIFO: pipe2() opens both ends through
+ * here, and so does reopening one through /proc/<pid>/fd/N. */
 static const struct file_ops pipe_fops = {
+    .open = fifo_open,
     .read = pipe_read,
     .write = pipe_write,
     .poll = pipe_poll,
@@ -340,22 +342,25 @@ int pipe_create(struct file **rd, struct file **wr, uint32_t flags)
         ino->uid = current->group->cred.fsuid;
         ino->gid = current->group->cred.fsgid;
     }
-    p->readers = p->writers = 1;
-    p->r_opens = p->w_opens = 1;
 
+    /* Open the read end first without blocking (no writer yet), then the
+     * write end, which finds its reader; then apply the caller's flags. */
     uint32_t fl = flags & O_NONBLOCK;
-    struct file *r = file_open_inode(ino, NULL, O_RDONLY | fl);
-    struct file *w = IS_ERR(r) ? r : file_open_inode(ino, NULL, O_WRONLY | fl);
-    inode_put(ino);                       /* the files hold it now */
+    struct file *r = file_open_inode(ino, NULL, O_RDONLY | O_NONBLOCK);
+    struct file *w = IS_ERR(r) ? r : file_open_inode(ino, NULL, O_WRONLY | O_NONBLOCK);
     if (IS_ERR(r)) {
+        ino->pipe = NULL;
         pipe_free(p);
+        inode_put(ino);
         return (int)PTR_ERR(r);
     }
+    inode_put(ino);                       /* the files hold it now */
     if (IS_ERR(w)) {
-        p->writers = 0;
-        file_put(r);
+        file_put(r);                      /* last user: frees the pipe */
         return (int)PTR_ERR(w);
     }
+    r->flags = O_RDONLY | fl;
+    w->flags = O_WRONLY | fl;
     *rd = r;
     *wr = w;
     return 0;

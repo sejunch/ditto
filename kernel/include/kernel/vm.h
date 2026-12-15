@@ -37,6 +37,7 @@
 #define VM_SHARED  (1u << 0)
 #define VM_STACK   (1u << 1)
 #define VM_HEAP    (1u << 2)
+#define VM_MAYSHARE (1u << 3)    /* mapped MAP_SHARED (shown as 's' in maps) */
 
 struct file;
 
@@ -58,8 +59,13 @@ struct mm {
     uint64_t brk_start, brk;
     uint64_t mmap_base;
     uint64_t stack_top;
+    uint64_t start_stack;           /* initial stack pointer (argc) */
     uint64_t arg_start, arg_end, env_start, env_end;
     uint64_t rss_pages;
+    uint64_t hiwater_vm;            /* peak size in pages (VmPeak) */
+    uint64_t hiwater_rss;           /* peak resident pages (VmHWM) */
+    uint64_t start_code, end_code, start_data, end_data;
+    struct file *exe_file;          /* the program this address space runs */
 };
 
 #define USER_STACK_TOP   0x00007FFFFF000000ULL
@@ -95,8 +101,11 @@ void mm_activate(struct mm *mm);
 struct page;
 struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *shared);
 
-/* Text for /proc/<pid>/maps. */
-size_t mm_describe(struct mm *mm, char *buf, size_t len);
+/* Size of the address space in pages (all VMAs). */
+uint64_t mm_total_pages(struct mm *mm);
+/* Copy len bytes at addr in another address space into kbuf, faulting
+ * pages in as needed.  Returns bytes copied (short at an unmapped hole). */
+size_t mm_read_remote(struct mm *mm, uint64_t addr, void *kbuf, size_t len);
 
 /* Filled in by the VFS. */
 int64_t file_read_at(struct file *f, void *kbuf, uint64_t len, uint64_t off);

@@ -1,0 +1,386 @@
+/*
+ * proc_sys.c: the system-wide part of /proc: memory, CPUs, load, uptime,
+ * the kernel's names in /proc/sys/kernel, and Ditto's own /proc/ditto.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "procfs.h"
+
+#include <kernel/errno.h>
+#include <kernel/multiboot.h>
+#include <kernel/pmm.h>
+#include <kernel/random.h>
+#include <kernel/slab.h>
+#include <kernel/spinlock.h>
+#include <kernel/time.h>
+#include <kernel/uts.h>
+#include <kernel/version.h>
+#include <arch/cpu.h>
+#include <arch/percpu.h>
+#include <lib/format.h>
+#include <lib/string.h>
+
+#define KB_PER_PAGE 4
+
+/* ---- memory ---- */
+
+static void put_meminfo(struct sbuf *s, const char *label, uint64_t kb)
+{
+    char lab[24];
+    snprintf(lab, sizeof lab, "%s:", label);
+    sb_printf(s, "%-16s%8lu kB\n", lab, kb);
+}
+
+static int show_meminfo(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    struct pmm_stats ps;
+    pmm_get_stats(&ps);
+    uint64_t slab_pages = 0;
+    struct slab_stats st[48];
+    int n = slab_get_stats(st, 48);
+    for (int i = 0; i < n; i++) {
+        slab_pages += st[i].slabs;
+    }
+    uint64_t total = ps.total_pages * KB_PER_PAGE, free = ps.free_pages * KB_PER_PAGE;
+    put_meminfo(s, "MemTotal", total);
+    put_meminfo(s, "MemFree", free);
+    /* Nothing is reclaimable yet (file data lives in RAM file systems), so
+     * what is available is what is free. */
+    put_meminfo(s, "MemAvailable", free);
+    put_meminfo(s, "Buffers", 0);
+    put_meminfo(s, "Cached", 0);
+    put_meminfo(s, "SwapCached", 0);
+    put_meminfo(s, "SwapTotal", 0);
+    put_meminfo(s, "SwapFree", 0);
+    put_meminfo(s, "Shmem", 0);
+    put_meminfo(s, "Slab", slab_pages * KB_PER_PAGE);
+    put_meminfo(s, "SReclaimable", 0);
+    put_meminfo(s, "SUnreclaim", slab_pages * KB_PER_PAGE);
+    put_meminfo(s, "KernelStack", (uint64_t)nr_tasks() * (KSTACK_SIZE / 1024));
+    put_meminfo(s, "Reserved", ps.reserved_pages * KB_PER_PAGE);
+    return 0;
+}
+
+/* ---- time and load ---- */
+
+static void put_seconds(struct sbuf *s, uint64_t ns)
+{
+    sb_printf(s, "%lu.%02lu", (uint64_t)(ns / NSEC_PER_SEC), (uint64_t)((ns % NSEC_PER_SEC) / (NSEC_PER_SEC / 100)));
+}
+
+static int show_uptime(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    uint64_t switches, idle;
+    sched_stats(&switches, &idle);
+    put_seconds(s, clock_monotonic_ns());
+    sb_put(s, " ", 1);
+    put_seconds(s, idle * (NSEC_PER_SEC / HZ));
+    sb_put(s, "\n", 1);
+    return 0;
+}
+
+static int show_loadavg(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    uint64_t avg[3];
+    get_loadavg(avg);
+    for (int i = 0; i < 3; i++) {
+        uint64_t x = avg[i] + FIXED_1 / 200;                    /* round to 0.01 */
+        sb_printf(s, "%lu.%02lu ", x >> FSHIFT, ((x & (FIXED_1 - 1)) * 100) >> FSHIFT);
+    }
+    sb_printf(s, "%d/%d %d\n", nr_running(), nr_tasks(), last_pid_allocated());
+    return 0;
+}
+
+static int show_stat(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    uint64_t u = 0, sys = 0, idle = 0;
+    for (int i = 0; i < cpu_count; i++) {
+        u += cpus[i].user_ticks;
+        sys += cpus[i].system_ticks;
+        idle += cpus[i].idle_ticks;
+    }
+    sb_printf(s, "cpu  %lu 0 %lu %lu 0 0 0 0 0 0\n", proc_ticks_to_clock(u),
+              proc_ticks_to_clock(sys), proc_ticks_to_clock(idle));
+    for (int i = 0; i < cpu_count; i++)
+        sb_printf(s, "cpu%d %lu 0 %lu %lu 0 0 0 0 0 0\n", i, proc_ticks_to_clock(cpus[i].user_ticks),
+                  proc_ticks_to_clock(cpus[i].system_ticks), proc_ticks_to_clock(cpus[i].idle_ticks));
+    uint64_t switches, idle_all;
+    sched_stats(&switches, &idle_all);
+    uint64_t ticks = 0;
+    for (int i = 0; i < cpu_count; i++) ticks += cpus[i].ticks;
+    sb_printf(s, "intr %lu\nctxt %lu\nbtime %ld\nprocesses %lu\nprocs_running %d\nprocs_blocked %d\n",
+              ticks, switches, clock_boot_epoch(), total_forks, nr_running(), nr_uninterruptible());
+    return 0;
+}
+
+/* ---- CPUs ---- */
+
+struct cpu_flag { uint8_t reg; uint8_t bit; const char *name; };
+enum { R1D, R1C, R7B, R7C, R7D, RXD, RXC };      /* leaf 1 edx/ecx, 7 ebx/ecx/edx, 0x80000001 edx/ecx */
+
+static const struct cpu_flag cpu_flags[] = {
+    { R1D, 0, "fpu" }, { R1D, 1, "vme" }, { R1D, 2, "de" }, { R1D, 3, "pse" },
+    { R1D, 4, "tsc" }, { R1D, 5, "msr" }, { R1D, 6, "pae" }, { R1D, 7, "mce" },
+    { R1D, 8, "cx8" }, { R1D, 9, "apic" }, { R1D, 11, "sep" }, { R1D, 12, "mtrr" },
+    { R1D, 13, "pge" }, { R1D, 14, "mca" }, { R1D, 15, "cmov" }, { R1D, 16, "pat" },
+    { R1D, 17, "pse36" }, { R1D, 19, "clflush" }, { R1D, 23, "mmx" }, { R1D, 24, "fxsr" },
+    { R1D, 25, "sse" }, { R1D, 26, "sse2" }, { R1D, 27, "ss" }, { R1D, 28, "ht" },
+    { RXD, 11, "syscall" }, { RXD, 20, "nx" }, { RXD, 22, "mmxext" }, { RXD, 25, "fxsr_opt" },
+    { RXD, 26, "pdpe1gb" }, { RXD, 27, "rdtscp" }, { RXD, 29, "lm" },
+    { R1C, 0, "pni" }, { R1C, 1, "pclmulqdq" }, { R1C, 3, "monitor" }, { R1C, 5, "vmx" },
+    { R1C, 9, "ssse3" }, { R1C, 12, "fma" }, { R1C, 13, "cx16" }, { R1C, 17, "pcid" },
+    { R1C, 19, "sse4_1" }, { R1C, 20, "sse4_2" }, { R1C, 21, "x2apic" }, { R1C, 22, "movbe" },
+    { R1C, 23, "popcnt" }, { R1C, 24, "tsc_deadline_timer" }, { R1C, 25, "aes" },
+    { R1C, 26, "xsave" }, { R1C, 28, "avx" }, { R1C, 29, "f16c" }, { R1C, 30, "rdrand" },
+    { R1C, 31, "hypervisor" },
+    { RXC, 0, "lahf_lm" }, { RXC, 2, "svm" }, { RXC, 5, "abm" }, { RXC, 6, "sse4a" },
+    { RXC, 8, "3dnowprefetch" },
+    { R7B, 0, "fsgsbase" }, { R7B, 3, "bmi1" }, { R7B, 4, "hle" }, { R7B, 5, "avx2" },
+    { R7B, 7, "smep" }, { R7B, 8, "bmi2" }, { R7B, 9, "erms" }, { R7B, 10, "invpcid" },
+    { R7B, 11, "rtm" }, { R7B, 16, "avx512f" }, { R7B, 17, "avx512dq" }, { R7B, 18, "rdseed" },
+    { R7B, 19, "adx" }, { R7B, 20, "smap" }, { R7B, 23, "clflushopt" }, { R7B, 24, "clwb" },
+    { R7B, 28, "avx512cd" }, { R7B, 29, "sha_ni" }, { R7B, 30, "avx512bw" }, { R7B, 31, "avx512vl" },
+    { R7C, 2, "umip" }, { R7C, 3, "pku" }, { R7C, 7, "cet_ss" }, { R7C, 22, "rdpid" },
+    { R7D, 4, "fsrm" }, { R7D, 10, "md_clear" }, { R7D, 26, "ibrs" },
+};
+
+static int show_cpuinfo(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    uint32_t a, b, cc, d;
+    char vendor[13];
+    cpuid(0, 0, &a, &b, &cc, &d);
+    uint32_t max_leaf = a;
+    memcpy(vendor, &b, 4);
+    memcpy(vendor + 4, &d, 4);
+    memcpy(vendor + 8, &cc, 4);
+    vendor[12] = 0;
+    uint32_t regs[7] = {0};
+    uint32_t sig;
+    cpuid(1, 0, &sig, &b, &regs[R1C], &regs[R1D]);
+    if (max_leaf >= 7) cpuid(7, 0, &a, &regs[R7B], &regs[R7C], &regs[R7D]);
+    cpuid(0x80000000, 0, &a, &b, &cc, &d);
+    uint32_t max_ext = a;
+    if (max_ext >= 0x80000001) cpuid(0x80000001, 0, &a, &b, &regs[RXC], &regs[RXD]);
+    char model_name[49] = "unknown";
+    if (max_ext >= 0x80000004) {
+        uint32_t *w = (uint32_t *)model_name;
+        for (uint32_t l = 0; l < 3; l++) cpuid(0x80000002 + l, 0, &w[l * 4], &w[l * 4 + 1], &w[l * 4 + 2], &w[l * 4 + 3]);
+        model_name[48] = 0;
+    }
+    char *mn = model_name;
+    while (*mn == ' ') mn++;
+    unsigned family = (sig >> 8) & 0xf, model = (sig >> 4) & 0xf, stepping = sig & 0xf;
+    if (family == 0xf) family += (sig >> 20) & 0xff;
+    if (family == 6 || family >= 0xf) model |= ((sig >> 16) & 0xf) << 4;
+    unsigned phys = 36, virt = 48;
+    if (max_ext >= 0x80000008) {
+        cpuid(0x80000008, 0, &a, &b, &cc, &d);
+        phys = a & 0xff;
+        virt = (a >> 8) & 0xff;
+    }
+    uint64_t khz = tsc_hz() / 1000;
+
+    for (int i = 0; i < cpu_count; i++) {
+        sb_printf(s, "processor\t: %d\nvendor_id\t: %s\ncpu family\t: %u\nmodel\t\t: %u\n", i,
+                  vendor, family, model);
+        sb_printf(s, "model name\t: %s\nstepping\t: %u\n", mn, stepping);
+        sb_printf(s, "cpu MHz\t\t: %lu.%03lu\n", khz / 1000, khz % 1000);
+        sb_printf(s, "physical id\t: 0\nsiblings\t: %d\ncore id\t\t: %d\ncpu cores\t: %d\n",
+                  cpu_count, i, cpu_count);
+        sb_printf(s, "apicid\t\t: %u\ninitial apicid\t: %u\n", cpus[i].apic_id, cpus[i].apic_id);
+        sb_printf(s, "fpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: %u\nwp\t\t: yes\nflags\t\t:",
+                  max_leaf);
+        for (size_t f = 0; f < sizeof cpu_flags / sizeof cpu_flags[0]; f++)
+            if (regs[cpu_flags[f].reg] & (1u << cpu_flags[f].bit)) sb_printf(s, " %s", cpu_flags[f].name);
+        sb_printf(s, "\nbogomips\t: %lu.%02lu\n", khz * 2 / 1000, (khz * 2 % 1000) / 10);
+        sb_printf(s, "clflush size\t: 64\ncache_alignment\t: 64\n");
+        sb_printf(s, "address sizes\t: %u bits physical, %u bits virtual\npower management:\n\n",
+                  phys, virt);
+    }
+    return 0;
+}
+
+/* ---- kernel and devices ---- */
+
+static int show_version(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "%s version %s (ditto@build) (clang, ld.lld) %s\n", UTS_SYSNAME, UTS_RELEASE,
+              UTS_VERSION);
+    return 0;
+}
+
+static void fs_line(const struct fs_type *t, void *arg)
+{
+    sb_printf(arg, "%s\t%s\n", t->needs_device ? "" : "nodev", t->name);
+}
+
+static int show_filesystems(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    for_each_fs_type(fs_line, s);
+    return 0;
+}
+
+static int show_cmdline(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "%s\n", boot_info.cmdline);
+    return 0;
+}
+
+static int show_devices(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "Character devices:\n");
+    for (uint32_t ma = 0; ma < 256; ma++) {
+        const char *name = chrdev_name(ma);
+        if (name) sb_printf(s, "%3u %s\n", ma, name);
+    }
+    sb_printf(s, "\nBlock devices:\n");
+    return 0;
+}
+
+/* ---- /proc/sys/kernel ---- */
+
+static int show_hostname(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    char name[UTS_LEN + 1];
+    uts_get_hostname(name);
+    sb_printf(s, "%s\n", name);
+    return 0;
+}
+
+static int show_domainname(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    char name[UTS_LEN + 1];
+    uts_get_domainname(name);
+    sb_printf(s, "%s\n", name);
+    return 0;
+}
+
+static int64_t write_name(bool domain, const char *buf, size_t len)
+{
+    size_t n = len;
+    if (n && buf[n - 1] == '\n') n--;           /* echo adds one */
+    int r = uts_set_name(domain, buf, n);
+    return r ? r : (int64_t)len;
+}
+
+static int64_t write_hostname(struct pctx *c, const char *buf, size_t len)
+{
+    (void)c;
+    return write_name(false, buf, len);
+}
+
+static int64_t write_domainname(struct pctx *c, const char *buf, size_t len)
+{
+    (void)c;
+    return write_name(true, buf, len);
+}
+
+static int show_ostype(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%s\n", UTS_SYSNAME); return 0; }
+static int show_osrelease(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%s\n", UTS_RELEASE); return 0; }
+static int show_kversion(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%s\n", UTS_VERSION); return 0; }
+static int show_pid_max(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%d\n", PID_MAX); return 0; }
+static int show_entropy(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "256\n"); return 0; }
+
+static void put_uuid(struct sbuf *s, const uint8_t u[16])
+{
+    for (int i = 0; i < 16; i++) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) sb_put(s, "-", 1);
+        sb_printf(s, "%02x", u[i]);
+    }
+    sb_put(s, "\n", 1);
+}
+
+static void make_uuid(uint8_t u[16])
+{
+    get_random_bytes(u, 16);
+    u[6] = (u[6] & 0x0f) | 0x40;        /* version 4 */
+    u[8] = (u[8] & 0x3f) | 0x80;        /* RFC 4122 variant */
+}
+
+static int show_uuid(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    uint8_t u[16];
+    make_uuid(u);
+    put_uuid(s, u);
+    return 0;
+}
+
+static int show_boot_id(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    static uint8_t boot_id[16];
+    static bool made;
+    static spinlock_t lock = SPINLOCK_INIT("boot_id");
+    uint8_t tmp[16];
+    make_uuid(tmp);                     /* random bytes outside the lock */
+    uint64_t f = spin_lock_irqsave(&lock);
+    if (!made) { memcpy(boot_id, tmp, 16); made = true; }
+    memcpy(tmp, boot_id, 16);
+    spin_unlock_irqrestore(&lock, f);
+    put_uuid(s, tmp);
+    return 0;
+}
+
+/* ---- /proc/ditto ---- */
+
+static int show_ditto_version(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "%s %s\n%s\n%s\n", DITTO_NAME, DITTO_VERSION, DITTO_TAGLINE, DITTO_CREDIT);
+    return 0;
+}
+
+extern int proc_show_mounts(struct pctx *c, struct sbuf *s);
+
+/* The tree.  Each entry names its directory by index, so keep the order. */
+enum {
+    D_ROOT, E_SELF, E_THREAD_SELF, E_MEMINFO, E_UPTIME, E_LOADAVG, E_CPUINFO, E_VERSION,
+    E_STAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
+    D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
+    E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
+    D_DITTO, E_DITTO_VERSION,
+    N_FIXED
+};
+
+const struct proc_fixed_entry proc_fixed[N_FIXED] = {
+    [D_ROOT] = { "", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_SELF] = { "self", D_ROOT, FK_SELF, 0777, NULL, NULL, NULL },
+    [E_THREAD_SELF] = { "thread-self", D_ROOT, FK_THREAD_SELF, 0777, NULL, NULL, NULL },
+    [E_MEMINFO] = { "meminfo", D_ROOT, FK_FILE, 0444, show_meminfo, NULL, NULL },
+    [E_UPTIME] = { "uptime", D_ROOT, FK_FILE, 0444, show_uptime, NULL, NULL },
+    [E_LOADAVG] = { "loadavg", D_ROOT, FK_FILE, 0444, show_loadavg, NULL, NULL },
+    [E_CPUINFO] = { "cpuinfo", D_ROOT, FK_FILE, 0444, show_cpuinfo, NULL, NULL },
+    [E_VERSION] = { "version", D_ROOT, FK_FILE, 0444, show_version, NULL, NULL },
+    [E_STAT] = { "stat", D_ROOT, FK_FILE, 0444, show_stat, NULL, NULL },
+    [E_FILESYSTEMS] = { "filesystems", D_ROOT, FK_FILE, 0444, show_filesystems, NULL, NULL },
+    [E_CMDLINE] = { "cmdline", D_ROOT, FK_FILE, 0444, show_cmdline, NULL, NULL },
+    [E_DEVICES] = { "devices", D_ROOT, FK_FILE, 0444, show_devices, NULL, NULL },
+    [E_MOUNTS] = { "mounts", D_ROOT, FK_LINK, 0777, NULL, NULL, "self/mounts" },
+    [D_SYS] = { "sys", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
+    [D_SYS_KERNEL] = { "kernel", D_SYS, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_HOSTNAME] = { "hostname", D_SYS_KERNEL, FK_FILE, 0644, show_hostname, write_hostname, NULL },
+    [E_DOMAINNAME] = { "domainname", D_SYS_KERNEL, FK_FILE, 0644, show_domainname, write_domainname, NULL },
+    [E_OSTYPE] = { "ostype", D_SYS_KERNEL, FK_FILE, 0444, show_ostype, NULL, NULL },
+    [E_OSRELEASE] = { "osrelease", D_SYS_KERNEL, FK_FILE, 0444, show_osrelease, NULL, NULL },
+    [E_KVERSION] = { "version", D_SYS_KERNEL, FK_FILE, 0444, show_kversion, NULL, NULL },
+    [E_PID_MAX] = { "pid_max", D_SYS_KERNEL, FK_FILE, 0444, show_pid_max, NULL, NULL },
+    [D_RANDOM] = { "random", D_SYS_KERNEL, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_BOOT_ID] = { "boot_id", D_RANDOM, FK_FILE, 0444, show_boot_id, NULL, NULL },
+    [E_UUID] = { "uuid", D_RANDOM, FK_FILE, 0444, show_uuid, NULL, NULL },
+    [E_ENTROPY] = { "entropy_avail", D_RANDOM, FK_FILE, 0444, show_entropy, NULL, NULL },
+    [D_DITTO] = { "ditto", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_DITTO_VERSION] = { "version", D_DITTO, FK_FILE, 0444, show_ditto_version, NULL, NULL },
+};
+const int proc_fixed_count = N_FIXED;

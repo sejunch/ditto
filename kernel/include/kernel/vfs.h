@@ -57,6 +57,7 @@
 #define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
 #define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
 #define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
+#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -138,6 +139,9 @@ struct inode_ops {
     int (*rename)(struct inode *odir, const char *oname, struct inode *ndir,
                   const char *nname, struct inode *victim);
     int64_t (*readlink)(struct inode *ino, char *buf, uint64_t len);
+    /* Magic links: return the dentry the link stands for (a reference),
+     * or NULL with *err.  Path walks use this instead of readlink. */
+    struct dentry *(*get_link)(struct inode *ino, struct dentry *self, int *err);
     int (*truncate)(struct inode *ino, uint64_t size);
     int (*sync_inode)(struct inode *ino);   /* write metadata back */
 };
@@ -192,6 +196,8 @@ struct super {
     void *priv;
     uint64_t next_ino;
     bool readonly;
+    bool no_dcache;                 /* names come and go on their own: don't cache dentries */
+    bool free_unused;               /* free inodes at their last reference, linked or not */
     spinlock_t inodes_lock;
     struct deck inodes;
 };
@@ -212,6 +218,7 @@ struct dentry {
     struct deck_node sibling;
     struct mount *mounted;          /* a file system is mounted on this dentry */
     struct mount *mnt_root;         /* this dentry is the root of that mount */
+    bool dead;                      /* its name was removed (unlink, rmdir, rename over) */
     int refs;
 };
 
@@ -229,6 +236,7 @@ struct file {
 /* Per-process state */
 struct fs_ctx {
     int refs;
+    spinlock_t lock;                /* guards root and cwd swaps */
     struct dentry *root, *cwd;
     uint32_t umask;
 };
@@ -256,6 +264,7 @@ void inode_touch(struct inode *ino, bool m, bool c);
 /* dentries */
 struct dentry *dget(struct dentry *d);
 void dput(struct dentry *d);
+struct dentry *d_alloc_transient(struct dentry *parent, const char *name, struct inode *ino);
 
 /* path lookup */
 #define LOOKUP_FOLLOW    1      /* follow a symlink in the last component */
@@ -309,9 +318,14 @@ uint8_t mode_to_dtype(uint32_t mode);
 struct fs_type {
     const char *name;
     int (*mount)(const char *source, const void *data, struct super **out);
+    bool needs_device;              /* backed by a block device ("nodev" otherwise) */
     struct deck_node node;
 };
 void fs_register(struct fs_type *t);
+void for_each_fs_type(void (*fn)(const struct fs_type *t, void *arg), void *arg);
+/* "source mountpoint type options 0 0" lines, as in /proc/mounts.  Writes at
+ * most len bytes and returns the full length (call again if larger). */
+size_t vfs_describe_mounts(char *buf, size_t len);
 struct super *super_new(const char *type);
 
 /* fd tables */
@@ -329,6 +343,10 @@ void files_close_on_exec(struct files *fs);
 struct fs_ctx *fs_ctx_new(void);
 struct fs_ctx *fs_ctx_dup(struct fs_ctx *c);
 void fs_ctx_put(struct fs_ctx *c);
+/* A reference to the root or working directory, safe against chdir. */
+struct dentry *fs_ctx_dir(struct fs_ctx *c, bool root);
+/* Replace it (takes over the reference to d). */
+void fs_ctx_set_dir(struct fs_ctx *c, bool root, struct dentry *d);
 
 /* character devices */
 #define MKDEV(ma, mi) (((uint64_t)(ma) << 8) | (mi))
@@ -336,6 +354,7 @@ void fs_ctx_put(struct fs_ctx *c);
 #define MINOR(d) ((uint32_t)((d) & 0xFF))
 int chrdev_register(uint32_t major, const char *name, const struct file_ops *fops);
 const struct file_ops *chrdev_fops(uint64_t rdev);
+const char *chrdev_name(uint32_t major);    /* NULL if none */
 /* Create /dev/<name> */
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
 void devfs_init(void);
@@ -349,6 +368,9 @@ static inline void poll_wait(struct poll_table *pt, struct wait_queue *wq)
 {
     if (pt && wq) pt->add(pt, wq);
 }
+
+/* /proc, mounted at boot; also makes /dev/fd and /dev/std{in,out,err} */
+void procfs_init(void);
 
 /* ramfs and initramfs */
 void ramfs_register(void);

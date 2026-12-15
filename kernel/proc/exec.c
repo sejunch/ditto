@@ -265,6 +265,27 @@ static int elf_map(struct mm *mm, struct elf_image *im)
     return 0;
 }
 
+/* Code and data bounds of the main program, for /proc/<pid>/stat. */
+static void note_layout(struct mm *mm, struct elf_image *im)
+{
+    mm->start_code = mm->start_data = UINT64_MAX;
+    mm->end_code = mm->end_data = 0;
+    for (int i = 0; i < im->eh.phnum; i++) {
+        struct elf64_phdr *p = &im->ph[i];
+        if (p->type != PT_LOAD || p->memsz == 0) continue;
+        uint64_t va = im->base + p->vaddr, end = va + p->filesz;
+        if (p->flags & PF_X) {
+            if (va < mm->start_code) mm->start_code = va;
+            if (end > mm->end_code) mm->end_code = end;
+        } else if (p->flags & PF_W) {
+            if (va < mm->start_data) mm->start_data = va;
+            if (end > mm->end_data) mm->end_data = end;
+        }
+    }
+    if (mm->start_code == UINT64_MAX) mm->start_code = 0;
+    if (mm->start_data == UINT64_MAX) mm->start_data = 0;
+}
+
 static uint64_t elf_phdr_addr(struct elf_image *im)
 {
     for (int i = 0; i < im->eh.phnum; i++)
@@ -376,6 +397,7 @@ static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
 
     err = copy_to_user((void *)s.sp, s.k + (s.sp - (s.top - s.size)), s.top - s.sp) ? -EFAULT : 0;
     *rsp = s.sp;
+    mm->start_stack = s.sp;
 out:
     vfree(s.k);
     return err;
@@ -554,21 +576,28 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     if (!mm) { r = -ENOMEM; goto out; }
     uint64_t rsp = 0;
     uint64_t flags = spin_lock_irqsave(&tasklist_lock);  /* page faults look at t->mm */
+    task_lock(t);
     t->mm = mm;
+    task_unlock(t);
     mm_activate(mm);
     spin_unlock_irqrestore(&tasklist_lock, flags);
     mutex_lock(&mm->lock);
     r = elf_map(mm, exe);
     if (!r && interp) r = elf_map(mm, interp);
     if (!r) {
-        mm->brk_start = mm->brk = exe->base + exe->hi;
+        note_layout(mm, exe);
+        mm->exe_file = file_get(exe->file);
+        /* Page aligned, as Linux: the heap starts on a page of its own. */
+        mm->brk_start = mm->brk = ALIGN_UP(exe->base + exe->hi, PG);
         mm->mmap_base = USER_MMAP_BASE;
     }
     mutex_unlock(&mm->lock);
     if (!r) r = build_stack(mm, b, exe, interp, &rsp);    /* faults take mm->lock itself */
     if (!r) r = de_thread();
     if (r) {
+        task_lock(t);
         t->mm = old_mm;
+        task_unlock(t);
         mm_activate(old_mm);
         mm_put(mm);
         goto out;
@@ -579,7 +608,13 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     if (t->vfork_done) { complete(t->vfork_done); t->vfork_done = NULL; }
     if (t->files->refs > 1) {
         struct files *nf = files_dup(t->files);
-        if (nf) { files_put(t->files); t->files = nf; }
+        if (nf) {
+            task_lock(t);
+            struct files *of = t->files;
+            t->files = nf;
+            task_unlock(t);
+            files_put(of);
+        }
     }
     files_close_on_exec(t->files);
     if (t->sighand->refs > 1) {
@@ -587,7 +622,9 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
         if (nh) {
             uint64_t sf = spin_lock_irqsave(&tasklist_lock);
             struct sighand *old = t->sighand;
+            task_lock(t);
             t->sighand = nh;
+            task_unlock(t);
             spin_unlock_irqrestore(&tasklist_lock, sf);
             sighand_put(old);
         }
@@ -603,7 +640,9 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     fpu_state_init(t->fpu);
     fpu_restore(t->fpu);
     const char *base = strrchr(b->path, '/');
+    task_lock(t);
     strlcpy(t->name, base ? base + 1 : b->path, sizeof t->name);
+    task_unlock(t);
 
     memset(frame, 0, sizeof *frame);
     frame->rip = interp ? interp->base + interp->eh.entry : exe->base + exe->eh.entry;

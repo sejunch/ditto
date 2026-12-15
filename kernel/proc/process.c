@@ -252,6 +252,7 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     err = task_register(t);
     if (err < 0) goto fail;
     t->tgid = (flags & CLONE_THREAD) ? cur->tgid : t->tid;
+    if (!(flags & CLONE_THREAD)) __atomic_add_fetch(&total_forks, 1, __ATOMIC_RELAXED);
     t->exit_signal = (flags & CLONE_THREAD) ? 0 : (int)(flags & CSIGNAL);
     t->fs_base = (flags & CLONE_SETTLS) ? tls : cur->fs_base;
     t->user_gs_base = cur->user_gs_base;
@@ -385,12 +386,18 @@ __noreturn void do_exit(int status)
     }
     if (t->vfork_done) { complete(t->vfork_done); t->vfork_done = NULL; }
 
+    task_lock(t);
     struct mm *mm = t->mm;
+    struct files *files = t->files;
+    struct fs_ctx *fs = t->fs;
     t->mm = NULL;
+    t->files = NULL;
+    t->fs = NULL;
+    task_unlock(t);
     mm_activate(NULL);
     if (mm) mm_put(mm);
-    if (t->files) { files_put(t->files); t->files = NULL; }
-    if (t->fs) { fs_ctx_put(t->fs); t->fs = NULL; }
+    files_put(files);
+    fs_ctx_put(fs);
 
     struct tgroup *g = t->group;
     uint64_t fl = spin_lock_irqsave(&tasklist_lock);
@@ -467,9 +474,12 @@ static void release_task(struct task *t)
         g->leader = NULL;
     }
     t->state = TASK_DEAD;
-    if (t->sighand) sighand_put(t->sighand);
+    task_lock(t);
+    struct sighand *sh = t->sighand;
     t->sighand = NULL;
     t->group = NULL;
+    task_unlock(t);
+    sighand_put(sh);
     if (g) tgroup_put(g);
     task_free(t);
 }
@@ -478,10 +488,13 @@ static void release_task(struct task *t)
 void process_free(struct task *t)
 {
     if (t->group) {
-        if (t->sighand) sighand_put(t->sighand);
-        t->sighand = NULL;
+        task_lock(t);
+        struct sighand *sh = t->sighand;
         struct tgroup *g = t->group;
+        t->sighand = NULL;
         t->group = NULL;
+        task_unlock(t);
+        sighand_put(sh);
         tgroup_put(g);
     }
 }

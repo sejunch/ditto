@@ -61,7 +61,7 @@ void inode_put(struct inode *ino)
 {
     if (!ino) return;
     if (__atomic_sub_fetch(&ino->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
-    if (ino->nlink == 0) {
+    if (ino->nlink == 0 || (ino->sb && ino->sb->free_unused)) {
         if (ino->sb && ino->sb->ops && ino->sb->ops->evict) ino->sb->ops->evict(ino);
         if (ino->sb) {
             spin_lock(&ino->sb->inodes_lock);
@@ -159,16 +159,35 @@ static struct dentry *d_find(struct dentry *dir, const char *name)
 }
 
 /* Child of dir by name, asking the file system on a cache miss. */
+/* A dentry that is not in the tree: it lives only as long as its users and
+ * is freed by the last dput.  File systems whose names change behind the
+ * VFS's back (/proc) hand these out instead of caching. */
+struct dentry *d_alloc_transient(struct dentry *parent, const char *name, struct inode *ino)
+{
+    struct dentry *d = kzalloc(sizeof *d);
+    if (!d) return NULL;
+    strlcpy(d->name, name, sizeof d->name);
+    d->inode = ino;
+    deck_init(&d->children);
+    deck_node_init(&d->sibling);
+    d->refs = 1;
+    d->parent = parent ? dget(parent) : d;
+    return d;
+}
+
 static int d_lookup(struct dentry *dir, const char *name, struct dentry **out)
 {
-    struct dentry *c = d_find(dir, name);
-    if (c) { *out = dget(c); return 0; }
     struct inode *di = dir->inode;
+    bool cache = !(di->sb && di->sb->no_dcache);
+    if (cache) {
+        struct dentry *c = d_find(dir, name);
+        if (c) { *out = dget(c); return 0; }
+    }
     if (!di->iops || !di->iops->lookup) return -ENOENT;
     int err = -ENOENT;
     struct inode *ino = di->iops->lookup(di, name, &err);
     if (!ino) return err;
-    c = d_alloc(dir, name, ino);
+    struct dentry *c = cache ? d_alloc(dir, name, ino) : d_alloc_transient(dir, name, ino);
     if (!c) { inode_put(ino); return -ENOMEM; }
     *out = c;
     return 0;
@@ -211,6 +230,15 @@ static int follow_link(struct dentry *dir, struct dentry **link, int depth)
 {
     if (depth >= 8) return -ELOOP;
     struct inode *li = (*link)->inode;
+    if (li->iops && li->iops->get_link) {
+        /* A "magic" link (/proc/<pid>/fd/N): it names an object, not a path. */
+        int err = -ENOENT;
+        struct dentry *res = li->iops->get_link(li, *link, &err);
+        if (!res) return err;
+        dput(*link);
+        *link = res;
+        return 0;
+    }
     if (!li->iops || !li->iops->readlink) return -EINVAL;
     char *target = kmalloc(PATH_MAX);
     if (!target) return -ENOMEM;
@@ -549,6 +577,7 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
     }
     if (r == 0) {
         inode_touch(di, true, true);
+        victim->dead = true;
         d_unlink(victim);
     }
 put:
@@ -626,7 +655,7 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
     r = oi->iops && oi->iops->rename
         ? oi->iops->rename(oi, oname, ndir->inode, nname, dst ? dst->inode : NULL) : -EPERM;
     if (r == 0) {
-        if (dst) d_unlink(dst);
+        if (dst) { dst->dead = true; d_unlink(dst); }
         /* Move the dentry: unlink from the old parent, relink under the new. */
         deck_remove(&odir->children, &src->sibling);
         strlcpy(src->name, nname, sizeof src->name);
@@ -702,6 +731,13 @@ void fs_register(struct fs_type *t)
     deck_push_back(&fs_types, &t->node);
 }
 
+void for_each_fs_type(void (*fn)(const struct fs_type *t, void *arg), void *arg)
+{
+    /* Types are registered at boot and never removed. */
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &fs_types) fn(deck_entry(pos, struct fs_type, node), arg);
+}
+
 static struct fs_type *fs_find(const char *name)
 {
     struct deck_node *pos, *tmp;
@@ -755,7 +791,6 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
     return 0;
 }
 
-size_t vfs_describe_mounts(char *buf, size_t len);
 size_t vfs_describe_mounts(char *buf, size_t len)
 {
     size_t n = 0;
@@ -772,7 +807,7 @@ size_t vfs_describe_mounts(char *buf, size_t len)
         if (k > 0) n += (size_t)k;
     }
     mutex_unlock(&ns_lock);
-    return n < len ? n : len;
+    return n;
 }
 
 /* ---- helpers for file systems ---- */

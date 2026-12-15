@@ -6,6 +6,7 @@
 
 #define SLICE_TICKS 4               /* 16 ms at 250 Hz */
 #define KSTACK_SIZE (16 * 1024)
+#define PID_MAX 32768               /* ids run 1 .. PID_MAX-1 */
 
 void sched_init(void);              /* turn the boot context into CPU 0's idle task */
 __noreturn void cpu_idle(void);
@@ -37,6 +38,22 @@ uint64_t schedule_timeout(uint64_t ticks);
 void msleep(uint64_t ms);
 
 struct task *task_by_tid(int tid);
+/* Find a task and take a reference (put_task it), or NULL. */
+struct task *get_task_by_tid(int tid);
+struct task *get_task(struct task *t);
+void put_task(struct task *t);
+/* The smallest PID >= from that names a live or zombie process, or -1. */
+int next_process_pid(int from);
+/* Processes created since boot (fork/clone of a new group). */
+extern uint64_t total_forks;
+/* Tasks running or waiting to run, and tasks in uninterruptible sleep. */
+int nr_running(void);
+int nr_uninterruptible(void);
+/* Load averages (1, 5, 15 min) in fixed point with FSHIFT fraction bits. */
+#define FSHIFT 11
+#define FIXED_1 (1 << FSHIFT)
+void get_loadavg(uint64_t avg[3]);
+int last_pid_allocated(void);
 int alloc_pid(void);
 void free_pid(int pid);
 void task_free(struct task *t);
