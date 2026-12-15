@@ -8,6 +8,7 @@
 #include <arch/trap.h>
 #include <kernel/block.h>
 #include <kernel/pci.h>
+#include <kernel/fbcon.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
 #include <kernel/mm.h>
@@ -76,7 +77,11 @@ static void kernel_init(void *arg)
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);
     }
+    /* Hangul needs pixels: move the console onto the framebuffer. */
+    struct screen *scr = fbcon_init();
+    if (scr) vt_switch_screen(scr);
     tty_devices_init();
+    ps2kbd_init();
 
     /* Become PID 1: the program named by init= (default /sbin/init). */
     static char path[128] = "/sbin/init";

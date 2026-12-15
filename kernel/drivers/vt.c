@@ -12,30 +12,61 @@
  * timer, because the emulator runs with the console lock held and the
  * line discipline must not be entered from there.
  *
- * Keyboard input comes with the PS/2 and framebuffer console work; until
- * then tty1 is output only, and the serial port is the way in.
+ * Keyboard input arrives from the keyboard driver (ps2kbd.c) through the
+ * vt_key_* calls below.  In Hangul mode letter keys go through the 2-set
+ * (두벌식) input method (lib/hangul.c): the syllable being typed is drawn
+ * at the cursor in reverse video, and only finished syllables reach the
+ * program, as UTF-8, the way the IME of any other system works.  The
+ * 한/영 key, Right Alt or Shift+Space switches between Hangul and Latin.
  *
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/tty.h>
+#include <kernel/fbcon.h>
+#include <kernel/vmm.h>
 #include <kernel/printk.h>
 #include <kernel/term.h>
 #include <kernel/timer.h>
 #include <kernel/vfs.h>
+#include <lib/hangul.h>
+#include <lib/utf8.h>
 
 struct screen *vga_text_screen(void);
 
 static struct term vt_term;
+static struct cell vt_cells[FBCON_MAX_COLS * FBCON_MAX_ROWS];
 static struct tty vt_tty;
 static bool vt_tty_ready;
 
+/* Kernel messages end lines with a bare LF; the screen needs CR LF. */
+static void write_lines(const char *s, size_t n)
+{
+    size_t start = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] != '\n') continue;
+        term_write(&vt_term, s + start, i - start);
+        term_write(&vt_term, "\r\n", 2);
+        start = i + 1;
+    }
+    term_write(&vt_term, s + start, n - start);
+}
+
 static void screen_console_write(struct console *c, const char *s, size_t n)
+{
+    (void)c;
+    write_lines(s, n);
+}
+
+static struct console screen_console = { .name = "screen", .write = screen_console_write };
+
+/* tty1's own output: the line discipline already turned LF into CR LF. */
+static void screen_tty_write(struct console *c, const char *s, size_t n)
 {
     (void)c;
     term_write(&vt_term, s, n);
 }
 
-static struct console screen_console = { .name = "screen", .write = screen_console_write };
+static struct console screen_tty = { .name = "tty1", .write = screen_tty_write };
 
 /* ---- answers from the terminal (console lock held) ---- */
 
@@ -65,15 +96,137 @@ static void vt_reply(struct term *t, const char *s, size_t n)
 
 void vt_early_init(void)
 {
-    term_init(&vt_term, vga_text_screen());
+    term_init(&vt_term, vga_text_screen(), vt_cells);
     console_register(&screen_console);
+}
+
+struct switch_arg { struct screen *scr; const char *log; size_t n; };
+
+static void do_switch(void *p)
+{
+    struct switch_arg *a = p;
+    struct term old = vt_term;
+    a->scr->cursor_tall = old.scr->cursor_tall;
+    term_init(&vt_term, a->scr, vt_cells);
+    vt_term.reply = old.reply;
+    write_lines(a->log, a->n);
+}
+
+void vt_switch_screen(struct screen *scr)
+{
+    /* The log so far, drawn again on the new screen. */
+    char *log = vmalloc(LOG_BUF_SIZE);
+    struct switch_arg a = { scr, log, log ? log_read(log, LOG_BUF_SIZE) : 0 };
+    if (!log) a.log = "";
+    console_run_locked(do_switch, &a);
+    if (log) vfree(log);
+    if (vt_tty_ready) {
+        vt_tty.winsize.ws_col = (uint16_t)scr->cols;
+        vt_tty.winsize.ws_row = (uint16_t)scr->rows;
+    }
+}
+
+/* ---- keyboard input (interrupt context) ---- */
+
+static struct hangul_ime ime;
+static bool hangul_mode;
+static spinlock_t ime_lock = SPINLOCK_INIT("vt ime");
+
+static void set_overlay(void *p)
+{
+    term_set_overlay(&vt_term, *(uint32_t *)p);
+}
+
+/* Show what is being typed (ime_lock held). */
+static void show_preedit(void)
+{
+    uint32_t ch = hangul_preedit(&ime);
+    console_run_locked(set_overlay, &ch);
+}
+
+static void send_cp(uint32_t cp)
+{
+    char b[4];
+    int n = utf8_encode(cp, b);
+    if (vt_tty_ready) tty_receive(&vt_tty, (const uint8_t *)b, (size_t)n);
+}
+
+/* Finish the syllable being typed, if any (ime_lock held). */
+static void commit_preedit(void)
+{
+    uint32_t c = hangul_flush(&ime);
+    if (!c) return;
+    show_preedit();
+    send_cp(c);
+}
+
+void vt_key_text(const char *s, size_t n)
+{
+    uint64_t f = spin_lock_irqsave(&ime_lock);
+    commit_preedit();
+    if (vt_tty_ready) tty_receive(&vt_tty, (const uint8_t *)s, n);
+    spin_unlock_irqrestore(&ime_lock, f);
+}
+
+void vt_key_letter(char lower, bool shift, bool caps)
+{
+    uint64_t f = spin_lock_irqsave(&ime_lock);
+    if (hangul_mode) {
+        /* Shift picks the double consonants; Caps Lock means nothing here. */
+        uint32_t c[2];
+        int nc;
+        char k = shift ? (char)(lower - 'a' + 'A') : lower;
+        if (hangul_key(&ime, k, c, &nc)) {
+            show_preedit();
+            for (int i = 0; i < nc; i++) send_cp(c[i]);
+            spin_unlock_irqrestore(&ime_lock, f);
+            return;
+        }
+    }
+    char ch = shift != caps ? (char)(lower - 'a' + 'A') : lower;
+    commit_preedit();
+    if (vt_tty_ready) tty_receive(&vt_tty, (const uint8_t *)&ch, 1);
+    spin_unlock_irqrestore(&ime_lock, f);
+}
+
+void vt_key_backspace(void)
+{
+    uint64_t f = spin_lock_irqsave(&ime_lock);
+    if (hangul_backspace(&ime)) {
+        show_preedit();
+    } else {
+        static const char del = 0x7f;
+        if (vt_tty_ready) tty_receive(&vt_tty, (const uint8_t *)&del, 1);
+    }
+    spin_unlock_irqrestore(&ime_lock, f);
+}
+
+static void show_mode(void *p)
+{
+    (void)p;
+    vt_term.scr->cursor_tall = hangul_mode;
+    term_set_overlay(&vt_term, vt_term.overlay);    /* draws the cursor again */
+}
+
+void vt_key_hangul(void)
+{
+    uint64_t f = spin_lock_irqsave(&ime_lock);
+    commit_preedit();
+    hangul_mode = !hangul_mode;
+    console_run_locked(show_mode, NULL);
+    spin_unlock_irqrestore(&ime_lock, f);
+}
+
+bool vt_hangul_mode(void)
+{
+    return hangul_mode;
 }
 
 /* ---- tty driver: drawing is synchronous, so there is always room ---- */
 
 static size_t vt_write(struct tty *t, const uint8_t *s, size_t n)
 {
-    console_write_to(&screen_console, (const char *)s, n);
+    console_write_to(&screen_tty, (const char *)s, n);
     return n;
 }
 

@@ -14,10 +14,18 @@
  *   CSI ?25 h/l     show/hide cursor         CSI s/u, ESC 7/8  save/restore
  *   ESC c           reset                    ESC M     reverse index
  *
+ * The terminal keeps its own grid of cells, so it knows what is on the
+ * screen: a wide character (a Hangul syllable takes two columns) is one
+ * glyph over two cells, and writing over either half of it erases the
+ * other half, as on any terminal a Korean user would recognise.  A wide
+ * character that does not fit in the last column goes to the next line.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/term.h>
 #include <lib/format.h>
+#include <lib/string.h>
+#include <lib/utf8.h>
 
 static const struct cell_attr default_attr = { 7, 0 };
 
@@ -33,16 +41,87 @@ static struct cell_attr effective(const struct term *t)
     return a;
 }
 
-static void blank_cells(struct term *t, int y, int x0, int x1)
+static struct cell *cell(const struct term *t, int x, int y)
+{
+    return &t->grid[y * t->scr->cols + x];
+}
+
+uint32_t term_char_at(const struct term *t, int x, int y)
+{
+    const struct cell *c = cell(t, x, y);
+    return c->flags & CELL_CONT ? 0 : c->ch;
+}
+
+/* Draw one cell from the grid. */
+static void draw(struct term *t, int x, int y)
+{
+    const struct cell *c = cell(t, x, y);
+    struct cell_attr a = { c->fg, c->bg };
+    if (c->flags & CELL_CONT) {
+        /* Drawn with its left half; a lone right half shows as blank. */
+        if (x > 0 && (cell(t, x - 1, y)->flags & CELL_WIDE)) return;
+        t->scr->put(t->scr, x, y, ' ', a, 1);
+        return;
+    }
+    int w = (c->flags & CELL_WIDE) && x + 1 < t->scr->cols ? 2 : 1;
+    t->scr->put(t->scr, x, y, c->ch, a, w);
+}
+
+static void draw_span(struct term *t, int y, int x0, int x1)
+{
+    if (x0 > 0 && (cell(t, x0, y)->flags & CELL_CONT)) x0--;
+    for (int x = x0; x < x1; x++) draw(t, x, y);
+}
+
+void term_redraw(struct term *t)
+{
+    for (int y = 0; y < t->scr->rows; y++) draw_span(t, y, 0, t->scr->cols);
+}
+
+static void set_blank(struct term *t, struct cell *c)
 {
     struct cell_attr a = effective(t);
-    a.fg = a.bg; /* blank: only the background shows */
-    for (int x = x0; x < x1; x++) t->scr->put(t->scr, x, y, ' ', a);
+    c->ch = ' ';
+    c->fg = a.bg;           /* blank: only the background shows */
+    c->bg = a.bg;
+    c->flags = 0;
+}
+
+/* Cells [x0, x1) of row y are about to change: a wide character cut in
+ * half by the edges loses its other half too. */
+static void split_wide(struct term *t, int y, int x0, int x1)
+{
+    int cols = t->scr->cols;
+    if (x0 > 0 && x0 < cols && (cell(t, x0, y)->flags & CELL_CONT)) {
+        set_blank(t, cell(t, x0 - 1, y));
+        draw(t, x0 - 1, y);
+    }
+    if (x1 > 0 && x1 < cols && (cell(t, x1 - 1, y)->flags & CELL_WIDE)) {
+        set_blank(t, cell(t, x1, y));
+        draw(t, x1, y);
+    }
+}
+
+static void blank_cells(struct term *t, int y, int x0, int x1)
+{
+    if (x0 >= x1) return;
+    split_wide(t, y, x0, x1);
+    for (int x = x0; x < x1; x++) {
+        set_blank(t, cell(t, x, y));
+        draw(t, x, y);
+    }
 }
 
 static void blank_rows(struct term *t, int y0, int y1)
 {
     for (int y = y0; y < y1; y++) blank_cells(t, y, 0, t->scr->cols);
+}
+
+static void move_rows(struct term *t, int dst, int src, int n)
+{
+    int cols = t->scr->cols;
+    memmove(cell(t, 0, dst), cell(t, 0, src), (size_t)n * (size_t)cols * sizeof(struct cell));
+    t->scr->move_rows(t->scr, dst, src, n);
 }
 
 /* Scroll the region [top, bottom] up by n rows (content moves up). */
@@ -52,7 +131,7 @@ static void scroll_up(struct term *t, int n)
     int h = bot - top + 1;
     if (n > h) n = h;
     if (n <= 0) return;
-    if (h - n > 0) t->scr->move_rows(t->scr, top, top + n, h - n);
+    if (h - n > 0) move_rows(t, top, top + n, h - n);
     blank_rows(t, bot - n + 1, bot + 1);
 }
 
@@ -62,8 +141,36 @@ static void scroll_down(struct term *t, int n)
     int h = bot - top + 1;
     if (n > h) n = h;
     if (n <= 0) return;
-    if (h - n > 0) t->scr->move_rows(t->scr, top + n, top, h - n);
+    if (h - n > 0) move_rows(t, top + n, top, h - n);
     blank_rows(t, top, top + n);
+}
+
+/* Insert (n > 0) or delete (n < 0) |n| blank cells at the cursor, within
+ * the line. */
+static void shift_line(struct term *t, int n)
+{
+    int cols = t->scr->cols, x = t->x, y = t->y;
+    int k = n < 0 ? -n : n;
+    if (k > cols - x) k = cols - x;
+    if (k <= 0) return;
+    split_wide(t, y, x, x);                 /* a wide char across the cursor */
+    struct cell *row = cell(t, 0, y);
+    if (n > 0) {
+        memmove(row + x + k, row + x, (size_t)(cols - x - k) * sizeof *row);
+        for (int i = x; i < x + k; i++) set_blank(t, &row[i]);
+    } else {
+        memmove(row + x, row + x + k, (size_t)(cols - x - k) * sizeof *row);
+        for (int i = cols - k; i < cols; i++) set_blank(t, &row[i]);
+    }
+    /* Halves pushed apart or over the edge become blanks. */
+    if (row[cols - 1].flags & CELL_WIDE) set_blank(t, &row[cols - 1]);
+    for (int i = 0; i < cols; i++) {
+        if ((row[i].flags & CELL_CONT) && (i == 0 || !(row[i - 1].flags & CELL_WIDE)))
+            set_blank(t, &row[i]);
+        if ((row[i].flags & CELL_WIDE) && (i + 1 >= cols || !(row[i + 1].flags & CELL_CONT)))
+            set_blank(t, &row[i]);
+    }
+    draw_span(t, y, x, cols);
 }
 
 static void clamp_cursor(struct term *t)
@@ -83,7 +190,30 @@ static void newline(struct term *t)
 
 static void update_cursor(struct term *t)
 {
-    if (t->scr->cursor) t->scr->cursor(t->scr, t->x, t->y, t->cursor_visible);
+    int w = 1;
+    if (t->overlay) {
+        w = wcwidth_cp(t->overlay) == 2 && t->x + 1 < t->scr->cols ? 2 : 1;
+        t->scr->put(t->scr, t->x, t->y, t->overlay, (struct cell_attr){ 0, 7 }, w);
+    } else if (cell(t, t->x, t->y)->flags & CELL_WIDE) {
+        w = 2;
+    }
+    /* The syllable being typed, in reverse video, stands for the cursor. */
+    if (t->scr->cursor) t->scr->cursor(t->scr, t->x, t->y, t->cursor_visible && !t->overlay, w);
+}
+
+/* Before the terminal changes anything: take the overlay off the screen
+ * (it goes back on at the cursor's new place in update_cursor). */
+static void lift_overlay(struct term *t)
+{
+    if (!t->overlay) return;
+    draw_span(t, t->y, t->x, MIN(t->x + 2, t->scr->cols));
+}
+
+void term_set_overlay(struct term *t, uint32_t ch)
+{
+    lift_overlay(t);
+    t->overlay = ch;
+    update_cursor(t);
 }
 
 void term_clear(struct term *t)
@@ -108,25 +238,54 @@ static void reset(struct term *t)
     term_clear(t);
 }
 
-void term_init(struct term *t, struct screen *scr)
+void term_init(struct term *t, struct screen *scr, struct cell *grid)
 {
     t->scr = scr;
+    t->grid = grid;
+    t->overlay = 0;
     t->reply = NULL;
     reset(t);
 }
 
-/* Map a codepoint to what the screen can show.  Screens with a full font
- * take any codepoint; the VGA backend narrows it to code page 437. */
+/* Write a printable character at the cursor. */
 static void put_char(struct term *t, uint32_t ch)
 {
+    int w = wcwidth_cp(ch);
+    if (w == 0) return;             /* combining: not drawn on its own */
+    if (w < 0) w = 1;
+    int cols = t->scr->cols;
+    if (w > cols) w = 1;
     if (t->wrap_pending) {
         t->x = 0;
         newline(t);
         t->wrap_pending = false;
     }
-    t->scr->put(t->scr, t->x, t->y, ch, effective(t));
-    if (t->x == t->scr->cols - 1) t->wrap_pending = true;
-    else t->x++;
+    if (w == 2 && t->x == cols - 1) {
+        /* No room for both halves: the last column stays blank. */
+        blank_cells(t, t->y, t->x, cols);
+        t->x = 0;
+        newline(t);
+    }
+    split_wide(t, t->y, t->x, t->x + w);
+    struct cell_attr a = effective(t);
+    struct cell *c = cell(t, t->x, t->y);
+    c->ch = ch;
+    c->fg = a.fg;
+    c->bg = a.bg;
+    c->flags = w == 2 ? CELL_WIDE : 0;
+    if (w == 2) {
+        c[1].ch = 0;
+        c[1].fg = a.fg;
+        c[1].bg = a.bg;
+        c[1].flags = CELL_CONT;
+    }
+    t->scr->put(t->scr, t->x, t->y, ch, a, w);
+    if (t->x + w >= cols) {
+        t->x = cols - 1;
+        t->wrap_pending = true;
+    } else {
+        t->x += w;
+    }
 }
 
 static int param(const struct term *t, int i, int def)
@@ -233,13 +392,8 @@ static void csi(struct term *t, char final)
         if (t->private_mode && t->nparams && t->params[0] == 25)
             t->cursor_visible = final == 'h';
         break;
-    case '@':
-    case 'P': {
-        /* Insert/delete characters within the line: redraw is the backend's
-         * job, so emulate by blanking (rarely used by our programs). */
-        blank_cells(t, t->y, t->x, MIN(cols, t->x + n));
-        break;
-    }
+    case '@': shift_line(t, n); break;
+    case 'P': shift_line(t, -n); break;
     default:
         break;
     }
@@ -348,6 +502,7 @@ static void feed(struct term *t, uint8_t c)
 
 void term_write(struct term *t, const char *s, size_t n)
 {
+    lift_overlay(t);
     for (size_t i = 0; i < n; i++) feed(t, (uint8_t)s[i]);
     update_cursor(t);
 }

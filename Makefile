@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: all kernel user image run run-serial check check-boot check-fs check-disk host-tools test clean
+.PHONY: all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -198,11 +198,21 @@ SH_TESTS := $(sort $(wildcard user/tests/sh/*.sh))
 # Files every Ditto image carries, such as /etc/passwd.
 ROOTFS_FILES := $(sort $(shell find rootfs -type f))
 
+# The console font: GNU Unifont's Latin, symbols and Hangul (fonts/README.md),
+# loaded by the kernel from the root file system (kernel/drivers/fbcon.c).
+FONT := $(BUILD)/ditto-16.font
+FONT_SRC := $(sort $(wildcard fonts/*.hex))
+$(FONT): $(FONT_SRC) tools/mkfont.py
+	$(call msg,FONT,$@)
+	$(Q)mkdir -p $(dir $@) && python3 tools/mkfont.py $@ $(FONT_SRC) >/dev/null
+FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FONT) \
+	usr/share/fonts/README.md=fonts/README.md usr/share/fonts/COPYING.GPL-2=fonts/COPYING.GPL-2
+
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -215,9 +225,9 @@ $(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DC
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(ROOTFS_FILES) tools/mkcpio.py
+$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -240,6 +250,11 @@ run-serial: kernel $(DITTO_CPIO)
 # answers, ending with poweroff.  See tools/boottest.py.
 check-boot: kernel $(DITTO_CPIO)
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+
+# Type on the screen console through the QEMU monitor and read the screen
+# back by matching each cell against the font (Hangul input end to end).
+check-screen: kernel $(DITTO_CPIO)
+	@timeout 300 python3 tools/screentest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

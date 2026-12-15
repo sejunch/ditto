@@ -37,4 +37,8 @@ static inline int utf8_seq_len(uint8_t c)
  * or truncated input decodes as U+FFFD one byte at a time. */
 int utf8_decode(const uint8_t *s, size_t n, uint32_t *cp);
 
+/* Encode `cp` into out[0..4); returns bytes written (1..4).  Surrogates
+ * and values past U+10FFFF encode as U+FFFD. */
+int utf8_encode(uint32_t cp, char out[4]);
+
 #endif

@@ -56,13 +56,14 @@ static volatile uint16_t *cells(void)
     return (volatile uint16_t *)phys_to_virt(VGA_PHYS);
 }
 
-static void vga_put(struct screen *s, int x, int y, uint32_t ch, struct cell_attr a)
+static void vga_put(struct screen *s, int x, int y, uint32_t ch, struct cell_attr a, int width)
 {
     (void)s;
     uint8_t attr = (uint8_t)(ansi_to_vga[a.bg & 15] << 4 | ansi_to_vga[a.fg & 15]);
     /* Bright backgrounds would mean "blink" on real VGA: clamp them. */
     attr &= 0x7F;
     cells()[y * VGA_COLS + x] = (uint16_t)(attr << 8 | to_cp437(ch));
+    if (width == 2) cells()[y * VGA_COLS + x + 1] = (uint16_t)(attr << 8 | ' ');
 }
 
 static void vga_move_rows(struct screen *s, int dst, int src, int n)
@@ -73,16 +74,16 @@ static void vga_move_rows(struct screen *s, int dst, int src, int n)
             (size_t)n * VGA_COLS * sizeof(uint16_t));
 }
 
-static void vga_cursor(struct screen *s, int x, int y, bool visible)
+static void vga_cursor(struct screen *s, int x, int y, bool visible, int width)
 {
-    (void)s;
+    (void)width;
     if (!visible) {
         outb(0x3D4, 0x0A);
         outb(0x3D5, 0x20);  /* cursor disable bit */
         return;
     }
     outb(0x3D4, 0x0A);
-    outb(0x3D5, 14);        /* scanlines 14..15: an underline cursor */
+    outb(0x3D5, s->cursor_tall ? 8 : 14);   /* 14..15 an underline, 8..15 tall */
     outb(0x3D4, 0x0B);
     outb(0x3D5, 15);
     uint16_t pos = (uint16_t)(y * VGA_COLS + x);

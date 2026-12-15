@@ -16,6 +16,9 @@ void console_write(const char *s, size_t n);
 /* Write to one console only (a tty on the same device as a console). */
 void console_write_to(struct console *c, const char *s, size_t n);
 
+/* fn(arg) with the console lock held: nothing is drawn meanwhile. */
+void console_run_locked(void (*fn)(void *), void *arg);
+
 int printk(const char *fmt, ...) __printf(1, 2);
 int vprintk(const char *fmt, va_list ap);
 

@@ -49,6 +49,13 @@ void console_write_to(struct console *c, const char *s, size_t n)
     spin_unlock_irqrestore(&console_lock, f);
 }
 
+void console_run_locked(void (*fn)(void *), void *arg)
+{
+    uint64_t f = spin_lock_irqsave(&console_lock);
+    fn(arg);
+    spin_unlock_irqrestore(&console_lock, f);
+}
+
 static void log_append(const char *s, size_t n)
 {
     for (size_t i = 0; i < n; i++) log_buf[(log_head + i) % LOG_BUF_SIZE] = s[i];
