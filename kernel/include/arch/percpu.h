@@ -30,7 +30,7 @@ struct cpu {
     struct cpu *self;           /* offset 0: used by this_cpu() */
     uint64_t kernel_rsp;        /* offset 8: syscall entry loads this */
     uint64_t user_rsp;          /* offset 16: syscall entry saves user rsp here */
-    struct task *current;       /* offset 24 */
+    struct task *curr;          /* offset 24: the running task */
     uint32_t id;                /* 0 = bootstrap CPU */
     uint32_t apic_id;
     bool online;

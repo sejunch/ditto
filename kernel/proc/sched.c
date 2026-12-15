@@ -1,0 +1,481 @@
+/*
+ * sched.c: the deck scheduler.
+ *
+ * Each CPU has one run queue, and the run queue is a deck (a double-ended
+ * queue), the structure at the centre of 천세준's deque CPU and DeckOS.
+ * Both ends mean something:
+ *
+ *   front  tasks that should run next: a task woken from sleep that still
+ *          has time left in its slice (typically interactive: a shell that
+ *          was waiting for a key), and a task whose sleep was cancelled.
+ *   back   tasks that used their whole slice (CPU-bound work), tasks that
+ *          yield, and new tasks.
+ *
+ * The CPU always takes the front.  A task can only jump the queue with
+ * time it has not used yet, so a task that sleeps and wakes over and over
+ * gets at most one slice ahead of the others before it goes to the back
+ * with a fresh slice: interactive tasks answer at once, and nothing
+ * starves.  An idle CPU will take work from the back of a busy CPU's deck
+ * (the work that is least urgent and coldest in that CPU's cache).
+ *
+ * The kernel is not preemptible: a task switches only when it blocks or
+ * when it returns to user mode with need_resched set.  Long kernel loops
+ * call cond_resched().
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <kernel/sched.h>
+#include <kernel/wait.h>
+#include <kernel/errno.h>
+#include <kernel/printk.h>
+#include <kernel/slab.h>
+#include <kernel/time.h>
+#include <kernel/vmm.h>
+#include <arch/cpu.h>
+#include <arch/fpu.h>
+#include <arch/percpu.h>
+#include <arch/trap.h>
+#include <lib/string.h>
+
+#define TF_YIELD (1u << 8)
+
+extern void context_switch(uint64_t *save_rsp, uint64_t load_rsp);
+extern char task_trampoline[];
+
+struct runq {
+    spinlock_t lock;
+    struct deck queue;
+    struct task *idle;
+    struct task *switch_from;       /* the task being switched away from */
+    uint64_t switches;
+};
+
+static struct runq runqs[MAX_CPUS];
+
+/* ---- pids and the task table ---- */
+
+#define PID_MAX 32768
+#define PID_HASH 64
+
+static uint64_t pid_bitmap[PID_MAX / 64];
+static int last_pid;
+static struct deck pid_hash[PID_HASH];
+static spinlock_t tasks_lock = SPINLOCK_INIT("tasks");
+static int ntasks;
+
+int alloc_pid(void)
+{
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    for (int i = 1; i <= PID_MAX; i++) {
+        int pid = (last_pid + i) % PID_MAX;
+        if (pid == 0) continue;
+        if (!(pid_bitmap[pid / 64] & (1ULL << (pid % 64)))) {
+            pid_bitmap[pid / 64] |= 1ULL << (pid % 64);
+            last_pid = pid;
+            spin_unlock_irqrestore(&tasks_lock, f);
+            return pid;
+        }
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+    return -EAGAIN;
+}
+
+void free_pid(int pid)
+{
+    if (pid <= 0 || pid >= PID_MAX) return;
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    pid_bitmap[pid / 64] &= ~(1ULL << (pid % 64));
+    spin_unlock_irqrestore(&tasks_lock, f);
+}
+
+static void hash_add(struct task *t)
+{
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    deck_push_back(&pid_hash[t->tid % PID_HASH], &t->pid_node);
+    ntasks++;
+    spin_unlock_irqrestore(&tasks_lock, f);
+}
+
+static void hash_del(struct task *t)
+{
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    if (deck_node_linked(&t->pid_node)) {
+        deck_remove(&pid_hash[t->tid % PID_HASH], &t->pid_node);
+        ntasks--;
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+}
+
+struct task *task_by_tid(int tid)
+{
+    struct task *found = NULL;
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &pid_hash[tid % PID_HASH]) {
+        struct task *t = deck_entry(pos, struct task, pid_node);
+        if (t->tid == tid) { found = t; break; }
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+    return found;
+}
+
+void for_each_task(void (*fn)(struct task *, void *), void *arg)
+{
+    uint64_t f = spin_lock_irqsave(&tasks_lock);
+    for (int b = 0; b < PID_HASH; b++) {
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &pid_hash[b])
+            fn(deck_entry(pos, struct task, pid_node), arg);
+    }
+    spin_unlock_irqrestore(&tasks_lock, f);
+}
+
+int nr_tasks(void) { return ntasks; }
+
+/* ---- allocation ---- */
+
+struct task *task_alloc(const char *name)
+{
+    struct task *t = kzalloc(sizeof *t);
+    if (!t) return NULL;
+    t->kstack = vmalloc(KSTACK_SIZE);
+    if (!t->kstack) { kfree(t); return NULL; }
+    t->kstack_top = (uint64_t)t->kstack + KSTACK_SIZE;
+    strlcpy(t->name, name, sizeof t->name);
+    t->state = TASK_SLEEPING;       /* not runnable until woken */
+    t->slice = SLICE_TICKS;
+    t->cpu = 0;
+    deck_node_init(&t->rq_node);
+    deck_node_init(&t->pid_node);
+    deck_node_init(&t->sibling);
+    deck_init(&t->children);
+    deck_node_init(&t->wait.node);
+    t->wait.task = t;
+    return t;
+}
+
+void task_free(struct task *t)
+{
+    hash_del(t);
+    if (t->tid > 0 && t->tid == t->tgid) free_pid(t->tid);
+    else if (t->tid > 0) free_pid(t->tid);
+    if (t->kstack) vfree(t->kstack);
+    if (t->fpu) kfree(t->fpu);
+    kfree(t);
+}
+
+/* The first switch into a task pops these and returns into the trampoline. */
+static void prepare_stack(struct task *t, void (*entry)(void *), void *arg)
+{
+    uint64_t *sp = (uint64_t *)(t->kstack_top - 16);
+    *--sp = (uint64_t)task_trampoline;
+    *--sp = 0;                      /* rbp */
+    *--sp = (uint64_t)entry;        /* rbx */
+    *--sp = (uint64_t)arg;          /* r12 */
+    *--sp = 0;                      /* r13 */
+    *--sp = 0;                      /* r14 */
+    *--sp = 0;                      /* r15 */
+    t->kernel_rsp = (uint64_t)sp;
+}
+
+/* ---- run queue policy ---- */
+
+/* Put a runnable task on its deck.  `woken`: it is coming back from sleep. */
+static void enqueue(struct runq *rq, struct task *t, bool woken)
+{
+    if (t->flags & TF_IDLE) return;
+    if (t->flags & TF_YIELD) {
+        t->flags &= ~TF_YIELD;
+        t->slice = SLICE_TICKS;
+        deck_push_back(&rq->queue, &t->rq_node);
+    } else if (t->slice > 0 && woken) {
+        deck_push_front(&rq->queue, &t->rq_node);   /* unused time: run soon */
+    } else if (t->slice > 0) {
+        deck_push_front(&rq->queue, &t->rq_node);   /* cancelled sleep */
+    } else {
+        t->slice = SLICE_TICKS;
+        deck_push_back(&rq->queue, &t->rq_node);    /* used it all: wait a turn */
+    }
+}
+
+static void kick_cpu(int cpu)
+{
+    struct cpu *c = &cpus[cpu];
+    struct runq *rq = &runqs[cpu];
+    if (c->curr == rq->idle || !c->curr) {
+        c->need_resched = true;
+        /* A remote idle CPU is halted; the reschedule IPI wakes it (SMP). */
+    }
+}
+
+bool wake_up_task(struct task *t)
+{
+    struct runq *rq = &runqs[t->cpu];
+    uint64_t f = spin_lock_irqsave(&rq->lock);
+    bool woke = false;
+    if (t->state == TASK_SLEEPING || t->state == TASK_UNINTERRUPTIBLE) {
+        t->state = TASK_RUNNING;
+        /* Still on its CPU (it has not finished switching out, or not even
+         * started): it will see TASK_RUNNING in schedule() and stay. */
+        if (!t->on_cpu) {
+            enqueue(rq, t, true);
+            kick_cpu(t->cpu);
+        }
+        woke = true;
+    }
+    spin_unlock_irqrestore(&rq->lock, f);
+    return woke;
+}
+
+void wake_up_new(struct task *t)
+{
+    struct runq *rq = &runqs[t->cpu];
+    uint64_t f = spin_lock_irqsave(&rq->lock);
+    t->state = TASK_RUNNING;
+    t->slice = SLICE_TICKS;
+    deck_push_back(&rq->queue, &t->rq_node);
+    kick_cpu(t->cpu);
+    spin_unlock_irqrestore(&rq->lock, f);
+}
+
+/* ---- switching ---- */
+
+__attribute__((weak)) void arch_switch_mm(struct task *prev, struct task *next)
+{
+    (void)prev; (void)next;
+}
+
+/* Runs on the next task's stack right after the switch, lock still held. */
+static void finish_switch(struct runq *rq)
+{
+    struct task *last = rq->switch_from;
+    rq->switch_from = NULL;
+    last->on_cpu = false;
+    if (last->state == TASK_DEAD) {
+        /* Its stack is no longer in use; free it now. */
+        spin_unlock(&rq->lock);
+        task_free(last);
+        spin_lock(&rq->lock);
+    }
+}
+
+/* Called from task_trampoline: the first code a new task runs. */
+void sched_finish_switch_from_new(void);
+void sched_finish_switch_from_new(void)
+{
+    struct runq *rq = &runqs[this_cpu()->id];
+    finish_switch(rq);
+    spin_unlock(&rq->lock);
+    sti();
+}
+
+void schedule(void)
+{
+    struct cpu *c = this_cpu();
+    struct runq *rq = &runqs[c->id];
+    uint64_t flags = irq_save();
+    spin_lock(&rq->lock);
+
+    struct task *prev = c->curr;
+    c->need_resched = false;
+    if (prev->state == TASK_RUNNING)
+        enqueue(rq, prev, false);
+
+    struct deck_node *n = deck_pop_front(&rq->queue);
+    struct task *next = n ? deck_entry(n, struct task, rq_node) : rq->idle;
+
+    if (next == prev) {
+        spin_unlock(&rq->lock);
+        irq_restore(flags);
+        return;
+    }
+
+    next->on_cpu = true;
+    next->cpu = (int)c->id;
+    rq->switches++;
+    next->switches++;
+    rq->switch_from = prev;
+
+    arch_switch_mm(prev, next);
+    if (prev->fpu) fpu_save(prev->fpu);
+    if (next->fpu) fpu_restore(next->fpu);
+    if (next->mm) wrmsr(MSR_FS_BASE, next->fs_base);
+    c->tss.rsp[0] = next->kstack_top;
+    c->kernel_rsp = next->kstack_top;
+    c->curr = next;
+
+    context_switch(&prev->kernel_rsp, next->kernel_rsp);
+
+    /* Back on prev's stack, possibly much later and on another CPU. */
+    c = this_cpu();
+    rq = &runqs[c->id];
+    finish_switch(rq);
+    spin_unlock(&rq->lock);
+    irq_restore(flags);
+}
+
+void yield(void)
+{
+    current->flags |= TF_YIELD;
+    schedule();
+}
+
+bool need_resched(void) { return this_cpu()->need_resched; }
+
+void cond_resched(void)
+{
+    if (this_cpu()->need_resched) schedule();
+}
+
+/* Timer tick, interrupts off. */
+void scheduler_tick(void)
+{
+    struct cpu *c = this_cpu();
+    struct task *t = c->curr;
+    if (!t) return;
+    t->runtime_ticks++;
+    if (t->flags & TF_IDLE) {
+        c->idle_ticks++;
+        if (!deck_empty(&runqs[c->id].queue)) c->need_resched = true;
+    } else if (--t->slice <= 0) {
+        c->need_resched = true;
+    }
+}
+
+/* ---- sleeping ---- */
+
+static void sleep_timeout_fn(struct ktimer *tm)
+{
+    struct task *t = tm->data;
+    t->timed_out = true;
+    wake_up_task(t);
+}
+
+uint64_t schedule_timeout(uint64_t ticks)
+{
+    struct task *t = current;
+    ktimer_init(&t->sleep_timer, sleep_timeout_fn, t);
+    t->timed_out = false;
+    uint64_t deadline = jiffies + ticks;
+    ktimer_arm(&t->sleep_timer, ticks);
+    schedule();
+    ktimer_cancel(&t->sleep_timer);
+    return jiffies >= deadline ? 0 : deadline - jiffies;
+}
+
+void msleep(uint64_t ms)
+{
+    uint64_t left = ms_to_ticks(ms);
+    while (left) {
+        current->state = TASK_UNINTERRUPTIBLE;
+        left = schedule_timeout(left);
+    }
+}
+
+/* ---- kernel threads ---- */
+
+struct task *kthread_create(void (*fn)(void *), void *arg, const char *name)
+{
+    struct task *t = task_alloc(name);
+    if (!t) return NULL;
+    int pid = alloc_pid();
+    if (pid < 0) { task_free(t); return NULL; }
+    t->tid = t->tgid = pid;
+    t->flags |= TF_KTHREAD;
+    t->kfn = fn;
+    t->karg = arg;
+    prepare_stack(t, fn, arg);
+    hash_add(t);
+    return t;
+}
+
+struct task *kthread_run(void (*fn)(void *), void *arg, const char *name)
+{
+    struct task *t = kthread_create(fn, arg, name);
+    if (t) wake_up_new(t);
+    return t;
+}
+
+/* Processes override this to become zombies and notify the parent. */
+__attribute__((weak)) void process_exit(struct task *t, int code)
+{
+    (void)code;
+    t->state = TASK_DEAD;
+}
+
+__noreturn void task_exit(int code)
+{
+    struct task *t = current;
+    cli();
+    process_exit(t, code);
+    schedule();
+    panic("task_exit: dead task %d rescheduled", t->tid);
+}
+
+/* ---- idle and init ---- */
+
+__noreturn void cpu_idle(void)
+{
+    struct cpu *c = this_cpu();
+    for (;;) {
+        cli();
+        if (deck_empty(&runqs[c->id].queue) && !c->need_resched) {
+            __asm__ volatile("sti; hlt" ::: "memory");   /* atomic: no lost wakeup */
+        } else {
+            sti();
+            schedule();
+        }
+    }
+}
+
+extern char boot_stack[], boot_stack_top[];
+
+void sched_init(void)
+{
+    for (int i = 0; i < PID_HASH; i++) deck_init(&pid_hash[i]);
+    for (int i = 0; i < MAX_CPUS; i++) {
+        runqs[i].lock = (spinlock_t)SPINLOCK_INIT("run queue");
+        deck_init(&runqs[i].queue);
+        cpus[i].runq = &runqs[i];
+    }
+
+    /* The boot context becomes CPU 0's idle task. */
+    struct task *idle = kzalloc(sizeof *idle);
+    if (!idle) panic("sched: no memory for the idle task");
+    strlcpy(idle->name, "idle/0", sizeof idle->name);
+    idle->flags = TF_KTHREAD | TF_IDLE;
+    idle->state = TASK_RUNNING;
+    idle->on_cpu = true;
+    idle->kstack = boot_stack;
+    idle->kstack_top = (uint64_t)boot_stack_top;
+    deck_node_init(&idle->rq_node);
+    deck_node_init(&idle->pid_node);
+    deck_node_init(&idle->sibling);
+    deck_init(&idle->children);
+    deck_node_init(&idle->wait.node);
+    idle->wait.task = idle;
+    runqs[0].idle = idle;
+    cpus[0].curr = idle;
+    cpus[0].idle_task = idle;
+    cpus[0].tss.rsp[0] = idle->kstack_top;
+    printk("sched: deck scheduler, %d ms slices\n", SLICE_TICKS * 1000 / HZ);
+}
+
+void sched_stats(uint64_t *switches, uint64_t *idle_ticks)
+{
+    uint64_t s = 0, i = 0;
+    for (int c = 0; c < cpu_count; c++) {
+        s += runqs[c].switches;
+        i += cpus[c].idle_ticks;
+    }
+    *switches = s;
+    *idle_ticks = i;
+}
+
+/* Reschedule on the way back to user mode (signals join this later). */
+void trap_exit_to_user(struct trap_frame *f)
+{
+    (void)f;
+    while (this_cpu()->need_resched)
+        schedule();
+}

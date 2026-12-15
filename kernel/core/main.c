@@ -21,6 +21,8 @@
 #include <kernel/irq.h>
 #include <kernel/time.h>
 #include <kernel/timer.h>
+#include <kernel/sched.h>
+#include <arch/fpu.h>
 
 void vmm_enable_buddy(void);
 
@@ -56,6 +58,16 @@ static void banner(void)
     printk(DITTO_CREDIT "\n\n");
 }
 
+/* The rest of boot runs as a thread, so it may sleep. */
+static void kernel_init(void *arg)
+{
+    if (boot_cmdline_has("ktest")) {
+        int failed = ktest_run_all(boot_cmdline_get("ktest"));
+        qemu_exit(failed ? 1 : 0);
+    }
+    printk("boot complete\n");
+}
+
 void kmain(uint32_t magic, paddr_t mbi)
 {
     /* Consoles first, so everything after can report problems. */
@@ -76,6 +88,7 @@ void kmain(uint32_t magic, paddr_t mbi)
     gdt_init_cpu(&cpus[0]);
     idt_init();
     cpu_init_bsp();
+    fpu_init_cpu();
 
     printk("boot: loader \"%s\", command line \"%s\"\n", boot_info.loader, boot_info.cmdline);
     for (int i = 0; i < boot_info.mmap_count; i++) {
@@ -102,11 +115,8 @@ void kmain(uint32_t magic, paddr_t mbi)
     timer_init();
     sti();
 
-    if (boot_cmdline_has("ktest")) {
-        int failed = ktest_run_all(boot_cmdline_get("ktest"));
-        qemu_exit(failed ? 1 : 0);
-    }
-
-    printk("boot complete\n");
-    for (;;) hlt();
+    sched_init();
+    if (!kthread_run(kernel_init, NULL, "init"))
+        panic("cannot start the init thread");
+    cpu_idle();
 }

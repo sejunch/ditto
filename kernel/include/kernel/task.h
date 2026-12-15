@@ -1,0 +1,103 @@
+/*
+ * task.h: the schedulable unit.
+ *
+ * A task is a kernel thread, or one thread of a user process.  Tasks of a
+ * process share its address space (mm) and open files; `tgid` names the
+ * process (what user space calls the PID), `tid` the thread.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef KERNEL_TASK_H
+#define KERNEL_TASK_H
+
+#include <kernel/deck.h>
+#include <kernel/timer.h>
+#include <kernel/types.h>
+
+enum task_state {
+    TASK_RUNNING,       /* running, or ready on a run queue */
+    TASK_SLEEPING,      /* blocked; woken by wake_up_task() or a signal */
+    TASK_UNINTERRUPTIBLE, /* blocked; signals do not wake it */
+    TASK_STOPPED,       /* stopped by a signal or the debugger */
+    TASK_ZOMBIE,        /* exited, waiting for the parent to reap it */
+    TASK_DEAD,          /* finished, resources freed after the switch */
+};
+
+#define TASK_NAME_LEN 16
+
+struct mm;
+struct files;
+struct fs_ctx;
+struct signals;
+struct rr_task;
+
+/* One task's place in a wait queue.  Every task has one built in; poll()
+ * allocates more so a task can wait on several queues at once. */
+struct wait_entry {
+    struct deck_node node;
+    struct task *task;
+    void (*wake)(struct wait_entry *e);     /* NULL: wake_up_task(task) */
+    void *data;
+};
+
+struct task {
+    /* -- scheduling -- */
+    uint64_t kernel_rsp;            /* saved stack pointer while switched out */
+    struct deck_node rq_node;       /* run queue position */
+    volatile int state;
+    volatile bool on_cpu;           /* still executing on some CPU */
+    int cpu;                        /* run queue it belongs to */
+    int slice;                      /* ticks left in the current slice */
+    uint32_t flags;
+    uint64_t runtime_ticks;
+    uint64_t switches;
+
+    /* -- identity -- */
+    int tid, tgid;
+    char name[TASK_NAME_LEN];
+    struct deck_node pid_node;      /* pid hash bucket */
+
+    /* -- stacks and CPU state -- */
+    void *kstack;                   /* base of the kernel stack (vmalloc) */
+    uint64_t kstack_top;
+    void *fpu;                      /* XSAVE/FXSAVE area, user tasks only */
+    uint64_t fs_base;
+    struct trap_frame *uregs;       /* user registers at kernel entry */
+
+    /* -- process -- */
+    struct mm *mm;
+    struct files *files;
+    struct fs_ctx *fs;
+    struct signals *sig;
+    struct task *parent;
+    struct deck children;
+    struct deck_node sibling;
+    int exit_code;                  /* wait status encoding */
+    uint64_t clear_child_tid;       /* CLONE_CHILD_CLEARTID address */
+
+    /* -- waiting -- */
+    struct wait_entry wait;         /* entry for wait_event() and friends */
+    struct ktimer sleep_timer;
+    bool timed_out;
+
+    /* -- record/replay -- */
+    struct rr_task *rr;
+
+    /* kernel thread entry */
+    void (*kfn)(void *);
+    void *karg;
+};
+
+#define TF_KTHREAD      (1u << 0)   /* never enters user mode */
+#define TF_IDLE         (1u << 1)
+#define TF_NEED_FPU_INIT (1u << 2)
+
+static inline struct task *current_task(void)
+{
+    struct task *t;
+    __asm__ volatile("movq %%gs:24, %0" : "=r"(t));
+    return t;
+}
+#define current current_task()
+
+#endif
