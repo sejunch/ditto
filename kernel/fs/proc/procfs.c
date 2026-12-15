@@ -803,7 +803,7 @@ static const struct file_ops file_fops = {
 
 /* ---- mounting ---- */
 
-static int proc_mount(const char *source, const void *data, struct super **out)
+static int proc_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
     if (!proc_sb) {
         struct super *sb = super_new("proc");

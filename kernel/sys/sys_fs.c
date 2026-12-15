@@ -311,6 +311,9 @@ int64_t sys_statx(int dirfd, const char *upath, int flags, uint32_t mask, struct
     x.atime.sec = st.st_atime;
     x.mtime.sec = st.st_mtime;
     x.ctime.sec = st.st_ctime;
+    x.atime.nsec = (uint32_t)st.st_atime_nsec;
+    x.mtime.nsec = (uint32_t)st.st_mtime_nsec;
+    x.ctime.nsec = (uint32_t)st.st_ctime_nsec;
     x.rdev_major = MAJOR(st.st_rdev);
     x.rdev_minor = MINOR(st.st_rdev);
     x.dev_major = MAJOR(st.st_dev);
@@ -712,8 +715,21 @@ int64_t sys_fsync(int fd)
 }
 
 int64_t sys_fdatasync(int fd) { return sys_fsync(fd); }
-int64_t sys_sync(void) { return 0; }
-int64_t sys_syncfs(int fd) { return sys_fsync(fd); }
+int64_t sys_sync(void)
+{
+    vfs_sync_all();
+    return 0;
+}
+
+int64_t sys_syncfs(int fd)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    struct super *sb = f->inode->sb;
+    int r = sb && sb->ops && sb->ops->sync ? sb->ops->sync(sb) : 0;
+    file_put(f);
+    return r;
+}
 
 int64_t sys_umask(uint32_t mask)
 {
@@ -723,8 +739,11 @@ int64_t sys_umask(uint32_t mask)
     return old;
 }
 
+static bool on_readonly(struct inode *ino) { return ino->sb && ino->sb->readonly; }
+
 static int set_mode(struct inode *ino, uint32_t mode)
 {
+    if (on_readonly(ino)) return -EROFS;
     mutex_lock(&ino->lock);
     ino->mode = (ino->mode & S_IFMT) | (mode & 07777);
     mutex_unlock(&ino->lock);
@@ -756,6 +775,7 @@ int64_t sys_chmod(const char *p, uint32_t mode) { return sys_fchmodat(AT_FDCWD, 
 
 static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
 {
+    if (on_readonly(ino)) return -EROFS;
     mutex_lock(&ino->lock);
     if (uid != (uint32_t)-1) ino->uid = uid;
     if (gid != (uint32_t)-1) ino->gid = gid;
@@ -818,11 +838,14 @@ int64_t sys_utimensat(int dirfd, const char *upath, const struct timespec_k *uti
         how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
         if (how < 0) return how;
     }
+    if (on_readonly(ino)) { stat_release(d, ino, how); return -EROFS; }
     mutex_lock(&ino->lock);
-    if (ts[0].nsec != UTIME_OMIT) ino->atime = ts[0].sec;
-    if (ts[1].nsec != UTIME_OMIT) ino->mtime = ts[1].sec;
+    if (ts[0].nsec != UTIME_OMIT) { ino->atime = ts[0].sec; ino->atime_ns = (uint32_t)ts[0].nsec; }
+    if (ts[1].nsec != UTIME_OMIT) { ino->mtime = ts[1].sec; ino->mtime_ns = (uint32_t)ts[1].nsec; }
     ino->ctime = now.sec;
+    ino->ctime_ns = (uint32_t)now.nsec;
     mutex_unlock(&ino->lock);
+    if (ino->iops && ino->iops->sync_inode) ino->iops->sync_inode(ino);
     stat_release(d, ino, how);
     return 0;
 }

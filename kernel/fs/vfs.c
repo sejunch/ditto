@@ -24,11 +24,12 @@ static struct deck mounts = DECK_INIT(mounts);
 
 /* ---- inodes ---- */
 
-static int64_t now_sec(void)
+static void now_ts(int64_t *sec, uint32_t *ns)
 {
     struct timespec_k ts;
     clock_realtime(&ts);
-    return ts.sec;
+    *sec = ts.sec;
+    *ns = (uint32_t)ts.nsec;
 }
 
 struct inode *inode_new(struct super *sb, uint32_t mode)
@@ -40,7 +41,9 @@ struct inode *inode_new(struct super *sb, uint32_t mode)
     ino->nlink = 1;
     ino->refs = 1;
     ino->ino = sb ? ++sb->next_ino : 0;
-    ino->atime = ino->mtime = ino->ctime = now_sec();
+    now_ts(&ino->atime, &ino->atime_ns);
+    ino->mtime = ino->ctime = ino->atime;
+    ino->mtime_ns = ino->ctime_ns = ino->atime_ns;
     mutex_init(&ino->lock);
     deck_node_init(&ino->sb_node);
     if (sb) {
@@ -76,9 +79,11 @@ void inode_put(struct inode *ino)
 
 void inode_touch(struct inode *ino, bool m, bool c)
 {
-    int64_t t = now_sec();
-    if (m) ino->mtime = t;
-    if (c || m) ino->ctime = t;
+    int64_t t;
+    uint32_t ns;
+    now_ts(&t, &ns);
+    if (m) { ino->mtime = t; ino->mtime_ns = ns; }
+    if (c || m) { ino->ctime = t; ino->ctime_ns = ns; }
     if (ino->iops && ino->iops->sync_inode) ino->iops->sync_inode(ino);
 }
 
@@ -717,10 +722,14 @@ void vfs_fill_stat(struct inode *ino, struct linux_stat *st)
     st->st_rdev = ino->rdev;
     st->st_size = (int64_t)ino->size;
     st->st_blksize = 4096;
-    st->st_blocks = ino->blocks ? (int64_t)ino->blocks : (int64_t)((ino->size + 511) / 512);
+    st->st_blocks = ino->blocks || (ino->sb && ino->sb->exact_blocks) ? (int64_t)ino->blocks
+                                                                     : (int64_t)((ino->size + 511) / 512);
     st->st_atime = ino->atime;
     st->st_mtime = ino->mtime;
     st->st_ctime = ino->ctime;
+    st->st_atime_nsec = ino->atime_ns;
+    st->st_mtime_nsec = ino->mtime_ns;
+    st->st_ctime_nsec = ino->ctime_ns;
 }
 
 /* ---- mounting ---- */
@@ -753,37 +762,49 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
 {
     struct fs_type *t = fs_find(fstype);
     if (!t) return -ENODEV;
+
+    /* Find the mount point before the file system starts: a disk file
+     * system writes "in use" to its superblock when it mounts. */
+    struct dentry *mp = NULL;
+    mutex_lock(&ns_lock);
+    bool first = !root_dentry;
+    if (!first) {
+        int r = walk(proc_cwd(), target, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &mp, NULL, 0);
+        if (r) { mutex_unlock(&ns_lock); return r; }
+    }
+    mutex_unlock(&ns_lock);
+
     struct super *sb;
-    int r = t->mount(source, data, &sb);
-    if (r) return r;
+    int r = t->mount(source, data, flags, &sb);
+    if (r) { dput(mp); return r; }
     if (flags & 1) sb->readonly = true;         /* MS_RDONLY */
 
     struct mount *m = kzalloc(sizeof *m);
-    if (!m) return -ENOMEM;
+    if (!m) {
+        dput(mp);
+        if (sb->ops && sb->ops->put_super) sb->ops->put_super(sb);
+        return -ENOMEM;
+    }
     m->sb = sb;
     strlcpy(m->source, source ? source : fstype, sizeof m->source);
     deck_node_init(&m->node);
 
     mutex_lock(&ns_lock);
-    if (!root_dentry) {
+    if (first) {
         /* The first mount becomes "/". */
         m->root = d_alloc(NULL, "/", inode_get(sb->root));
         m->root->refs = 1;
         root_dentry = m->root;
         m->mountpoint = m->root;
     } else {
-        struct dentry *mp;
-        r = walk(proc_cwd(), target, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &mp, NULL, 0);
-        if (r) { mutex_unlock(&ns_lock); kfree(m); return r; }
         m->root = d_alloc(NULL, "/", inode_get(sb->root));
         m->root->refs = 1;
         m->root->mnt_root = m;
-        m->mountpoint = mp;             /* keeps the reference */
         /* Stack on whatever is mounted there already. */
         struct dentry *top = mp;
         while (top->mounted) top = top->mounted->root;
         top->mounted = m;
-        m->mountpoint = top;
+        m->mountpoint = top;            /* keeps the reference */
         if (top != mp) { dget(top); dput(mp); }
     }
     deck_push_back(&mounts, &m->node);
@@ -823,7 +844,26 @@ int vfs_umount(const char *target, int flags)
     deck_remove(&mounts, &m->node);
     dput(d);
     mutex_unlock(&ns_lock);
+    /* Not busy: the file system can shut down now.  A detached one keeps
+     * its users, so it only writes out what it has. */
+    struct super *sb = m->sb;
+    if (!(flags & 2) && sb->ops && sb->ops->put_super) sb->ops->put_super(sb);
+    else if (sb->ops && sb->ops->sync) sb->ops->sync(sb);
     return 0;
+}
+
+void vfs_sync_all(void)
+{
+    struct super *list[32];
+    int n = 0;
+    mutex_lock(&ns_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mounts) {
+        struct mount *m = deck_entry(pos, struct mount, node);
+        if (n < 32 && m->sb->ops && m->sb->ops->sync) list[n++] = m->sb;
+    }
+    mutex_unlock(&ns_lock);
+    for (int i = 0; i < n; i++) list[i]->ops->sync(list[i]);
 }
 
 size_t vfs_describe_mounts(char *buf, size_t len)
@@ -894,6 +934,8 @@ size_t dirent_emit(void *buf, size_t space, uint64_t ino, int64_t next_off,
 void vfs_init(void)
 {
     ramfs_register();
+    extern void dittofs_register(void);
+    dittofs_register();
     /* Named "ramfs", not Linux's "rootfs": tools such as BusyBox's df
      * skip a mount called rootfs, so `df /` would find no mount. */
     int r = vfs_mount("ramfs", "/", "ramfs", 0, NULL);

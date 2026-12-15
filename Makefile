@@ -24,11 +24,11 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
 KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
-	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/sys/*.c))
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/sys/*.c))
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: all kernel user image run run-serial check check-boot test clean
+.PHONY: all kernel user image run run-serial check check-boot check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -101,7 +101,7 @@ DCMD_OBJS  := $(patsubst user/cmd/%.c,$(BUILD)/user/cmd/%.o,$(DCMD_SRCS))
 DCMD       := $(BUILD)/user/bin/ditto-cmd
 DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9[]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
 
-user: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD)
+user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD)
 
 $(BUILD)/user/cmd/%.o: user/cmd/%.c user/cmd/cmd.h $(USER_LIB_H)
 	@mkdir -p $(dir $@)
@@ -138,6 +138,40 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
+# DittoFS tools (user/fs): mkfs.dittofs and fsck.dittofs, built for Ditto
+# and for the build machine from the same source and the kernel's
+# on-disk format header.
+DFS_TOOLS     := mkfs.dittofs fsck.dittofs
+DFS_TOOL_DEPS := user/fs/dfslib.c user/fs/dfslib.h kernel/lib/crc32c.c kernel/include/fs/dittofs.h \
+	kernel/include/lib/crc32c.h $(USER_LIB_H)
+DFS_TOOL_SRCS  = user/fs/$(patsubst %.dittofs,%,$(notdir $@)).c user/fs/dfslib.c kernel/lib/crc32c.c
+DFS_SBIN      := $(addprefix $(BUILD)/user/sbin/,$(DFS_TOOLS))
+DFS_HOST      := $(addprefix $(BUILD)/host/,$(DFS_TOOLS))
+HOST_CC       ?= cc
+HOST_CFLAGS   := -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	-Wno-sign-compare -Iuser/lib -Ikernel/include
+
+$(BUILD)/user/sbin/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$@)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Ikernel/include $(DFS_TOOL_SRCS) -o $@
+
+$(BUILD)/host/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(DFS_TOOL_SRCS) -o $@
+
+host-tools: $(DFS_HOST)
+
+# mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.py).
+check-fs: $(DFS_HOST)
+	@python3 tools/dfstest.py $(BUILD)/host
+
+# DittoFS on a virtio disk: two boots, then crashes (tools/disktest.py).
+check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/disktest.py $(BUILD)/ditto.bin \
+	    $(BUILD)/test-initramfs.cpio $(BUILD)/host
+
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
 # applet.  Optional; without it those cases are skipped.  It is used only
@@ -150,11 +184,12 @@ ROOTFS_FILES := $(sort $(shell find rootfs -type f))
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
+	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') \
 	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
@@ -164,11 +199,12 @@ $(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD) $(SH_TES
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DSH) $(DCMD) $(ROOTFS_FILES) tools/mkcpio.py
+$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(ROOTFS_FILES) tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
+	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd')
 
 image: $(DITTO_CPIO)

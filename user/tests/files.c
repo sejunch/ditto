@@ -12,7 +12,21 @@
 #include <sys/syscall.h>
 #include <poll.h>
 
-#define D "/tmp/files-test"
+/* The directory to work in: FILES_TEST_DIR, so the disk test can run
+ * these cases on DittoFS too, or /tmp/files-test. */
+static const char *dir(void)
+{
+    const char *d = getenv("FILES_TEST_DIR");
+    return d && *d ? d : "/tmp/files-test";
+}
+#define D dir()
+
+static char *cat2(const char *a, const char *b)
+{
+    static char buf[512];
+    snprintf(buf, sizeof buf, "%s%s", a, b);
+    return buf;
+}
 
 static void put(const char *path, const char *s)
 {
@@ -220,7 +234,7 @@ T(cwd_and_dotdot)
     CHECK_EQ(mkdir("deep/er", 0755), 0);
     CHECK_EQ(chdir("deep/er"), 0);
     CHECK(getcwd(buf, sizeof buf) != NULL);
-    CHECK_EQ(strcmp(buf, D "/deep/er"), 0);
+    CHECK_EQ(strcmp(buf, cat2(D, "/deep/er")), 0);
     CHECK_EQ(chdir("../.."), 0);
     CHECK(getcwd(buf, sizeof buf) != NULL);
     CHECK_EQ(strcmp(buf, D), 0);
@@ -232,7 +246,7 @@ T(cwd_and_dotdot)
     CHECK(S_ISDIR(st.st_mode));
     CHECK_EQ(fchdir(dfd), 0);
     CHECK(getcwd(buf, sizeof buf) != NULL);
-    CHECK_EQ(strcmp(buf, D "/deep"), 0);
+    CHECK_EQ(strcmp(buf, cat2(D, "/deep")), 0);
     close(dfd);
     CHECK_EQ(chdir(D), 0);
 }

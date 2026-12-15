@@ -353,6 +353,14 @@ static int show_partitions(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+extern void dfs_describe(struct sbuf *s);
+static int show_dittofs(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    dfs_describe(s);
+    return 0;
+}
+
 static int show_pci(struct pctx *c, struct sbuf *s)
 {
     (void)c;
@@ -366,7 +374,7 @@ enum {
     E_STAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
-    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI,
+    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS,
     N_FIXED
 };
 
@@ -400,5 +408,6 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_DITTO_VERSION] = { "version", D_DITTO, FK_FILE, 0444, show_ditto_version, NULL, NULL },
     [E_PARTITIONS] = { "partitions", D_ROOT, FK_FILE, 0444, show_partitions, NULL, NULL },
     [E_DITTO_PCI] = { "pci", D_DITTO, FK_FILE, 0444, show_pci, NULL, NULL },
+    [E_DITTO_DFS] = { "dittofs", D_DITTO, FK_FILE, 0444, show_dittofs, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

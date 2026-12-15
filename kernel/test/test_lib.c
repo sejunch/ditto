@@ -5,6 +5,7 @@
 #include <lib/format.h>
 #include <lib/string.h>
 #include <lib/utf8.h>
+#include <lib/crc32c.h>
 
 struct item { int v; struct deck_node node; };
 
@@ -167,4 +168,17 @@ KTEST(utf8_decoding)
     KEXPECT(utf8_is_cont(0x95));
     KEXPECT(!utf8_is_cont(0xED));
     KEXPECT_EQ(utf8_seq_len(0xED), 3);
+}
+
+KTEST(crc32c_vectors)
+{
+    /* The check value, and RFC 3720 (iSCSI) B.4's 32 zero bytes. */
+    KEXPECT_EQ(crc32c(0, "123456789", 9), 0xE3069283u);
+    static const uint8_t zeros[32];
+    KEXPECT_EQ(crc32c(0, zeros, 32), 0x8A9136AAu);
+    uint8_t ones[32];
+    for (int i = 0; i < 32; i++) ones[i] = 0xFF;
+    KEXPECT_EQ(crc32c(0, ones, 32), 0x62A8AB43u);
+    /* Continuing over a second piece equals one pass over both. */
+    KEXPECT_EQ(crc32c(crc32c(0, "12345", 5), "6789", 4), 0xE3069283u);
 }

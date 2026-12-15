@@ -390,7 +390,7 @@ static const struct file_ops ramfs_dir_fops = { .getdents = r_getdents };
 static const struct file_ops ramfs_file_fops = { .read = r_read, .write = r_write };
 static const struct super_ops ramfs_sops = { .evict = r_evict, .statfs = r_statfs };
 
-static int ramfs_mount(const char *source, const void *data, struct super **out)
+static int ramfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
     struct super *sb = super_new("ramfs");
     if (!sb) return -ENOMEM;

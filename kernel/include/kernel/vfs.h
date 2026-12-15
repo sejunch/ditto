@@ -170,6 +170,7 @@ struct inode {
     uint64_t size;
     uint64_t rdev;                  /* device number for S_IFCHR/S_IFBLK */
     int64_t atime, mtime, ctime;    /* seconds */
+    uint32_t atime_ns, mtime_ns, ctime_ns;
     uint64_t blocks;                /* 512-byte units */
     int refs;
     struct super *sb;
@@ -187,6 +188,9 @@ struct super_ops {
     int (*sync)(struct super *sb);
     int (*statfs)(struct super *sb, uint64_t *blocks, uint64_t *bfree, uint64_t *files,
                   uint64_t *ffree, uint32_t *bsize);
+    /* Unmounted and nothing uses it any more: write everything out and
+     * let go of the device.  The super itself is not freed. */
+    void (*put_super)(struct super *sb);
 };
 
 struct super {
@@ -199,6 +203,7 @@ struct super {
     bool readonly;
     bool no_dcache;                 /* names come and go on their own: don't cache dentries */
     bool free_unused;               /* free inodes at their last reference, linked or not */
+    bool exact_blocks;              /* inode->blocks is right even when 0 (no estimate from size) */
     spinlock_t inodes_lock;
     struct deck inodes;
 };
@@ -320,7 +325,7 @@ uint8_t mode_to_dtype(uint32_t mode);
 /* file systems */
 struct fs_type {
     const char *name;
-    int (*mount)(const char *source, const void *data, struct super **out);
+    int (*mount)(const char *source, const void *data, uint32_t flags, struct super **out);   /* flags: MS_* */
     bool needs_device;              /* backed by a block device ("nodev" otherwise) */
     struct deck_node node;
 };
@@ -329,6 +334,8 @@ void for_each_fs_type(void (*fn)(const struct fs_type *t, void *arg), void *arg)
 /* "source mountpoint type options 0 0" lines, as in /proc/mounts.  Writes at
  * most len bytes and returns the full length (call again if larger). */
 size_t vfs_describe_mounts(char *buf, size_t len);
+/* sync(2): every mounted file system writes out what it holds. */
+void vfs_sync_all(void);
 struct super *super_new(const char *type);
 
 /* fd tables */
