@@ -452,7 +452,7 @@ int vfs_open(const char *path, uint32_t flags, uint32_t mode, struct file **out)
 }
 
 static int make_node(struct dentry *base, const char *path, uint32_t mode, uint64_t dev,
-                     const char *link_target)
+                     const char *link_target, bool use_umask)
 {
     mutex_lock(&ns_lock);
     struct dentry *dir;
@@ -472,7 +472,7 @@ static int make_node(struct dentry *base, const char *path, uint32_t mode, uint6
     }
     if (sb_readonly(dir)) { r = -EROFS; goto put; }
     struct inode *di = dir->inode, *ni = NULL;
-    uint32_t um = current && current->fs ? current->fs->umask : 022;
+    uint32_t um = use_umask && current && current->fs ? current->fs->umask : 0;
     if (link_target) {
         r = di->iops && di->iops->symlink ? di->iops->symlink(di, name, link_target, &ni) : -EPERM;
     } else if (S_ISDIR(mode)) {
@@ -494,7 +494,7 @@ out:
 
 int vfs_mkdir_at(struct dentry *base, const char *path, uint32_t mode)
 {
-    return make_node(base, path, S_IFDIR | mode, 0, NULL);
+    return make_node(base, path, S_IFDIR | mode, 0, NULL, true);
 }
 
 int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t dev)
@@ -502,13 +502,22 @@ int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t 
     uint32_t type = mode & S_IFMT;
     if (type == 0) mode |= S_IFREG;
     else if (type == S_IFDIR || type == S_IFLNK) return -EINVAL;
-    return make_node(base, path, mode, dev, NULL);
+    return make_node(base, path, mode, dev, NULL, true);
+}
+
+/* Like vfs_mknod_at, but the mode is exact: the kernel's own nodes (devtmpfs,
+ * /dev/pts) don't take the umask of whichever process caused them. */
+int vfs_mknod_exact(const char *path, uint32_t mode, uint64_t dev)
+{
+    uint32_t type = mode & S_IFMT;
+    if (type == 0 || type == S_IFDIR || type == S_IFLNK) return -EINVAL;
+    return make_node(vfs_root(), path, mode, dev, NULL, false);
 }
 
 int vfs_symlink_at(struct dentry *base, const char *target, const char *path)
 {
     if (!*target) return -ENOENT;
-    return make_node(base, path, S_IFLNK | 0777, 0, target);
+    return make_node(base, path, S_IFLNK | 0777, 0, target, true);
 }
 
 static bool is_mountpoint_or_root(struct dentry *d)

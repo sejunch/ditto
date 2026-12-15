@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/printk.h>
+#include <kernel/serial.h>
 #include <kernel/spinlock.h>
 #include <lib/format.h>
 #include <lib/string.h>
@@ -38,6 +39,13 @@ void console_write(const char *s, size_t n)
 {
     uint64_t f = spin_lock_irqsave(&console_lock);
     write_locked(s, n);
+    spin_unlock_irqrestore(&console_lock, f);
+}
+
+void console_write_to(struct console *c, const char *s, size_t n)
+{
+    uint64_t f = spin_lock_irqsave(&console_lock);
+    c->write(c, s, n);
     spin_unlock_irqrestore(&console_lock, f);
 }
 
@@ -116,6 +124,7 @@ __noreturn void panic(const char *fmt, ...)
     arch_halt_others();
     /* Never deadlock on the console lock we may already hold. */
     console_lock = (spinlock_t)SPINLOCK_INIT("console");
+    serial_break_locks();
 
     va_list ap;
     va_start(ap, fmt);

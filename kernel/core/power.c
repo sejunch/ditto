@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/power.h>
+#include <kernel/serial.h>
 #include <kernel/acpi.h>
 #include <kernel/printk.h>
 #include <arch/cpu.h>
@@ -34,6 +35,7 @@ void machine_poweroff(void)
 void qemu_exit(int code)
 {
     cli();
+    serial_flush_all();             /* what programs wrote last must not be lost */
     outl(0xF4, (uint32_t)code);
     for (;;) hlt();
 }

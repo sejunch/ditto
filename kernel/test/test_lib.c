@@ -4,6 +4,7 @@
 #include <kernel/printk.h>
 #include <lib/format.h>
 #include <lib/string.h>
+#include <lib/utf8.h>
 
 struct item { int v; struct deck_node node; };
 
@@ -127,4 +128,43 @@ KTEST(kallsyms_lookup)
     KEXPECT_STREQ(name, "kmain");
     KEXPECT_EQ(off, 3);
     KEXPECT(ksym_lookup(0x1234, NULL) == NULL);
+}
+
+KTEST(utf8_widths)
+{
+    KEXPECT_EQ(wcwidth_cp('a'), 1);
+    KEXPECT_EQ(wcwidth_cp(0x1B), -1);          /* control */
+    KEXPECT_EQ(wcwidth_cp(0xD55C), 2);         /* 한 */
+    KEXPECT_EQ(wcwidth_cp(0x1100), 2);         /* leading jamo ㄱ */
+    KEXPECT_EQ(wcwidth_cp(0x1161), 0);         /* conjoining vowel ㅏ */
+    KEXPECT_EQ(wcwidth_cp(0x11A8), 0);         /* conjoining final ㄱ */
+    KEXPECT_EQ(wcwidth_cp(0x3131), 2);         /* compatibility jamo ㄱ */
+    KEXPECT_EQ(wcwidth_cp(0x4E00), 2);         /* CJK 一 */
+    KEXPECT_EQ(wcwidth_cp(0x0301), 0);         /* combining acute */
+    KEXPECT_EQ(wcwidth_cp(0x200B), 0);         /* zero-width space */
+    KEXPECT_EQ(wcwidth_cp(0xFF21), 2);         /* fullwidth Ａ */
+    KEXPECT_EQ(wcwidth_cp(0x1F600), 2);        /* emoji */
+    KEXPECT_EQ(wcwidth_cp(0x00E9), 1);         /* é */
+}
+
+KTEST(utf8_decoding)
+{
+    uint32_t cp;
+    const uint8_t han[] = { 0xED, 0x95, 0x9C };
+    KEXPECT_EQ(utf8_decode(han, 3, &cp), 3);
+    KEXPECT_EQ(cp, 0xD55C);
+    KEXPECT_EQ(utf8_decode(han, 2, &cp), 1);   /* truncated */
+    KEXPECT_EQ(cp, 0xFFFD);
+    const uint8_t overlong[] = { 0xC0, 0x80 };
+    KEXPECT_EQ(utf8_decode(overlong, 2, &cp), 1);
+    KEXPECT_EQ(cp, 0xFFFD);
+    const uint8_t surrogate[] = { 0xED, 0xA0, 0x80 };
+    KEXPECT_EQ(utf8_decode(surrogate, 3, &cp), 1);
+    KEXPECT_EQ(cp, 0xFFFD);
+    const uint8_t emoji[] = { 0xF0, 0x9F, 0x98, 0x80 };
+    KEXPECT_EQ(utf8_decode(emoji, 4, &cp), 4);
+    KEXPECT_EQ(cp, 0x1F600);
+    KEXPECT(utf8_is_cont(0x95));
+    KEXPECT(!utf8_is_cont(0xED));
+    KEXPECT_EQ(utf8_seq_len(0xED), 3);
 }

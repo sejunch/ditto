@@ -125,7 +125,7 @@ int devfs_add(const char *name, uint32_t mode, uint64_t rdev)
 {
     char path[NAME_MAX + 8];
     snprintf(path, sizeof path, "/dev/%s", name);
-    return vfs_mknod_at(vfs_root(), path, mode, rdev);
+    return vfs_mknod_exact(path, mode, rdev);
 }
 
 void devfs_init(void)

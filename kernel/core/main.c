@@ -13,6 +13,7 @@
 #include <kernel/vfs.h>
 #include <kernel/serial.h>
 #include <kernel/term.h>
+#include <kernel/tty.h>
 #include <kernel/version.h>
 #include <kernel/pmm.h>
 #include <kernel/vmm.h>
@@ -32,24 +33,13 @@
 
 void vmm_enable_buddy(void);
 
-struct screen *vga_text_screen(void);
-
-static struct term boot_term;
-
 static void serial_console_write(struct console *c, const char *s, size_t n)
 {
     (void)c;
     serial_write(COM1, s, n);
 }
 
-static void screen_console_write(struct console *c, const char *s, size_t n)
-{
-    (void)c;
-    term_write(&boot_term, s, n);
-}
-
 static struct console serial_console = { .name = "serial", .write = serial_console_write };
-static struct console screen_console = { .name = "screen", .write = screen_console_write };
 
 static void banner(void)
 {
@@ -81,7 +71,7 @@ static void kernel_init(void *arg)
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);
     }
-    console_dev_init();
+    tty_devices_init();
 
     /* Become PID 1: the program named by init= (default /sbin/init). */
     static char path[128] = "/sbin/init";
@@ -102,8 +92,7 @@ void kmain(uint32_t magic, paddr_t mbi)
     /* Consoles first, so everything after can report problems. */
     serial_init(COM1);
     console_register(&serial_console);
-    term_init(&boot_term, vga_text_screen());
-    console_register(&screen_console);
+    vt_early_init();
 
     banner();
 

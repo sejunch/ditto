@@ -109,7 +109,7 @@ run: kernel
 	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -serial stdio
 
 run-serial: kernel
-	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -serial stdio -display none
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -append console=ttyS0 -serial stdio -display none
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.
@@ -124,7 +124,7 @@ check: kernel
 # into QEMU's exit code (1 when it was 0).
 test: kernel $(BUILD)/test-initramfs.cpio
 	@timeout 300 $(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin \
-	    -initrd $(BUILD)/test-initramfs.cpio -append panic=exit \
+	    -initrd $(BUILD)/test-initramfs.cpio -append "panic=exit console=ttyS0" \
 	    -display none -serial file:$(BUILD)/utest.log; st=$$?; \
 	    sed -n '/^utest:/,$$p' $(BUILD)/utest.log; \
 	    test $$st -eq 1

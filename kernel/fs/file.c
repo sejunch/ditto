@@ -22,7 +22,9 @@ struct file *file_open_inode(struct inode *ino, struct dentry *d, uint32_t flags
     f->refs = 1;
     f->inode = inode_get(ino);
     f->dentry = dget(d);
-    f->flags = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_NOCTTY | O_CLOEXEC);
+    /* O_NOCTTY stays visible to the open method (a tty decides whether
+     * to become the controlling terminal) and is dropped afterwards. */
+    f->flags = flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
     mutex_init(&f->pos_lock);
     f->fops = ino->fops;
     if (S_ISFIFO(ino->mode)) f->fops = pipe_file_ops(ino);
@@ -35,6 +37,7 @@ struct file *file_open_inode(struct inode *ino, struct dentry *d, uint32_t flags
         if (r) { f->fops = NULL; file_put(f); return ERR_PTR(r); }
     }
     if (flags & O_PATH) f->fops = NULL;
+    f->flags &= ~(uint32_t)O_NOCTTY;
     return f;
 }
 

@@ -276,6 +276,7 @@ struct file *file_get(struct file *f);
 void file_put(struct file *f);
 int vfs_mkdir_at(struct dentry *base, const char *path, uint32_t mode);
 int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t dev);
+int vfs_mknod_exact(const char *path, uint32_t mode, uint64_t dev);
 int vfs_unlink_at(struct dentry *base, const char *path, bool dir);
 int vfs_symlink_at(struct dentry *base, const char *target, const char *path);
 int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
@@ -338,7 +339,6 @@ const struct file_ops *chrdev_fops(uint64_t rdev);
 /* Create /dev/<name> */
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
 void devfs_init(void);
-void console_dev_init(void);   /* /dev/console */
 
 /* poll support */
 struct poll_table {
