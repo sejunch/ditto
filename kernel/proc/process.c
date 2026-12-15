@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/rr.h>
+#include <kernel/ptrace.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
 #include <kernel/printk.h>
@@ -39,6 +40,7 @@ struct tgroup *tgroup_new(void)
     sigpending_init(&g->shared_pending);
     wait_queue_init(&g->child_wait);
     wait_queue_init(&g->thread_exit_wait);
+    wait_queue_init(&g->pt_wait);
     ktimer_init(&g->real_timer, itimer_real_fire, g);
     for (int i = 0; i < RLIM_NLIMITS; i++) g->rlim[i] = (struct rlimit64){ RLIM_INFINITY, RLIM_INFINITY };
     g->rlim[RLIMIT_STACK] = (struct rlimit64){ USER_STACK_SIZE, RLIM_INFINITY };
@@ -328,6 +330,7 @@ static void reparent_children(struct task *leader)
     bool zombies = false;
     while (!deck_empty(&leader->children)) {
         struct task *c = deck_entry(deck_pop_front(&leader->children), struct task, sibling);
+        ptrace_tracer_gone(c);
         c->parent = reaper;
         /* Threads of the child keep pointing at the old parent; fix them. */
         struct deck_node *pos, *tmp;
@@ -571,6 +574,16 @@ static int64_t do_wait(int pid, int options, struct wait_result *res)
                     deck_remove(&me->children, &c->sibling);
                     release_task(c);
                 }
+                break;
+            }
+            int pst;
+            if (ptrace_wait_report(c, &pst)) {
+                /* A debugger stop: reported whatever the options. */
+                r.status = pst;
+                r.pid = c->tgid;
+                r.uid = g->cred.uid;
+                r.why = WAIT_STOPPED;
+                if (!(options & WNOWAIT)) ptrace_wait_reported(c);
                 break;
             }
             if ((options & WSTOPPED) && g->stop_unreported && g->stop_signal) {

@@ -48,4 +48,10 @@ int rr_signal_inject(struct task *t, struct ksiginfo *info);   /* replay: a reco
 void rr_signal_taken(struct task *t, int sig, const struct ksiginfo *info, bool injected);
 bool rr_replaying(struct task *t);
 
+/* The debugger (ptrace.c), on a stopped thread of a replay: its position,
+ * a stop at an event, a watched range for replayed writes. */
+int rr_debug_where(struct task *t, uint64_t *event);
+int rr_debug_stop_at(struct task *t, uint64_t event);
+int rr_debug_watch(struct task *t, uint64_t addr, uint64_t len);
+
 #endif

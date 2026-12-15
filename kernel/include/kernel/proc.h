@@ -87,6 +87,16 @@ struct tgroup {
 
     struct wait_queue child_wait;   /* wait4() sleeps here */
     struct wait_queue thread_exit_wait;
+
+    /* ptrace (kernel/proc/ptrace.c): the parent debugs this process */
+    bool ptraced;
+    struct task *pt_stopped;        /* the thread in a debugger stop */
+    bool pt_unreported;             /* the parent has not seen that stop */
+    int pt_sig;                     /* the signal that stopped it */
+    int pt_resume;                  /* signal to go on with; -1: not yet */
+    struct ksiginfo pt_info;
+    struct wait_queue pt_wait;      /* threads waiting for their turn to stop */
+    uint64_t dr[4], dr7;            /* hardware watchpoints, for every thread */
 };
 
 extern spinlock_t tasklist_lock;

@@ -5,7 +5,7 @@
  * look at si_code behave the same as they do there:
  *
  *   #DE divide error              SIGFPE  FPE_INTDIV   (si_addr = rip)
- *   #DB debug (single step)       SIGTRAP TRAP_TRACE
+ *   #DB debug (single step)       SIGTRAP TRAP_TRACE, or TRAP_HWBKPT (watchpoint)
  *   #BP int3                      SIGTRAP SI_KERNEL
  *   #OF, #BR                      SIGSEGV SI_KERNEL
  *   #UD invalid opcode            SIGILL  ILL_ILLOPN
@@ -20,6 +20,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/printk.h>
+#include <kernel/ptrace.h>
 #include <kernel/sched.h>
 #include <kernel/signal.h>
 #include <kernel/task.h>
@@ -61,7 +62,7 @@ void user_exception(struct trap_frame *f)
 
     switch (f->vector) {
     case VEC_DE: sig = SIGFPE; code = FPE_INTDIV; break;
-    case VEC_DB: sig = SIGTRAP; code = TRAP_TRACE; break;
+    case VEC_DB: sig = SIGTRAP; code = ptrace_debug_trap(f, &addr); break;
     case VEC_BP: sig = SIGTRAP; addr = 0; break;
     case VEC_OF:
     case VEC_BR: sig = SIGSEGV; addr = 0; break;

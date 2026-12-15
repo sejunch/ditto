@@ -19,6 +19,7 @@
 #include <kernel/printk.h>
 #include <kernel/random.h>
 #include <kernel/rr.h>
+#include <kernel/ptrace.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
 #include <kernel/uaccess.h>
@@ -654,6 +655,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     frame->rflags = RFLAGS_IF | 0x2;
     frame->error = (uint64_t)-2;                    /* no syscall return value to fix up */
     r = 0;
+    ptrace_exec_trap();
 
 out:
     image_close(exe);

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/rr.h>
+#include <kernel/ptrace.h>
 #include <kernel/signal.h>
 #include <kernel/errno.h>
 #include <kernel/printk.h>
@@ -194,6 +195,9 @@ static void complete_signal(struct task *t, int sig, bool group)
     bool fatal = sig == SIGKILL ||
                  (handler == SIG_DFL && !(target->blocked & SIGBIT(sig)) &&
                   (default_action(sig) == ACT_TERM || default_action(sig) == ACT_CORE));
+    /* A traced process stops for its debugger first, which may swallow the
+     * signal; only SIGKILL takes the fast path (Linux does the same). */
+    if (g->ptraced && sig != SIGKILL) fatal = false;
     if (fatal && !g->exiting && !(init_task && g == init_task->group)) {
         /* The whole process dies: every thread takes SIGKILL. */
         g->exiting = true;
@@ -585,6 +589,18 @@ void signal_deliver(struct trap_frame *f)
         if (injected) { /* not queued: it comes from the trace */ }
         else if (t->pending.set & ~t->blocked & SIGBIT(sig)) take_signal(&t->pending, sig, &info);
         else take_signal(&t->group->shared_pending, sig, &info);
+        if (t->group->ptraced && sig != SIGKILL && !injected) {
+            /* The debugger sees it first, and may swallow or change it. */
+            spin_unlock_irqrestore(&h->lock, fl);
+            int ns = ptrace_stop(sig, &info);
+            fl = spin_lock_irqsave(&h->lock);
+            if (!ns) { spin_unlock_irqrestore(&h->lock, fl); continue; }
+            if (ns != sig) {
+                info.si_signo = ns;
+                info.si_code = SI_USER;
+                sig = ns;
+            }
+        }
         if (t->rr) {
             spin_unlock_irqrestore(&h->lock, fl);
             rr_signal_taken(t, sig, &info, injected);

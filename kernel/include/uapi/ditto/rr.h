@@ -144,4 +144,27 @@ enum {
  * the recording did not: 125, as a wait status (125 << 8). */
 #define DRR_DIVERGED_EXIT 125
 
+/* ---- debugging a replay (ptrace extensions, kernel/proc/ptrace.c) ---- */
+
+/* PTRACE_DITTO_STATE: data points to a struct drr_state, filled with the
+ * replay's position (events replayed so far) and a hash of the stopped
+ * thread's whole user state.  Between two events, (rip, hash) names one
+ * moment of the replay. */
+#define PTRACE_DITTO_STATE  0x4d00
+struct drr_state {
+    uint64_t event;
+    uint64_t hash;
+};
+/* PTRACE_DITTO_STOPAT: stop (SIGTRAP, si_code DRR_TRAP_EVENT) as soon as
+ * the replay has replayed `data` events; 0 cancels. */
+#define PTRACE_DITTO_STOPAT 0x4d01
+/* PTRACE_DITTO_WATCH: stop (SIGTRAP, si_code DRR_TRAP_WRITE, si_addr the
+ * address) when a replayed system call writes into [addr, addr + data);
+ * data 0 cancels.  Writes by the program itself are watched with the
+ * debug registers. */
+#define PTRACE_DITTO_WATCH  0x4d02
+
+#define DRR_TRAP_EVENT 0x4401
+#define DRR_TRAP_WRITE 0x4402
+
 #endif

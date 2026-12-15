@@ -25,6 +25,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/rr.h>
+#include <kernel/ptrace.h>
 #include <kernel/sched.h>
 #include <kernel/wait.h>
 #include <kernel/errno.h>
@@ -367,6 +368,7 @@ void schedule(void)
     arch_switch_mm(prev, next);
     if (prev->fpu) fpu_save(prev->fpu);
     if (next->fpu) fpu_restore(next->fpu);
+    ptrace_load_debugregs(next);
     if (next->mm) {
         wrmsr(MSR_FS_BASE, next->fs_base);
         /* In the kernel the user's GS base sits in KERNEL_GS_BASE (swapgs). */

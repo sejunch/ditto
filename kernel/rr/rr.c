@@ -92,6 +92,8 @@ struct rr_session {
     size_t trace_len;
     size_t pos;                 /* offset of the next event */
     bool diverged;
+    uint64_t stop_at;           /* debugger: stop once this many events are replayed */
+    uint64_t watch, watch_len;  /* debugger: replayed writes to watch */
     struct file *echo[2];       /* where the replay shows recorded output */
 };
 
@@ -405,6 +407,12 @@ static void advance(struct rr_session *s)
         s->pos += e->size;
         s->events++;
     }
+    if (s->stop_at && s->events >= s->stop_at) {
+        /* The debugger asked to stop here: the thread that replayed the
+         * event stops before running any more of the program. */
+        s->stop_at = 0;
+        force_sig_fault(SIGTRAP, DRR_TRAP_EVENT, s->events);
+    }
 }
 
 static const char *type_name(uint32_t t)
@@ -515,6 +523,11 @@ static void apply_writes(struct rr_task *rt, const struct drr_syscall *e)
         size_t done = mm_write_remote(current->mm, w->addr, data, w->len, true);
         if (done != w->len)
             diverge(rt, "%s의 결과를 %#lx에 쓸 수 없음", syscall_name(e->nr), w->addr + done);
+        struct rr_session *s = rt->s;
+        if (s->watch_len && w->addr < s->watch + s->watch_len && s->watch < w->addr + w->len) {
+            uint64_t at = w->addr > s->watch ? w->addr : s->watch;
+            force_sig_fault(SIGTRAP, DRR_TRAP_WRITE, at);
+        }
         p += sizeof *w + align8(w->len);
     }
 }
@@ -957,17 +970,25 @@ void rr_task_exit(struct task *t, int status)
 
 /* ---- signals ---- */
 
+/* The debugger's own SIGTRAPs (breakpoints, steps, stops) on a traced
+ * replay: they never reach the program, so the trace need not say when. */
+static bool debug_trap(struct task *t, int sig)
+{
+    return sig == SIGTRAP && t->group && t->group->ptraced;
+}
+
 bool rr_accept_signal(struct task *t, int sig)
 {
     struct rr_task *rt = t->rr;
     if (!rt->s->replay || rt->state != RR_REPLAYING) return true;
     /* A replay gets its signals from the trace; only its own faults and
      * SIGKILL are real. */
-    return sig == SIGKILL || (rt->sync & SIGBIT(sig));
+    return sig == SIGKILL || (rt->sync & SIGBIT(sig)) || debug_trap(t, sig);
 }
 
 void rr_note_sync(struct task *t, int sig)
 {
+    if (debug_trap(t, sig)) return;     /* the debugger's, not the program's */
     t->rr->sync |= SIGBIT(sig);
 }
 
@@ -978,6 +999,7 @@ sigset_t rr_signal_allowed(struct task *t)
     if (rt->state == RR_RECORDING)
         return rt->at_exit ? ~0ull : (rt->sync | kill);
     if (rt->state != RR_REPLAYING) return ~0ull;
+    if (debug_trap(t, SIGTRAP)) kill |= SIGBIT(SIGTRAP);
     if (!rt->at_exit) return rt->sync | kill;
     /* After a system call the trace says which signal comes next. */
     struct drr_event *e = cur(rt->s);
@@ -1204,4 +1226,38 @@ int64_t sys_ditto_rr(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3)
         return (int64_t)tsc_hz();
     }
     return -EINVAL;
+}
+
+/* ---- the debugger ---- */
+
+static struct rr_task *replaying(struct task *t)
+{
+    struct rr_task *rt = t->rr;
+    return rt && rt->state == RR_REPLAYING ? rt : NULL;
+}
+
+int rr_debug_where(struct task *t, uint64_t *event)
+{
+    struct rr_task *rt = replaying(t);
+    if (!rt) return -EINVAL;
+    *event = rt->s->events;
+    return 0;
+}
+
+int rr_debug_stop_at(struct task *t, uint64_t event)
+{
+    struct rr_task *rt = replaying(t);
+    if (!rt) return -EINVAL;
+    if (event && event <= rt->s->events) return -EINVAL;   /* already past it */
+    rt->s->stop_at = event;
+    return 0;
+}
+
+int rr_debug_watch(struct task *t, uint64_t addr, uint64_t len)
+{
+    struct rr_task *rt = replaying(t);
+    if (!rt) return -EINVAL;
+    rt->s->watch = addr;
+    rt->s->watch_len = len;
+    return 0;
 }

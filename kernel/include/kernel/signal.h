@@ -100,6 +100,7 @@ typedef uint64_t sigset_t;  /* bit (sig - 1) */
 #define BUS_ADRALN 1
 #define TRAP_BRKPT 1
 #define TRAP_TRACE 2
+#define TRAP_HWBKPT 4
 #define CLD_EXITED 1
 #define CLD_KILLED 2
 #define CLD_DUMPED 3
