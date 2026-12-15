@@ -83,10 +83,26 @@ USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wn
 	-Wno-sign-compare -Iuser/lib
 USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
 USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
+USER_LIB_H  := $(wildcard user/lib/*.h)
 
-user: $(USER_TESTS) $(USER_SBIN)
+# dsh, the Ditto shell (user/sh): /bin/dsh in the test image, /bin/sh in Ditto.
+DSH_SRCS := $(sort $(wildcard user/sh/*.c))
+DSH_OBJS := $(patsubst user/sh/%.c,$(BUILD)/user/sh/%.o,$(DSH_SRCS))
+DSH      := $(BUILD)/user/bin/dsh
 
-$(BUILD)/user/test/%: user/tests/%.c user/lib/t.h
+user: $(USER_TESTS) $(USER_SBIN) $(DSH)
+
+$(BUILD)/user/sh/%.o: user/sh/%.c user/sh/sh.h $(USER_LIB_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+$(DSH): $(DSH_OBJS)
+	@mkdir -p $(dir $@)
+	$(call msg,ULD,$@)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
+
+$(BUILD)/user/test/%: user/tests/%.c $(USER_LIB_H)
 	@mkdir -p $(dir $@)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
@@ -107,11 +123,11 @@ SH_TESTS := $(sort $(wildcard user/tests/sh/*.sh))
 ROOTFS_FILES := $(sort $(shell find rootfs -type f))
 
 # The test initramfs: utest as PID 1 and every test program under /test.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DSH) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
-	    sbin/init=$(BUILD)/user/sbin/utest \
+	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) \
 	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
 	    $(if $(BUSYBOX),bin/busybox=$(BUSYBOX) $(foreach a,$(BUSYBOX_APPLETS),'bin/$(a)@busybox'))

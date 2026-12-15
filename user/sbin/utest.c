@@ -23,7 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TIME_LIMIT 30   /* seconds per test program */
+#define TIME_LIMIT 60   /* seconds per test program (QEMU without KVM is slow) */
 #define MAX_TESTS 256
 
 static int cmp(const void *a, const void *b)
