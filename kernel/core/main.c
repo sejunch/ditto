@@ -30,6 +30,7 @@
 #include <kernel/time.h>
 #include <kernel/timer.h>
 #include <kernel/sched.h>
+#include <kernel/net.h>
 #include <kernel/power.h>
 #include <kernel/syscall.h>
 #include <arch/fpu.h>
@@ -73,6 +74,8 @@ static void kernel_init(void *arg)
     mount_initial_filesystems();
     pci_init();                     /* finds the disks, which appear in /dev */
     virtio_blk_init();
+    net_init();                     /* loopback and the stack's own thread */
+    virtio_net_init();              /* network cards, if any */
     if (boot_cmdline_has("ktest")) {
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);

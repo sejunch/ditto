@@ -4,6 +4,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/net.h>
 #include "procfs.h"
 
 #include <kernel/block.h>
@@ -368,6 +369,21 @@ static int show_pci(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+/* /proc/net: the network, in Linux's formats (net-tools and ss read them). */
+#define NET_SHOW(name, fn)                                      \
+    static int show_net_##name(struct pctx *c, struct sbuf *s)  \
+    {                                                           \
+        (void)c;                                                \
+        fn(s);                                                  \
+        return 0;                                               \
+    }
+NET_SHOW(dev, netif_describe)
+NET_SHOW(route, route_describe)
+NET_SHOW(arp, arp_describe)
+NET_SHOW(tcp, tcp_describe)
+NET_SHOW(udp, udp_describe)
+NET_SHOW(unix, unix_describe)
+
 /* The tree.  Each entry names its directory by index, so keep the order. */
 enum {
     D_ROOT, E_SELF, E_THREAD_SELF, E_MEMINFO, E_UPTIME, E_LOADAVG, E_CPUINFO, E_VERSION,
@@ -375,6 +391,7 @@ enum {
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
     E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS,
+    D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
     N_FIXED
 };
 
@@ -409,5 +426,12 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_PARTITIONS] = { "partitions", D_ROOT, FK_FILE, 0444, show_partitions, NULL, NULL },
     [E_DITTO_PCI] = { "pci", D_DITTO, FK_FILE, 0444, show_pci, NULL, NULL },
     [E_DITTO_DFS] = { "dittofs", D_DITTO, FK_FILE, 0444, show_dittofs, NULL, NULL },
+    [D_NET] = { "net", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_NET_DEV] = { "dev", D_NET, FK_FILE, 0444, show_net_dev, NULL, NULL },
+    [E_NET_ROUTE] = { "route", D_NET, FK_FILE, 0444, show_net_route, NULL, NULL },
+    [E_NET_ARP] = { "arp", D_NET, FK_FILE, 0444, show_net_arp, NULL, NULL },
+    [E_NET_TCP] = { "tcp", D_NET, FK_FILE, 0444, show_net_tcp, NULL, NULL },
+    [E_NET_UDP] = { "udp", D_NET, FK_FILE, 0444, show_net_udp, NULL, NULL },
+    [E_NET_UNIX] = { "unix", D_NET, FK_FILE, 0444, show_net_unix, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

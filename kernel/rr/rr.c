@@ -385,6 +385,8 @@ static bool may_block(uint64_t nr, const uint64_t *a)
     case SYS_rt_sigsuspend: case SYS_rt_sigtimedwait: case SYS_wait4: case SYS_waitid:
     case SYS_sched_yield: case SYS_vfork: case SYS_sendfile: case SYS_copy_file_range:
     case SYS_fsync: case SYS_fdatasync: case SYS_sync: case SYS_syncfs: case SYS_msync:
+    case SYS_accept: case SYS_accept4: case SYS_connect: case SYS_sendto: case SYS_recvfrom:
+    case SYS_sendmsg: case SYS_recvmsg:
         return true;
     case SYS_clone:
         return a[0] & CLONE_VFORK;
