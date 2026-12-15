@@ -153,12 +153,24 @@ static void d_unlink(struct dentry *d)
     }
 }
 
+static bool name_eq_fold(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+        int x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+
 static struct dentry *d_find(struct dentry *dir, const char *name)
 {
+    bool fold = dir->inode && dir->inode->sb && dir->inode->sb->fold_case;
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &dir->children) {
         struct dentry *c = deck_entry(pos, struct dentry, sibling);
-        if (strcmp(c->name, name) == 0) return c;
+        if (fold ? name_eq_fold(c->name, name) : strcmp(c->name, name) == 0) return c;
     }
     return NULL;
 }
@@ -1015,6 +1027,8 @@ void vfs_init(void)
     dittofs_register();
     extern void ext4_register(void);
     ext4_register();
+    extern void fat_register(void);
+    fat_register();
     /* Named "ramfs", not Linux's "rootfs": tools such as BusyBox's df
      * skip a mount called rootfs, so `df /` would find no mount. */
     int r = vfs_mount("ramfs", "/", "ramfs", 0, NULL);

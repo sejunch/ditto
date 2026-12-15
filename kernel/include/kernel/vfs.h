@@ -217,6 +217,7 @@ struct super {
     bool no_dcache;                 /* names come and go on their own: don't cache dentries */
     bool free_unused;               /* free inodes at their last reference, linked or not */
     bool exact_blocks;              /* inode->blocks is right even when 0 (no estimate from size) */
+    bool fold_case;                 /* names match without regard to ASCII case (FAT) */
     spinlock_t inodes_lock;
     struct deck inodes;
 };

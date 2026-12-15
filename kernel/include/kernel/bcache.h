@@ -38,6 +38,7 @@ struct buf {
     uint64_t blockno;               /* in 4 KiB blocks from the start of bd */
     uint8_t *data;
     uint32_t flags;
+    uint8_t dmask;                  /* dirty 512-byte sectors (bdirty_range); 0 with B_DIRTY: all */
     int refs;
     struct mutex io;                /* held while the block is read in */
     struct deck_node hash, lru;
@@ -52,6 +53,9 @@ struct buf *bhold(struct buf *b);   /* one more reference */
 /* The cached buffer for the block, with a reference, or NULL if none. */
 struct buf *bpeek(struct blkdev *bd, uint64_t blockno);
 void bdirty(struct buf *b);         /* the data changed (also marks it valid) */
+/* Only bytes [off, off+len) changed: bwrite writes just the sectors that
+ * hold them (so a FAT update does not rewrite the boot sector beside it). */
+void bdirty_range(struct buf *b, uint32_t off, uint32_t len);
 int bwrite(struct buf *b);          /* write it now; clears B_DIRTY */
 /* Write a run of buffers for consecutive blocks with as few requests as
  * the device allows; clears B_DIRTY on each.  Order of bs[] is kept. */

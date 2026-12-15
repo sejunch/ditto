@@ -93,6 +93,14 @@ struct buf *bget(struct blkdev *bd, uint64_t blockno)
     return b ? b : ERR_PTR(-ENOMEM);
 }
 
+static uint32_t avail(struct blkdev *bd, uint64_t blockno)
+{
+    uint64_t first = blockno * BC_SECTORS;
+    if (first >= bd->nsectors) return 0;
+    uint64_t left = bd->nsectors - first;
+    return left < BC_SECTORS ? (uint32_t)left : BC_SECTORS;
+}
+
 struct buf *bread(struct blkdev *bd, uint64_t blockno)
 {
     struct buf *b = bget(bd, blockno);
@@ -101,7 +109,11 @@ struct buf *bread(struct blkdev *bd, uint64_t blockno)
     mutex_lock(&b->io);
     int r = 0;
     if (!(b->flags & B_VALID)) {
-        r = blk_rw(bd, blockno * BC_SECTORS, BC_SECTORS, b->data, false);
+        /* The last block of a device whose size is not a multiple of
+         * 4 KiB: read what there is, the rest reads as zeros. */
+        uint32_t n = avail(bd, blockno);
+        r = n ? blk_rw(bd, blockno * BC_SECTORS, n, b->data, false) : -EIO;
+        if (!r && n < BC_SECTORS) memset(b->data + n * SECTOR_SIZE, 0, (BC_SECTORS - n) * SECTOR_SIZE);
         if (!r) b->flags |= B_VALID;
     }
     mutex_unlock(&b->io);
@@ -144,6 +156,7 @@ void brelse(struct buf *b)
 
 static void mark_clean(struct buf *b)
 {
+    b->dmask = 0;
     if (b->flags & B_DIRTY) {
         b->flags &= ~B_DIRTY;
         __atomic_sub_fetch(&ndirty, 1, __ATOMIC_RELAXED);
@@ -152,6 +165,7 @@ static void mark_clean(struct buf *b)
 
 void bdirty(struct buf *b)
 {
+    b->dmask = 0xFF;
     if (!(b->flags & B_DIRTY)) {
         b->flags |= B_DIRTY;
         __atomic_add_fetch(&ndirty, 1, __ATOMIC_RELAXED);
@@ -159,9 +173,34 @@ void bdirty(struct buf *b)
     b->flags |= B_VALID;
 }
 
+void bdirty_range(struct buf *b, uint32_t off, uint32_t len)
+{
+    if (!len) return;
+    uint32_t first = off / SECTOR_SIZE, last = (off + len - 1) / SECTOR_SIZE;
+    if (last >= BC_SECTORS) last = BC_SECTORS - 1;
+    uint8_t m = (b->flags & B_DIRTY) ? b->dmask : 0;
+    for (uint32_t i = first; i <= last; i++) m |= (uint8_t)(1u << i);
+    bdirty(b);
+    b->dmask = m;
+}
+
 int bwrite(struct buf *b)
 {
-    int r = blk_rw(b->bd, b->blockno * BC_SECTORS, BC_SECTORS, b->data, true);
+    uint32_t n = avail(b->bd, b->blockno);
+    uint8_t m = b->dmask ? b->dmask : 0xFF;
+    int r = n ? 0 : -EIO;
+    if (m == 0xFF && n == BC_SECTORS) {
+        r = blk_rw(b->bd, b->blockno * BC_SECTORS, BC_SECTORS, b->data, true);
+    } else {
+        /* Only the changed sectors, a run at a time. */
+        for (uint32_t i = 0; i < n && !r;) {
+            if (!(m & (1u << i))) { i++; continue; }
+            uint32_t j = i;
+            while (j < n && (m & (1u << j))) j++;
+            r = blk_rw(b->bd, b->blockno * BC_SECTORS + i, j - i, b->data + i * SECTOR_SIZE, true);
+            i = j;
+        }
+    }
     if (!r) {
         b->flags |= B_VALID;
         mark_clean(b);

@@ -14,11 +14,14 @@ QEMU = os.environ.get("QEMU", "qemu-system-x86_64")
 
 
 class Ditto:
-    def __init__(self, kernel, initrd, disks=(), mem="1024M", append="console=ttyS0"):
+    def __init__(self, kernel, initrd, disks=(), mem="1024M", append="console=ttyS0",
+                 drives=()):
         cmd = [QEMU, "-m", mem, "-no-reboot", "-kernel", kernel, "-initrd", initrd,
                "-append", append, "-display", "none", "-serial", "stdio", "-monitor", "none"]
         for d in disks:
             cmd += ["-drive", f"file={d},if=virtio,format=raw"]
+        for d in drives:            # raw -drive specs, e.g. fat:rw:16:DIR
+            cmd += ["-drive", d]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
         self.buf = b""
@@ -56,6 +59,17 @@ class Ditto:
         body = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", body.replace("\r", ""))
         lines = [l for l in body.split("\n") if l.strip() and "root@ditto" not in l]
         return "\n".join(lines), status
+
+    def poweroff(self, t=60):
+        """Power off cleanly, so QEMU writes back what it buffers (vvfat)."""
+        self.p.stdin.write(b"poweroff\n")
+        self.p.stdin.flush()
+        try:
+            self.p.wait(t)
+            return True
+        except subprocess.TimeoutExpired:
+            self.close()
+            return False
 
     def close(self):
         self.p.kill()

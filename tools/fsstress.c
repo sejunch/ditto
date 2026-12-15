@@ -23,6 +23,13 @@
  *   links            short and long symlinks, hard links
  *   frag_b is then deleted, giving back its blocks and tree nodes
  *
+ *     fsstress write|verify DIR fat
+ *
+ * is the same for FAT, which has no links, holes, owners or modes: the
+ * links are left out, the sparse file must read as zeros where nothing
+ * was written (FAT fills the gap), and names/ checks long names (Korean,
+ * an emoji, 200 characters), case-insensitive lookups and 8.3 names.
+ *
  * SPDX-License-Identifier: MIT
  */
 #define _GNU_SOURCE
@@ -40,10 +47,11 @@
 
 #define BS 4096
 #define FRAG_BLOCKS 1500
-#define SPARSE_FAR (64ll << 20)
+#define SPARSE_FAR (fat ? (8ll << 20) : (64ll << 20))
 
 static int failures;
 static char dir[512];
+static bool fat;
 
 static void fail(const char *fmt, ...)
 {
@@ -164,7 +172,7 @@ static void check_sparse(void)
     check_range(P("sparse"), 3, SPARSE_FAR - BS, BS, true);
     check_range(P("sparse"), 3, SPARSE_FAR, BS, false);
     struct stat st;
-    if (!stat(P("sparse"), &st) && st.st_blocks > 64) fail("sparse: %lld blocks allocated", (long long)st.st_blocks);
+    if (!fat && !stat(P("sparse"), &st) && st.st_blocks > 64) fail("sparse: %lld blocks allocated", (long long)st.st_blocks);
 }
 
 static void write_trunc(void)
@@ -240,7 +248,7 @@ static void check_tree(void)
     if (stat(P("tree"), &st)) { fail("stat tree"); return; }
     if (st.st_nlink != 2 + 9) fail("tree: %lu links, not 11", (unsigned long)st.st_nlink);
     if (stat(P("tree/d10"), &st) || st.st_nlink != 4) fail("tree/d10: wrong link count");
-    if (stat(P("tree/d10/moved/inner"), &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 0777) != 0700)
+    if (stat(P("tree/d10/moved/inner"), &st) || !S_ISDIR(st.st_mode) || (!fat && (st.st_mode & 0777) != 0700))
         fail("tree/d10/moved/inner is wrong");
     int fd = open(P("tree/d10/moved/.."), O_RDONLY | O_DIRECTORY);
     if (fd < 0) fail("tree/d10/moved/.. does not open");
@@ -270,10 +278,143 @@ static void check_links(void)
     check_range(P("short_link"), 1, 0, BS, false);
 }
 
+/* FAT: long and short names, case. */
+static const char *const names[] = {
+    "한글 이름 테스트.txt", "MixedCase.Name", "UPPER.TXT", "lower.txt", "name with   spaces",
+    "\xF0\x9F\x98\x80 smile.txt", "dots.in.the.name.tar.gz", ".hidden-start", "x",
+};
+
+static void long200(char *out)
+{
+    for (int i = 0; i < 200; i++) out[i] = (char)('a' + i % 26);
+    out[200] = 0;
+}
+
+static void put_text(const char *path, const char *text)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) { fail("create %s: %s", path, strerror(errno)); return; }
+    if (write(fd, text, strlen(text)) != (ssize_t)strlen(text)) fail("write %s", path);
+    close(fd);
+}
+
+static void check_text(const char *path, const char *text)
+{
+    char got[512];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fail("open %s: %s", path, strerror(errno)); return; }
+    ssize_t n = read(fd, got, sizeof got - 1);
+    close(fd);
+    got[n > 0 ? n : 0] = 0;
+    if (strcmp(got, text)) fail("%s holds \"%s\"", path, got);
+}
+
+static void write_names(void)
+{
+    must(mkdir(P("names"), 0755), "mkdir names");
+    char l[256];
+    long200(l);
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) put_text(P("names/%s", names[i]), names[i]);
+    put_text(P("names/%s", l), "long");
+    /* Another case of an existing name is the same name. */
+    int fd = open(P("names/MIXEDCASE.NAME"), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd >= 0 || errno != EEXIST) fail("creating MIXEDCASE.NAME beside MixedCase.Name did not say EEXIST");
+    if (fd >= 0) close(fd);
+    must(rename(P("names/lower.txt"), P("names/Renamed Lower.txt")), "rename lower.txt");
+    /* Names a FAT volume cannot hold. */
+    if (open(P("names/a:b"), O_WRONLY | O_CREAT, 0644) >= 0 || errno != EINVAL) fail("a:b was accepted");
+}
+
+static void check_names(void)
+{
+    char l[256];
+    long200(l);
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        if (!strcmp(names[i], "lower.txt")) continue;
+        check_text(P("names/%s", names[i]), names[i]);
+    }
+    check_text(P("names/%s", l), "long");
+    check_text(P("names/Renamed Lower.txt"), "lower.txt");
+    check_text(P("names/upper.txt"), "UPPER.TXT");
+    check_text(P("names/mixedcase.NAME"), "MixedCase.Name");
+    if (access(P("names/lower.txt"), F_OK) == 0) fail("lower.txt is still there after the rename");
+    /* readdir gives the names exactly as they were made. */
+    int found = 0;
+    DIR *d = opendir(P("names"));
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+            if (!strcmp(e->d_name, names[i]) || !strcmp(e->d_name, l) || !strcmp(e->d_name, "Renamed Lower.txt")) {
+                found++;
+                break;
+            }
+    if (d) closedir(d);
+    if (found != (int)(sizeof names / sizeof *names) + 1) fail("names: readdir shows %d of the names", found);
+}
+
+/* sum DIR: one line per file, "crc32 size path", in readdir order, then
+ * per directory sorted by the caller. CRC-32 is zlib's, so the host can
+ * compute the same with zlib.crc32. */
+static uint32_t crc_table[256];
+
+static uint32_t crc32_buf(uint32_t c, const unsigned char *p, size_t n)
+{
+    if (!crc_table[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; k++) v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+            crc_table[i] = v;
+        }
+    c = ~c;
+    while (n--) c = crc_table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+
+static void sum_tree(const char *path, const char *rel)
+{
+    DIR *d = opendir(path);
+    if (!d) { fail("opendir %s: %s", path, strerror(errno)); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char full[4096], r[4096];
+        snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+        snprintf(r, sizeof r, "%s/%s", rel, e->d_name);
+        struct stat st;
+        if (lstat(full, &st)) { fail("stat %s: %s", full, strerror(errno)); continue; }
+        if (S_ISDIR(st.st_mode)) {
+            printf("dir %s\n", r);
+            sum_tree(full, r);
+            continue;
+        }
+        int fd = open(full, O_RDONLY);
+        if (fd < 0) { fail("open %s: %s", full, strerror(errno)); continue; }
+        static unsigned char buf[65536];
+        uint32_t c = 0;
+        uint64_t total = 0;
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof buf)) > 0) { c = crc32_buf(c, buf, n); total += n; }
+        if (n < 0) fail("read %s: %s", full, strerror(errno));
+        close(fd);
+        if (total != (uint64_t)st.st_size)
+            fail("%s: read %llu bytes, size says %llu", full,
+                 (unsigned long long)total, (unsigned long long)st.st_size);
+        printf("%08x %llu %s\n", c, (unsigned long long)total, r);
+    }
+    closedir(d);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 3 || (strcmp(argv[1], "write") && strcmp(argv[1], "verify"))) {
-        fprintf(stderr, "usage: fsstress write|verify DIR\n");
+    if (argc == 3 && !strcmp(argv[1], "sum")) {
+        setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+        sum_tree(argv[2], "");
+        printf("fsstress: sum %s: %s\n", argv[2], failures ? "FAILED" : "ok");
+        return failures ? 1 : 0;
+    }
+    fat = argc == 4 && !strcmp(argv[3], "fat");
+    if ((argc != 3 && !fat) || (strcmp(argv[1], "write") && strcmp(argv[1], "verify"))) {
+        fprintf(stderr, "usage: fsstress write|verify DIR [fat] | fsstress sum DIR\n");
         return 2;
     }
     snprintf(dir, sizeof dir, "%s", argv[2]);
@@ -288,8 +429,13 @@ int main(int argc, char **argv)
         check_many();
         write_tree();
         check_tree();
-        write_links();
-        check_links();
+        if (fat) {
+            write_names();
+            check_names();
+        } else {
+            write_links();
+            check_links();
+        }
         must(unlink(P("frag_b")), "unlink frag_b");
         sync();
     } else {
@@ -299,7 +445,8 @@ int main(int argc, char **argv)
         check_trunc();
         check_many();
         check_tree();
-        check_links();
+        if (fat) check_names();
+        else check_links();
     }
     printf("fsstress: %s %s: %s\n", argv[1], dir, failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
