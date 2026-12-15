@@ -1,0 +1,1338 @@
+/*
+ * dwin: Ditto's display server and window manager.
+ *
+ * It takes the screen (/dev/fb0, with the text console switched off), the
+ * keyboard (/dev/tty1 as key codes) and the mouse (/dev/input/mice), and
+ * shares them between programs that connect to its socket (proto.h).
+ * Every window is a picture in shared memory that its program draws;
+ * dwin puts the pictures together with their frames, a task bar, a start
+ * menu and the pointer, and only redraws the parts of the screen that
+ * changed.
+ *
+ * The windows are a deck (user/lib/deck.h): the front is the window on
+ * top, which also has the keyboard.  Clicking a window moves it to the
+ * front; Alt+Tab sends the front window to the back, so the next one
+ * comes up, and going round the deck visits them all.
+ *
+ * Keys:   Alt+Tab        next window          Alt+F4   close the window
+ *         한/영, Right Alt, Shift+Space: Hangul (2-set) on/off
+ *         Windows key    start menu           Ctrl+Alt+Backspace  quit
+ *
+ * usage: dwin [-e PROGRAM]...      PROGRAM is started once the screen is up
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "gfx.h"
+#include "proto.h"
+#include "../lib/deck.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/kd.h>
+#include <lib/hangul.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---- looks ---- */
+
+#define TITLE_H   24            /* title bar, below the 1-pixel border */
+#define BORDER    1
+#define SHADOW    5
+#define BAR_H     30            /* task bar */
+#define GRIP      14            /* resize corner */
+#define MENU_W    200
+#define MENU_ROW  28
+
+#define C_TITLE_TOP    0x4a7fc0
+#define C_TITLE_BOT    0x2f5f99
+#define C_TITLE_OFF_T  0x8a929c
+#define C_TITLE_OFF_B  0x6d757f
+#define C_BORDER       0x1d2a38
+#define C_BAR          0x1b2430
+#define C_BAR_HI       0x34465c
+#define C_BAR_TEXT     0xe8edf2
+#define C_MENU         0xf4f6f8
+#define C_MENU_HI      0x3f78c0
+#define C_MENU_TEXT    0x1b2430
+
+/* ---- the screen ---- */
+
+static int W, H;
+static uint32_t *fb;            /* /dev/fb0, mapped */
+static int fb_stride;           /* pixels */
+static size_t fb_len;
+static surface back;            /* the picture being put together */
+static surface wallpaper;
+
+#define MAX_DAMAGE 24
+static rect damage[MAX_DAMAGE];
+static int ndamage;
+
+static void damage_add(rect r)
+{
+    r = rect_and(r, mkrect(0, 0, W, H));
+    if (rect_empty(r)) return;
+    for (int i = 0; i < ndamage; i++) {
+        rect u = rect_or(damage[i], r);
+        long ua = (long)u.w * u.h, sum = (long)damage[i].w * damage[i].h + (long)r.w * r.h;
+        if (ua <= sum + sum / 4) {              /* close enough: one rect */
+            damage[i] = u;
+            return;
+        }
+    }
+    if (ndamage == MAX_DAMAGE) {
+        for (int i = 1; i < ndamage; i++) damage[0] = rect_or(damage[0], damage[i]);
+        ndamage = 1;
+        damage[0] = rect_or(damage[0], r);
+        return;
+    }
+    damage[ndamage++] = r;
+}
+
+/* ---- clients and windows ---- */
+
+struct client {
+    struct deck_node node;
+    int fd;
+};
+
+struct window {
+    struct deck_node node;      /* in `windows`: front is on top */
+    struct client *c;
+    uint32_t id;
+    int x, y, w, h;             /* the picture, on the screen */
+    surface pic;
+    void *map;
+    size_t map_len;
+    uint32_t flags;
+    char title[DW_TITLE_MAX];
+    bool minimized, maximized;
+    rect saved;                 /* where it was before maximizing */
+};
+
+static struct deck clients = DECK_INIT(clients);
+static struct deck windows = DECK_INIT(windows);
+static int listen_fd = -1;
+
+static struct window *top(void)
+{
+    return deck_empty(&windows) ? NULL : deck_entry(deck_front(&windows), struct window, node);
+}
+
+/* The window with the keyboard: the top one, unless it is minimized. */
+static struct window *focused(void)
+{
+    struct window *w = top();
+    return w && !w->minimized ? w : NULL;
+}
+
+static rect frame_of(const struct window *w)
+{
+    return mkrect(w->x - BORDER, w->y - TITLE_H - BORDER, w->w + 2 * BORDER, w->h + TITLE_H + 2 * BORDER);
+}
+
+static rect extent_of(const struct window *w)          /* frame and shadow */
+{
+    rect f = frame_of(w);
+    return mkrect(f.x, f.y, f.w + SHADOW, f.h + SHADOW);
+}
+
+static rect title_of(const struct window *w)
+{
+    return mkrect(w->x, w->y - TITLE_H, w->w, TITLE_H);
+}
+
+enum { B_CLOSE, B_MAX, B_MIN, NBUTTONS };
+
+static rect button_of(const struct window *w, int which)
+{
+    return mkrect(w->x + w->w - 26 * (which + 1), w->y - TITLE_H + 3, 22, TITLE_H - 6);
+}
+
+static rect grip_of(const struct window *w)
+{
+    return mkrect(w->x + w->w - GRIP, w->y + w->h - GRIP, GRIP + BORDER, GRIP + BORDER);
+}
+
+static void damage_window(struct window *w) { damage_add(extent_of(w)); }
+
+static void send_to(struct client *c, const void *msg, size_t len)
+{
+    /* Never wait on a program: a slow one loses events, not the screen. */
+    send(c->fd, msg, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+static void send_focus(struct window *w, bool on)
+{
+    if (!w) return;
+    struct dw_ev_focus f = { { DW_EV_FOCUS, w->id }, on };
+    send_to(w->c, &f, sizeof f);
+}
+
+static void set_preedit(uint32_t cp);
+
+/* Bring w to the front of the deck: on top, with the keyboard. */
+static void raise_window(struct window *w)
+{
+    struct window *old = focused();
+    if (top() != w) {
+        deck_remove(&windows, &w->node);
+        deck_push_front(&windows, &w->node);
+    }
+    w->minimized = false;
+    damage_window(w);
+    if (old != w) {
+        set_preedit(0);
+        if (old) { send_focus(old, false); damage_window(old); }
+        send_focus(w, true);
+    }
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+static void unmap_window(struct window *w)
+{
+    if (w->map) munmap(w->map, w->map_len);
+    w->map = NULL;
+    w->pic = (surface){ 0 };
+}
+
+static void destroy_window(struct window *w)
+{
+    bool was_top = top() == w;
+    damage_window(w);
+    deck_remove(&windows, &w->node);
+    unmap_window(w);
+    free(w);
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+    if (was_top) {
+        set_preedit(0);
+        /* The next window that is not minimized gets the keyboard. */
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &windows) {
+            struct window *n = deck_entry(pos, struct window, node);
+            if (!n->minimized) { raise_window(n); break; }
+        }
+    }
+}
+
+static void drop_client(struct client *c)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {
+        struct window *w = deck_entry(pos, struct window, node);
+        if (w->c == c) destroy_window(w);
+    }
+    deck_remove(&clients, &c->node);
+    close(c->fd);
+    free(c);
+}
+
+/* ---- drawing ---- */
+
+/* A view of the back buffer over r: drawing at screen coordinates minus
+ * (r.x, r.y) lands inside r and nowhere else. */
+static surface view_of(rect r)
+{
+    return (surface){ back.px + (long)r.y * back.stride + r.x, r.w, r.h, back.stride };
+}
+
+static void make_wallpaper(void)
+{
+    wallpaper = (surface){ calloc((size_t)W * H, 4), W, H, W };
+    if (!wallpaper.px) { perror("dwin"); exit(1); }
+    fill_gradient(&wallpaper, mkrect(0, 0, W, H), 0x24476b, 0x0e1a28);
+    /* Soft circles, like light on water. */
+    for (int i = 0; i < 6; i++) {
+        int cx = W * (2 * i + 1) / 12, cy = H / 3 + (i % 3) * H / 7, r = 60 + 25 * (i % 4);
+        for (int k = r; k > 0; k -= 6) {
+            surface *s = &wallpaper;
+            for (int y = -k; y <= k; y += 2) {
+                int w = 0;
+                while ((w + 1) * (w + 1) + y * y <= k * k) w++;
+                fill_blend(s, mkrect(cx - w, cy + y, 2 * w + 1, 2), 0x05ffffff);
+            }
+        }
+    }
+    const char *name = "Ditto";
+    int tw = text_width(name) * 6;
+    rect all = surface_rect(&wallpaper);
+    draw_text_scaled(&wallpaper, (W - tw) / 2 + 3, H / 2 - 110 + 3, name, 0x0a1622, 6, all);
+    draw_text_scaled(&wallpaper, (W - tw) / 2, H / 2 - 110, name, 0xdbe7f3, 6, all);
+    const char *by = "천세준이 설계한 운영체제";
+    draw_text_scaled(&wallpaper, (W - text_width(by) * 2) / 2, H / 2 - 4, by, 0x9fb8d0, 2, all);
+    const char *hint = "시작 메뉴: 왼쪽 아래 · 창 바꾸기: Alt+Tab · 한/영: 오른쪽 Alt";
+    draw_text(&wallpaper, (W - text_width(hint)) / 2, H / 2 + 40, hint, 0x7f98b0, all);
+}
+
+static void draw_button(surface *v, rect r, int which, bool on, int ox, int oy)
+{
+    r.x -= ox;
+    r.y -= oy;
+    uint32_t bg = which == B_CLOSE ? (on ? 0xd8504a : 0xc0433e) : (on ? 0x5a8fd0 : 0x3d6aa3);
+    if (!on && which != B_CLOSE) bg = 0x00000000;
+    if (bg) fill(v, r, bg);
+    const char *g = which == B_CLOSE ? "\xe2\x9c\x95" : which == B_MAX ? "\xe2\x96\xa1" : "_";
+    int gw = text_width(g);
+    draw_text(v, r.x + (r.w - gw) / 2, r.y + (r.h - FONT_H) / 2, g, 0xffffff, surface_rect(v));
+}
+
+static int hover_button = -1;   /* title-bar button under the pointer, of the top window */
+
+static void draw_window(surface *v, struct window *w, int ox, int oy)
+{
+    bool on = focused() == w;
+    rect f = frame_of(w);
+    rect all = surface_rect(v);
+    /* Shadow below and to the right. */
+    fill_blend(v, mkrect(f.x + SHADOW - ox, f.y + f.h - oy, f.w, SHADOW), 0x50000000);
+    fill_blend(v, mkrect(f.x + f.w - ox, f.y + SHADOW - oy, SHADOW, f.h - SHADOW), 0x50000000);
+    frame(v, mkrect(f.x - ox, f.y - oy, f.w, f.h), C_BORDER);
+    rect t = title_of(w);
+    fill_gradient(v, mkrect(t.x - ox, t.y - oy, t.w, t.h), on ? C_TITLE_TOP : C_TITLE_OFF_T,
+                  on ? C_TITLE_BOT : C_TITLE_OFF_B);
+    char title[DW_TITLE_MAX + 4];
+    int room = w->w - 3 * 26 - 16;
+    text_fit(w->title, room > 0 ? room : 0, title, sizeof title);
+    draw_text(v, t.x + 9 - ox, t.y + 5 - oy, title, 0x10202e, all);        /* engraved */
+    draw_text(v, t.x + 8 - ox, t.y + 4 - oy, title, 0xffffff, all);
+    for (int b = 0; b < NBUTTONS; b++) {
+        if (b != B_CLOSE && (w->flags & DW_NORESIZE)) continue;
+        draw_button(v, button_of(w, b), b, on && hover_button == b, ox, oy);
+    }
+    if (w->pic.px) {
+        blit(v, w->x - ox, w->y - oy, &w->pic, surface_rect(&w->pic), all);
+        /* A program slow to answer a resize: the rest stays plain. */
+        if (w->pic.w < w->w) fill(v, mkrect(w->x + w->pic.w - ox, w->y - oy, w->w - w->pic.w, w->h), 0xdde2e8);
+        if (w->pic.h < w->h) fill(v, mkrect(w->x - ox, w->y + w->pic.h - oy, w->w, w->h - w->pic.h), 0xdde2e8);
+    }
+    if (!(w->flags & DW_NORESIZE) && !w->maximized) {
+        rect g = grip_of(w);
+        for (int i = 3; i < GRIP; i += 4)
+            line(v, g.x + i - ox, g.y + GRIP - 2 - oy, g.x + GRIP - 2 - ox, g.y + i - oy, 0x8090a0, 1);
+    }
+}
+
+/* ---- the task bar and the start menu ---- */
+
+static bool menu_open;
+/* DWIN_DEBUG=file: where the pointer is after every mouse packet, and
+ * what the clicks did, so a test driving the mouse from outside
+ * (tools/wintest.py) can aim and follow. */
+static int debug_fd = -1;
+static int menu_hover = -1;
+static bool hangul_on;
+static char clock_text[32];
+
+struct menu_item { const char *label; const char *program; };
+static const struct menu_item menu[] = {
+    { "터미널", "/bin/dterm" },
+    { "시계", "/bin/dclock" },
+    { "시스템 정보", "/bin/dmon" },
+    { "그림판", "/bin/dpaint" },
+    { NULL, NULL },                             /* a line */
+    { "창 시스템 끝내기", NULL },
+};
+#define NMENU ((int)(sizeof menu / sizeof menu[0]))
+
+static rect menu_rect(void)
+{
+    return mkrect(4, H - BAR_H - 8 - NMENU * MENU_ROW - 28, MENU_W, NMENU * MENU_ROW + 32);
+}
+
+static rect start_rect(void) { return mkrect(4, H - BAR_H + 3, 64, BAR_H - 6); }
+
+/* The task bar's buttons, one per window, oldest first. */
+#define MAX_TASKS 16
+static int task_buttons(struct window **ws, rect *rs)
+{
+    int n = 0;
+    struct deck_node *pos, *tmp;
+    deck_for_each_reverse(pos, tmp, &windows) {
+        if (n == MAX_TASKS) break;
+        ws[n++] = deck_entry(pos, struct window, node);
+    }
+    /* Stable order: by id, so the buttons do not jump when focus moves. */
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && ws[j - 1]->id > ws[j]->id; j--) {
+            struct window *t = ws[j]; ws[j] = ws[j - 1]; ws[j - 1] = t;
+        }
+    int x = 76, avail = W - x - 150, bw = n ? avail / n : 0;
+    if (bw > 180) bw = 180;
+    for (int i = 0; i < n; i++) rs[i] = mkrect(x + i * bw, H - BAR_H + 3, bw - 4, BAR_H - 6);
+    return n;
+}
+
+static void draw_bar(surface *v, int ox, int oy)
+{
+    rect all = surface_rect(v);
+    fill_gradient(v, mkrect(-ox, H - BAR_H - oy, W, BAR_H), 0x26313f, C_BAR);
+    hline(v, -ox, H - BAR_H - oy, W, 0x3d4d61);
+    rect s = start_rect();
+    fill_gradient(v, mkrect(s.x - ox, s.y - oy, s.w, s.h), menu_open ? 0x4f8ad2 : 0x3f78c0,
+                  menu_open ? 0x2f5f99 : 0x2c5a8c);
+    draw_text(v, s.x + (s.w - text_width("시작")) / 2 - ox, s.y + 4 - oy, "시작", 0xffffff, all);
+
+    struct window *ws[MAX_TASKS];
+    rect rs[MAX_TASKS];
+    int n = task_buttons(ws, rs);
+    for (int i = 0; i < n; i++) {
+        rect r = rs[i];
+        bool on = focused() == ws[i];
+        fill(v, mkrect(r.x - ox, r.y - oy, r.w, r.h), on ? C_BAR_HI : 0x222c39);
+        if (on) hline(v, r.x - ox, r.y + r.h - 2 - oy, r.w, 0x5a9ae6);
+        char t[DW_TITLE_MAX + 4];
+        text_fit(ws[i]->title, r.w - 12, t, sizeof t);
+        draw_text(v, r.x + 6 - ox, r.y + 4 - oy, t, ws[i]->minimized ? 0x8b98a8 : C_BAR_TEXT, all);
+    }
+    /* 한/A and the clock on the right. */
+    int cw = text_width(clock_text);
+    draw_text(v, W - cw - 10 - ox, H - BAR_H + 7 - oy, clock_text, C_BAR_TEXT, all);
+    rect ime = mkrect(W - cw - 44, H - BAR_H + 5, 24, 20);
+    fill(v, mkrect(ime.x - ox, ime.y - oy, ime.w, ime.h), hangul_on ? 0x3f78c0 : 0x3a4656);
+    const char *m = hangul_on ? "한" : "A";
+    draw_text(v, ime.x + (ime.w - text_width(m)) / 2 - ox, ime.y + 2 - oy, m, 0xffffff, all);
+}
+
+static void draw_menu(surface *v, int ox, int oy)
+{
+    rect all = surface_rect(v);
+    rect m = menu_rect();
+    fill_blend(v, mkrect(m.x + 4 - ox, m.y + 4 - oy, m.w, m.h), 0x60000000);
+    fill(v, mkrect(m.x - ox, m.y - oy, m.w, m.h), C_MENU);
+    frame(v, mkrect(m.x - ox, m.y - oy, m.w, m.h), 0x8a96a3);
+    fill_gradient(v, mkrect(m.x + 1 - ox, m.y + 1 - oy, m.w - 2, 26), 0x3f78c0, 0x2c5a8c);
+    draw_text(v, m.x + 10 - ox, m.y + 6 - oy, "Ditto", 0xffffff, all);
+    for (int i = 0; i < NMENU; i++) {
+        rect r = mkrect(m.x + 1, m.y + 30 + i * MENU_ROW, m.w - 2, MENU_ROW);
+        if (!menu[i].label) {
+            hline(v, r.x + 8 - ox, r.y + MENU_ROW / 2 - oy, r.w - 16, 0xc4ccd4);
+            continue;
+        }
+        bool hi = i == menu_hover;
+        if (hi) fill(v, mkrect(r.x - ox, r.y - oy, r.w, r.h), C_MENU_HI);
+        draw_text(v, r.x + 14 - ox, r.y + 6 - oy, menu[i].label, hi ? 0xffffff : C_MENU_TEXT, all);
+    }
+}
+
+/* ---- moving and resizing ---- */
+
+enum { NONE, MOVING, RESIZING, PRESSING } drag_mode;
+static struct window *drag_win;
+static int drag_dx, drag_dy;    /* pointer minus window position (moving) */
+static rect rubber;             /* the outline while resizing */
+static int press_button = -1;   /* title-bar button being pressed */
+
+static void damage_outline(rect r)
+{
+    damage_add(mkrect(r.x - 1, r.y - 1, r.w + 2, 3));
+    damage_add(mkrect(r.x - 1, r.y + r.h - 2, r.w + 2, 3));
+    damage_add(mkrect(r.x - 1, r.y - 1, 3, r.h + 2));
+    damage_add(mkrect(r.x + r.w - 2, r.y - 1, 3, r.h + 2));
+}
+
+static void draw_rubber(surface *v, int ox, int oy)
+{
+    rect r = mkrect(rubber.x - ox, rubber.y - oy, rubber.w, rubber.h);
+    frame(v, r, 0xffffff);
+    frame(v, mkrect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 0x2f5f99);
+}
+
+/* ---- the pointer ---- */
+
+static int px_, py_;            /* where it points */
+static uint32_t buttons_held;
+
+static const char *const arrow[] = {
+    "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ",
+    "X....X      ", "X.....X     ", "X......X    ", "X.......X   ", "X........X  ",
+    "X.........X ", "X......XXXXX", "X...X..X    ", "X..XX..X    ", "X.X  X..X   ",
+    "XX   X..X   ", "X     X..X  ", "      X..X  ", "       XX   ",
+};
+#define ARROW_W 12
+#define ARROW_H 19
+
+static rect pointer_rect(void) { return mkrect(px_, py_, ARROW_W, ARROW_H); }
+
+/* Draw the pointer straight onto the screen, within r. */
+static void draw_pointer(rect r)
+{
+    rect p = rect_and(pointer_rect(), r);
+    for (int y = p.y; y < p.y + p.h; y++)
+        for (int x = p.x; x < p.x + p.w; x++) {
+            char c = arrow[y - py_][x - px_];
+            if (c == 'X') fb[(long)y * fb_stride + x] = 0x000000;
+            else if (c == '.') fb[(long)y * fb_stride + x] = 0xffffff;
+        }
+}
+
+/* ---- putting the screen together ---- */
+
+static void compose(rect r)
+{
+    surface v = view_of(r);
+    blit(&v, 0, 0, &wallpaper, r, surface_rect(&v));
+    struct deck_node *pos, *tmp;
+    deck_for_each_reverse(pos, tmp, &windows) {         /* back to front */
+        struct window *w = deck_entry(pos, struct window, node);
+        if (w->minimized || rect_empty(rect_and(extent_of(w), r))) continue;
+        draw_window(&v, w, r.x, r.y);
+    }
+    if (drag_mode == RESIZING) draw_rubber(&v, r.x, r.y);
+    if (r.y + r.h > H - BAR_H) draw_bar(&v, r.x, r.y);
+    if (menu_open && !rect_empty(rect_and(menu_rect(), r))) draw_menu(&v, r.x, r.y);
+}
+
+static void flush_screen(void)
+{
+    for (int i = 0; i < ndamage; i++) {
+        rect r = damage[i];
+        compose(r);
+        copy_rect(fb, fb_stride, &back, r);
+        draw_pointer(r);
+    }
+    ndamage = 0;
+}
+
+static void move_pointer(int x, int y)
+{
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > W - 1) x = W - 1;
+    if (y > H - 1) y = H - 1;
+    if (x == px_ && y == py_) return;
+    damage_add(pointer_rect());
+    px_ = x;
+    py_ = y;
+    damage_add(pointer_rect());
+}
+
+/* ---- the keyboard ---- */
+
+static int tty_fd = -1;
+static struct termios tty_saved;
+static bool tty_saved_ok;
+static int saved_kbmode = K_UNICODE;
+static bool shift_l, shift_r, ctrl_l, ctrl_r, alt_l, alt_r, meta, caps;
+static struct hangul_ime ime;
+static uint32_t preedit_shown;
+
+/* US layout: what keys 2..57 type, plain and with Shift. */
+static const char plain[58] = {
+    0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 0, 0,
+    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 0, 0,
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
+    'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' ',
+};
+static const char shifted[58] = {
+    0, 0, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0, 0,
+    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 0, 0,
+    'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0, '|',
+    'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' ',
+};
+/* The keypad (Num Lock on), keys 71..83. */
+static const char keypad[13] = { '7', '8', '9', '-', '4', '5', '6', '+', '1', '2', '3', '0', '.' };
+
+static uint32_t mods(void)
+{
+    return (shift_l || shift_r ? DW_MOD_SHIFT : 0) | (ctrl_l || ctrl_r ? DW_MOD_CTRL : 0) |
+           (alt_l || alt_r ? DW_MOD_ALT : 0) | (meta ? DW_MOD_SUPER : 0);
+}
+
+static int put_utf8(char *o, uint32_t cp)
+{
+    if (cp < 0x80) { o[0] = (char)cp; return 1; }
+    if (cp < 0x800) { o[0] = (char)(0xC0 | cp >> 6); o[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    o[0] = (char)(0xE0 | cp >> 12);
+    o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    o[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+static void send_key(uint32_t code, bool down, const char *text)
+{
+    struct window *w = focused();
+    if (!w) return;
+    struct dw_ev_key k = { { DW_EV_KEY, w->id }, code, mods(), down, {0} };
+    if (text) strncpy(k.text, text, sizeof k.text - 1);
+    send_to(w->c, &k, sizeof k);
+}
+
+static void set_preedit(uint32_t cp)
+{
+    if (cp == preedit_shown) return;
+    preedit_shown = cp;
+    struct window *w = focused();
+    if (!w) return;
+    struct dw_ev_preedit p = { { DW_EV_PREEDIT, w->id }, cp };
+    send_to(w->c, &p, sizeof p);
+}
+
+static void commit_cp(uint32_t cp)
+{
+    char t[8] = {0};
+    put_utf8(t, cp);
+    send_key(0, true, t);
+}
+
+/* Finish the syllable being typed, if any. */
+static void commit_preedit(void)
+{
+    uint32_t c = hangul_flush(&ime);
+    if (c) commit_cp(c);
+    set_preedit(0);
+}
+
+static void toggle_hangul(void)
+{
+    commit_preedit();
+    hangul_on = !hangul_on;
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+static bool running = true;
+static void focus_next(void);
+static void toggle_menu(void);
+static void close_request(struct window *w);
+
+static void key(uint8_t byte)
+{
+    uint32_t code = byte & 0x7F;
+    bool down = !(byte & 0x80);
+    switch (code) {
+    case KEY_LEFTSHIFT: shift_l = down; send_key(code, down, NULL); return;
+    case KEY_RIGHTSHIFT: shift_r = down; send_key(code, down, NULL); return;
+    case KEY_LEFTCTRL: ctrl_l = down; send_key(code, down, NULL); return;
+    case KEY_RIGHTCTRL: ctrl_r = down; send_key(code, down, NULL); return;
+    case KEY_LEFTALT: alt_l = down; send_key(code, down, NULL); return;
+    case KEY_RIGHTALT:                          /* where 한/영 sits on Korean laptops */
+        if (down && !alt_r) toggle_hangul();
+        alt_r = down;
+        return;
+    case KEY_HANGEUL: if (down) toggle_hangul(); return;
+    case KEY_HANJA: return;
+    case KEY_LEFTMETA: case KEY_RIGHTMETA:
+        if (!down && meta) toggle_menu();
+        meta = down;
+        return;
+    case KEY_CAPSLOCK: if (down) caps = !caps; return;
+    }
+    if (!down) { send_key(code, false, NULL); return; }
+    uint32_t m = mods();
+    /* The server's own keys. */
+    if ((m & DW_MOD_ALT) && code == KEY_TAB) { commit_preedit(); focus_next(); return; }
+    if ((m & DW_MOD_ALT) && code == KEY_F4) { if (focused()) close_request(focused()); return; }
+    if ((m & (DW_MOD_CTRL | DW_MOD_ALT)) == (DW_MOD_CTRL | DW_MOD_ALT) && code == KEY_BACKSPACE) {
+        running = false;
+        return;
+    }
+    if (code == KEY_SPACE && (m & DW_MOD_SHIFT) && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) {
+        toggle_hangul();
+        return;
+    }
+    if (menu_open && code == KEY_ESC) { toggle_menu(); return; }
+
+    bool shift = m & DW_MOD_SHIFT;
+    char ch = 0;
+    if (code < 58) ch = shift ? shifted[code] : plain[code];
+    if (ch >= 'a' && ch <= 'z' && caps) ch = (char)(ch - 'a' + 'A');
+    else if (ch >= 'A' && ch <= 'Z' && caps) ch = (char)(ch - 'A' + 'a');
+    if (code >= 71 && code <= 83) ch = keypad[code - 71];
+    if (code == 98) ch = '/';                   /* keypad / */
+
+    /* Hangul: letters go through the input method. */
+    if (hangul_on && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) {
+        char k = 0;
+        if (code < 58 && plain[code] >= 'a' && plain[code] <= 'z')
+            k = shift ? (char)(plain[code] - 'a' + 'A') : plain[code];
+        uint32_t out[2];
+        int n = 0;
+        if (k && hangul_key(&ime, k, out, &n)) {
+            for (int i = 0; i < n; i++) commit_cp(out[i]);
+            set_preedit(hangul_preedit(&ime));
+            return;
+        }
+        if (code == KEY_BACKSPACE && hangul_backspace(&ime)) {
+            set_preedit(hangul_preedit(&ime));
+            return;
+        }
+        commit_preedit();
+    }
+    char text[8] = {0};
+    if (ch && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) text[0] = ch;
+    else if (ch) text[0] = ch;                  /* the program sees Ctrl/Alt in mods */
+    switch (code) {
+    case KEY_ENTER: case KEY_KPENTER: text[0] = '\r'; break;
+    case KEY_TAB: text[0] = '\t'; break;
+    case KEY_BACKSPACE: text[0] = 0x7f; break;
+    case KEY_ESC: text[0] = 0x1b; break;
+    }
+    send_key(code, true, text);
+}
+
+/* ---- the mouse ---- */
+
+static int mouse_fd = -1;
+static uint8_t mbuf[4];
+static int mlen;
+static struct window *grab;     /* gets the mouse while a button is held */
+static struct window *hover;    /* the window the pointer was last over */
+
+static struct window *window_at(int x, int y)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {
+        struct window *w = deck_entry(pos, struct window, node);
+        if (!w->minimized && rect_has(frame_of(w), x, y)) return w;
+    }
+    return NULL;
+}
+
+static bool in_picture(struct window *w, int x, int y)
+{
+    return rect_has(mkrect(w->x, w->y, w->w, w->h), x, y);
+}
+
+static void send_mouse(struct window *w, uint32_t kind, uint32_t button, int wheel)
+{
+    struct dw_ev_mouse e = { { DW_EV_MOUSE, w->id }, kind, px_ - w->x, py_ - w->y, buttons_held,
+                             button, wheel };
+    send_to(w->c, &e, sizeof e);
+}
+
+static void close_request(struct window *w)
+{
+    struct dw_head h = { DW_EV_CLOSE, w->id };
+    send_to(w->c, &h, sizeof h);
+}
+
+static void send_resize(struct window *w)
+{
+    struct dw_ev_resize e = { { DW_EV_RESIZE, w->id }, (uint32_t)w->w, (uint32_t)w->h };
+    send_to(w->c, &e, sizeof e);
+}
+
+static void place(struct window *w, int x, int y, int ww, int wh)
+{
+    damage_window(w);
+    bool resized = ww != w->w || wh != w->h;
+    w->x = x;
+    w->y = y;
+    w->w = ww;
+    w->h = wh;
+    damage_window(w);
+    if (resized) send_resize(w);
+}
+
+static void toggle_maximize(struct window *w)
+{
+    if (w->flags & DW_NORESIZE) return;
+    if (w->maximized) {
+        w->maximized = false;
+        place(w, w->saved.x, w->saved.y, w->saved.w, w->saved.h);
+    } else {
+        w->saved = mkrect(w->x, w->y, w->w, w->h);
+        w->maximized = true;
+        place(w, BORDER, TITLE_H + BORDER, W - 2 * BORDER, H - BAR_H - TITLE_H - 2 * BORDER);
+    }
+}
+
+static void minimize(struct window *w)
+{
+    damage_window(w);
+    w->minimized = true;
+    if (top() == w) {
+        set_preedit(0);
+        send_focus(w, false);
+        /* Send it to the back: the next window comes up. */
+        deck_remove(&windows, &w->node);
+        deck_push_back(&windows, &w->node);
+        struct window *n = top();
+        if (n && !n->minimized) raise_window(n);
+    }
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+/* Alt+Tab: the front window goes to the back of the deck. */
+static void focus_next(void)
+{
+    size_t n = deck_count(&windows);
+    if (n < 2) return;
+    struct window *w = top();
+    deck_remove(&windows, &w->node);
+    deck_push_back(&windows, &w->node);
+    send_focus(w, false);
+    damage_window(w);
+    struct window *nw = top();
+    for (size_t i = 0; i < n && nw->minimized; i++) {   /* skip minimized ones */
+        deck_remove(&windows, &nw->node);
+        deck_push_back(&windows, &nw->node);
+        nw = top();
+    }
+    if (!nw->minimized) {
+        damage_window(nw);
+        send_focus(nw, true);
+    }
+    preedit_shown = 0;
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+static void launch(const char *program)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        setsid();
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        execl(program, program, (char *)NULL);
+        _exit(127);
+    }
+}
+
+static void toggle_menu(void)
+{
+    menu_open = !menu_open;
+    if (debug_fd >= 0) dprintf(debug_fd, "dwin: menu %s\n", menu_open ? "open" : "closed");
+    menu_hover = -1;
+    damage_add(rect_or(menu_rect(), mkrect(menu_rect().x, menu_rect().y, menu_rect().w + 4, menu_rect().h + 4)));
+    damage_add(start_rect());
+}
+
+static int menu_item_at(int x, int y)
+{
+    rect m = menu_rect();
+    if (!rect_has(m, x, y)) return -1;
+    int i = (y - m.y - 30) / MENU_ROW;
+    if (y < m.y + 30 || i < 0 || i >= NMENU || !menu[i].label) return -1;
+    return i;
+}
+
+static void button_down(uint32_t b)
+{
+    int x = px_, y = py_;
+    if (debug_fd >= 0) dprintf(debug_fd, "dwin: button %u down at %d %d\n", b, x, y);
+    if (menu_open) {
+        int i = menu_item_at(x, y);
+        if (i >= 0 || !rect_has(start_rect(), x, y)) {
+            if (i >= 0) {
+                if (menu[i].program) launch(menu[i].program);
+                else running = false;
+            }
+            toggle_menu();
+            return;
+        }
+    }
+    if (y >= H - BAR_H) {                       /* the task bar */
+        if (b != DW_BUTTON_LEFT) return;
+        if (rect_has(start_rect(), x, y)) { toggle_menu(); return; }
+        struct window *ws[MAX_TASKS];
+        rect rs[MAX_TASKS];
+        int n = task_buttons(ws, rs);
+        for (int i = 0; i < n; i++) {
+            if (!rect_has(rs[i], x, y)) continue;
+            if (focused() == ws[i]) minimize(ws[i]);
+            else raise_window(ws[i]);
+            return;
+        }
+        return;
+    }
+    struct window *w = window_at(x, y);
+    if (!w) return;
+    raise_window(w);
+    if (in_picture(w, x, y) && !(b == DW_BUTTON_LEFT && !(w->flags & DW_NORESIZE) && !w->maximized &&
+                                 rect_has(grip_of(w), x, y))) {
+        grab = w;
+        send_mouse(w, DW_MOUSE_DOWN, b, 0);
+        return;
+    }
+    if (b != DW_BUTTON_LEFT) return;
+    for (int i = 0; i < NBUTTONS; i++) {
+        if (i != B_CLOSE && (w->flags & DW_NORESIZE)) continue;
+        if (rect_has(button_of(w, i), x, y)) {
+            drag_mode = PRESSING;
+            drag_win = w;
+            press_button = i;
+            return;
+        }
+    }
+    if (!(w->flags & DW_NORESIZE) && !w->maximized &&
+        (rect_has(grip_of(w), x, y) || x >= w->x + w->w || y >= w->y + w->h)) {
+        drag_mode = RESIZING;
+        drag_win = w;
+        rubber = frame_of(w);
+        damage_outline(rubber);
+        return;
+    }
+    if (y < w->y) {                             /* the title bar */
+        static struct timespec last;
+        static struct window *last_w;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000;
+        last = now;
+        if (last_w == w && ms < 400) {          /* double click */
+            last_w = NULL;
+            toggle_maximize(w);
+            return;
+        }
+        last_w = w;
+        if (w->maximized) return;
+        drag_mode = MOVING;
+        drag_win = w;
+        drag_dx = x - w->x;
+        drag_dy = y - w->y;
+    }
+}
+
+static void button_up(uint32_t b)
+{
+    if (drag_mode == PRESSING && b == DW_BUTTON_LEFT) {
+        struct window *w = drag_win;
+        drag_mode = NONE;
+        damage_window(w);
+        if (rect_has(button_of(w, press_button), px_, py_)) {
+            if (press_button == B_CLOSE) close_request(w);
+            else if (press_button == B_MAX) toggle_maximize(w);
+            else minimize(w);
+        }
+        return;
+    }
+    if (drag_mode == MOVING && b == DW_BUTTON_LEFT) { drag_mode = NONE; return; }
+    if (drag_mode == RESIZING && b == DW_BUTTON_LEFT) {
+        drag_mode = NONE;
+        damage_outline(rubber);
+        struct window *w = drag_win;
+        int nw = rubber.w - 2 * BORDER, nh = rubber.h - TITLE_H - 2 * BORDER;
+        place(w, w->x, w->y, nw, nh);
+        return;
+    }
+    if (grab) {
+        send_mouse(grab, DW_MOUSE_UP, b, 0);
+        if (!buttons_held) grab = NULL;
+    }
+}
+
+static void pointer_moved(void)
+{
+    if (drag_mode == MOVING) {
+        struct window *w = drag_win;
+        int nx = px_ - drag_dx, ny = py_ - drag_dy;
+        if (ny < TITLE_H + BORDER) ny = TITLE_H + BORDER;           /* keep the title reachable */
+        if (ny > H - BAR_H - 4) ny = H - BAR_H - 4;
+        place(w, nx, ny, w->w, w->h);
+        return;
+    }
+    if (drag_mode == RESIZING) {
+        struct window *w = drag_win;
+        rect f = frame_of(w);
+        int ww = px_ - f.x + 1, hh = py_ - f.y + 1;
+        if (ww < 120) ww = 120;
+        if (hh < TITLE_H + 60) hh = TITLE_H + 60;
+        damage_outline(rubber);
+        rubber = mkrect(f.x, f.y, ww, hh);
+        damage_outline(rubber);
+        return;
+    }
+    if (drag_mode == PRESSING) return;
+    if (menu_open) {
+        int i = menu_item_at(px_, py_);
+        if (i != menu_hover) {
+            menu_hover = i;
+            damage_add(menu_rect());
+        }
+    }
+    struct window *t = focused();
+    int hb = -1;
+    if (t)
+        for (int i = 0; i < NBUTTONS; i++)
+            if (rect_has(button_of(t, i), px_, py_) && window_at(px_, py_) == t) hb = i;
+    if (hb != hover_button) {
+        hover_button = hb;
+        if (t) damage_add(title_of(t));
+    }
+    if (grab) { send_mouse(grab, DW_MOUSE_MOVE, 0, 0); return; }
+    struct window *w = window_at(px_, py_);
+    if (w && !in_picture(w, px_, py_)) w = NULL;
+    if (hover && hover != w) send_mouse(hover, DW_MOUSE_LEAVE, 0, 0);
+    hover = w;
+    if (w) send_mouse(w, DW_MOUSE_MOVE, 0, 0);
+}
+
+static void mouse_packet(const uint8_t *p)
+{
+    int dx = (int8_t)p[1], dy = -(int8_t)p[2];
+    int dz = (int8_t)(uint8_t)(p[3] << 4) >> 4;
+    /* A little acceleration for fast movements. */
+    if (dx > 6 || dx < -6) dx *= 2;
+    if (dy > 6 || dy < -6) dy *= 2;
+    int ox = px_, oy = py_;
+    move_pointer(px_ + dx, py_ + dy);
+    if (px_ != ox || py_ != oy) pointer_moved();
+    uint32_t now = p[0] & 7, was = buttons_held;
+    for (uint32_t b = 1; b <= 4; b <<= 1) {
+        if ((now & b) && !(was & b)) { buttons_held |= b; button_down(b); }
+        else if (!(now & b) && (was & b)) { buttons_held &= ~b; button_up(b); }
+    }
+    if (debug_fd >= 0) dprintf(debug_fd, "dwin: pointer %d %d\n", px_, py_);
+    if (dz) {
+        struct window *w = grab ? grab : window_at(px_, py_);
+        if (w && in_picture(w, px_, py_)) send_mouse(w, DW_MOUSE_WHEEL, 0, -dz);
+    }
+}
+
+static void read_mouse(void)
+{
+    uint8_t b[64];
+    ssize_t n = read(mouse_fd, b, sizeof b);
+    for (ssize_t i = 0; i < n; i++) {
+        if (mlen == 0 && !(b[i] & 0x08)) continue;          /* resync */
+        mbuf[mlen++] = b[i];
+        if (mlen == 4) { mouse_packet(mbuf); mlen = 0; }
+    }
+}
+
+/* ---- requests from programs ---- */
+
+static int next_x = 60, next_y = 60;
+
+static bool map_picture(struct window *w, int fd, int pw, int ph)
+{
+    if (pw <= 0 || ph <= 0 || pw > 4096 || ph > 4096) return false;
+    size_t len = (size_t)pw * ph * 4;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || (size_t)st.st_size < len) return false;
+    void *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) return false;
+    unmap_window(w);
+    w->map = m;
+    w->map_len = len;
+    w->pic = (surface){ m, pw, ph, pw };
+    return true;
+}
+
+static struct window *find_window(struct client *c, uint32_t id)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {
+        struct window *w = deck_entry(pos, struct window, node);
+        if (w->c == c && w->id == id) return w;
+    }
+    return NULL;
+}
+
+static void request(struct client *c, const void *buf, size_t n, int fd)
+{
+    const struct dw_head *h = buf;
+    struct window *w = find_window(c, h->id);
+    switch (h->type) {
+    case DW_CREATE: {
+        const struct dw_create *m = buf;
+        if (n < sizeof *m || fd < 0 || w || deck_count(&windows) >= 64) break;
+        w = calloc(1, sizeof *w);
+        if (!w) break;
+        if (!map_picture(w, fd, (int)m->w, (int)m->h)) { free(w); break; }
+        w->c = c;
+        w->id = h->id;
+        w->flags = m->flags;
+        memcpy(w->title, m->title, sizeof w->title);
+        w->title[sizeof w->title - 1] = 0;
+        w->w = (int)m->w;
+        w->h = (int)m->h;
+        if (m->flags & DW_CENTER) {
+            w->x = (W - w->w) / 2;
+            w->y = (H - BAR_H - w->h) / 2 + TITLE_H / 2;
+        } else if (m->x >= 0 && m->y >= 0) {
+            w->x = m->x;
+            w->y = m->y;
+        } else {
+            w->x = next_x;
+            w->y = next_y;
+            next_x += 32;
+            next_y += 28;
+            if (next_x + w->w > W || next_y + w->h > H - BAR_H) { next_x = 60; next_y = 60; }
+        }
+        if (w->y < TITLE_H + BORDER) w->y = TITLE_H + BORDER;
+        deck_node_init(&w->node);
+        deck_push_back(&windows, &w->node);
+        raise_window(w);
+        break;
+    }
+    case DW_BUFFER: {
+        const struct dw_buffer *m = buf;
+        if (n < sizeof *m || fd < 0 || !w) break;
+        if (map_picture(w, fd, (int)m->w, (int)m->h)) damage_window(w);
+        break;
+    }
+    case DW_DAMAGE: {
+        const struct dw_damage *m = buf;
+        if (n < sizeof *m || !w || w->minimized) break;
+        rect r = rect_and(mkrect(m->x, m->y, m->w, m->h), mkrect(0, 0, w->w, w->h));
+        r.x += w->x;
+        r.y += w->y;
+        damage_add(r);
+        break;
+    }
+    case DW_TITLE: {
+        const struct dw_title *m = buf;
+        if (n < sizeof *m || !w) break;
+        memcpy(w->title, m->title, sizeof w->title);
+        w->title[sizeof w->title - 1] = 0;
+        damage_add(title_of(w));
+        damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+        break;
+    }
+    case DW_DESTROY:
+        if (w) {
+            if (grab == w) grab = NULL;
+            if (hover == w) hover = NULL;
+            if (drag_win == w) drag_mode = NONE;
+            destroy_window(w);
+        }
+        break;
+    }
+    if (fd >= 0) close(fd);                     /* mapped (or refused): the file is not needed */
+}
+
+static void read_client(struct client *c)
+{
+    for (int k = 0; k < 64; k++) {
+        union { struct dw_create c; struct dw_damage d; struct dw_title t; char raw[256]; } buf;
+        union { struct cmsghdr h; char b[CMSG_SPACE(4 * sizeof(int))]; } u;
+        struct iovec iov = { &buf, sizeof buf };
+        struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof u.b };
+        ssize_t n = recvmsg(c->fd, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n <= 0) {
+            if (grab && grab->c == c) grab = NULL;
+            if (hover && hover->c == c) hover = NULL;
+            if (drag_mode != NONE && drag_win && drag_win->c == c) drag_mode = NONE;
+            drop_client(c);
+            return;
+        }
+        int fd = -1;
+        for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+            if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+            int nfd = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+            for (int i = 0; i < nfd; i++) {
+                int f;
+                memcpy(&f, CMSG_DATA(h) + i * sizeof(int), sizeof f);
+                if (fd < 0) fd = f;
+                else close(f);
+            }
+        }
+        if ((size_t)n >= sizeof(struct dw_head)) request(c, &buf, (size_t)n, fd);
+        else if (fd >= 0) close(fd);
+    }
+}
+
+static void accept_client(void)
+{
+    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    struct client *c = calloc(1, sizeof *c);
+    if (!c) { close(fd); return; }
+    c->fd = fd;
+    deck_node_init(&c->node);
+    deck_push_back(&clients, &c->node);
+    struct dw_ev_hello h = { { DW_EV_HELLO, 0 }, (uint32_t)W, (uint32_t)H };
+    send_to(c, &h, sizeof h);
+}
+
+/* ---- the clock ---- */
+
+static void update_clock(void)
+{
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    char s[32];
+    int h12 = tm.tm_hour % 12 ? tm.tm_hour % 12 : 12;
+    snprintf(s, sizeof s, "%s %d:%02d", tm.tm_hour < 12 ? "오전" : "오후", h12, tm.tm_min);
+    if (strcmp(s, clock_text)) {
+        strcpy(clock_text, s);
+        damage_add(mkrect(W - 200, H - BAR_H, 200, BAR_H));
+    }
+}
+
+/* ---- start and stop ---- */
+
+static void restore(void)
+{
+    if (tty_fd >= 0) {
+        ioctl(tty_fd, KDSKBMODE, saved_kbmode == K_MEDIUMRAW ? K_UNICODE : saved_kbmode);
+        ioctl(tty_fd, KDSETMODE, KD_TEXT);
+        if (tty_saved_ok) tcsetattr(tty_fd, TCSANOW, &tty_saved);
+    }
+    if (listen_fd >= 0) unlink(getenv("DWIN_SOCKET"));
+}
+
+static void on_signal(int sig) { (void)sig; running = false; }
+
+static void die(const char *what)
+{
+    fprintf(stderr, "dwin: %s: %s\n", what, strerror(errno));
+    restore();
+    exit(1);
+}
+
+static void open_screen(void)
+{
+    int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) die("/dev/fb0 (그래픽 화면이 없습니다)");
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo x;
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &v) < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &x) < 0) die("/dev/fb0");
+    if (v.bits_per_pixel != 32) {
+        errno = ENOTSUP;
+        die("32비트 화면만 됩니다");
+    }
+    W = (int)v.xres;
+    H = (int)v.yres;
+    fb_stride = (int)(x.line_length / 4);
+    fb_len = x.smem_len;
+    fb = mmap(NULL, fb_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fb == MAP_FAILED) die("mmap /dev/fb0");
+    /* The mapping keeps the device open; when dwin ends in any way the
+     * kernel gives the screen back to the text console. */
+    close(fd);
+    back = (surface){ calloc((size_t)W * H, 4), W, H, W };
+    if (!back.px) die("메모리");
+}
+
+static void open_input(void)
+{
+    tty_fd = open("/dev/tty1", O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+    if (tty_fd < 0) die("/dev/tty1");
+    if (tcgetattr(tty_fd, &tty_saved) == 0) tty_saved_ok = true;
+    ioctl(tty_fd, KDGKBMODE, &saved_kbmode);
+    struct termios t = tty_saved;
+    cfmakeraw(&t);
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(tty_fd, TCSAFLUSH, &t);
+    if (ioctl(tty_fd, KDSKBMODE, K_MEDIUMRAW) < 0) die("KDSKBMODE");
+    if (ioctl(tty_fd, KDSETMODE, KD_GRAPHICS) < 0) die("KDSETMODE");
+
+    mouse_fd = open("/dev/input/mice", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (mouse_fd >= 0) {
+        static const uint8_t knock[] = { 0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2 };
+        uint8_t ack[16];
+        if (write(mouse_fd, knock, sizeof knock) == (ssize_t)sizeof knock) {
+            ssize_t n = read(mouse_fd, ack, sizeof ack);
+            if (n < 8 || ack[7] != 3) {
+                fprintf(stderr, "dwin: 휠 마우스가 아닙니다\n");
+            }
+        }
+    } else {
+        fprintf(stderr, "dwin: 마우스가 없습니다 (키보드만 씁니다)\n");
+    }
+}
+
+static void open_socket(void)
+{
+    const char *path = getenv("DWIN_SOCKET");
+    if (!path || !*path) setenv("DWIN_SOCKET", DWIN_SOCKET, 1);
+    path = getenv("DWIN_SOCKET");
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    strncpy(a.sun_path, path, sizeof a.sun_path - 1);
+    listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (listen_fd < 0) die("socket");
+    /* Another dwin still answering means the screen is taken. */
+    int probe = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (probe >= 0 && connect(probe, (struct sockaddr *)&a, sizeof a) == 0) {
+        fprintf(stderr, "dwin: 이미 실행 중입니다 (%s)\n", path);
+        exit(1);
+    }
+    if (probe >= 0) close(probe);
+    unlink(path);
+    if (bind(listen_fd, (struct sockaddr *)&a, sizeof a) < 0) die(path);
+    if (listen(listen_fd, 16) < 0) die("listen");
+}
+
+int main(int argc, char **argv)
+{
+    const char *start[8];
+    int nstart = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-e") && i + 1 < argc && nstart < 8) start[nstart++] = argv[++i];
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            printf("사용법: dwin [-e 프로그램]...\n"
+                   "Ditto 그래픽 창 시스템을 켭니다. -e로 준 프로그램을 처음에 띄웁니다.\n"
+                   "끝내기: 시작 메뉴의 '창 시스템 끝내기' 또는 Ctrl+Alt+Backspace\n");
+            return 0;
+        } else {
+            fprintf(stderr, "사용법: dwin [-e 프로그램]...\n");
+            return 2;
+        }
+    }
+    if (!font_load(FONT_PATH)) {
+        fprintf(stderr, "dwin: %s를 읽을 수 없습니다\n", FONT_PATH);
+        return 1;
+    }
+    open_socket();
+    open_screen();
+    open_input();
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);
+    signal(SIGCHLD, SIG_IGN);                   /* programs we start need no waiting for */
+
+    if (getenv("DWIN_DEBUG")) debug_fd = open(getenv("DWIN_DEBUG"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
+    make_wallpaper();
+    px_ = W / 2;
+    py_ = H / 2;
+    update_clock();
+    damage_add(mkrect(0, 0, W, H));
+    flush_screen();
+    for (int i = 0; i < nstart; i++) launch(start[i]);
+
+    while (running) {
+        struct pollfd p[3 + 64];
+        struct client *cs[64];
+        int n = 0;
+        p[n++] = (struct pollfd){ tty_fd, POLLIN, 0 };
+        p[n++] = (struct pollfd){ mouse_fd, POLLIN, 0 };
+        p[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
+        struct deck_node *pos, *tmp;
+        int nc = 0;
+        deck_for_each(pos, tmp, &clients) {
+            if (nc == 64) break;
+            cs[nc] = deck_entry(pos, struct client, node);
+            p[n++] = (struct pollfd){ cs[nc]->fd, POLLIN, 0 };
+            nc++;
+        }
+        int r = poll(p, (nfds_t)n, 1000);
+        if (r < 0 && errno != EINTR) break;
+        if (r > 0) {
+            if (p[0].revents & POLLIN) {
+                uint8_t b[64];
+                ssize_t k = read(tty_fd, b, sizeof b);
+                for (ssize_t i = 0; i < k; i++) key(b[i]);
+            }
+            if (p[1].revents & POLLIN) read_mouse();
+            if (p[2].revents & POLLIN) accept_client();
+            for (int i = 0; i < nc; i++)
+                if (p[3 + i].revents) read_client(cs[i]);
+        }
+        update_clock();
+        flush_screen();
+    }
+    restore();
+    /* Tell the programs: their connection ends with us. */
+    return 0;
+}

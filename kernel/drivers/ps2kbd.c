@@ -29,6 +29,9 @@
 #define ST_OUT_FULL 0x01
 #define ST_IN_FULL  0x02
 
+#define KEY_HANGEUL 122
+#define KEY_HANJA   123
+
 #define CFG_IRQ1      0x01
 #define CFG_PORT1_OFF 0x10
 #define CFG_TRANSLATE 0x40
@@ -190,12 +193,65 @@ static void press(uint8_t code, bool e0)
     }
 }
 
+/* Linux key codes for the keys behind 0xE0 (KEY_* in <linux/input.h>). */
+static uint8_t e0_keycode(uint8_t code)
+{
+    switch (code) {
+    case 0x1C: return 96;   /* keypad Enter */
+    case 0x1D: return 97;   /* right Ctrl */
+    case 0x35: return 98;   /* keypad / */
+    case 0x37: return 99;   /* Print Screen */
+    case 0x38: return 100;  /* right Alt */
+    case 0x47: return 102;  /* Home */
+    case 0x48: return 103;  /* Up */
+    case 0x49: return 104;  /* Page Up */
+    case 0x4B: return 105;  /* Left */
+    case 0x4D: return 106;  /* Right */
+    case 0x4F: return 107;  /* End */
+    case 0x50: return 108;  /* Down */
+    case 0x51: return 109;  /* Page Down */
+    case 0x52: return 110;  /* Insert */
+    case 0x53: return 111;  /* Delete */
+    case 0x5B: return 125;  /* left Windows */
+    case 0x5C: return 126;  /* right Windows */
+    case 0x5D: return 127;  /* menu */
+    }
+    return 0;
+}
+
+/* K_MEDIUMRAW: key codes, bit 7 set on release, for a program that does
+ * its own keymap (the display server).  The 한/영 key is KEY_HANGEUL. */
+static void raw_scancode(uint8_t b, bool e0)
+{
+    uint8_t code = b & 0x7F;
+    bool up = b & 0x80;
+    if (!e0 && b == 0x72) { kb.hangul_down = true; vt_key_raw(KEY_HANGEUL); return; }
+    if (!e0 && b == SC_HANGUL) {
+        if (!kb.hangul_down) vt_key_raw(KEY_HANGEUL);
+        kb.hangul_down = false;
+        vt_key_raw(KEY_HANGEUL | 0x80);
+        return;
+    }
+    if (!e0 && (b == 0x71 || b == SC_HANJA)) {
+        vt_key_raw(KEY_HANJA | (b == SC_HANJA ? 0x80 : 0));
+        return;
+    }
+    if (e0 && (code == 0x2A || code == 0x36)) return;   /* fake shifts around PrtSc */
+    uint8_t k = e0 ? e0_keycode(code) : code;   /* set 1 codes are key codes up to 0x58 */
+    if (!k) return;
+    vt_key_raw((uint8_t)(k | (up ? 0x80 : 0)));
+}
+
 static void scancode(uint8_t b)
 {
     if (b == 0xE0) { kb.e0 = true; return; }
     if (b == 0xFA || b == 0xFE || b == 0x00 || b == 0xFF) return;   /* acks, errors */
     bool e0 = kb.e0;
     kb.e0 = false;
+    if (vt_keyboard_raw()) {
+        raw_scancode(b, e0);
+        return;
+    }
     /* 한/영 and 한자: a Korean keyboard sends 0xF2 / 0xF1 alone; keyboards
      * that speak set 1 natively send 0x72 / 0x71 and then those as the
      * release.  Either way it switches once. */

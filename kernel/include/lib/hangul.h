@@ -18,7 +18,12 @@
 #ifndef LIB_HANGUL_H
 #define LIB_HANGUL_H
 
+#if !__STDC_HOSTED__
 #include <kernel/types.h>
+#else
+#include <stdbool.h>
+#include <stdint.h>
+#endif
 
 #define HANGUL_HISTORY 8
 

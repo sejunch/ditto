@@ -122,15 +122,20 @@ T(console_mode_comes_back)
     if (c == 0) {
         int fd = open("/dev/fb0", O_RDWR);
         ioctl(tty, KDSETMODE, KD_GRAPHICS);
-        int mm = -1;
+        int mm = -1, km = -1;
         ioctl(tty, KDGETMODE, &mm);
-        _exit(mm == KD_GRAPHICS && fd >= 0 ? 7 : 1);
+        ioctl(tty, KDSKBMODE, K_MEDIUMRAW);
+        ioctl(tty, KDGKBMODE, &km);
+        _exit(mm == KD_GRAPHICS && km == K_MEDIUMRAW && fd >= 0 ? 7 : 1);
     }
     int st;
     CHECK_EQ(waitpid(c, &st, 0), c);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 7);
     CHECK_EQ(ioctl(tty, KDGETMODE, &m), 0);
     CHECK_EQ(m, KD_TEXT);                       /* the last fb0 closed */
+    CHECK_EQ(ioctl(tty, KDGKBMODE, &m), 0);
+    CHECK_EQ(m, K_UNICODE);                     /* and the keyboard types text again */
+    CHECK_ERR(ioctl(tty, KDSKBMODE, K_RAW), EINVAL);
     CHECK_ERR(ioctl(tty, KDSETMODE, 5), EINVAL);
     /* A pseudo-terminal has no console mode. */
     int ptm = posix_openpt(O_RDWR | O_NOCTTY);

@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
+.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -236,9 +236,49 @@ check-das: $(DAS_HOST)
 	    -Ikernel/include -Iuser/lib -Ikernel/include/uapi" user/tc/tests/*.s \
 	    $(sort $(wildcard kernel/*/*.c kernel/*/*/*.c user/*/*.c user/tc/tests/dld/*.c))
 
-user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES)
+user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(WIN_BINS)
 
 $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN): | $(USER_PROGRAMS_LINK_DEP)
+
+# The graphical window system (user/win): the display server dwin and its
+# programs.  The terminal reuses the console's emulator and the Hangul
+# input method from the kernel's sources, compiled again for user space.
+WIN_PROGS  := dwin dterm dclock dmon dpaint
+WIN_BINS   := $(addprefix $(BUILD)/user/win/,$(WIN_PROGS))
+WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H)
+WIN_KSRC   := kernel/core/term.c kernel/lib/utf8.c kernel/lib/hangul.c
+WIN_KOBJS  := $(patsubst %.c,$(BUILD)/user/win/k/%.o,$(notdir $(WIN_KSRC)))
+WIN_CFLAGS := $(USER_CFLAGS) -Ikernel/include
+WIN_CPIO   := $(foreach p,$(WIN_PROGS),bin/$(p)=$(BUILD)/user/win/$(p))
+
+$(BUILD)/user/win/%.o: user/win/%.c $(WIN_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(WIN_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/win/k/%.o: kernel/core/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(WIN_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/win/k/%.o: kernel/lib/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(WIN_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/win/dwin: $(BUILD)/user/win/server.o $(BUILD)/user/win/gfx.o $(BUILD)/user/win/k/hangul.o
+$(BUILD)/user/win/dterm: $(BUILD)/user/win/dterm.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o \
+	$(BUILD)/user/win/k/term.o $(BUILD)/user/win/k/utf8.o
+$(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+$(BUILD)/user/win/dmon: $(BUILD)/user/win/dmon.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+$(BUILD)/user/win/dpaint: $(BUILD)/user/win/dpaint.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+
+$(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
+	@mkdir -p $(dir $@)
+	$(call msg,ULD,$@)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
+
+win: $(WIN_BINS)
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)
@@ -341,14 +381,14 @@ FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FO
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
 	    test/tc/ $(foreach t,$(TC_TESTS),test/tc/$(notdir $(t))=$(t)) $(MUSL_CPIO) $(HAN_CPIO) $(HAN_TEST_CPIO) \
 	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
@@ -357,14 +397,14 @@ $(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DC
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(MUSL_CPIO) $(HAN_CPIO)
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) $(MUSL_CPIO) $(HAN_CPIO)
 
 image: $(DITTO_CPIO)
 
@@ -392,6 +432,11 @@ check-boot: kernel $(DITTO_CPIO)
 # back by matching each cell against the font (Hangul input end to end).
 check-screen: kernel $(DITTO_CPIO)
 	@timeout 300 python3 tools/screentest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+
+# Use the window system with the keyboard and the mouse through the QEMU
+# monitor and check the screen dumps.  See tools/wintest.py.
+check-win: kernel $(DITTO_CPIO)
+	@timeout 400 python3 tools/wintest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

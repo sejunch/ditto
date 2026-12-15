@@ -44,7 +44,11 @@ void vt_switch_screen(struct screen *scr);
 void vt_key_text(const char *s, size_t n);          /* bytes as they are */
 void vt_key_letter(char lower, bool shift, bool caps); /* a..z, no Ctrl or Alt */
 void vt_key_backspace(void);
-void vt_key_hangul(void);                           /* switch 한/영 */
+void vt_key_hangul(void);
+void vt_key_raw(uint8_t code);                     /* K_MEDIUMRAW: a key code */
+bool vt_keyboard_raw(void);
+/* Text mode and the ordinary keyboard again (the last /dev/fb0 closed). */
+void vt_reset_console(void);                           /* switch 한/영 */
 bool vt_hangul_mode(void);
 
 /* The PS/2 keyboard as tty1's keyboard; `kbd=off` leaves it alone. */

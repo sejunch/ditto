@@ -47,7 +47,7 @@ static int fb_release(struct inode *ino, struct file *f)
     uint64_t fl = spin_lock_irqsave(&open_lock);
     bool last = --opens == 0;
     spin_unlock_irqrestore(&open_lock, fl);
-    if (last && vt_get_mode() == KD_GRAPHICS) vt_set_mode(KD_TEXT);
+    if (last && (vt_get_mode() == KD_GRAPHICS || vt_keyboard_raw())) vt_reset_console();
     return 0;
 }
 
