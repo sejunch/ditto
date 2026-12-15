@@ -17,6 +17,7 @@
 
 #include "sh.h"
 #include "../lib/ko.h"
+#include "../lib/stdcmds.h"
 
 bool lang_korean(void)
 {
@@ -42,6 +43,17 @@ static void vmsg(const char *fmt, va_list ap)
 }
 
 void sh_error(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vmsg(fmt, ap);
+    va_end(ap);
+}
+
+/* Hooks for user/lib/stdcmds.c: the builtins speak like the shell. */
+bool stdcmd_korean(void) { return lang_korean(); }
+
+void stdcmd_error(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);

@@ -84,6 +84,8 @@ USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wn
 USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
 USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
 USER_LIB_H  := $(wildcard user/lib/*.h)
+# Code shared by dsh and ditto-cmd (echo, printf, test).
+USER_LIB_OBJS := $(patsubst user/lib/%.c,$(BUILD)/user/lib/%.o,$(sort $(wildcard user/lib/*.c)))
 
 # dsh, the Ditto shell (user/sh): /bin/dsh in the test image, /bin/sh in Ditto.
 DSH_SRCS := $(sort $(wildcard user/sh/*.c))
@@ -95,7 +97,7 @@ DSH      := $(BUILD)/user/bin/dsh
 DCMD_SRCS  := $(sort $(wildcard user/cmd/*.c))
 DCMD_OBJS  := $(patsubst user/cmd/%.c,$(BUILD)/user/cmd/%.o,$(DCMD_SRCS))
 DCMD       := $(BUILD)/user/bin/ditto-cmd
-DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
+DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9[]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
 
 user: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD)
 
@@ -104,7 +106,12 @@ $(BUILD)/user/cmd/%.o: user/cmd/%.c user/cmd/cmd.h $(USER_LIB_H)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
-$(DCMD): $(DCMD_OBJS)
+$(BUILD)/user/lib/%.o: user/lib/%.c $(USER_LIB_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+$(DCMD): $(DCMD_OBJS) $(USER_LIB_OBJS)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
@@ -114,7 +121,7 @@ $(BUILD)/user/sh/%.o: user/sh/%.c user/sh/sh.h $(USER_LIB_H)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
-$(DSH): $(DSH_OBJS)
+$(DSH): $(DSH_OBJS) $(USER_LIB_OBJS)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@

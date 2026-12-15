@@ -10,6 +10,7 @@
  *             basename dirname du find realpath
  *   text.c    head tail wc sort uniq grep tr cut tee seq yes more rev
  *   sed.c     sed (listed in text.c's table)
+ *   util.c    echo printf test [ pwd xargs
  *   sys.c     ps free uptime uname date sleep env hostname mount umount
  *             dmesg reboot poweroff clear id whoami which true false df
  *             sync tty kill nproc printenv
@@ -53,8 +54,9 @@ const char *err_text(int e);
 
 /*
  * Options.  opts lists the letters; a letter followed by ':' takes a
- * value.  Clusters (-la), values joined or apart (-n5, -n 5), "--" and
- * --help work everywhere.  next_opt returns the letter, '?' after
+ * value, and by "::" a value only when attached (-iREPL).  Clusters
+ * (-la), values joined or apart (-n5, -n 5), "--" and --help work
+ * everywhere.  next_opt returns the letter, '?' after
  * printing a message for an unknown one, or -1 at the first operand;
  * *optval gets a value.  After -1, *ind is the first operand.
  */
@@ -92,6 +94,6 @@ char *read_line(FILE *f, size_t *len);
 int sed_main(int argc, char **argv);
 
 /* The tables, one per file. */
-extern const struct command files_commands[], text_commands[], sys_commands[];
+extern const struct command files_commands[], text_commands[], sys_commands[], util_commands[];
 
 #endif

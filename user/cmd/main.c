@@ -8,11 +8,12 @@
 #include <wchar.h>
 
 #include "cmd.h"
+#include "../lib/stdcmds.h"
 
 const char *prog = "ditto-cmd";
 static const struct command *current;
 
-static const struct command *const tables[] = { files_commands, text_commands, sys_commands };
+static const struct command *const tables[] = { files_commands, text_commands, sys_commands, util_commands };
 
 static const struct command *find(const char *name)
 {
@@ -130,6 +131,13 @@ int next_opt(struct opts *o)
         o->ind++;
         return '?';
     }
+    if (s[1] == ':' && s[2] == ':') {
+        /* optional value, only when attached: -i or -iREPL */
+        o->val = a[o->pos] ? a + o->pos : NULL;
+        o->pos = 0;
+        o->ind++;
+        return c;
+    }
     if (s[1] == ':') {
         if (a[o->pos]) {
             o->val = a + o->pos;
@@ -238,6 +246,19 @@ static void list_commands(void)
     }
 }
 
+/* Hooks for user/lib/stdcmds.c (echo, printf, test). */
+bool stdcmd_korean(void) { return lang_is_korean(); }
+
+void stdcmd_error(const char *fmt, ...)
+{
+    fflush(stdout);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
 int main(int argc, char **argv)
 {
     const char *name = strrchr(argv[0], '/');
@@ -257,7 +278,9 @@ int main(int argc, char **argv)
         return 127;
     }
     prog = current->name;
-    if (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "--도움말") == 0)) {
+    /* "test --help" is a string test and "echo --help" prints it, as in the shell */
+    bool plain = strcmp(prog, "test") == 0 || strcmp(prog, "echo") == 0;
+    if (!plain && argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "--도움말") == 0)) {
         show_help(current, stdout);
         return 0;
     }

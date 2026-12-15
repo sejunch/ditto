@@ -297,6 +297,32 @@ check sed_w_file "alpha 1${nl}beta 2${nl}gamma 3${nl}delta 4" "$(cat w.txt)"
 check sed_error_korean "sed: 스크립트 6번째 글자: 끝나지 않은 명령입니다" "$(sed 's/a/b' s.txt 2>&1)"
 check_rc sed_error_rc 1 sed 's/a/b' s.txt
 check sed_bad_label "sed: 이름표를 찾을 수 없습니다: nope" "$(sed 'bnope' s.txt 2>&1)"
+# ---- echo printf test [ pwd xargs (the programs, not the builtins) ----
+B=${BINDIR:-/bin}
+check ext_echo "a b" "$($B/echo a b)"
+check ext_echo_e "a${nl}b" "$($B/echo -e 'a\nb')"
+check ext_echo_help "--help" "$($B/echo --help)"
+check ext_printf "x=005" "$($B/printf 'x=%03d' 5)"
+check ext_printf_repeat "a1b2" "$($B/printf '%s%d' a 1 b 2)"
+check_rc ext_test_dir 0 $B/test -d .
+check_rc ext_test_false 1 $B/test 3 -lt 2
+check_rc ext_bracket 0 $B/[ abc = abc ]
+check_rc ext_bracket_missing 2 $B/[ abc = abc
+check_rc ext_test_help 0 $B/test --help
+check ext_test_same_as_builtin "$(test 1 -gt x 2>&1 | cut -d: -f3-)" "$($B/test 1 -gt x 2>&1 | cut -d: -f2-)"
+check ext_pwd "$(pwd -P)" "$($B/pwd)"
+check xargs_default "a b c" "$(printf 'a\nb c\n' | xargs)"
+check xargs_n "a b${nl}c" "$(echo a b c | xargs -n 2 echo)"
+check xargs_quotes "x y|z|" "$(echo "'x y' z" | xargs printf '%s|')"
+check xargs_I "<p>${nl}<q r>" "$(printf 'p\nq r\n' | xargs -I{} echo '<{}>')"
+check xargs_0 "p q r" "$(printf 'p\0q r\0' | xargs -0 echo)"
+check xargs_r "" "$(true | xargs -r echo ran)"
+check xargs_empty_runs "ran" "$(true | xargs echo ran)"
+check xargs_L "a b c${nl}d" "$(printf 'a b\nc\nd\n' | xargs -L 2 echo)"
+check_rc xargs_fail 123 sh -c 'echo a | xargs false'
+check_rc xargs_missing 127 sh -c 'echo a | xargs no-such-command 2>/dev/null'
+check xargs_find "2" "$(find . -name 's.*' -type f | sort | xargs wc -l | grep -c 's\.')"
+check find_exec_test "./a" "$(find . -maxdepth 1 -exec test -d {} \; -name a -print)"
 check help_korean "사용법: wc [-lwcmL] [파일...]" "$(wc --help | head -1)"
 check help_english "usage: wc [-lwcmL] [파일...]" "$(LANG=en_US.UTF-8 wc --help | head -1)"
 check help_dohum "사용법: rev [파일...]" "$(rev --도움말 | head -1)"
