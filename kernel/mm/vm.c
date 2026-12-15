@@ -562,3 +562,61 @@ size_t mm_read_remote(struct mm *mm, uint64_t addr, void *kbuf, size_t len)
     }
     return done;
 }
+
+/* Make the page at va present and private to mm, breaking copy-on-write
+ * whatever the protection, and return it.  For writes the kernel does on a
+ * process's behalf (record/replay, the debugger): they must land even in
+ * read-only memory such as program text.  Caller holds mm->lock. */
+static struct page *own_page(struct mm *mm, struct vma *v, uint64_t va)
+{
+    pte_t *e = pte_of(mm, va, true);
+    if (!e) return NULL;
+    pte_t want = prot_to_pte(v->prot, v->flags);
+    if (!want) want = PTE_PROTNONE;
+    if (!pte_has_page(*e)) {
+        struct page *np = alloc_pages(0, GFP_ZERO);
+        if (!np) return NULL;
+        if (fill_page(v, va, page_address(np)) < 0) { free_pages(np, 0); return NULL; }
+        np->flags |= PG_USER;
+        *e = page_to_phys(np) | want;
+        if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
+        flush_page(mm, va);
+        return np;
+    }
+    struct page *pg = phys_to_page(PTE_ADDR(*e));
+    if (!(v->flags & VM_SHARED) && __atomic_load_n(&pg->refcount, __ATOMIC_ACQUIRE) > 1) {
+        struct page *np = alloc_pages(0, 0);
+        if (!np) return NULL;
+        memcpy(page_address(np), page_address(pg), PG);
+        np->flags |= PG_USER;
+        *e = page_to_phys(np) | want;
+        page_put(pg);
+        flush_page(mm, va);
+        return np;
+    }
+    if (*e & PTE_COW) {
+        *e = PTE_ADDR(*e) | want;
+        flush_page(mm, va);
+    }
+    return pg;
+}
+
+size_t mm_write_remote(struct mm *mm, uint64_t addr, const void *kbuf, size_t len, bool force)
+{
+    size_t done = 0;
+    while (done < len) {
+        uint64_t a = addr + done;
+        if (a < addr || a >= USER_TOP) break;
+        mutex_lock(&mm->lock);
+        struct vma *v = vma_find(mm, a);
+        struct page *pg = NULL;
+        if (v && (force || (v->prot & PROT_WRITE))) pg = own_page(mm, v, ALIGN_DOWN(a, PG));
+        if (!pg) { mutex_unlock(&mm->lock); break; }
+        size_t off = a & (PG - 1), n = PG - off;
+        if (n > len - done) n = len - done;
+        memcpy((char *)page_address(pg) + off, (const char *)kbuf + done, n);
+        mutex_unlock(&mm->lock);
+        done += n;
+    }
+    return done;
+}

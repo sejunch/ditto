@@ -10,6 +10,7 @@
  */
 #include "sys.h"
 #include <kernel/printk.h>
+#include <kernel/rr.h>
 #include <arch/cpu.h>
 #include <lib/string.h>
 
@@ -63,6 +64,7 @@ void syscall_dispatch(struct trap_frame *f)
     t->uregs = f;
     sti();
     int64_t r;
+    if (t->rr && rr_syscall_enter(f, &r)) goto done;
     syscall_fn fn = nr < NR_SYSCALLS ? table[nr] : NULL;
     if (fn) {
         r = fn(f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9);
@@ -73,8 +75,12 @@ void syscall_dispatch(struct trap_frame *f)
                    syscall_name(nr), nr, t->tgid, t->name);
     }
     if (nr == SYS_rt_sigreturn) r = (int64_t)f->rax;
+    if (t->rr) r = rr_syscall_exit(f, r);
+done:
     f->rax = (uint64_t)r;
     if (syscall_trace_all) trace(t, nr, f, r);
     cli();
+    if (t->rr) rr_exit_point(t, true);
     trap_exit_to_user(f);
+    if (t->rr) rr_exit_point(t, false);
 }

@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/rr.h>
 #include <kernel/signal.h>
 #include <kernel/errno.h>
 #include <kernel/printk.h>
@@ -213,6 +214,7 @@ static int send_locked(struct task *t, int sig, const struct ksiginfo *info, boo
     struct tgroup *g = t->group;
     if (!g || !t->sighand) return -ESRCH;           /* kernel thread */
     if (g->exiting && sig != SIGKILL) return 0;
+    if (t->rr && !rr_accept_signal(t, sig)) return 0;      /* replay: from the trace only */
 
     /* Stop and continue cancel each other. */
     if (SIGBIT(sig) & STOP_SIGNALS) {
@@ -313,6 +315,7 @@ void force_sig_fault(int sig, int code, uint64_t addr)
     info.si_signo = sig;
     info.si_code = code;
     info.fault.addr = addr;
+    if (t->rr) rr_note_sync(t, sig);
     uint64_t f = spin_lock_irqsave(&t->sighand->lock);
     /* A fault while the signal is blocked or ignored cannot be survived:
      * reset to the default action so it kills (Linux does the same). */
@@ -568,14 +571,25 @@ void signal_deliver(struct trap_frame *f)
             continue;
         }
         sigset_t ready = (t->pending.set | t->group->shared_pending.set) & ~t->blocked;
+        /* A recorded program gets signals only where the recording can say
+         * when; a replayed one gets the recorded signals at the same places. */
+        if (t->rr) ready &= rr_signal_allowed(t);
         int sig = pick_signal(ready);
+        struct ksiginfo info;
+        bool injected = false;
+        if (!sig && t->rr && (sig = rr_signal_inject(t, &info))) injected = true;
         if (!sig) {
             spin_unlock_irqrestore(&h->lock, fl);
             break;
         }
-        struct ksiginfo info;
-        if (t->pending.set & ~t->blocked & SIGBIT(sig)) take_signal(&t->pending, sig, &info);
+        if (injected) { /* not queued: it comes from the trace */ }
+        else if (t->pending.set & ~t->blocked & SIGBIT(sig)) take_signal(&t->pending, sig, &info);
         else take_signal(&t->group->shared_pending, sig, &info);
+        if (t->rr) {
+            spin_unlock_irqrestore(&h->lock, fl);
+            rr_signal_taken(t, sig, &info, injected);
+            fl = spin_lock_irqsave(&h->lock);
+        }
         struct k_sigaction ka = h->action[sig - 1];
 
         if (ka.handler == SIG_IGN) { spin_unlock_irqrestore(&h->lock, fl); continue; }
@@ -591,6 +605,7 @@ void signal_deliver(struct trap_frame *f)
             if (is_init && sig != SIGKILL && !forced) continue;
             if (act == ACT_STOP) {
                 if (sig != SIGSTOP && pgrp_is_orphaned(t->group->pgid)) continue;
+                if (rr_replaying(t)) continue;      /* a replay does not stop */
                 do_signal_stop(sig);
                 continue;
             }

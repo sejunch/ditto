@@ -86,7 +86,15 @@ static void kernel_init(void *arg)
         while (iarg[n] && iarg[n] != ' ' && n < sizeof path - 1) { path[n] = iarg[n]; n++; }
         path[n] = 0;
     }
-    char *argv[] = { path, NULL };
+    /* initarg=WORD gives it one argument, e.g. the one test utest runs. */
+    static char iarg1[64];
+    const char *aarg = boot_cmdline_get("initarg");
+    if (aarg) {
+        size_t n = 0;
+        while (aarg[n] && aarg[n] != ' ' && n < sizeof iarg1 - 1) { iarg1[n] = aarg[n]; n++; }
+        iarg1[n] = 0;
+    }
+    char *argv[] = { path, iarg1[0] ? iarg1 : NULL, NULL };
     char *envp[] = { "HOME=/", "PATH=/bin:/sbin:/usr/bin", "TERM=linux", "LANG=ko_KR.UTF-8", NULL };
     printk("boot complete, starting %s\n", path);
     proc_start_init(path, argv, envp);

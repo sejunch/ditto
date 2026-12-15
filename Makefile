@@ -5,6 +5,7 @@
 #   make run-serial boot Ditto with the console in this terminal
 #   make check-boot boot Ditto, type commands at it, power it off
 #   make test       boot with /sbin/utest as PID 1 and run every user test
+#                   (T=name runs just /test/name)
 #
 # SPDX-License-Identifier: MIT
 
@@ -24,7 +25,7 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
 KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
-	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/sys/*.c))
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
@@ -101,7 +102,22 @@ DCMD_OBJS  := $(patsubst user/cmd/%.c,$(BUILD)/user/cmd/%.o,$(DCMD_SRCS))
 DCMD       := $(BUILD)/user/bin/ditto-cmd
 DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9[]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
 
-user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD)
+# ditto-rr (user/rr): record, replay and rewind any program.
+DRR_SRCS := $(sort $(wildcard user/rr/*.c))
+DRR_OBJS := $(patsubst user/rr/%.c,$(BUILD)/user/rr/%.o,$(DRR_SRCS))
+DRR      := $(BUILD)/user/bin/ditto-rr
+
+user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR)
+
+$(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Ikernel/include/uapi -c $< -o $@
+
+$(DRR): $(DRR_OBJS)
+	@mkdir -p $(dir $@)
+	$(call msg,ULD,$@)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
 
 $(BUILD)/user/cmd/%.o: user/cmd/%.c user/cmd/cmd.h $(USER_LIB_H)
 	@mkdir -p $(dir $@)
@@ -184,13 +200,13 @@ ROOTFS_FILES := $(sort $(shell find rootfs -type f))
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
-	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') \
+	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
 	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
 	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
@@ -199,13 +215,13 @@ $(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DC
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(ROOTFS_FILES) tools/mkcpio.py
+$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(ROOTFS_FILES) tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
-	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd')
+	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR)
 
 image: $(DITTO_CPIO)
 
@@ -238,7 +254,7 @@ check: kernel
 # into QEMU's exit code (1 when it was 0).
 test: kernel $(BUILD)/test-initramfs.cpio
 	@timeout 300 $(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin \
-	    -initrd $(BUILD)/test-initramfs.cpio -append "panic=exit console=ttyS0" \
+	    -initrd $(BUILD)/test-initramfs.cpio -append "panic=exit console=ttyS0$(if $(T), initarg=$(T))" \
 	    -display none -serial file:$(BUILD)/utest.log; st=$$?; \
 	    sed -n '/^utest:/,$$p' $(BUILD)/utest.log; \
 	    test $$st -eq 1

@@ -106,6 +106,9 @@ uint64_t mm_total_pages(struct mm *mm);
 /* Copy len bytes at addr in another address space into kbuf, faulting
  * pages in as needed.  Returns bytes copied (short at an unmapped hole). */
 size_t mm_read_remote(struct mm *mm, uint64_t addr, void *kbuf, size_t len);
+/* Write into another (or this) address space through the kernel mapping.
+ * force: also into read-only and PROT_NONE memory (breaks copy-on-write). */
+size_t mm_write_remote(struct mm *mm, uint64_t addr, const void *kbuf, size_t len, bool force);
 
 /* Filled in by the VFS. */
 int64_t file_read_at(struct file *f, void *kbuf, uint64_t len, uint64_t off);

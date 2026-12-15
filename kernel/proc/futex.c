@@ -23,6 +23,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/rr.h>
 #include <kernel/errno.h>
 #include <kernel/pmm.h>
 #include <kernel/printk.h>
@@ -320,6 +321,7 @@ static int futex_wake_op(uint64_t uaddr, uint64_t uaddr2, bool private_, int nr1
         }
     } while (!__atomic_compare_exchange_n(w, &old, nw, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
     page_put(pg);
+    if (current->rr) rr_note_copy_to_user((void *)uaddr2, &nw, sizeof nw);
 
     int n = wake_key(&k1, nr1, FUTEX_BITSET_ANY);
     bool hit;

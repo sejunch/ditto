@@ -24,6 +24,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/rr.h>
 #include <kernel/sched.h>
 #include <kernel/wait.h>
 #include <kernel/errno.h>
@@ -637,11 +638,14 @@ void trap_exit_to_user(struct trap_frame *f)
             schedule();
             continue;
         }
-        if (t->group && (signal_pending(t) || restart_pending(f) || t->restore_mask)) {
+        if (t->group && (signal_pending(t) || restart_pending(f) || t->restore_mask ||
+                         (t->rr && rr_signal_due(t)))) {
             sti();
             signal_deliver(f);
             cli();
-            if (this_cpu()->need_resched || signal_pending(t)) continue;
+            /* A recorded program may hold back a pending signal until its
+             * next system call; looking again would spin forever. */
+            if (this_cpu()->need_resched || (t->rr ? rr_signal_due(t) : signal_pending(t))) continue;
         }
         break;
     }

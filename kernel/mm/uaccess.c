@@ -1,6 +1,8 @@
 /* uaccess.c: checked user copies.  SPDX-License-Identifier: MIT */
 #include <kernel/uaccess.h>
 #include <arch/trap.h>
+#include <kernel/rr.h>
+#include <kernel/task.h>
 
 bool smap_enabled;
 
@@ -27,10 +29,6 @@ bool uaccess_fixup(struct trap_frame *f)
     return true;
 }
 
-__attribute__((weak)) void rr_note_copy_to_user(void *udst, const void *src, size_t n)
-{
-    (void)udst; (void)src; (void)n;
-}
 
 int copy_from_user(void *dst, const void *usrc, size_t n)
 {
@@ -43,8 +41,9 @@ int copy_to_user(void *udst, const void *src, size_t n)
 {
     if (!n) return 0;
     if (!access_ok((uint64_t)udst, n)) return -EFAULT;
+    if (current->rr) rr_before_copy_to_user();
     if (__copy_user(udst, src, n)) return -EFAULT;
-    rr_note_copy_to_user(udst, src, n);
+    if (current->rr) rr_note_copy_to_user(udst, src, n);
     return 0;
 }
 
@@ -52,7 +51,9 @@ int clear_user(void *udst, size_t n)
 {
     if (!n) return 0;
     if (!access_ok((uint64_t)udst, n)) return -EFAULT;
+    if (current->rr) rr_before_copy_to_user();
     if (__clear_user(udst, n)) return -EFAULT;
+    if (!current->rr) return 0;
     static const char zeros[256];
     /* Record as copies of zeros, in chunks. */
     for (size_t off = 0; off < n; off += sizeof zeros)

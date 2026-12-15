@@ -18,6 +18,7 @@
 #include <kernel/errno.h>
 #include <kernel/printk.h>
 #include <kernel/random.h>
+#include <kernel/rr.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
 #include <kernel/uaccess.h>
@@ -342,6 +343,7 @@ static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
     uint64_t platform = sb_push(&s, "x86_64", 7, 1);
     uint8_t rnd[16];
     get_random_bytes(rnd, sizeof rnd);
+    if (current->rr) rr_exec_random(rnd);
     uint64_t random = sb_push(&s, rnd, sizeof rnd, 16);
     if (!execfn || !strings || !platform || !random) goto out;
     mm->arg_start = strings;

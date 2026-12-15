@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/rr.h>
 #include <kernel/proc.h>
 #include <kernel/errno.h>
 #include <kernel/printk.h>
@@ -188,7 +189,9 @@ static void fork_child_start(void *arg)
         int tid = t->tid;
         copy_to_user((void *)t->set_child_tid, &tid, sizeof tid);
     }
+    if (t->rr) rr_child_start(f);
     trap_exit_to_user(f);
+    if (t->rr) rr_child_started();
     enter_user(f);
 }
 
@@ -294,6 +297,7 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     }
     spin_unlock_irqrestore(&tasklist_lock, fl);
 
+    if (cur->rr) rr_clone(cur, t, flags);
     wake_up_new(t);
 
     if (flags & CLONE_VFORK) {
@@ -391,6 +395,10 @@ __noreturn void do_exit(int status)
         futex_wake(t->clear_child_tid, 1);
     }
     if (t->vfork_done) { complete(t->vfork_done); t->vfork_done = NULL; }
+    /* After the writes above: a recorded thread still holds its turn while
+     * it clears its tid, so other threads see the write at the same point
+     * in a replay. */
+    if (t->rr) rr_task_exit(t, status);
 
     task_lock(t);
     struct mm *mm = t->mm;
