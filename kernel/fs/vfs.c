@@ -757,9 +757,75 @@ static struct fs_type *fs_find(const char *name)
     return NULL;
 }
 
+#define MS_RDONLY  1
+#define MS_REMOUNT 0x20
+#define MS_BIND    0x1000
+
+/* mount --bind: the directory `source` (on any mounted file system) seen
+ * again at target.  The view has its own dentries over the same inodes;
+ * mounts below source are not carried along (no MS_REC). */
+static int bind_mount(const char *source, const char *target, uint32_t flags)
+{
+    struct dentry *src, *mp;
+    mutex_lock(&ns_lock);
+    int r = walk(proc_cwd(), source, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &src, NULL, 0);
+    if (!r) {
+        r = walk(proc_cwd(), target, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &mp, NULL, 0);
+        if (r) dput(src);
+    }
+    if (r) { mutex_unlock(&ns_lock); return r; }
+    /* The file system itself, whatever is mounted on src's dentry. */
+    struct dentry *top = src;
+    while (top->mounted) top = top->mounted->root;
+    struct mount *m = kzalloc(sizeof *m);
+    if (!m) { dput(src); dput(mp); mutex_unlock(&ns_lock); return -ENOMEM; }
+    m->sb = top->inode->sb;
+    m->bind = true;
+    strlcpy(m->source, source, sizeof m->source);
+    deck_node_init(&m->node);
+    m->root = d_alloc(NULL, "/", inode_get(top->inode));
+    m->root->refs = 1;
+    m->root->mnt_root = m;
+    dput(src);
+    struct dentry *at = mp;
+    while (at->mounted) at = at->mounted->root;
+    at->mounted = m;
+    m->mountpoint = at;
+    if (at != mp) { dget(at); dput(mp); }
+    deck_push_back(&mounts, &m->node);
+    mutex_unlock(&ns_lock);
+    (void)flags;
+    return 0;
+}
+
+/* mount -o remount: only read-only and read-write change. */
+static int remount(const char *target, uint32_t flags)
+{
+    struct dentry *d;
+    mutex_lock(&ns_lock);
+    int r = walk(proc_cwd(), target, LOOKUP_FOLLOW, &d, NULL, 0);
+    if (!r) {
+        struct mount *m = d->mnt_root;
+        if (!m || d != m->root) r = -EINVAL;
+        else if (!(flags & MS_BIND)) {
+            if (flags & MS_RDONLY) {
+                if (m->sb->ops && m->sb->ops->sync) m->sb->ops->sync(m->sb);
+                m->sb->readonly = true;
+            } else if (m->sb->readonly) {
+                r = -EROFS;             /* the file system chose read-only itself */
+            }
+        }
+        dput(d);
+    }
+    mutex_unlock(&ns_lock);
+    return r;
+}
+
 int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
               const void *data)
 {
+    if (flags & MS_REMOUNT) return remount(target, flags);
+    if ((flags & MS_BIND) && root_dentry) return bind_mount(source, target, flags);
     struct fs_type *t = fs_find(fstype);
     if (!t) return -ENODEV;
 
@@ -843,11 +909,22 @@ int vfs_umount(const char *target, int flags)
     m->mountpoint->mounted = NULL;
     deck_remove(&mounts, &m->node);
     dput(d);
+    /* The mount point's reference goes too, or the directory it is in
+     * would stay busy.  A detached mount keeps it: its users may still
+     * walk ".." out through it. */
+    if (!(flags & 2)) dput(m->mountpoint);
     mutex_unlock(&ns_lock);
     /* Not busy: the file system can shut down now.  A detached one keeps
      * its users, so it only writes out what it has. */
     struct super *sb = m->sb;
-    if (!(flags & 2) && sb->ops && sb->ops->put_super) sb->ops->put_super(sb);
+    bool shared = m->bind;
+    mutex_lock(&ns_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mounts)
+        if (deck_entry(pos, struct mount, node)->sb == sb) shared = true;
+    mutex_unlock(&ns_lock);
+    if (shared) { if (sb->ops && sb->ops->sync) sb->ops->sync(sb); }
+    else if (!(flags & 2) && sb->ops && sb->ops->put_super) sb->ops->put_super(sb);
     else if (sb->ops && sb->ops->sync) sb->ops->sync(sb);
     return 0;
 }

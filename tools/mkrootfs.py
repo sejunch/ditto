@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""mkrootfs: an ext4 disk image holding a small Ubuntu, taken from this machine.
+
+    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc]
+
+The build host's own Debian or Ubuntu packages are copied, file by file
+(as `dpkg -L` lists them, without manuals and translations), together
+with every shared library their programs load (found with ldd), into a
+staging tree laid out like Ubuntu's (/bin, /lib and /sbin pointing into
+/usr).  A few files under /etc are written fresh; ldconfig builds the
+library cache for the new root; mkfs.ext4 -d turns the tree into the
+image.  Nothing is changed on the host.
+
+The programs are the distribution's own builds, unmodified: Ditto runs
+them through its Linux system call layer after
+
+    mount /dev/vda /mnt
+    mount --bind /dev /mnt/dev
+    mount -t proc proc /mnt/proc
+    chroot /mnt /bin/bash
+
+The image is for testing and trying Ditto; it is not part of Ditto and
+is not distributed with it (the packages keep their own licences, which
+the image carries under /usr/share/doc/*/copyright).
+
+SPDX-License-Identifier: MIT
+"""
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+PACKAGES = [
+    # the base
+    "libc6", "libgcc-s1", "libstdc++6", "bash", "dash", "coreutils", "grep", "sed", "mawk", "findutils",
+    "tar", "gzip", "xz-utils", "bzip2", "diffutils", "less", "ncurses-base", "ncurses-bin",
+    "procps", "util-linux", "file", "libmagic1t64", "libmagic-mgc", "bc", "jq", "nano",
+    "vim", "vim-runtime", "vim-common",
+    # languages and tools
+    "python3", "python3-minimal", "python3.12", "python3.12-minimal", "libpython3.12-minimal",
+    "libpython3.12-stdlib", "perl", "perl-base", "perl-modules-5.38", "libperl5.38t64",
+    "git", "make",
+]
+GCC = ["gcc", "gcc-13", "gcc-13-x86-64-linux-gnu", "cpp", "cpp-13", "cpp-13-x86-64-linux-gnu",
+       "binutils", "binutils-x86-64-linux-gnu", "binutils-common", "libbinutils", "libsframe1",
+       "libctf0", "libctf-nobfd0", "libgprofng0", "libc6-dev", "libc-dev-bin", "libgcc-13-dev",
+       "linux-libc-dev", "libcrypt-dev", "libisl23", "libmpc3", "libmpfr6", "libgmp10", "libzstd1"]
+SKIP = ("/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/locale/",
+        "/usr/share/lintian/", "/usr/share/bug/", "/usr/share/menu/")
+KEEP_DOC = "/copyright"
+
+ETC = {
+    "passwd": "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+    "group": "root:x:0:\nnogroup:x:65534:\n",
+    "hostname": "ubuntu-on-ditto\n",
+    "hosts": "127.0.0.1 localhost ubuntu-on-ditto\n",
+    "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
+    "profile": ("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
+                "export LANG=C.UTF-8 TERM=${TERM:-linux}\n"
+                "[ -n \"$BASH_VERSION\" ] && PS1='\\u@ubuntu-on-ditto:\\w\\$ '\n"),
+    "bash.bashrc": "[ -z \"$PS1\" ] && return\nPS1='\\u@ubuntu-on-ditto:\\w\\$ '\n",
+    "ld.so.conf": "include /etc/ld.so.conf.d/*.conf\n",
+    "shells": "/bin/sh\n/bin/bash\n/usr/bin/bash\n",
+}
+
+
+def installed(pkg):
+    r = subprocess.run(["dpkg-query", "-W", "-f=${Status}", pkg], capture_output=True, text=True)
+    return r.returncode == 0 and "installed" in r.stdout and "not-installed" not in r.stdout
+
+
+def files_of(pkg):
+    r = subprocess.run(["dpkg", "-L", pkg], capture_output=True, text=True)
+    return [l for l in r.stdout.splitlines() if l.startswith("/")]
+
+
+class Stage:
+    def __init__(self, root):
+        self.root = root
+        self.copied = set()
+        for d in ("usr/bin", "usr/sbin", "usr/lib", "usr/lib64", "etc", "proc", "sys", "dev", "run",
+                  "root", "home", "mnt", "var/tmp", "var/lib", "tmp"):
+            os.makedirs(os.path.join(root, d), exist_ok=True)
+        for link, target in (("bin", "usr/bin"), ("sbin", "usr/sbin"), ("lib", "usr/lib"),
+                             ("lib64", "usr/lib64")):
+            os.symlink(target, os.path.join(root, link))
+        os.chmod(os.path.join(root, "tmp"), 0o1777)
+        os.chmod(os.path.join(root, "var/tmp"), 0o1777)
+        os.chmod(os.path.join(root, "root"), 0o700)
+
+    def dest(self, path):
+        return os.path.join(self.root, path.lstrip("/"))
+
+    def copy(self, path):
+        """Copy one host path (a file or a symlink, and what a symlink
+        points to) into the stage at the same place."""
+        if path in self.copied:
+            return
+        self.copied.add(path)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        d = self.dest(path)
+        if stat.S_ISDIR(st.st_mode):
+            os.makedirs(d, exist_ok=True)
+            return
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        if os.path.lexists(d):
+            return
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(path)
+            os.symlink(target, d)
+            self.copy(os.path.normpath(os.path.join(os.path.dirname(path), target)))
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copy2(path, d)
+
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def libs_of(path):
+    r = subprocess.run(["ldd", path], capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if "=>" in parts:
+            i = parts.index("=>")
+            if i + 1 < len(parts) and parts[i + 1].startswith("/"):
+                out.append(parts[i + 1])
+        elif parts and parts[0].startswith("/"):
+            out.append(parts[0])
+    return out
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if not args:
+        print(__doc__)
+        return 2
+    out = args[0]
+    size_mb = int(args[1]) if len(args) > 1 else 1024
+    pkgs = PACKAGES + (GCC if "--with-gcc" in sys.argv else [])
+    with tempfile.TemporaryDirectory() as tmp:
+        st = Stage(os.path.join(tmp, "root"))
+        missing = []
+        for pkg in pkgs:
+            if not installed(pkg):
+                missing.append(pkg)
+                continue
+            for f in files_of(pkg):
+                if f.startswith(SKIP) and not f.endswith(KEEP_DOC):
+                    continue
+                st.copy(f)
+        # Every shared library a program or library here loads.
+        todo = [p for p in list(st.copied) if os.path.isfile(p) and is_elf(p)]
+        seen = set()
+        while todo:
+            p = todo.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            for lib in libs_of(p):
+                if lib not in st.copied:
+                    st.copy(lib)
+                    real = os.path.realpath(lib)
+                    todo.append(real)
+        # The C.UTF-8 locale, the time zone, /etc.
+        for d in ("/usr/lib/locale/C.utf8",):
+            for dp, _, fs in os.walk(d):
+                for f in fs:
+                    st.copy(os.path.join(dp, f))
+        for z in ("/usr/share/zoneinfo/Asia/Seoul", "/usr/share/zoneinfo/UTC", "/usr/share/zoneinfo/Etc/UTC"):
+            st.copy(z)
+        for f in ("/etc/os-release", "/usr/lib/os-release", "/etc/inputrc", "/etc/vim/vimrc",
+                  "/etc/magic", "/etc/ld.so.conf.d/x86_64-linux-gnu.conf", "/etc/ld.so.conf.d/libc.conf",
+                  "/etc/gitconfig", "/etc/protocols", "/etc/services", "/etc/mime.types"):
+            st.copy(f)
+        for name, text in ETC.items():
+            p = st.dest("/etc/" + name)
+            if os.path.lexists(p):
+                os.unlink(p)
+            with open(p, "w") as f:
+                f.write(text)
+        # Commands Debian names through update-alternatives (awk, vi, vim,
+        # editor, pager...): point each straight at the program chosen on
+        # this machine, when that program was copied.
+        for d in ("/usr/bin", "/usr/sbin"):
+            for name in os.listdir(d):
+                link = os.path.join(d, name)
+                if not os.path.islink(link) or not os.readlink(link).startswith("/etc/alternatives/"):
+                    continue
+                real = os.path.realpath(link)
+                if real in st.copied and not os.path.lexists(st.dest(link)):
+                    os.symlink(real, st.dest(link))
+        # Ubuntu's own choices where this machine may have changed them
+        # (update-alternatives, diversions): sh is dash, python3 is 3.12.
+        for link, target in (("/usr/bin/sh", "dash"), ("/usr/bin/python3", "python3.12")):
+            p = st.dest(link)
+            if os.path.lexists(p):
+                os.unlink(p)
+            os.symlink(target, p)
+        lt = st.dest("/etc/localtime")
+        if os.path.lexists(lt):
+            os.unlink(lt)
+        os.symlink("/usr/share/zoneinfo/Asia/Seoul", lt)
+        with open(st.dest("/root/.bashrc"), "w") as f:
+            f.write(". /etc/profile\n")
+        subprocess.run(["ldconfig", "-r", st.root], check=False)
+        img_dir = os.path.dirname(os.path.abspath(out))
+        os.makedirs(img_dir, exist_ok=True)
+        if os.path.exists(out):
+            os.unlink(out)
+        with open(out, "wb") as f:
+            f.truncate(size_mb << 20)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-L", "ubuntu", "-d", st.root, out], check=True)
+        used = subprocess.run(["du", "-sm", st.root], capture_output=True, text=True).stdout.split()[0]
+        print(f"mkrootfs: {out}: {len(st.copied)} files, {used} MiB, from {len(pkgs) - len(missing)} packages"
+              + (f" (not installed here: {', '.join(missing)})" if missing else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

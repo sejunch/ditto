@@ -227,6 +227,7 @@ struct mount {
     struct super *sb;
     struct deck_node node;
     char source[64];
+    bool bind;                      /* MS_BIND: another view of a mounted file system */
 };
 
 struct dentry {

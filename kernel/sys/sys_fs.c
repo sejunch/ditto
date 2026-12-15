@@ -1019,13 +1019,14 @@ int64_t sys_getdents(int fd, void *ubuf, uint64_t len)
     r = vfs_getdents(f, k, klen, false);
     if (r <= 0) goto done;
     uint64_t used = 0;
+    int64_t last_off = 0;
     for (int64_t off = 0; off < r;) {
         struct linux_dirent64 *e = (struct linux_dirent64 *)(k + off);
         size_t nl = strlen(e->d_name);
         size_t rec = (offsetof(struct linux_dirent_old, d_name) + nl + 2 + 7) & ~(size_t)7;
         if (used + rec > len) {
             mutex_lock(&f->pos_lock);           /* resume at this entry */
-            f->pos = start;
+            f->pos = used ? (uint64_t)last_off : start;
             mutex_unlock(&f->pos_lock);
             if (!used) { r = -EINVAL; goto done; }
             break;
@@ -1038,6 +1039,7 @@ int64_t sys_getdents(int fd, void *ubuf, uint64_t len)
         memcpy(o->d_name, e->d_name, nl);
         ((uint8_t *)o)[rec - 1] = e->d_type;
         used += rec;
+        last_off = e->d_off;
         start = (uint64_t)e->d_off;
         off += e->d_reclen;
     }

@@ -767,11 +767,42 @@ static unsigned long mount_flags(const char *opts, char *data, size_t dn)
     return fl;
 }
 
+/* What file system a device or image holds, from its first bytes. */
+static const char *probe_fs(const char *src)
+{
+    int fd = open(src, O_RDONLY);
+    if (fd < 0) return NULL;
+    static unsigned char b[4096], c[8];
+    const char *t = NULL;
+    ssize_t n = pread(fd, b, sizeof b, 0);
+    if (n >= 2048 && b[1080] == 0x53 && b[1081] == 0xEF) {
+        unsigned incompat = b[1120] | b[1121] << 8 | b[1122] << 16 | (unsigned)b[1123] << 24;
+        unsigned compat = b[1116] | b[1117] << 8;
+        t = (incompat & 0x40) ? "ext4" : (compat & 4) ? "ext3" : "ext2";
+    } else if (n >= 512 && memcmp(b, "DITTOFS1", 8) == 0) {
+        t = "dittofs";
+    } else if (n >= 512 && memcmp(b + 3, "EXFAT   ", 8) == 0) {
+        t = "exfat";
+    } else if (n >= 512 && memcmp(b + 3, "NTFS    ", 8) == 0) {
+        t = "ntfs";
+    } else if (n >= 512 && b[510] == 0x55 && b[511] == 0xAA &&
+               (memcmp(b + 54, "FAT", 3) == 0 || memcmp(b + 82, "FAT32", 5) == 0)) {
+        t = "vfat";
+    } else if (pread(fd, c, 6, 32768) == 6 && memcmp(c + 1, "CD001", 5) == 0) {
+        t = "iso9660";
+    }
+    close(fd);
+    return t;
+}
+
 static int mount_main(int argc, char **argv)
 {
     const char *type = NULL, *opts = "";
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--bind") == 0 || strcmp(argv[i], "--rbind") == 0) argv[i] = "-B";
+    bool bind = false;
     struct opts o;
-    opts_init(&o, argc, argv, "t:o:rwa");
+    opts_init(&o, argc, argv, "t:o:rwaB");
     int ch;
     bool ro = false;
     while ((ch = next_opt(&o)) != -1) {
@@ -781,6 +812,7 @@ static int mount_main(int argc, char **argv)
         case 'r': ro = true; break;
         case 'w': ro = false; break;
         case 'a': return 0;     /* no /etc/fstab yet */
+        case 'B': bind = true; break;
         default: usage();
         }
     }
@@ -799,17 +831,35 @@ static int mount_main(int argc, char **argv)
     if (n == 1) diex(1, TR("어디에 붙일지도 적어 주세요: mount -t 종류 원본 위치", "usage: mount -t TYPE SOURCE DIR"));
     if (n != 2) usage();
     const char *src = argv[o.ind], *dir = argv[o.ind + 1];
-    if (!type) {
-        /* well known names need no -t */
-        if (strcmp(src, "proc") == 0 || strcmp(src, "tmpfs") == 0 || strcmp(src, "ramfs") == 0) type = src;
-        else diex(1, TR("파일 시스템 종류를 -t로 알려 주세요", "the file system type is needed (-t)"));
-    }
     char data[256];
     unsigned long fl = mount_flags(opts, data, sizeof data);
     if (ro) fl |= MS_RDONLY;
+    if (bind) fl |= MS_BIND;
+    if (!type && (fl & (MS_BIND | MS_REMOUNT))) type = "none";
+    if (!type || strcmp(type, "auto") == 0) {
+        /* well known names need no -t; a disk says what it holds */
+        if (strcmp(src, "proc") == 0 || strcmp(src, "tmpfs") == 0 || strcmp(src, "ramfs") == 0 ||
+            strcmp(src, "sysfs") == 0 || strcmp(src, "devpts") == 0)
+            type = src;
+        else if (!(type = probe_fs(src)))
+            diex(1, TR("%s에 든 파일 시스템을 알아볼 수 없습니다. -t로 알려 주세요",
+                       "cannot tell what file system %s holds (use -t)"), src);
+    }
     if (mount(src, dir, type, fl, data[0] ? data : NULL) < 0)
         diee(1, TR("%s를 %s에 붙일 수 없습니다", "cannot mount %s on %s"), src, dir);
     return 0;
+}
+
+static int chroot_main(int argc, char **argv)
+{
+    if (argc < 2) usage();
+    if (chroot(argv[1]) < 0) diee(125, TR("%s를 루트로 삼을 수 없습니다", "cannot change root to %s"), argv[1]);
+    if (chdir("/") < 0) diee(125, "/");
+    char *sh[] = { getenv("SHELL") ? getenv("SHELL") : "/bin/sh", "-i", NULL };
+    char **cmd = argc > 2 ? argv + 2 : sh;
+    execvp(cmd[0], cmd);
+    diee(errno == ENOENT ? 127 : 126, TR("%s를 실행할 수 없습니다", "cannot run %s"), cmd[0]);
+    return 127;
 }
 
 static int umount_main(int argc, char **argv)
@@ -1208,6 +1258,10 @@ const struct command sys_commands[] = {
     { "mount", mount_main, "[-t 종류] [-o 옵션] [-r] [원본 위치]",
       "파일 시스템을 붙이거나, 붙어 있는 목록을 보여 줍니다.\n  mount -t tmpfs tmpfs /mnt    -o ro,nosuid 같은 옵션    -r  읽기 전용",
       "Mount a file system, or list mounts.\n  -t type  -o options  -r read only" },
+    { "chroot", chroot_main, "디렉터리 [명령 [인자...]]",
+      "디렉터리를 루트(/)로 삼아 명령을 실행합니다. 명령이 없으면 셸을 띄웁니다.\n"
+      "  예: 우분투 디스크를 /mnt에 붙인 뒤 chroot /mnt /bin/bash",
+      "Run a command with DIR as the root directory (default: a shell)." },
     { "umount", umount_main, "[-l] 위치...", "붙어 있는 파일 시스템을 뗍니다.\n  -l  쓰는 프로그램이 있어도 지금 떼기 (그들이 끝나면 정리)",
       "Unmount file systems.\n  -l lazy detach" },
     { "df", df_main, "[-hTa] [경로...]", "파일 시스템별 남은 공간을 보여 줍니다.\n  -h  K, M, G로    -T  종류도    -a  크기가 0인 것도",

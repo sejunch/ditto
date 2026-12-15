@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 host-tools test clean
+.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -369,6 +369,10 @@ $(FSSTRESS): tools/fsstress.c
 
 check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS)
 	@timeout 900 python3 tools/ext4test.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+
+# Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
+check-linux: kernel $(DITTO_CPIO)
+	@timeout 2400 python3 tools/linuxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
