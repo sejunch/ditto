@@ -428,11 +428,15 @@ int64_t sys_ptrace(int64_t req, int64_t pid, uint64_t addr, uint64_t data)
         ret = resume(g, st, req, data);
         break;
     case PTRACE_DITTO_STATE: {
-        struct drr_state s = { .event = 0, .hash = state_hash(st) };
-        rr_debug_where(st, &s.event);
+        struct drr_state s = { 0 };
+        if (addr != DRR_STATE_NOHASH) s.hash = state_hash(st);
+        rr_debug_where(st, &s.event, &s.tid);
         if (copy_to_user((void *)data, &s, sizeof s)) ret = -EFAULT;
         break;
     }
+    case PTRACE_DITTO_ECHO:
+        ret = rr_debug_echo(st, data);
+        break;
     case PTRACE_DITTO_STOPAT:
         ret = rr_debug_stop_at(st, data);
         break;

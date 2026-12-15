@@ -50,7 +50,8 @@ bool rr_replaying(struct task *t);
 
 /* The debugger (ptrace.c), on a stopped thread of a replay: its position,
  * a stop at an event, a watched range for replayed writes. */
-int rr_debug_where(struct task *t, uint64_t *event);
+int rr_debug_where(struct task *t, uint64_t *event, uint32_t *tid);
+int rr_debug_echo(struct task *t, uint64_t from);
 int rr_debug_stop_at(struct task *t, uint64_t event);
 int rr_debug_watch(struct task *t, uint64_t addr, uint64_t len);
 

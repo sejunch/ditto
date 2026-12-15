@@ -94,6 +94,7 @@ struct rr_session {
     bool diverged;
     uint64_t stop_at;           /* debugger: stop once this many events are replayed */
     uint64_t watch, watch_len;  /* debugger: replayed writes to watch */
+    uint64_t echo_from;         /* debugger: echo output from this event on */
     struct file *echo[2];       /* where the replay shows recorded output */
 };
 
@@ -645,7 +646,8 @@ static void replay_temp_mask(struct rr_task *rt, const struct drr_syscall *e)
 /* Show the program's output while replaying, if asked. */
 static void echo(struct rr_task *rt, const struct drr_syscall *e)
 {
-    if (!(rt->s->flags & DRR_REPLAY_ECHO) || e->ret <= 0) return;
+    if (!(rt->s->flags & DRR_REPLAY_ECHO) || e->ret <= 0 || rt->s->events < rt->s->echo_from)
+        return;
     struct file *f = (e->h.flags & DRR_SYS_OUT) ? rt->s->echo[0] :
                      (e->h.flags & DRR_SYS_ERR) ? rt->s->echo[1] : NULL;
     if (!f) return;
@@ -1236,11 +1238,12 @@ static struct rr_task *replaying(struct task *t)
     return rt && rt->state == RR_REPLAYING ? rt : NULL;
 }
 
-int rr_debug_where(struct task *t, uint64_t *event)
+int rr_debug_where(struct task *t, uint64_t *event, uint32_t *tid)
 {
     struct rr_task *rt = replaying(t);
     if (!rt) return -EINVAL;
     *event = rt->s->events;
+    *tid = rt->rec_tid;
     return 0;
 }
 
@@ -1250,6 +1253,15 @@ int rr_debug_stop_at(struct task *t, uint64_t event)
     if (!rt) return -EINVAL;
     if (event && event <= rt->s->events) return -EINVAL;   /* already past it */
     rt->s->stop_at = event;
+    return 0;
+}
+
+int rr_debug_echo(struct task *t, uint64_t from)
+{
+    struct rr_task *rt = replaying(t);
+    if (!rt) return -EINVAL;
+    rt->s->flags |= DRR_REPLAY_ECHO;
+    rt->s->echo_from = from;
     return 0;
 }
 

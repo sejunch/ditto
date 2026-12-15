@@ -79,6 +79,10 @@ void syscall_dispatch(struct trap_frame *f)
 done:
     f->rax = (uint64_t)r;
     if (syscall_trace_all) trace(t, nr, f, r);
+    /* A debugger single-stepping over SYSCALL: the step ends here, not one
+     * instruction later (the trap flag only acts after the return). */
+    if ((f->rflags & RFLAGS_TF) && t->group && t->group->ptraced && nr != SYS_rt_sigreturn)
+        force_sig_fault(SIGTRAP, TRAP_TRACE, f->rip);
     cli();
     if (t->rr) rr_exit_point(t, true);
     trap_exit_to_user(f);

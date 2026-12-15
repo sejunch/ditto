@@ -147,14 +147,18 @@ enum {
 /* ---- debugging a replay (ptrace extensions, kernel/proc/ptrace.c) ---- */
 
 /* PTRACE_DITTO_STATE: data points to a struct drr_state, filled with the
- * replay's position (events replayed so far) and a hash of the stopped
- * thread's whole user state.  Between two events, (rip, hash) names one
- * moment of the replay. */
+ * replay's position (events replayed so far), the stopped thread's id in
+ * the recording and a hash of its whole user state.  Between two events,
+ * (rip, hash) names one moment of the replay.  addr DRR_STATE_NOHASH
+ * skips the hash, which reads all of the program's memory. */
 #define PTRACE_DITTO_STATE  0x4d00
 struct drr_state {
     uint64_t event;
     uint64_t hash;
+    uint32_t tid;           /* recorded thread id; 0 if not a replay */
+    uint32_t pad;
 };
+#define DRR_STATE_NOHASH 1
 /* PTRACE_DITTO_STOPAT: stop (SIGTRAP, si_code DRR_TRAP_EVENT) as soon as
  * the replay has replayed `data` events; 0 cancels. */
 #define PTRACE_DITTO_STOPAT 0x4d01
@@ -163,6 +167,10 @@ struct drr_state {
  * data 0 cancels.  Writes by the program itself are watched with the
  * debug registers. */
 #define PTRACE_DITTO_WATCH  0x4d02
+/* PTRACE_DITTO_ECHO: show recorded output (as DRR_REPLAY_ECHO does) only
+ * for events from index `data` on, so that a debugger going back and forth
+ * shows each line once; ~0 shows none. */
+#define PTRACE_DITTO_ECHO   0x4d03
 
 #define DRR_TRAP_EVENT 0x4401
 #define DRR_TRAP_WRITE 0x4402
