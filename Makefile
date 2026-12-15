@@ -90,7 +90,24 @@ DSH_SRCS := $(sort $(wildcard user/sh/*.c))
 DSH_OBJS := $(patsubst user/sh/%.c,$(BUILD)/user/sh/%.o,$(DSH_SRCS))
 DSH      := $(BUILD)/user/bin/dsh
 
-user: $(USER_TESTS) $(USER_SBIN) $(DSH)
+# ditto-cmd (user/cmd): Ditto's own commands in one program, with a link
+# per command.  The names come from the command tables.
+DCMD_SRCS  := $(sort $(wildcard user/cmd/*.c))
+DCMD_OBJS  := $(patsubst user/cmd/%.c,$(BUILD)/user/cmd/%.o,$(DCMD_SRCS))
+DCMD       := $(BUILD)/user/bin/ditto-cmd
+DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
+
+user: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD)
+
+$(BUILD)/user/cmd/%.o: user/cmd/%.c user/cmd/cmd.h $(USER_LIB_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+$(DCMD): $(DCMD_OBJS)
+	@mkdir -p $(dir $@)
+	$(call msg,ULD,$@)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
 
 $(BUILD)/user/sh/%.o: user/sh/%.c user/sh/sh.h $(USER_LIB_H)
 	@mkdir -p $(dir $@)
@@ -123,14 +140,17 @@ SH_TESTS := $(sort $(wildcard user/tests/sh/*.sh))
 ROOTFS_FILES := $(sort $(shell find rootfs -type f))
 
 # The test initramfs: utest as PID 1 and every test program under /test.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DSH) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
+# BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DSH) $(DCMD) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
-	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) \
+	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
+	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') \
 	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
-	    $(if $(BUSYBOX),bin/busybox=$(BUSYBOX) $(foreach a,$(BUSYBOX_APPLETS),'bin/$(a)@busybox'))
+	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
+	        $(foreach a,$(BUSYBOX_APPLETS),'opt/busybox/bin/$(a)@busybox'))
 
 QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 

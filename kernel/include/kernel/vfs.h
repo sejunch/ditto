@@ -299,6 +299,7 @@ int vfs_truncate(struct inode *ino, uint64_t size);
 void vfs_fill_stat(struct inode *ino, struct linux_stat *st);
 int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
               const void *data);
+int vfs_umount(const char *target, int flags);
 
 int64_t vfs_read(struct file *f, void *buf, uint64_t len, bool user);
 int64_t vfs_write(struct file *f, const void *buf, uint64_t len, bool user);

@@ -10,6 +10,7 @@
 #include <kernel/printk.h>
 #include <kernel/random.h>
 #include <kernel/time.h>
+#include <kernel/slab.h>
 #include <arch/cpu.h>
 #include <arch/percpu.h>
 #include <lib/string.h>
@@ -800,6 +801,30 @@ int64_t sys_reboot(int magic1, int magic2, uint32_t cmd, void *arg)
         printk("reboot: power off\n");
         machine_poweroff();
     case 0x89ABCDEF: case 0: return 0;  /* CAD on/off */
+    default: return -EINVAL;
+    }
+}
+
+/* syslog(2), the part dmesg needs: read the kernel log ring.  Reading
+ * never consumes it here, so READ (2) behaves like READ_ALL (3). */
+int64_t sys_syslog(int type, char *ubuf, int len)
+{
+    switch (type) {
+    case 0: case 1: case 6: case 7: case 8: return 0;   /* open, close, console level */
+    case 9: return 0;                                   /* SIZE_UNREAD */
+    case 10: return LOG_BUF_SIZE;                       /* SIZE_BUFFER */
+    case 5: return cred()->euid == 0 ? 0 : -EPERM;      /* CLEAR: kept, as on a read-only ring */
+    case 2: case 3: case 4: {
+        if (len < 0) return -EINVAL;
+        if (len == 0) return 0;
+        size_t n = (size_t)len < LOG_BUF_SIZE ? (size_t)len : LOG_BUF_SIZE;
+        char *k = kmalloc(n);
+        if (!k) return -ENOMEM;
+        n = log_read(k, n);
+        int r = copy_to_user(ubuf, k, n);
+        kfree(k);
+        return r ? -EFAULT : (int64_t)n;
+    }
     default: return -EINVAL;
     }
 }

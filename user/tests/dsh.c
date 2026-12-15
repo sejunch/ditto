@@ -12,15 +12,15 @@
 #include "t.h"
 #include "ptyterm.h"
 
-static char *const script_env[] = { "PATH=/bin:/sbin", "HOME=/", "TERM=dumb", "DSH=/bin/dsh", NULL };
+static char *const script_env[] = { "PATH=/opt/busybox/bin:/bin:/sbin", "HOME=/", "TERM=dumb", "DSH=/bin/dsh", NULL };
 /* LANG unset: dsh speaks Korean.  vt100: the line editor is on. */
-static char *const tty_env[] = { "PATH=/bin:/sbin", "HOME=/tmp", "TERM=vt100", "PS1=$ ", NULL };
+static char *const tty_env[] = { "PATH=/opt/busybox/bin:/bin:/sbin", "HOME=/tmp", "TERM=vt100", "PS1=$ ", NULL };
 
 static bool have_tools(void)
 {
-    if (access("/bin/busybox", X_OK) == 0) return true;
+    if (access("/opt/busybox/bin/busybox", X_OK) == 0) return true;
     static bool said;
-    if (!said) printf("    (no /bin/busybox for the external commands: skipped)\n");
+    if (!said) printf("    (no /opt/busybox/bin/busybox for the external commands: skipped)\n");
     said = true;
     return false;
 }

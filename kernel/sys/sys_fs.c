@@ -900,3 +900,14 @@ int64_t sys_mount(const char *usource, const char *utarget, const char *utype, u
     (void)data;
     return r;
 }
+
+int64_t sys_umount2(const char *utarget, int flags)
+{
+    if (current->group->cred.euid != 0) return -EPERM;
+    if (flags & ~3) return -EINVAL;
+    char *target = user_path_alloc(utarget, false);
+    if (IS_ERR_VALUE(target)) return PTR_ERR(target);
+    int r = vfs_umount(target, flags);
+    kfree(target);
+    return r;
+}

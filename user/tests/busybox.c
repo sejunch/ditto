@@ -16,13 +16,13 @@
 #include "t.h"
 #include "ptyterm.h"
 
-static char *const shell_env[] = { "PATH=/bin:/sbin", "HOME=/", "TERM=dumb", "PS1=$ ", NULL };
+static char *const shell_env[] = { "PATH=/opt/busybox/bin:/bin:/sbin", "HOME=/", "TERM=dumb", "PS1=$ ", NULL };
 
 static bool have_busybox(void)
 {
-    if (access("/bin/busybox", X_OK) == 0) return true;
+    if (access("/opt/busybox/bin/busybox", X_OK) == 0) return true;
     static bool said;
-    if (!said) printf("    (no /bin/busybox in this image: skipped)\n");
+    if (!said) printf("    (no /opt/busybox/bin/busybox in this image: skipped)\n");
     said = true;
     return false;
 }
@@ -34,7 +34,7 @@ static int run_script(const char *name)
     pid_t c = fork();
     if (c == 0) {
         char *argv[] = { "sh", path, NULL };
-        execve("/bin/sh", argv, shell_env);
+        execve("/opt/busybox/bin/sh", argv, shell_env);
         _exit(127);
     }
     int st;
@@ -54,7 +54,7 @@ T(interactive_job_control)
     char *argv[] = { "sh", "-i", NULL };
     pid_t c = -1;
     int hold = -1;
-    int m = pty_spawn("/bin/sh", argv, shell_env, &c, &hold);
+    int m = pty_spawn("/opt/busybox/bin/sh", argv, shell_env, &c, &hold);
     CHECK(m >= 0);
 
     type(m, "echo READY-$((40 + 2))\n");

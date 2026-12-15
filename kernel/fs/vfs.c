@@ -791,6 +791,41 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
     return 0;
 }
 
+/* Users of a dentry: references beyond the tree's own and its children's. */
+static bool subtree_busy(struct dentry *d, int extra)
+{
+    int children = 0;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &d->children) {
+        struct dentry *c = deck_entry(pos, struct dentry, sibling);
+        if (subtree_busy(c, 0)) return true;
+        children++;
+    }
+    if (d->mounted) return true;
+    return d->refs - 1 - children - extra > 0;
+}
+
+/* Take the file system mounted at target away.  Busy (open files, a
+ * working directory, a mount inside it) is -EBUSY unless flags has
+ * MNT_DETACH (2), which unhooks it now and lets its users finish.  The
+ * file system itself is not freed: those users may still hold it. */
+int vfs_umount(const char *target, int flags)
+{
+    struct dentry *d;
+    mutex_lock(&ns_lock);
+    int r = walk(proc_cwd(), target, LOOKUP_FOLLOW, &d, NULL, 0);
+    if (r) { mutex_unlock(&ns_lock); return r; }
+    struct mount *m = d->mnt_root;
+    if (!m || d != m->root) { dput(d); mutex_unlock(&ns_lock); return -EINVAL; }
+    if (d == root_dentry) { dput(d); mutex_unlock(&ns_lock); return -EBUSY; }
+    if (!(flags & 2) && subtree_busy(d, 1)) { dput(d); mutex_unlock(&ns_lock); return -EBUSY; }
+    m->mountpoint->mounted = NULL;
+    deck_remove(&mounts, &m->node);
+    dput(d);
+    mutex_unlock(&ns_lock);
+    return 0;
+}
+
 size_t vfs_describe_mounts(char *buf, size_t len)
 {
     size_t n = 0;
