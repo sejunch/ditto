@@ -254,6 +254,49 @@ umount mnt
 check umount_gone 1 "$([ -e mnt/f ] || echo 1)"
 check_rc umount_not_mounted 1 umount mnt
 check dmesg_has_ditto 1 "$([ "$(dmesg | grep -c Ditto)" -ge 1 ] && echo 1)"
+# ---- sed ----
+printf 'alpha 1\nbeta 2\n# note\ngamma 3\n\ndelta 4\n' >s.txt
+check sed_subst_g "Alphà" "$(echo alpha | sed 's/a/A/g; s/A$/à/')"
+check sed_nth "abcaBc" "$(echo abcabc | sed 's/b/B/2')"
+check sed_empty_match "XaXcX" "$(echo abc | sed 's/b*/X/g')"
+check sed_print_range "beta 2${nl}# note${nl}gamma 3" "$(sed -n '/beta/,/gamma/p' s.txt)"
+check sed_plus "beta 2${nl}# note" "$(sed -n '2,+1p' s.txt)"
+check sed_step "alpha 1${nl}# note" "$(sed -n '1~2p' s.txt)"
+check sed_delete "alpha 1${nl}beta 2${nl}gamma 3${nl}delta 4" "$(sed '/^#/d; /^$/d' s.txt)"
+check sed_last "delta 4" "$(sed -n '$p' s.txt)"
+check sed_not "# note" "$(sed -n '/[0-9]/!p' s.txt)"
+check sed_ere "1:alpha" "$(sed -nE '1s/([a-z]+) ([0-9])/\2:\1/p' s.txt)"
+check sed_bre_group "[a]lpha 1" "$(sed -n '1s/^\(.\)/[\1]/p' s.txt)"
+check sed_amp "<alpha> 1" "$(sed -n '1s/[a-z]*/<&>/p' s.txt)"
+check sed_icase "X 1" "$(sed -n '1s/ALPHA/X/Ip' s.txt)"
+check sed_join_loop "a,b,c" "$(printf 'a\nb\nc\n' | sed ':x;N;$!bx;s/\n/,/g')"
+check sed_reverse "c${nl}b${nl}a" "$(printf 'a\nb\nc\n' | sed '1!G;h;$!d')"
+check sed_nd "a${nl}b c${nl}d" "$(printf 'a\nb\nc\nd\n' | sed '2{N;s/\n/ /}')"
+check sed_y "HELLO" "$(echo hello | sed 'y/ehlo/EHLO/')"
+check sed_append "a${nl}new${nl}b" "$(printf 'a\nb\n' | sed '1a new')"
+check sed_insert "new${nl}a" "$(echo a | sed 'i\
+new')"
+check sed_change "a${nl}C" "$(printf 'a\nb\nc\n' | sed '2,3c C')"
+check sed_line_number "3" "$(sed -n '/note/=' s.txt)"
+check sed_quit "alpha 1${nl}beta 2" "$(sed 2q s.txt)"
+check_rc sed_quit_code 5 sed q5 s.txt
+check sed_t "x!" "$(echo x | sed 's/x/x/;t done;s/$/?/;:done;s/$/!/')"
+check sed_l 'a\tb$' "$(printf 'a\tb\n' | sed -n l)"
+check sed_newline_repl "a${nl}b" "$(echo a-b | sed 's/-/\n/')"
+check sed_hangul "한국어" "$(echo 한글어 | sed 's/글/국/')"
+printf 's/beta/BETA/\n/^#/d\n' >s.sed
+check sed_script_file "BETA 2" "$(sed -f s.sed s.txt | grep BETA)"
+check sed_two_e "1 b" "$(echo a b | sed -e 's/a/1/' -e 's/c/3/')"
+cp s.txt e.txt; chmod 640 e.txt
+sed -i.bak 's/alpha/ALPHA/' e.txt
+check sed_in_place "ALPHA 1" "$(head -1 e.txt)"
+check sed_in_place_backup "alpha 1" "$(head -1 e.txt.bak)"
+check sed_in_place_mode 640 "$(stat -c %a e.txt)"
+sed -n '/a/w w.txt' s.txt
+check sed_w_file "alpha 1${nl}beta 2${nl}gamma 3${nl}delta 4" "$(cat w.txt)"
+check sed_error_korean "sed: 스크립트 6번째 글자: 끝나지 않은 명령입니다" "$(sed 's/a/b' s.txt 2>&1)"
+check_rc sed_error_rc 1 sed 's/a/b' s.txt
+check sed_bad_label "sed: 이름표를 찾을 수 없습니다: nope" "$(sed 'bnope' s.txt 2>&1)"
 check help_korean "사용법: wc [-lwcmL] [파일...]" "$(wc --help | head -1)"
 check help_english "usage: wc [-lwcmL] [파일...]" "$(LANG=en_US.UTF-8 wc --help | head -1)"
 check help_dohum "사용법: rev [파일...]" "$(rev --도움말 | head -1)"

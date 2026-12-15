@@ -9,6 +9,7 @@
  *   files.c   ls cat cp mv rm mkdir rmdir ln touch chmod stat readlink
  *             basename dirname du find realpath
  *   text.c    head tail wc sort uniq grep tr cut tee seq yes more rev
+ *   sed.c     sed (listed in text.c's table)
  *   sys.c     ps free uptime uname date sleep env hostname mount umount
  *             dmesg reboot poweroff clear id whoami which true false df
  *             sync tty kill nproc printenv
@@ -86,6 +87,9 @@ int text_width(const char *s);
 
 /* Read a whole line of any length; NULL at the end. */
 char *read_line(FILE *f, size_t *len);
+
+/* Commands that live in a file of their own. */
+int sed_main(int argc, char **argv);
 
 /* The tables, one per file. */
 extern const struct command files_commands[], text_commands[], sys_commands[];

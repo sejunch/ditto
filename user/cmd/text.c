@@ -1472,6 +1472,11 @@ const struct command text_commands[] = {
       "Print a sequence of numbers.\n  -w equal width  -s separator  -f printf format" },
     { "yes", yes_main, "[글]", "글(기본 y)을 멈출 때까지 계속 출력합니다.", "Repeat a line (y by default) forever." },
     { "rev", rev_main, "[파일...]", "각 줄을 글자 단위로 뒤집습니다. 한글도 깨지지 않습니다.", "Reverse each line, character by character." },
+    { "sed", sed_main, "[-nEs] [-i[접미사]] {스크립트 | -e 스크립트 | -f 파일} [파일...]",
+      "줄 단위로 글을 고칩니다 (스트림 편집기).\n  sed 's/옛/새/g' 파일    sed -n '3,5p'    sed '/^#/d'    sed -i.bak 's/a/b/' 파일\n"
+      "  -n  자동 출력 끄기    -e  스크립트 추가    -f  파일에서 스크립트 읽기\n"
+      "  -E  확장 정규식    -i  파일을 바로 고치기(접미사를 주면 백업)    -s  파일마다 따로 처리",
+      "Stream editor: filter and transform text line by line.\n  -n quiet  -e add script  -f script file  -E extended regex\n  -i[SUFFIX] edit files in place  -s treat files separately" },
     { "more", more_main, "[파일...]",
       "긴 내용을 한 화면씩 보여 줍니다.\n  스페이스  다음 화면    엔터  한 줄 더    d  반 화면    q  끝내기",
       "Page through text one screen at a time.\n  space next page  enter one line  d half page  q quit" },
