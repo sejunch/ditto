@@ -102,6 +102,10 @@ int printk(const char *fmt, ...)
 void arch_backtrace(uint64_t rbp);
 void arch_halt_others(void);
 
+/* Set by `ktest`/`panic=exit` boot options: leave QEMU instead of halting,
+ * so automated runs fail fast.  QEMU's isa-debug-exit reports 2 as 5. */
+bool panic_exits_qemu;
+
 __noreturn void panic(const char *fmt, ...)
 {
     static volatile int in_panic;
@@ -121,5 +125,7 @@ __noreturn void panic(const char *fmt, ...)
     printk("\n");
     arch_backtrace((uint64_t)__builtin_frame_address(0));
     printk("*** system halted\n");
+    if (panic_exits_qemu)
+        __asm__ volatile("outl %0, %1" :: "a"(2u), "Nd"((uint16_t)0xF4));
     for (;;) hlt();
 }

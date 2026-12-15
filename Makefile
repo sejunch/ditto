@@ -82,7 +82,7 @@ run-serial: kernel
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.
 check: kernel
-	@$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -append ktest \
+	@timeout 120 $(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -append ktest \
 	    -display none -serial file:$(BUILD)/ktest.log; st=$$?; \
 	    grep -E '^ktest:|FAILED|    ' $(BUILD)/ktest.log; \
 	    test $$st -eq 1

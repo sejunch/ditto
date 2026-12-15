@@ -13,6 +13,7 @@
 #define KERNEL_KTEST_H
 
 #include <kernel/types.h>
+#include <kernel/printk.h>
 
 struct ktest {
     const char *name;

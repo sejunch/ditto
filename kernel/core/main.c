@@ -16,6 +16,11 @@
 #include <kernel/slab.h>
 #include <kernel/ktest.h>
 #include <arch/io.h>
+#include <arch/apic.h>
+#include <kernel/acpi.h>
+#include <kernel/irq.h>
+#include <kernel/time.h>
+#include <kernel/timer.h>
 
 void vmm_enable_buddy(void);
 
@@ -79,12 +84,23 @@ void kmain(uint32_t magic, paddr_t mbi)
                r->type == 1 ? "usable" : r->type == 3 ? "ACPI" : r->type == 4 ? "ACPI NVS" : "reserved");
     }
 
+    extern bool panic_exits_qemu;
+    panic_exits_qemu = boot_cmdline_has("ktest") || boot_cmdline_has("panic=exit");
+
     pmm_early_init();
     vmm_init();
     pmm_init();
     vmm_enable_buddy();
     slab_init();
     pmm_dump();
+
+    acpi_init();
+    time_init();
+    lapic_init();
+    cpus[0].apic_id = lapic_id();
+    irq_init();
+    timer_init();
+    sti();
 
     if (boot_cmdline_has("ktest")) {
         int failed = ktest_run_all(boot_cmdline_get("ktest"));

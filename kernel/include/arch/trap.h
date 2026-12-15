@@ -27,6 +27,7 @@ enum {
     VEC_IPI_RESCHED = 0xF0,
     VEC_IPI_HALT = 0xF1,
     VEC_IPI_TLB = 0xF2,
+    VEC_APIC_ERROR = 0xFD,
     VEC_APIC_TIMER = 0xFE,
     VEC_SPURIOUS = 0xFF,
 };
