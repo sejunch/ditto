@@ -140,6 +140,10 @@ void kmain(uint32_t magic, paddr_t mbi)
 
     panic_exits_qemu = boot_cmdline_has("ktest") || boot_cmdline_has("panic=exit");
     syscall_trace_all = boot_cmdline_has("strace");
+    if (syscall_trace_all) {
+        const char *only = boot_cmdline_get("strace");      /* strace=prog1,prog2 */
+        if (only) syscall_trace_only(only);
+    }
 
     pmm_early_init();
     vmm_init();

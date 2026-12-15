@@ -545,6 +545,52 @@ int64_t sys_recvmsg(int fd, struct msghdr_u *umsg, int flags)
     return r;
 }
 
+/* sendmmsg/recvmmsg: several messages in one call (the glibc resolver
+ * sends its A and AAAA queries this way).  struct mmsghdr is a msghdr
+ * followed by the byte count of that message. */
+struct mmsghdr_u { struct msghdr_u hdr; uint32_t len; uint32_t pad; };
+#define MSG_WAITFORONE 0x10000
+#define UIO_MAXIOV_MSGS 1024
+
+int64_t sys_sendmmsg(int fd, struct mmsghdr_u *uvec, uint32_t vlen, int flags)
+{
+    if (vlen > UIO_MAXIOV_MSGS) vlen = UIO_MAXIOV_MSGS;
+    SOCK_GET(s, f, fd);
+    int64_t r = 0;
+    uint32_t done = 0;
+    for (; done < vlen; done++) {
+        struct msghdr_u h;
+        if (vfs_copy_in(&h, &uvec[done].hdr, sizeof h, true)) { r = -EFAULT; break; }
+        r = do_sendmsg(s, &h, flags);
+        if (r < 0) break;
+        uint32_t n = (uint32_t)r;
+        if (vfs_copy_out(&uvec[done].len, &n, sizeof n, true)) { r = -EFAULT; break; }
+    }
+    file_put(f);
+    return done ? (int64_t)done : r;
+}
+
+int64_t sys_recvmmsg(int fd, struct mmsghdr_u *uvec, uint32_t vlen, int flags, void *utimeout)
+{
+    (void)utimeout;     /* checked only between messages on Linux too; not kept here */
+    if (vlen > UIO_MAXIOV_MSGS) vlen = UIO_MAXIOV_MSGS;
+    SOCK_GET(s, f, fd);
+    int64_t r = 0;
+    uint32_t done = 0;
+    int fl = flags & ~MSG_WAITFORONE;
+    for (; done < vlen; done++) {
+        struct msghdr_u h;
+        if (vfs_copy_in(&h, &uvec[done].hdr, sizeof h, true)) { r = -EFAULT; break; }
+        r = do_recvmsg(s, &h, &uvec[done].hdr, fl);
+        if (r < 0) break;
+        uint32_t n = (uint32_t)r;
+        if (vfs_copy_out(&uvec[done].len, &n, sizeof n, true)) { r = -EFAULT; break; }
+        if (flags & MSG_WAITFORONE) fl |= MSG_DONTWAIT;
+    }
+    file_put(f);
+    return done ? (int64_t)done : r;
+}
+
 int64_t sys_shutdown(int fd, int how)
 {
     if (how < SHUT_RD || how > SHUT_RDWR) return -EINVAL;

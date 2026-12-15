@@ -936,6 +936,8 @@ void vfs_init(void)
     ramfs_register();
     extern void dittofs_register(void);
     dittofs_register();
+    extern void ext4_register(void);
+    ext4_register();
     /* Named "ramfs", not Linux's "rootfs": tools such as BusyBox's df
      * skip a mount called rootfs, so `df /` would find no mount. */
     int r = vfs_mount("ramfs", "/", "ramfs", 0, NULL);

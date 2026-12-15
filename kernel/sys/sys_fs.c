@@ -773,6 +773,20 @@ int64_t sys_fchmodat(int dirfd, const char *upath, uint32_t mode)
 
 int64_t sys_chmod(const char *p, uint32_t mode) { return sys_fchmodat(AT_FDCWD, p, mode); }
 
+/* fchmodat2 takes flags.  Symlinks have no mode of their own, so
+ * AT_SYMLINK_NOFOLLOW on one is refused, as on Linux. */
+int64_t sys_fchmodat2(int dirfd, const char *upath, uint32_t mode, int flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
+    if (how < 0) return how;
+    int r = S_ISLNK(ino->mode) ? -EOPNOTSUPP : set_mode(ino, mode);
+    stat_release(d, ino, how);
+    return r;
+}
+
 static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
 {
     if (on_readonly(ino)) return -EROFS;
@@ -810,13 +824,16 @@ int64_t sys_fchown(int fd, uint32_t uid, uint32_t gid)
 #define UTIME_NOW  ((1L << 30) - 1)
 #define UTIME_OMIT ((1L << 30) - 2)
 
-int64_t sys_utimensat(int dirfd, const char *upath, const struct timespec_k *utimes, int flags)
+/* utimensat and its older forms.  ts holds kernel copies of the two
+ * times, or is NULL for "now"; upath NULL means the file dirfd. */
+static int64_t do_utimens(int dirfd, const char *upath, struct timespec_k *tsin, int flags)
 {
     struct timespec_k ts[2];
     struct timespec_k now;
     clock_realtime(&now);
-    if (utimes) {
-        if (copy_from_user(ts, utimes, sizeof ts)) return -EFAULT;
+    if (tsin) {
+        ts[0] = tsin[0];
+        ts[1] = tsin[1];
         for (int i = 0; i < 2; i++) {
             if (ts[i].nsec == UTIME_NOW) ts[i] = now;
             else if (ts[i].nsec != UTIME_OMIT && (ts[i].nsec < 0 || ts[i].nsec >= 1000000000)) return -EINVAL;
@@ -848,6 +865,51 @@ int64_t sys_utimensat(int dirfd, const char *upath, const struct timespec_k *uti
     if (ino->iops && ino->iops->sync_inode) ino->iops->sync_inode(ino);
     stat_release(d, ino, how);
     return 0;
+}
+
+int64_t sys_utimensat(int dirfd, const char *upath, const struct timespec_k *utimes, int flags)
+{
+    struct timespec_k ts[2];
+    if (utimes && copy_from_user(ts, utimes, sizeof ts)) return -EFAULT;
+    return do_utimens(dirfd, upath, utimes ? ts : NULL, flags);
+}
+
+struct timeval_k { int64_t sec, usec; };
+
+/* utimes(2) and futimesat(2): microsecond times, NULL for now. */
+static int64_t utimes_from_user(int dirfd, const char *upath, const struct timeval_k *utv)
+{
+    if (!upath) return -EFAULT;
+    if (!utv) return do_utimens(dirfd, upath, NULL, 0);
+    struct timeval_k tv[2];
+    if (copy_from_user(tv, utv, sizeof tv)) return -EFAULT;
+    struct timespec_k ts[2];
+    for (int i = 0; i < 2; i++) {
+        if (tv[i].usec < 0 || tv[i].usec >= 1000000) return -EINVAL;
+        ts[i].sec = tv[i].sec;
+        ts[i].nsec = tv[i].usec * 1000;
+    }
+    return do_utimens(dirfd, upath, ts, 0);
+}
+
+int64_t sys_utimes(const char *upath, const struct timeval_k *utv)
+{
+    return utimes_from_user(AT_FDCWD, upath, utv);
+}
+
+int64_t sys_futimesat(int dirfd, const char *upath, const struct timeval_k *utv)
+{
+    return utimes_from_user(dirfd, upath, utv);
+}
+
+int64_t sys_utime(const char *upath, const int64_t *ubuf)
+{
+    if (!upath) return -EFAULT;
+    if (!ubuf) return do_utimens(AT_FDCWD, upath, NULL, 0);
+    int64_t t[2];
+    if (copy_from_user(t, ubuf, sizeof t)) return -EFAULT;
+    struct timespec_k ts[2] = { { t[0], 0 }, { t[1], 0 } };
+    return do_utimens(AT_FDCWD, upath, ts, 0);
 }
 
 /* ---- file systems ---- */
@@ -932,5 +994,213 @@ int64_t sys_umount2(const char *utarget, int flags)
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);
     int r = vfs_umount(target, flags);
     kfree(target);
+    return r;
+}
+
+/* ---- older and rarer file calls ---- */
+
+/* getdents(2), the pre-64-bit record: d_ino, d_off, d_reclen, the name,
+ * then a zero byte and d_type in the last byte of the record.  Records
+ * are read with getdents64 into a kernel buffer and rewritten; the two
+ * layouts take the same room, but should one not fit it is read again
+ * next time (f->pos goes back to it). */
+struct linux_dirent_old { uint64_t d_ino; int64_t d_off; uint16_t d_reclen; char d_name[]; };
+
+int64_t sys_getdents(int fd, void *ubuf, uint64_t len)
+{
+    if (!access_ok((uint64_t)ubuf, len)) return -EFAULT;
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    uint64_t klen = len < 65536 ? len : 65536;
+    char *k = kmalloc(klen), *out = kmalloc(klen);
+    int64_t r = -ENOMEM;
+    if (!k || !out) goto done;
+    uint64_t start = f->pos;
+    r = vfs_getdents(f, k, klen, false);
+    if (r <= 0) goto done;
+    uint64_t used = 0;
+    for (int64_t off = 0; off < r;) {
+        struct linux_dirent64 *e = (struct linux_dirent64 *)(k + off);
+        size_t nl = strlen(e->d_name);
+        size_t rec = (offsetof(struct linux_dirent_old, d_name) + nl + 2 + 7) & ~(size_t)7;
+        if (used + rec > len) {
+            mutex_lock(&f->pos_lock);           /* resume at this entry */
+            f->pos = start;
+            mutex_unlock(&f->pos_lock);
+            if (!used) { r = -EINVAL; goto done; }
+            break;
+        }
+        struct linux_dirent_old *o = (struct linux_dirent_old *)(out + used);
+        memset(o, 0, rec);
+        o->d_ino = e->d_ino;
+        o->d_off = e->d_off;
+        o->d_reclen = (uint16_t)rec;
+        memcpy(o->d_name, e->d_name, nl);
+        ((uint8_t *)o)[rec - 1] = e->d_type;
+        used += rec;
+        start = (uint64_t)e->d_off;
+        off += e->d_reclen;
+    }
+    r = copy_to_user(ubuf, out, used) ? -EFAULT : (int64_t)used;
+done:
+    kfree(k);
+    kfree(out);
+    file_put(f);
+    return r;
+}
+
+/* posix_fadvise: hints only; Ditto's caches decide for themselves. */
+int64_t sys_fadvise64(int fd, int64_t off, int64_t len, int advice)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = 0;
+    if (S_ISFIFO(f->inode->mode) || S_ISSOCK(f->inode->mode)) r = -ESPIPE;
+    else if (advice < 0 || advice > 5 || len < 0) r = -EINVAL;
+    file_put(f);
+    (void)off;
+    return r;
+}
+
+int64_t sys_readahead(int fd, int64_t off, uint64_t len)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = S_ISREG(f->inode->mode) ? 0 : -EINVAL;
+    file_put(f);
+    (void)off; (void)len;
+    return r;
+}
+
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
+
+/* flock: like fcntl's record locks, advisory locks are granted at once
+ * (see sys_fcntl).  The arguments are still checked as Linux does. */
+int64_t sys_flock(int fd, uint32_t op)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    uint32_t kind = op & ~(uint32_t)LOCK_NB;
+    int64_t r = kind == LOCK_SH || kind == LOCK_EX || kind == LOCK_UN ? 0 : -EINVAL;
+    file_put(f);
+    return r;
+}
+
+#define FALLOC_FL_KEEP_SIZE 1
+
+/* fallocate: Ditto's file systems allocate on write, so reserving space
+ * only has to make the file long enough. */
+int64_t sys_fallocate(int fd, int mode, int64_t off, int64_t len)
+{
+    if (off < 0 || len <= 0) return -EINVAL;
+    if (off + len < off) return -EFBIG;
+    if (mode & ~FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = 0;
+    if ((f->flags & O_ACCMODE) == O_RDONLY) r = -EBADF;
+    else if (S_ISDIR(f->inode->mode)) r = -EISDIR;
+    else if (!S_ISREG(f->inode->mode)) r = -ENODEV;
+    else if (!(mode & FALLOC_FL_KEEP_SIZE) && (uint64_t)(off + len) > f->inode->size)
+        r = vfs_truncate(f->inode, (uint64_t)(off + len));
+    file_put(f);
+    return r;
+}
+
+#define RWF_SUPPORTED 0x1f      /* HIPRI DSYNC SYNC NOWAIT APPEND: all hints here */
+
+int64_t sys_preadv2(int fd, const struct iovec_k *iov, int cnt, int64_t off, int64_t off_hi, int flags)
+{
+    (void)off_hi;
+    if (flags & ~RWF_SUPPORTED) return -EOPNOTSUPP;
+    if (off < -1) return -EINVAL;
+    return do_rw_vec(fd, iov, cnt, off, false);
+}
+
+int64_t sys_pwritev2(int fd, const struct iovec_k *iov, int cnt, int64_t off, int64_t off_hi, int flags)
+{
+    (void)off_hi;
+    if (flags & ~RWF_SUPPORTED) return -EOPNOTSUPP;
+    if (off < -1) return -EINVAL;
+    return do_rw_vec(fd, iov, cnt, off, true);
+}
+
+/* ---- extended attributes ----
+ *
+ * Ditto's file systems keep no extended attributes.  Reads find none
+ * (ENODATA), lists are empty and writes are refused with ENOTSUP, which is
+ * what Linux says on a file system without them; ls, cp -a, tar and
+ * rsync all take that in their stride.  The file is still looked up, so a
+ * missing one reports ENOENT as it should. */
+
+static int xattr_name_ok(const char *uname)
+{
+    char name[256];
+    long n = strncpy_from_user(name, uname, sizeof name);
+    if (n < 0) return (int)n;
+    if (n == 0 || n >= (long)sizeof name) return -ERANGE;
+    return 0;
+}
+
+static int xattr_path(const char *upath, bool follow)
+{
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(AT_FDCWD, upath, follow ? 0 : AT_SYMLINK_NOFOLLOW, &ino, &d);
+    if (how < 0) return how;
+    stat_release(d, ino, how);
+    return 0;
+}
+
+static int xattr_fd(int fd)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    file_put(f);
+    return 0;
+}
+
+static int64_t xattr_get(int r, const char *uname)
+{
+    if (r) return r;
+    r = xattr_name_ok(uname);
+    return r ? r : -ENODATA;
+}
+
+static int64_t xattr_set(int r, const char *uname, int flags)
+{
+    if (r) return r;
+    if (flags & ~3) return -EINVAL;
+    r = xattr_name_ok(uname);
+    return r ? r : -ENOTSUP;
+}
+
+int64_t sys_getxattr(const char *p, const char *n, void *v, uint64_t s)  { (void)v; (void)s; return xattr_get(xattr_path(p, true), n); }
+int64_t sys_lgetxattr(const char *p, const char *n, void *v, uint64_t s) { (void)v; (void)s; return xattr_get(xattr_path(p, false), n); }
+int64_t sys_fgetxattr(int fd, const char *n, void *v, uint64_t s)        { (void)v; (void)s; return xattr_get(xattr_fd(fd), n); }
+int64_t sys_listxattr(const char *p, char *l, uint64_t s)  { (void)l; (void)s; return xattr_path(p, true); }
+int64_t sys_llistxattr(const char *p, char *l, uint64_t s) { (void)l; (void)s; return xattr_path(p, false); }
+int64_t sys_flistxattr(int fd, char *l, uint64_t s)        { (void)l; (void)s; return xattr_fd(fd); }
+int64_t sys_setxattr(const char *p, const char *n, const void *v, uint64_t s, int fl)  { (void)v; (void)s; return xattr_set(xattr_path(p, true), n, fl); }
+int64_t sys_lsetxattr(const char *p, const char *n, const void *v, uint64_t s, int fl) { (void)v; (void)s; return xattr_set(xattr_path(p, false), n, fl); }
+int64_t sys_fsetxattr(int fd, const char *n, const void *v, uint64_t s, int fl)        { (void)v; (void)s; return xattr_set(xattr_fd(fd), n, fl); }
+int64_t sys_removexattr(const char *p, const char *n)  { return xattr_get(xattr_path(p, true), n); }
+int64_t sys_lremovexattr(const char *p, const char *n) { return xattr_get(xattr_path(p, false), n); }
+int64_t sys_fremovexattr(int fd, const char *n)        { return xattr_get(xattr_fd(fd), n); }
+
+/* sync_file_range: every write already goes to the block cache, and the
+ * flags only ask to start or wait for write-back of a range. */
+int64_t sys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flags)
+{
+    if (off < 0 || len < 0 || (flags & ~7u)) return -EINVAL;
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int r = 0;
+    if (!S_ISREG(f->inode->mode) && !S_ISDIR(f->inode->mode) && !S_ISLNK(f->inode->mode)) r = -ESPIPE;
+    else if ((flags & 2) && f->fops && f->fops->fsync) r = f->fops->fsync(f);   /* WRITE: push it out */
+    file_put(f);
     return r;
 }

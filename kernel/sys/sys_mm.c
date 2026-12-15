@@ -212,6 +212,7 @@ int64_t sys_msync(uint64_t addr, uint64_t len, int flags)
 int64_t sys_mlock(uint64_t addr, uint64_t len) { return 0; }
 int64_t sys_munlock(uint64_t addr, uint64_t len) { return 0; }
 int64_t sys_mlockall(int flags) { return 0; }
+int64_t sys_mlock2(uint64_t addr, uint64_t len, uint32_t flags) { return flags & ~1u ? -EINVAL : 0; }
 int64_t sys_munlockall(void) { return 0; }
 
 int64_t sys_mincore(uint64_t addr, uint64_t len, uint8_t *vec)

@@ -47,6 +47,30 @@ static const syscall_fn table[NR_SYSCALLS] = {
 };
 
 bool syscall_trace_all;
+static char trace_only[128];        /* ",a,b," or empty for everything */
+
+void syscall_trace_only(const char *names)
+{
+    size_t n = strlen(names);
+    if (n + 3 > sizeof trace_only) n = sizeof trace_only - 3;
+    trace_only[0] = ',';
+    memcpy(trace_only + 1, names, n);
+    trace_only[n + 1] = ',';
+    trace_only[n + 2] = 0;
+}
+
+static bool traced(const struct task *t)
+{
+    if (!syscall_trace_all) return false;
+    if (!trace_only[0]) return true;
+    char key[sizeof t->name + 3];
+    size_t n = strlen(t->name);
+    key[0] = ',';
+    memcpy(key + 1, t->name, n);
+    key[n + 1] = ',';
+    key[n + 2] = 0;
+    return strstr(trace_only, key) != NULL;
+}
 
 static void trace(struct task *t, uint64_t nr, const struct trap_frame *f, int64_t r)
 {
@@ -64,6 +88,10 @@ void syscall_dispatch(struct trap_frame *f)
     t->uregs = f;
     sti();
     int64_t r;
+    bool tr = traced(t);
+    if (tr && trace_only[0])
+        printk("[%d %s] %s(%#lx, %#lx, %#lx, %#lx) ...\n", t->tid, t->name, syscall_name(nr),
+               f->rdi, f->rsi, f->rdx, f->r10);
     if (t->rr && rr_syscall_enter(f, &r)) goto done;
     syscall_fn fn = nr < NR_SYSCALLS ? table[nr] : NULL;
     if (fn) {
@@ -78,7 +106,7 @@ void syscall_dispatch(struct trap_frame *f)
     if (t->rr) r = rr_syscall_exit(f, r);
 done:
     f->rax = (uint64_t)r;
-    if (syscall_trace_all) trace(t, nr, f, r);
+    if (tr || traced(t)) trace(t, nr, f, r);     /* execve renames the task */
     /* A debugger single-stepping over SYSCALL: the step ends here, not one
      * instruction later (the trap flag only acts after the return). */
     if ((f->rflags & RFLAGS_TF) && t->group && t->group->ptraced && nr != SYS_rt_sigreturn)

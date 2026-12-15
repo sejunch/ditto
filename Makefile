@@ -25,11 +25,11 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
 KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
-	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/ext4/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk host-tools test clean
+.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -358,6 +358,17 @@ check-fs: $(DFS_HOST)
 check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/disktest.py $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio $(BUILD)/host
+
+# ext2, ext3 and ext4 disks made by the host's mke2fs: Ditto mounts them,
+# runs fsstress (a static Linux program, tools/fsstress.c) from the disk,
+# and e2fsck -fn must find them clean afterwards (tools/ext4test.py).
+FSSTRESS := $(BUILD)/host/fsstress
+$(FSSTRESS): tools/fsstress.c
+	$(call msg,MUSL,$@)
+	$(Q)mkdir -p $(dir $@) && musl-gcc -static -O2 -Wall -Wextra -o $@ $<
+
+check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS)
+	@timeout 900 python3 tools/ext4test.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per

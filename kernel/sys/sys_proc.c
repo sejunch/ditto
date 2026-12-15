@@ -284,6 +284,111 @@ int64_t sys_kill(int pid, int sig)
     return kill_pgrp(pgid, sig, &info);
 }
 
+/* sigqueue(3): a signal with a value.  As on Linux, a process may only
+ * forge negative si_code values (other than SI_TKILL) for others. */
+static int queueinfo_from_user(int target, int sig, const struct ksiginfo *uinfo, struct ksiginfo *info)
+{
+    if (sig < 0 || sig > NSIG) return -EINVAL;
+    if (copy_from_user(info, uinfo, sizeof *info)) return -EFAULT;
+    if ((info->si_code >= 0 || info->si_code == SI_TKILL) && target != current->tgid) return -EPERM;
+    info->si_signo = sig;
+    return 0;
+}
+
+int64_t sys_rt_sigqueueinfo(int tgid, int sig, const struct ksiginfo *uinfo)
+{
+    struct ksiginfo info;
+    int r = queueinfo_from_user(tgid, sig, uinfo, &info);
+    if (r) return r;
+    uint64_t f = spin_lock_irqsave(&tasklist_lock);
+    struct task *t = task_by_tid(tgid);
+    if (!t || !t->group || t->state == TASK_DEAD) r = -ESRCH;
+    else r = sig ? send_signal_group(t, sig, &info) : 0;
+    spin_unlock_irqrestore(&tasklist_lock, f);
+    return r;
+}
+
+int64_t sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const struct ksiginfo *uinfo)
+{
+    if (tgid <= 0 || tid <= 0) return -EINVAL;
+    struct ksiginfo info;
+    int r = queueinfo_from_user(tgid, sig, uinfo, &info);
+    if (r) return r;
+    uint64_t f = spin_lock_irqsave(&tasklist_lock);
+    struct task *t = task_by_tid(tid);
+    if (!t || !t->group || t->state == TASK_DEAD || t->tgid != tgid) r = -ESRCH;
+    else r = sig ? send_signal_task(t, sig, &info) : 0;
+    spin_unlock_irqrestore(&tasklist_lock, f);
+    return r;
+}
+
+/* ---- capabilities ----
+ * Ditto has users but no fine-grained privileges: root holds every
+ * capability and other users none, which is what programs that ask
+ * (ping, systemd tools, python's os module) expect to see. */
+
+#define CAP_V1 0x19980330
+#define CAP_V2 0x20071026
+#define CAP_V3 0x20080522
+struct cap_header { uint32_t version; int32_t pid; };
+struct cap_data { uint32_t effective, permitted, inheritable; };
+
+int64_t sys_capget(struct cap_header *uhdr, struct cap_data *udata)
+{
+    struct cap_header h;
+    if (copy_from_user(&h, uhdr, sizeof h)) return -EFAULT;
+    int words = h.version == CAP_V1 ? 1 : h.version == CAP_V2 || h.version == CAP_V3 ? 2 : 0;
+    if (!words) {
+        h.version = CAP_V3;
+        return copy_to_user(uhdr, &h, sizeof h) ? -EFAULT : -EINVAL;
+    }
+    if (h.pid < 0) return -EINVAL;
+    uint32_t uid = current->group->cred.euid;
+    if (h.pid && h.pid != current->tgid) {
+        uint64_t f = spin_lock_irqsave(&tasklist_lock);
+        struct task *t = task_by_tid(h.pid);
+        bool found = t && t->group && t->state != TASK_DEAD;
+        if (found) uid = t->group->cred.euid;
+        spin_unlock_irqrestore(&tasklist_lock, f);
+        if (!found) return -ESRCH;
+    }
+    if (!udata) return 0;
+    struct cap_data d[2];
+    memset(d, 0, sizeof d);
+    if (uid == 0) {
+        d[0].effective = d[0].permitted = 0xffffffff;
+        d[1].effective = d[1].permitted = 0x1ff;      /* capabilities 32..40 */
+    }
+    return copy_to_user(udata, d, (size_t)words * sizeof d[0]) ? -EFAULT : 0;
+}
+
+int64_t sys_capset(struct cap_header *uhdr, const struct cap_data *udata)
+{
+    struct cap_header h;
+    if (copy_from_user(&h, uhdr, sizeof h)) return -EFAULT;
+    if (h.version != CAP_V1 && h.version != CAP_V2 && h.version != CAP_V3) {
+        h.version = CAP_V3;
+        return copy_to_user(uhdr, &h, sizeof h) ? -EFAULT : -EINVAL;
+    }
+    if (h.pid && h.pid != current->tgid) return -EPERM;
+    struct cap_data d[2];
+    if (copy_from_user(d, udata, (h.version == CAP_V1 ? 1 : 2) * sizeof d[0])) return -EFAULT;
+    /* Dropping capabilities is allowed (and changes nothing here);
+     * gaining them needs root. */
+    if (current->group->cred.euid != 0 && (d[0].effective | d[0].permitted)) return -EPERM;
+    return 0;
+}
+
+/* membarrier: not offered.  QUERY reports no commands, so callers (liburcu,
+ * JITs) take their portable path instead of trusting a barrier that would
+ * not reach the other CPUs. */
+int64_t sys_membarrier(int cmd, uint32_t flags, int cpu)
+{
+    (void)cpu;
+    if (flags & ~1u) return -EINVAL;
+    return cmd == 0 ? 0 : -EINVAL;
+}
+
 int64_t sys_tgkill(int tgid, int tid, int sig)
 {
     if (tid <= 0 || sig < 0 || sig > NSIG) return -EINVAL;
@@ -663,6 +768,21 @@ int64_t sys_sched_get_priority_max(int pol) { return pol == 1 || pol == 2 ? 99 :
 int64_t sys_sched_get_priority_min(int pol) { return pol == 1 || pol == 2 ? 1 : 0; }
 int64_t sys_getpriority(int which, int who) { return 20; }   /* nice 0, as Linux encodes it */
 int64_t sys_setpriority(int which, int who, int prio) { return 0; }
+
+int64_t sys_sched_setparam(int pid, const int *p)
+{
+    int prio;
+    if (!p || pid < 0) return -EINVAL;
+    if (get_user(prio, p)) return -EFAULT;
+    return prio == 0 ? 0 : -EINVAL;     /* SCHED_OTHER takes priority 0 only */
+}
+
+int64_t sys_sched_rr_get_interval(int pid, struct timespec_k *uts)
+{
+    if (pid < 0) return -EINVAL;
+    struct timespec_k ts = { 0, 10000000 };    /* one 10 ms time slice */
+    return copy_to_user(uts, &ts, sizeof ts) ? -EFAULT : 0;
+}
 
 int64_t sys_getcpu(uint32_t *cpu, uint32_t *node, void *unused)
 {
