@@ -859,7 +859,9 @@ size_t dirent_emit(void *buf, size_t space, uint64_t ino, int64_t next_off,
 void vfs_init(void)
 {
     ramfs_register();
-    int r = vfs_mount("rootfs", "/", "ramfs", 0, NULL);
+    /* Named "ramfs", not Linux's "rootfs": tools such as BusyBox's df
+     * skip a mount called rootfs, so `df /` would find no mount. */
+    int r = vfs_mount("ramfs", "/", "ramfs", 0, NULL);
     if (r) panic("vfs: cannot mount the root ramfs (%d)", r);
     printk("vfs: root file system is ramfs\n");
 }

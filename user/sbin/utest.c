@@ -13,6 +13,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <dirent.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -106,6 +107,13 @@ int main(int argc, char **argv)
         struct dirent *e;
         while ((e = readdir(d)) && n < MAX_TESTS) {
             if (e->d_name[0] == '.') continue;
+            /* Only programs: /test also holds data, such as the shell
+             * scripts in /test/sh that the busybox test runs. */
+            char path[300];
+            struct stat st;
+            snprintf(path, sizeof path, "/test/%s", e->d_name);
+            if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0111))
+                continue;
             names[n++] = strdup(e->d_name);
         }
         closedir(d);

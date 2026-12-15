@@ -96,12 +96,25 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
+# Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
+# the build host's static binary (Ubuntu: busybox-static) with a link per
+# applet.  Optional; without it those cases are skipped.  It is used only
+# in the test image and is not part of Ditto (BusyBox is GPL-2.0).
+BUSYBOX ?= $(firstword $(wildcard /bin/busybox /usr/bin/busybox))
+BUSYBOX_APPLETS := $(if $(BUSYBOX),$(filter-out busybox,$(shell $(BUSYBOX) --list 2>/dev/null)))
+SH_TESTS := $(sort $(wildcard user/tests/sh/*.sh))
+# Files every Ditto image carries, such as /etc/passwd.
+ROOTFS_FILES := $(sort $(shell find rootfs -type f))
+
 # The test initramfs: utest as PID 1 and every test program under /test.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ tmp/ \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ \
+	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest \
-	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t))
+	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
+	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
+	    $(if $(BUSYBOX),bin/busybox=$(BUSYBOX) $(foreach a,$(BUSYBOX_APPLETS),'bin/$(a)@busybox'))
 
 QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 
