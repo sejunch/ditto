@@ -338,6 +338,7 @@ const struct file_ops *chrdev_fops(uint64_t rdev);
 /* Create /dev/<name> */
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
 void devfs_init(void);
+void console_dev_init(void);   /* /dev/console */
 
 /* poll support */
 struct poll_table {

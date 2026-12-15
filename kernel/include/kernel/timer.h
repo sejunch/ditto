@@ -26,6 +26,6 @@ bool ktimer_pending(const struct ktimer *t);
 static inline uint64_t ms_to_ticks(uint64_t ms) { return (ms * 250 + 999) / 1000; }
 
 /* Called from the tick on each CPU; the scheduler overrides it. */
-void scheduler_tick(void);
+void scheduler_tick(bool user);   /* user: the tick interrupted user mode */
 
 #endif

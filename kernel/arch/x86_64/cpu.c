@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <arch/cpu.h>
+#include <arch/percpu.h>
 #include <kernel/printk.h>
 #include <lib/string.h>
 
@@ -101,5 +102,24 @@ void cpu_init_bsp(void)
 
     uint64_t efer = rdmsr(MSR_EFER);
     if (cpu_features.nx) efer |= EFER_NXE;
+    efer |= EFER_SCE;
     wrmsr(MSR_EFER, efer);
+    syscall_init_cpu();
+}
+
+/*
+ * SYSCALL/SYSRET setup.  STAR holds the selector bases: SYSCALL loads
+ * CS = STAR[47:32] (kernel code) and SS = that + 8; SYSRET would load
+ * CS = STAR[63:48] + 16 and SS = STAR[63:48] + 8, which with 0x1B gives
+ * the 64-bit user code 0x2B and user data 0x23 of our GDT.  SFMASK clears
+ * IF (no interrupt before the stack switch), TF, DF, AC and NT.
+ */
+extern char syscall_entry[];
+
+void syscall_init_cpu(void)
+{
+    wrmsr(MSR_STAR, ((uint64_t)SEL_UCODE32 << 48) | ((uint64_t)SEL_KCODE << 32));
+    wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
+    wrmsr(MSR_CSTAR, 0);
+    wrmsr(MSR_SFMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_NT | RFLAGS_IOPL);
 }

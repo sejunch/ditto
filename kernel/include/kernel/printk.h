@@ -35,4 +35,7 @@ __noreturn void panic(const char *fmt, ...) __printf(1, 2);
     if (unlikely(!(cond))) panic("assertion failed: %s at %s:%d", #cond, __FILE__, __LINE__); \
 } while (0)
 
+/* `ktest` or `panic=exit`: panics and init exiting leave QEMU. */
+extern bool panic_exits_qemu;
+
 #endif

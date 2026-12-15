@@ -39,6 +39,10 @@ void idt_load(void);
 /* Register a handler for a vector >= 32. */
 void trap_set_handler(int vector, irq_handler_t fn, void *ctx);
 
+/* Work done on every return to user mode: rescheduling, signals. */
+void trap_exit_to_user(struct trap_frame *f);
+const char *exception_name(int vector);
+void user_exception(struct trap_frame *f);
 void trap_dump(const struct trap_frame *f);
 void arch_backtrace(uint64_t rbp);
 

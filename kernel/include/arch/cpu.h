@@ -115,5 +115,6 @@ struct cpu_features {
 extern struct cpu_features cpu_features;
 void cpu_detect(void);
 void cpu_init_bsp(void);
+void syscall_init_cpu(void);
 
 #endif

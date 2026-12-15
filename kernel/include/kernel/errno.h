@@ -43,6 +43,7 @@
 #define ENOSYS 38
 #define ENOTEMPTY 39
 #define ELOOP 40
+#define ELIBBAD 80
 #define ENOMSG 42
 #define ENODATA 61
 #define ETIME 62
@@ -75,8 +76,17 @@
 #define ENOTSUP EOPNOTSUPP
 #define EWOULDBLOCK EAGAIN
 
-/* Kernel-internal: restart the system call after a signal. */
+/* Kernel-internal codes; never reach user space.  A system call that a
+ * signal interrupts returns one of these and the signal code decides:
+ *   ERESTARTSYS            restart if the handler has SA_RESTART, else EINTR
+ *   ERESTARTNOINTR         always restart
+ *   ERESTARTNOHAND         restart only if no handler runs, else EINTR
+ *   ERESTART_RESTARTBLOCK  like NOHAND, but restart through restart_syscall
+ *                          with state saved in task->restart (nanosleep) */
 #define ERESTARTSYS 512
+#define ERESTARTNOINTR 513
+#define ERESTARTNOHAND 514
+#define ERESTART_RESTARTBLOCK 516
 
 #define IS_ERR_VALUE(x) ((uint64_t)(x) >= (uint64_t)-4095)
 #define ERR_PTR(e) ((void *)(intptr_t)(e))

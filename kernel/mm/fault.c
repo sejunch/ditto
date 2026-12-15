@@ -17,6 +17,7 @@
 #include <kernel/errno.h>
 #include <kernel/printk.h>
 #include <kernel/sched.h>
+#include <kernel/signal.h>
 #include <kernel/task.h>
 #include <kernel/uaccess.h>
 #include <arch/cpu.h>
@@ -29,8 +30,6 @@
 #define PF_RSVD    8
 #define PF_FETCH   16
 
-#define SEGV_MAPERR 1
-#define SEGV_ACCERR 2
 
 uint64_t page_faults_total;
 

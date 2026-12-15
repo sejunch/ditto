@@ -18,6 +18,9 @@
 
 static inline bool access_ok(uint64_t addr, uint64_t size)
 {
+    /* Like Linux, an empty range is valid anywhere: nothing will be touched
+     * (musl's stdio passes {NULL, 0} as the second iovec of a flush). */
+    if (size == 0) return true;
     return addr >= USER_BASE && addr <= USER_TOP && size <= USER_TOP - addr;
 }
 

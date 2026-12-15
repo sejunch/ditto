@@ -1,0 +1,620 @@
+/*
+ * process.c: creating, ending and waiting for processes.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <kernel/proc.h>
+#include <kernel/errno.h>
+#include <kernel/printk.h>
+#include <kernel/power.h>
+#include <kernel/sched.h>
+#include <kernel/slab.h>
+#include <kernel/time.h>
+#include <kernel/uaccess.h>
+#include <kernel/vfs.h>
+#include <kernel/vm.h>
+#include <arch/cpu.h>
+#include <arch/fpu.h>
+#include <arch/percpu.h>
+#include <arch/trap.h>
+#include <lib/string.h>
+
+spinlock_t tasklist_lock = SPINLOCK_INIT("tasklist");
+struct task *init_task;
+
+/* Hooks filled in by other parts of the kernel. */
+__attribute__((weak)) int futex_wake(uint64_t uaddr, int n) { (void)uaddr; (void)n; return 0; }
+__attribute__((weak)) void tty_session_exit(struct tgroup *g) { (void)g; }
+
+/* ---- thread groups ---- */
+
+static void itimer_real_fire(struct ktimer *tm);
+
+struct tgroup *tgroup_new(void)
+{
+    struct tgroup *g = kzalloc(sizeof *g);
+    if (!g) return NULL;
+    g->refs = 1;
+    deck_init(&g->threads);
+    sigpending_init(&g->shared_pending);
+    wait_queue_init(&g->child_wait);
+    wait_queue_init(&g->thread_exit_wait);
+    ktimer_init(&g->real_timer, itimer_real_fire, g);
+    for (int i = 0; i < RLIM_NLIMITS; i++) g->rlim[i] = (struct rlimit64){ RLIM_INFINITY, RLIM_INFINITY };
+    g->rlim[RLIMIT_STACK] = (struct rlimit64){ USER_STACK_SIZE, RLIM_INFINITY };
+    g->rlim[RLIMIT_NOFILE] = (struct rlimit64){ FD_MAX, FD_MAX };
+    g->rlim[RLIMIT_CORE] = (struct rlimit64){ 0, RLIM_INFINITY };
+    g->rlim[RLIMIT_NPROC] = (struct rlimit64){ 4096, 4096 };
+    g->rlim[RLIMIT_SIGPENDING] = (struct rlimit64){ 4096, 4096 };
+    g->rlim[RLIMIT_MEMLOCK] = (struct rlimit64){ 8 << 20, 8 << 20 };
+    return g;
+}
+
+void tgroup_put(struct tgroup *g)
+{
+    if (!g || __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    ktimer_cancel(&g->real_timer);
+    sigpending_flush(&g->shared_pending);
+    kfree(g);
+}
+
+uint64_t rlimit_cur(int which)
+{
+    return current->group ? current->group->rlim[which].cur : RLIM_INFINITY;
+}
+
+static void itimer_real_fire(struct ktimer *tm)
+{
+    struct tgroup *g = tm->data;
+    if (g->leader) send_signal_group(g->leader, SIGALRM, NULL);
+    if (g->real_interval_ns) {
+        uint64_t ticks = (g->real_interval_ns * HZ + 999999999ULL) / 1000000000ULL;
+        ktimer_arm(&g->real_timer, ticks ? ticks : 1);
+    }
+}
+
+/* ---- process groups ---- */
+
+struct pgrp_scan { int pgid, sid; bool found; bool orphaned; };
+
+static void scan_pgrp(struct task *t, void *arg)
+{
+    struct pgrp_scan *s = arg;
+    if (!t->group || !task_is_leader(t) || t->state == TASK_DEAD) return;
+    if (t->state == TASK_ZOMBIE && t->group->nr_threads == 0) return;
+    if (s->pgid && t->group->pgid != s->pgid) return;
+    if (s->sid && t->group->sid != s->sid) return;
+    s->found = true;
+    /* A group is orphaned if no member has a parent in a different group
+     * of the same session (POSIX 2.2.2.52). */
+    struct task *p = t->parent;
+    if (p && p->group && p->group->pgid != t->group->pgid && p->group->sid == t->group->sid)
+        s->orphaned = false;
+}
+
+bool pgrp_exists_in_session(int pgid, int sid)
+{
+    struct pgrp_scan s = { pgid, sid, false, true };
+    for_each_task(scan_pgrp, &s);
+    return s.found;
+}
+
+int pgrp_is_orphaned(int pgid)
+{
+    struct pgrp_scan s = { pgid, 0, false, true };
+    for_each_task(scan_pgrp, &s);
+    return s.found && s.orphaned;
+}
+
+int proc_pgid(int pid)
+{
+    struct task *t = task_by_tid(pid);
+    if (!t || !t->group) return -ESRCH;
+    return t->group->pgid;
+}
+
+struct stopped_scan { int pgid; bool stopped; };
+
+static void scan_stopped(struct task *t, void *arg)
+{
+    struct stopped_scan *s = arg;
+    if (t->group && task_is_leader(t) && t->group->pgid == s->pgid && t->group->stop_signal)
+        s->stopped = true;
+}
+
+/* POSIX: when a process group becomes orphaned and has a stopped member,
+ * every member gets SIGHUP then SIGCONT so it does not stay stopped forever. */
+static void check_orphaned_pgrp(int pgid)
+{
+    if (!pgid || !pgrp_is_orphaned(pgid)) return;
+    struct stopped_scan s = { pgid, false };
+    for_each_task(scan_stopped, &s);
+    if (!s.stopped) return;
+    kill_pgrp(pgid, SIGHUP, NULL);
+    kill_pgrp(pgid, SIGCONT, NULL);
+}
+
+/* ---- notifying the parent ---- */
+
+static bool parent_wants_no_zombies(struct task *parent)
+{
+    if (!parent || !parent->sighand) return false;
+    struct k_sigaction *a = &parent->sighand->action[SIGCHLD - 1];
+    return a->handler == SIG_IGN || (a->flags & SA_NOCLDWAIT);
+}
+
+static void fill_chld_info(struct ksiginfo *info, struct task *leader, int code, int status)
+{
+    memset(info, 0, sizeof *info);
+    info->si_signo = SIGCHLD;
+    info->si_code = code;
+    info->chld.pid = leader->tgid;
+    info->chld.status = status;
+    info->chld.utime = (int64_t)leader->group->dead_utime;
+    info->chld.stime = (int64_t)leader->group->dead_stime;
+}
+
+void notify_parent_stop(struct task *leader, int why, int sig)
+{
+    struct task *parent = leader->parent;
+    if (!parent || !parent->group) return;
+    struct k_sigaction *a = &parent->sighand->action[SIGCHLD - 1];
+    if (!(a->flags & SA_NOCLDSTOP)) {
+        struct ksiginfo info;
+        fill_chld_info(&info, leader, why, sig);
+        send_signal_group(parent, SIGCHLD, &info);
+    }
+    wake_up(&parent->group->child_wait);
+}
+
+/* ---- creation ---- */
+
+static void *alloc_fpu_area(void)
+{
+    size_t n = fpu_state_size();
+    void *a = kmalloc(n < 1024 ? 1024 : n);
+    if (a && ((uint64_t)a & 63)) panic("fpu area misaligned");
+    return a;
+}
+
+static void fork_child_start(void *arg)
+{
+    struct trap_frame *f = arg;
+    struct task *t = current;
+    if (t->set_child_tid) {
+        int tid = t->tid;
+        copy_to_user((void *)t->set_child_tid, &tid, sizeof tid);
+    }
+    trap_exit_to_user(f);
+    enter_user(f);
+}
+
+static void release_task(struct task *t);
+
+int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
+                 uint64_t tls, struct trap_frame *f)
+{
+    struct task *cur = current;
+    if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return -EINVAL;
+    if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
+    if (flags & (CLONE_NEWNS | 0x7E000000ULL /* other namespaces */)) return -EINVAL;
+    if (cur->group->exiting) return -EINTR;
+
+    struct task *t = task_alloc(cur->name);
+    if (!t) return -ENOMEM;
+    t->fpu = alloc_fpu_area();
+    if (!t->fpu) { task_free(t); return -ENOMEM; }
+    fpu_save(t->fpu);           /* the child starts with our live FPU registers */
+
+    int err = -ENOMEM;
+    /* address space */
+    if (flags & CLONE_VM) {
+        mm_get(cur->mm);
+        t->mm = cur->mm;
+    } else {
+        mutex_lock(&cur->mm->lock);
+        t->mm = mm_dup(cur->mm);
+        mutex_unlock(&cur->mm->lock);
+        if (!t->mm) goto fail;
+    }
+    /* files and cwd */
+    if (flags & CLONE_FILES) { __atomic_add_fetch(&cur->files->refs, 1, __ATOMIC_RELAXED); t->files = cur->files; }
+    else if (!(t->files = files_dup(cur->files))) goto fail;
+    if (flags & CLONE_FS) { __atomic_add_fetch(&cur->fs->refs, 1, __ATOMIC_RELAXED); t->fs = cur->fs; }
+    else if (!(t->fs = fs_ctx_dup(cur->fs))) goto fail;
+    /* signal handlers */
+    if (flags & CLONE_SIGHAND) { __atomic_add_fetch(&cur->sighand->refs, 1, __ATOMIC_RELAXED); t->sighand = cur->sighand; }
+    else if (!(t->sighand = sighand_dup(cur->sighand))) goto fail;
+    sigpending_init(&t->pending);
+    t->blocked = cur->blocked;
+    if (!(flags & CLONE_VM) || (flags & CLONE_VFORK)) {
+        t->altstack_sp = cur->altstack_sp;
+        t->altstack_size = cur->altstack_size;
+        t->altstack_flags = cur->altstack_flags;
+    }
+
+    /* thread group */
+    if (flags & CLONE_THREAD) {
+        __atomic_add_fetch(&cur->group->refs, 1, __ATOMIC_RELAXED);
+        t->group = cur->group;
+    } else {
+        struct tgroup *g = tgroup_new();
+        if (!g) goto fail;
+        struct tgroup *pg = cur->group;
+        g->pgid = pg->pgid;
+        g->sid = pg->sid;
+        g->tty = pg->tty;
+        g->cred = pg->cred;
+        memcpy(g->rlim, pg->rlim, sizeof g->rlim);
+        g->leader = t;
+        t->group = g;
+    }
+
+    err = task_register(t);
+    if (err < 0) goto fail;
+    t->tgid = (flags & CLONE_THREAD) ? cur->tgid : t->tid;
+    t->exit_signal = (flags & CLONE_THREAD) ? 0 : (int)(flags & CSIGNAL);
+    t->fs_base = (flags & CLONE_SETTLS) ? tls : cur->fs_base;
+    t->user_gs_base = cur->user_gs_base;
+    t->start_ns = clock_monotonic_ns();
+    if (flags & CLONE_CHILD_SETTID) t->set_child_tid = ctid;
+    if (flags & CLONE_CHILD_CLEARTID) t->clear_child_tid = ctid;
+
+    /* The child's user registers: ours, returning 0. */
+    t->uregs = (struct trap_frame *)(t->kstack_top - TRAP_FRAME_SIZE);
+    *t->uregs = *f;
+    t->uregs->rax = 0;
+    t->uregs->error = (uint64_t)-2;
+    if (newsp) t->uregs->rsp = newsp;
+    task_prepare_stack(t, fork_child_start, t->uregs);
+
+    struct completion vfork;
+    if (flags & CLONE_VFORK) {
+        completion_init(&vfork);
+        t->vfork_done = &vfork;
+    }
+
+    int tid = t->tid;
+    if (flags & CLONE_PARENT_SETTID) copy_to_user((void *)ptid, &tid, sizeof tid);
+
+    uint64_t fl = spin_lock_irqsave(&tasklist_lock);
+    struct tgroup *g = t->group;
+    deck_push_back(&g->threads, &t->thread_node);
+    g->nr_threads++;
+    if (flags & CLONE_THREAD) {
+        t->parent = cur->parent;
+    } else {
+        t->parent = (flags & CLONE_PARENT) ? cur->group->leader->parent : cur->group->leader;
+        if (!t->parent) t->parent = cur->group->leader;
+        deck_push_back(&t->parent->children, &t->sibling);
+    }
+    spin_unlock_irqrestore(&tasklist_lock, fl);
+
+    wake_up_new(t);
+
+    if (flags & CLONE_VFORK) {
+        /* The child borrows our memory until it execs or exits. */
+        wait_event(&vfork.wq, vfork.done);
+    }
+    return tid;
+
+fail:
+    if (t->mm) mm_put(t->mm);
+    if (t->files) files_put(t->files);
+    if (t->fs) fs_ctx_put(t->fs);
+    if (t->sighand) sighand_put(t->sighand);
+    if (t->group && !(flags & CLONE_THREAD)) tgroup_put(t->group);
+    else if (t->group) tgroup_put(t->group);
+    task_free(t);
+    return err;
+}
+
+/* ---- exit ---- */
+
+/* Give the children of `leader` to init. */
+static void reparent_children(struct task *leader)
+{
+    struct task *reaper = init_task;
+    bool zombies = false;
+    while (!deck_empty(&leader->children)) {
+        struct task *c = deck_entry(deck_pop_front(&leader->children), struct task, sibling);
+        c->parent = reaper;
+        /* Threads of the child keep pointing at the old parent; fix them. */
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &c->group->threads)
+            deck_entry(pos, struct task, thread_node)->parent = reaper;
+        if (reaper) deck_push_back(&reaper->children, &c->sibling);
+        if (c->state == TASK_ZOMBIE && c->group->nr_threads == 0) zombies = true;
+    }
+    if (zombies && reaper) {
+        send_signal_group(reaper, SIGCHLD, NULL);
+        wake_up(&reaper->group->child_wait);
+    }
+}
+
+/* The last thread of a process is gone: tell the parent (tasklist locked). */
+static void exit_notify(struct task *leader)
+{
+    struct tgroup *g = leader->group;
+    reparent_children(leader);
+    struct task *parent = leader->parent;
+    int status = g->exit_status;
+    if (parent && leader->exit_signal == SIGCHLD && parent_wants_no_zombies(parent)) {
+        /* Nobody will wait: reap at once. */
+        deck_remove(&parent->children, &leader->sibling);
+        leader->parent = NULL;
+        if (leader == current) leader->state = TASK_DEAD;
+        else release_task(leader);
+        wake_up(&parent->group->child_wait);
+        return;
+    }
+    if (parent && leader->exit_signal) {
+        struct ksiginfo info;
+        int code = (status & 0x7f) ? ((status & WCOREFLAG) ? CLD_DUMPED : CLD_KILLED) : CLD_EXITED;
+        fill_chld_info(&info, leader, code, (status & 0x7f) ? (status & 0x7f) : (status >> 8) & 0xff);
+        send_signal_group(parent, leader->exit_signal, &info);
+    }
+    if (parent) wake_up(&parent->group->child_wait);
+}
+
+/*
+ * PID 1 has nothing to hand its children to, so its end is the system's end.
+ * Linux panics here; we do too, except in automated runs (`panic=exit`),
+ * where init's exit status becomes QEMU's: 0 -> 1 (success), else 3.
+ */
+static __noreturn void init_exited(int status)
+{
+    if (panic_exits_qemu) {
+        printk("init: exited with status 0x%x, leaving QEMU\n", status);
+        qemu_exit(status == 0 ? 0 : 1);
+    }
+    if (status & 0x7F)
+        panic("init was killed by signal %d", status & 0x7F);
+    panic("init exited with status %d", (status >> 8) & 0xFF);
+}
+
+__noreturn void do_exit(int status)
+{
+    struct task *t = current;
+    if (!t->group) task_exit(status);
+
+    if (t->clear_child_tid && t->mm && t->mm->users > 1) {
+        int zero = 0;
+        copy_to_user((void *)t->clear_child_tid, &zero, sizeof zero);
+        futex_wake(t->clear_child_tid, 1);
+    }
+    if (t->vfork_done) { complete(t->vfork_done); t->vfork_done = NULL; }
+
+    struct mm *mm = t->mm;
+    t->mm = NULL;
+    mm_activate(NULL);
+    if (mm) mm_put(mm);
+    if (t->files) { files_put(t->files); t->files = NULL; }
+    if (t->fs) { fs_ctx_put(t->fs); t->fs = NULL; }
+
+    struct tgroup *g = t->group;
+    uint64_t fl = spin_lock_irqsave(&tasklist_lock);
+    spin_lock(&t->sighand->lock);
+    if (!g->exiting && g->nr_threads == 1) g->exit_status = status;
+    g->dead_utime += t->utime_ticks;
+    g->dead_stime += t->stime_ticks;
+    sigpending_flush(&t->pending);
+    /* Leaving during a group stop must not leave the stop waiting for us. */
+    if (t->stop_pending && g->stop_count > 0) g->stop_count--;
+    t->stop_pending = false;
+    spin_unlock(&t->sighand->lock);
+    g->nr_threads--;
+    bool last = g->nr_threads == 0;
+    bool was_session_leader = last && g->sid == t->tgid;
+    int pgid = g->pgid;
+
+    if (!task_is_leader(t)) {
+        deck_remove(&g->threads, &t->thread_node);
+        t->state = TASK_DEAD;                       /* threads reap themselves */
+        if (last && g->leader->state == TASK_ZOMBIE) exit_notify(g->leader);
+    } else {
+        t->state = TASK_ZOMBIE;
+        if (last) exit_notify(t);
+    }
+    wake_up(&g->thread_exit_wait);
+    spin_unlock_irqrestore(&tasklist_lock, fl);
+
+    if (last && t->tgid == 1) init_exited(g->exit_status);
+    if (last) {
+        ktimer_cancel(&g->real_timer);
+        if (was_session_leader) tty_session_exit(g);
+        check_orphaned_pgrp(pgid);
+    }
+    cli();
+    schedule();
+    panic("do_exit: task %d ran again", t->tid);
+}
+
+__noreturn void do_group_exit(int status)
+{
+    struct task *t = current;
+    struct tgroup *g = t->group;
+    uint64_t fl = spin_lock_irqsave(&t->sighand->lock);
+    if (g->execing) {
+        /* Another thread is in execve and killed us: only this thread ends. */
+        spin_unlock_irqrestore(&t->sighand->lock, fl);
+        do_exit(status);
+    }
+    if (!g->exiting) {
+        g->exiting = true;
+        g->exit_status = status;
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &g->threads) {
+            struct task *th = deck_entry(pos, struct task, thread_node);
+            if (th == t) continue;
+            th->pending.set |= SIGBIT(SIGKILL);
+            wake_up_state(th, WAKE_SLEEPING | WAKE_STOPPED);
+        }
+    }
+    status = g->exit_status;
+    spin_unlock_irqrestore(&t->sighand->lock, fl);
+    do_exit(status);
+}
+
+/* Free a reaped zombie (tasklist locked, or the task is unreachable). */
+static void release_task(struct task *t)
+{
+    /* A zombie may still be switching away on another CPU. */
+    while (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) cpu_relax();
+    struct tgroup *g = t->group;
+    if (g) {
+        if (deck_node_linked(&t->thread_node)) deck_remove(&g->threads, &t->thread_node);
+        g->leader = NULL;
+    }
+    t->state = TASK_DEAD;
+    if (t->sighand) sighand_put(t->sighand);
+    t->sighand = NULL;
+    t->group = NULL;
+    if (g) tgroup_put(g);
+    task_free(t);
+}
+
+/* Called by the scheduler for a DEAD task that was a user thread. */
+void process_free(struct task *t)
+{
+    if (t->group) {
+        if (t->sighand) sighand_put(t->sighand);
+        t->sighand = NULL;
+        struct tgroup *g = t->group;
+        t->group = NULL;
+        tgroup_put(g);
+    }
+}
+
+/* ---- wait4 ---- */
+
+struct rusage_k {
+    int64_t utime_sec, utime_usec, stime_sec, stime_usec;
+    int64_t rest[14];
+};
+
+static void ticks_to_tv(uint64_t ticks, int64_t *sec, int64_t *usec)
+{
+    *sec = (int64_t)(ticks / HZ);
+    *usec = (int64_t)((ticks % HZ) * (1000000 / HZ));
+}
+
+static bool wait_matches(struct task *c, int pid, struct tgroup *me)
+{
+    if (pid > 0) return c->tgid == pid;
+    if (pid == -1) return true;
+    if (pid == 0) return c->group->pgid == me->pgid;
+    return c->group->pgid == -pid;
+}
+
+int64_t do_wait4(int pid, int *ustatus, int options, void *urusage)
+{
+    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED | WNOWAIT | __WALL | __WCLONE | __WNOTHREAD))
+        return -EINVAL;
+    struct task *me = current->group->leader;
+    struct tgroup *mg = current->group;
+    for (;;) {
+        prepare_to_wait(&mg->child_wait, TASK_SLEEPING);
+        uint64_t fl = spin_lock_irqsave(&tasklist_lock);
+        bool any = false;
+        int status = 0, found = 0;
+        uint64_t cu = 0, cs = 0;
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &me->children) {
+            struct task *c = deck_entry(pos, struct task, sibling);
+            if (!wait_matches(c, pid, mg)) continue;
+            /* Children with a non-SIGCHLD exit signal count only with __WALL/__WCLONE. */
+            if ((c->exit_signal != SIGCHLD) != !!(options & __WCLONE) && !(options & __WALL)) continue;
+            any = true;
+            struct tgroup *g = c->group;
+            if (c->state == TASK_ZOMBIE && g->nr_threads == 0) {
+                status = g->exit_status;
+                found = c->tgid;
+                cu = g->dead_utime + g->child_utime;
+                cs = g->dead_stime + g->child_stime;
+                if (!(options & WNOWAIT)) {
+                    mg->child_utime += cu;
+                    mg->child_stime += cs;
+                    deck_remove(&me->children, &c->sibling);
+                    release_task(c);
+                }
+                break;
+            }
+            if ((options & WUNTRACED) && g->stop_unreported && g->stop_signal) {
+                status = W_STOPCODE(g->stop_signal);
+                found = c->tgid;
+                if (!(options & WNOWAIT)) g->stop_unreported = false;
+                break;
+            }
+            if ((options & WCONTINUED) && g->cont_unreported) {
+                status = W_CONTINUED;
+                found = c->tgid;
+                if (!(options & WNOWAIT)) g->cont_unreported = false;
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&tasklist_lock, fl);
+        if (found || !any || (options & WNOHANG) || signal_pending(current)) {
+            finish_wait(&mg->child_wait);
+            if (found) {
+                if (ustatus && copy_to_user(ustatus, &status, sizeof status)) return -EFAULT;
+                if (urusage) {
+                    struct rusage_k ru;
+                    memset(&ru, 0, sizeof ru);
+                    ticks_to_tv(cu, &ru.utime_sec, &ru.utime_usec);
+                    ticks_to_tv(cs, &ru.stime_sec, &ru.stime_usec);
+                    if (copy_to_user(urusage, &ru, sizeof ru)) return -EFAULT;
+                }
+                return found;
+            }
+            if (!any) return -ECHILD;
+            if (options & WNOHANG) return 0;
+            return -ERESTARTSYS;
+        }
+        schedule();
+    }
+}
+
+/* ---- PID 1 ---- */
+
+void proc_start_init(const char *path, char *const argv[], char *const envp[])
+{
+    struct task *t = current;
+    struct tgroup *g = tgroup_new();
+    t->sighand = sighand_new();
+    t->files = files_new();
+    t->fs = fs_ctx_new();
+    t->fpu = alloc_fpu_area();
+    if (!g || !t->sighand || !t->files || !t->fs || !t->fpu) panic("init: out of memory");
+    fpu_state_init(t->fpu);
+    fpu_restore(t->fpu);
+    sigpending_init(&t->pending);
+    g->leader = t;
+    g->pgid = g->sid = t->tid;
+    g->nr_threads = 1;
+    deck_push_back(&g->threads, &t->thread_node);
+    t->group = g;
+    t->tgid = t->tid;
+    t->flags &= ~TF_KTHREAD;
+    t->exit_signal = SIGCHLD;
+    t->start_ns = clock_monotonic_ns();
+    init_task = t;
+
+    /* stdin/stdout/stderr on the console */
+    struct file *con;
+    if (vfs_open("/dev/console", O_RDWR, 0, &con) == 0) {
+        fd_install(t->files, con, 0, false);
+        fd_install(t->files, file_get(con), 1, false);
+        fd_install(t->files, file_get(con), 2, false);
+    } else {
+        printk("init: no /dev/console\n");
+    }
+
+    struct trap_frame f;
+    memset(&f, 0, sizeof f);
+    int r = do_execve(path, argv, envp, false, &f);
+    if (r) panic("init: cannot run %s: error %d", path, r);
+    printk("init: started %s as PID %d\n", path, t->tid);
+    cli();
+    enter_user(&f);
+}

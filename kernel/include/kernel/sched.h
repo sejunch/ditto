@@ -23,6 +23,12 @@ bool need_resched(void);
 
 /* Make a sleeping task runnable.  Returns false if it was not sleeping. */
 bool wake_up_task(struct task *t);
+/* Wake only from the given states (signals must not end an
+ * uninterruptible sleep; SIGCONT and SIGKILL end a stop). */
+#define WAKE_SLEEPING        (1u << TASK_SLEEPING)
+#define WAKE_UNINTERRUPTIBLE (1u << TASK_UNINTERRUPTIBLE)
+#define WAKE_STOPPED         (1u << TASK_STOPPED)
+bool wake_up_state(struct task *t, unsigned states);
 void wake_up_new(struct task *t);
 
 /* Sleep; return the ticks left (0 = timed out).  The caller sets
@@ -35,6 +41,12 @@ int alloc_pid(void);
 void free_pid(int pid);
 void task_free(struct task *t);
 struct task *task_alloc(const char *name);
+/* Give t a tid and make it findable. */
+int task_register(struct task *t);
+void task_swap_tids(struct task *a, struct task *b);
+int task_count(void);
+/* Set up t's kernel stack so its first run calls entry(arg). */
+void task_prepare_stack(struct task *t, void (*entry)(void *), void *arg);
 
 /* Iterate every task under the task list lock (ps, kill -1). */
 void for_each_task(void (*fn)(struct task *, void *), void *arg);

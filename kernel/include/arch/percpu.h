@@ -10,6 +10,18 @@
 #ifndef ARCH_PERCPU_H
 #define ARCH_PERCPU_H
 
+/* Shared with assembly (syscall.S). */
+#define CPU_OFF_KERNEL_RSP 8
+#define CPU_OFF_USER_RSP   16
+#define CPU_OFF_CURRENT    24
+#define SEL_KCODE   0x08
+#define SEL_KDATA   0x10
+#define SEL_UCODE32 0x1B
+#define SEL_UDATA   0x23
+#define SEL_UCODE   0x2B
+#define SEL_TSS     0x30
+
+#ifndef __ASSEMBLER__
 #include <kernel/types.h>
 
 struct task;
@@ -44,9 +56,6 @@ struct cpu {
     struct tss tss __aligned(16);
 };
 
-#define CPU_OFF_KERNEL_RSP 8
-#define CPU_OFF_USER_RSP   16
-#define CPU_OFF_CURRENT    24
 
 #define MAX_CPUS 64
 
@@ -60,13 +69,12 @@ static inline struct cpu *this_cpu(void)
     return c;
 }
 
-#define SEL_KCODE   0x08
-#define SEL_KDATA   0x10
-#define SEL_UCODE32 0x1B
-#define SEL_UDATA   0x23
-#define SEL_UCODE   0x2B
-#define SEL_TSS     0x30
+
+_Static_assert(__builtin_offsetof(struct cpu, kernel_rsp) == CPU_OFF_KERNEL_RSP, "cpu layout");
+_Static_assert(__builtin_offsetof(struct cpu, user_rsp) == CPU_OFF_USER_RSP, "cpu layout");
+_Static_assert(__builtin_offsetof(struct cpu, curr) == CPU_OFF_CURRENT, "cpu layout");
 
 void gdt_init_cpu(struct cpu *c);
 
+#endif /* __ASSEMBLER__ */
 #endif

@@ -43,26 +43,27 @@ bool signal_pending(struct task *t);
     finish_wait(wq);                                    \
 } while (0)
 
-/* Sleep until `cond` holds or a signal arrives; -EINTR on a signal. */
+/* Sleep until `cond` holds or a signal arrives; -ERESTARTSYS on a signal
+ * (the system-call exit turns it into EINTR or a restart). */
 #define wait_event_interruptible(wq, cond) ({           \
     int __r = 0;                                        \
     for (;;) {                                          \
         prepare_to_wait(wq, TASK_SLEEPING);             \
         if (cond) break;                                \
-        if (signal_pending(current)) { __r = -EINTR; break; } \
+        if (signal_pending(current)) { __r = -ERESTARTSYS; break; } \
         schedule();                                     \
     }                                                   \
     finish_wait(wq);                                    \
     __r;                                                \
 })
 
-/* As above with a tick timeout: >0 ticks left, 0 timed out, -EINTR. */
+/* As above with a tick timeout: >0 ticks left, 0 timed out, -ERESTARTSYS. */
 #define wait_event_timeout(wq, cond, ticks) ({          \
     int64_t __left = (int64_t)(ticks);                  \
     for (;;) {                                          \
         prepare_to_wait(wq, TASK_SLEEPING);             \
         if (cond) { if (!__left) __left = 1; break; }   \
-        if (signal_pending(current)) { __left = -EINTR; break; } \
+        if (signal_pending(current)) { __left = -ERESTARTSYS; break; } \
         if (__left <= 0) { __left = 0; break; }         \
         __left = (int64_t)schedule_timeout((uint64_t)__left); \
         if (__left == 0 && (cond)) __left = 1;          \

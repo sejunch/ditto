@@ -18,6 +18,7 @@
 #include <kernel/vmm.h>
 #include <kernel/slab.h>
 #include <kernel/ktest.h>
+#include <kernel/proc.h>
 #include <arch/io.h>
 #include <arch/apic.h>
 #include <kernel/acpi.h>
@@ -25,16 +26,11 @@
 #include <kernel/time.h>
 #include <kernel/timer.h>
 #include <kernel/sched.h>
+#include <kernel/power.h>
+#include <kernel/syscall.h>
 #include <arch/fpu.h>
 
 void vmm_enable_buddy(void);
-
-/* QEMU's isa-debug-exit device: exit status = (value << 1) | 1. */
-static __noreturn void qemu_exit(int code)
-{
-    outl(0xF4, (uint32_t)code);
-    for (;;) hlt();
-}
 
 struct screen *vga_text_screen(void);
 
@@ -84,7 +80,20 @@ static void kernel_init(void *arg)
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);
     }
-    printk("boot complete\n");
+    console_dev_init();
+
+    /* Become PID 1: the program named by init= (default /sbin/init). */
+    static char path[128] = "/sbin/init";
+    const char *iarg = boot_cmdline_get("init");
+    if (iarg) {
+        size_t n = 0;
+        while (iarg[n] && iarg[n] != ' ' && n < sizeof path - 1) { path[n] = iarg[n]; n++; }
+        path[n] = 0;
+    }
+    char *argv[] = { path, NULL };
+    char *envp[] = { "HOME=/", "PATH=/bin:/sbin:/usr/bin", "TERM=linux", "LANG=ko_KR.UTF-8", NULL };
+    printk("boot complete, starting %s\n", path);
+    proc_start_init(path, argv, envp);
 }
 
 void kmain(uint32_t magic, paddr_t mbi)
@@ -116,8 +125,9 @@ void kmain(uint32_t magic, paddr_t mbi)
                r->type == 1 ? "usable" : r->type == 3 ? "ACPI" : r->type == 4 ? "ACPI NVS" : "reserved");
     }
 
-    extern bool panic_exits_qemu;
+
     panic_exits_qemu = boot_cmdline_has("ktest") || boot_cmdline_has("panic=exit");
+    syscall_trace_all = boot_cmdline_has("strace");
 
     pmm_early_init();
     vmm_init();

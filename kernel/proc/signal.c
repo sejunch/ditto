@@ -1,0 +1,712 @@
+/*
+ * signal.c: sending, queueing and delivering signals.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <kernel/signal.h>
+#include <kernel/errno.h>
+#include <kernel/printk.h>
+#include <kernel/proc.h>
+#include <kernel/sched.h>
+#include <kernel/slab.h>
+#include <kernel/syscall.h>
+#include <kernel/uaccess.h>
+#include <arch/cpu.h>
+#include <arch/fpu.h>
+#include <arch/layout.h>
+#include <arch/percpu.h>
+#include <arch/trap.h>
+#include <lib/string.h>
+
+/* ---- default actions ---- */
+
+enum { ACT_TERM, ACT_CORE, ACT_IGN, ACT_STOP, ACT_CONT };
+
+static int default_action(int sig)
+{
+    switch (sig) {
+    case SIGCHLD: case SIGURG: case SIGWINCH: return ACT_IGN;
+    case SIGCONT: return ACT_CONT;
+    case SIGSTOP: case SIGTSTP: case SIGTTIN: case SIGTTOU: return ACT_STOP;
+    case SIGQUIT: case SIGILL: case SIGTRAP: case SIGABRT: case SIGBUS: case SIGFPE:
+    case SIGSEGV: case SIGXCPU: case SIGXFSZ: case SIGSYS: return ACT_CORE;
+    default: return ACT_TERM;
+    }
+}
+
+#define STOP_SIGNALS (SIGBIT(SIGSTOP) | SIGBIT(SIGTSTP) | SIGBIT(SIGTTIN) | SIGBIT(SIGTTOU))
+/* Faults first: they describe the instruction that just ran. */
+#define SYNC_SIGNALS (SIGBIT(SIGSEGV) | SIGBIT(SIGBUS) | SIGBIT(SIGILL) | SIGBIT(SIGTRAP) | \
+                      SIGBIT(SIGFPE) | SIGBIT(SIGSYS))
+
+/* ---- pending sets ---- */
+
+void sigpending_init(struct sigpending *p)
+{
+    p->set = 0;
+    deck_init(&p->queue);
+}
+
+void sigpending_flush(struct sigpending *p)
+{
+    while (!deck_empty(&p->queue)) {
+        struct sigqueue *q = deck_entry(deck_pop_front(&p->queue), struct sigqueue, node);
+        kfree(q);
+    }
+    p->set = 0;
+}
+
+static void flush_signal(struct sigpending *p, int sig)
+{
+    if (!(p->set & SIGBIT(sig))) return;
+    p->set &= ~SIGBIT(sig);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &p->queue) {
+        struct sigqueue *q = deck_entry(pos, struct sigqueue, node);
+        if (q->info.si_signo == sig) {
+            deck_remove(&p->queue, &q->node);
+            kfree(q);
+        }
+    }
+}
+
+/* Take one instance of sig out of p; fill info. */
+static void take_signal(struct sigpending *p, int sig, struct ksiginfo *info)
+{
+    bool found = false, more = false;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &p->queue) {
+        struct sigqueue *q = deck_entry(pos, struct sigqueue, node);
+        if (q->info.si_signo != sig) continue;
+        if (!found) {
+            *info = q->info;
+            deck_remove(&p->queue, &q->node);
+            kfree(q);
+            found = true;
+        } else {
+            more = true;
+            break;
+        }
+    }
+    if (!found) {
+        memset(info, 0, sizeof *info);
+        info->si_signo = sig;
+        info->si_code = SI_KERNEL;
+    }
+    if (!more) p->set &= ~SIGBIT(sig);
+}
+
+static int pick_signal(sigset_t s)
+{
+    if (!s) return 0;
+    sigset_t sync = s & SYNC_SIGNALS;
+    return __builtin_ctzll(sync ? sync : s) + 1;
+}
+
+/* ---- handler tables ---- */
+
+struct sighand *sighand_new(void)
+{
+    struct sighand *h = kzalloc(sizeof *h);
+    if (!h) return NULL;
+    h->refs = 1;
+    h->lock = (spinlock_t)SPINLOCK_INIT("sighand");
+    return h;
+}
+
+struct sighand *sighand_dup(struct sighand *h)
+{
+    struct sighand *n = sighand_new();
+    if (!n) return NULL;
+    uint64_t f = spin_lock_irqsave(&h->lock);
+    memcpy(n->action, h->action, sizeof n->action);
+    spin_unlock_irqrestore(&h->lock, f);
+    return n;
+}
+
+void sighand_put(struct sighand *h)
+{
+    if (h && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) kfree(h);
+}
+
+void sighand_reset_for_exec(struct sighand *h)
+{
+    uint64_t f = spin_lock_irqsave(&h->lock);
+    for (int i = 0; i < NSIG; i++) {
+        struct k_sigaction *a = &h->action[i];
+        if (a->handler != SIG_IGN) a->handler = SIG_DFL;
+        a->flags = 0;
+        a->restorer = 0;
+        a->mask = 0;
+    }
+    spin_unlock_irqrestore(&h->lock, f);
+}
+
+/* ---- sending ---- */
+
+static bool sig_ignored(struct task *t, int sig)
+{
+    if (t->blocked & SIGBIT(sig)) return false;     /* may be unblocked later */
+    uint64_t h = t->sighand->action[sig - 1].handler;
+    if (h == SIG_IGN) return true;
+    if (h == SIG_DFL) {
+        if (default_action(sig) == ACT_IGN) return true;
+        /* PID 1 only gets the signals it has handlers for; it cannot be
+         * killed or stopped by accident. */
+        if (init_task && t->group == init_task->group) return true;
+    }
+    return false;
+}
+
+static void signal_wake(struct task *t, bool fatal)
+{
+    unsigned states = WAKE_SLEEPING | (fatal ? WAKE_STOPPED : 0);
+    wake_up_state(t, states);
+}
+
+static bool wants(struct task *t, int sig)
+{
+    return !(t->blocked & SIGBIT(sig)) && t->state != TASK_DEAD && t->state != TASK_ZOMBIE;
+}
+
+/* Called with the sighand lock held: start or end a group stop, kill the
+ * group for fatal signals, and pick a thread to wake. */
+static void complete_signal(struct task *t, int sig, bool group)
+{
+    struct tgroup *g = t->group;
+    struct task *target = t;
+    if (group && !wants(t, sig)) {
+        target = NULL;
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &g->threads) {
+            struct task *th = deck_entry(pos, struct task, thread_node);
+            if (wants(th, sig)) { target = th; break; }
+        }
+        if (!target) return;    /* everyone blocks it: stays pending */
+    }
+
+    uint64_t handler = t->sighand->action[sig - 1].handler;
+    bool fatal = sig == SIGKILL ||
+                 (handler == SIG_DFL && !(target->blocked & SIGBIT(sig)) &&
+                  (default_action(sig) == ACT_TERM || default_action(sig) == ACT_CORE));
+    if (fatal && !g->exiting && !(init_task && g == init_task->group)) {
+        /* The whole process dies: every thread takes SIGKILL. */
+        g->exiting = true;
+        g->exit_status = sig | (default_action(sig) == ACT_CORE ? WCOREFLAG : 0);
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &g->threads) {
+            struct task *th = deck_entry(pos, struct task, thread_node);
+            th->pending.set |= SIGBIT(SIGKILL);
+            signal_wake(th, true);
+        }
+        return;
+    }
+    signal_wake(target, sig == SIGKILL);
+}
+
+static int send_locked(struct task *t, int sig, const struct ksiginfo *info, bool group)
+{
+    struct tgroup *g = t->group;
+    if (!g || !t->sighand) return -ESRCH;           /* kernel thread */
+    if (g->exiting && sig != SIGKILL) return 0;
+
+    /* Stop and continue cancel each other. */
+    if (SIGBIT(sig) & STOP_SIGNALS) {
+        flush_signal(&g->shared_pending, SIGCONT);
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &g->threads)
+            flush_signal(&deck_entry(pos, struct task, thread_node)->pending, SIGCONT);
+    } else if (sig == SIGCONT) {
+        sigset_t stops = STOP_SIGNALS;
+        for (int s = 1; s <= NSIG; s++) if (stops & SIGBIT(s)) flush_signal(&g->shared_pending, s);
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &g->threads) {
+            struct task *th = deck_entry(pos, struct task, thread_node);
+            for (int s = 1; s <= NSIG; s++) if (stops & SIGBIT(s)) flush_signal(&th->pending, s);
+            th->stop_pending = false;
+            wake_up_state(th, WAKE_STOPPED);
+        }
+        if (g->stop_signal || g->stop_count) {
+            g->stop_signal = 0;
+            g->stop_count = 0;
+            g->stop_unreported = false;
+            g->cont_unreported = true;
+            /* The parent is told by the continued process itself (in
+             * signal_deliver): here we hold its sighand lock and not the
+             * tasklist lock that guards the parent pointer. */
+            g->cld_continued = true;
+        }
+    }
+
+    if (sig_ignored(t, sig)) return 0;
+    struct sigpending *p = group ? &g->shared_pending : &t->pending;
+    if (sig < SIGRTMIN && (p->set & SIGBIT(sig))) return 0;    /* not queued twice */
+
+    struct sigqueue *q = kmalloc(sizeof *q);
+    if (q) {
+        if (info) q->info = *info;
+        else {
+            memset(&q->info, 0, sizeof q->info);
+            q->info.si_signo = sig;
+            q->info.si_code = SI_KERNEL;
+        }
+        q->info.si_signo = sig;
+        deck_node_init(&q->node);
+        deck_push_back(&p->queue, &q->node);
+    } else if (sig >= SIGRTMIN && info && info->si_code != SI_KERNEL) {
+        return -EAGAIN;
+    }
+    p->set |= SIGBIT(sig);
+    complete_signal(t, sig, group);
+    return 0;
+}
+
+int send_signal_task(struct task *t, int sig, const struct ksiginfo *info)
+{
+    if (sig < 1 || sig > NSIG) return -EINVAL;
+    if (!t->sighand) return -ESRCH;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    int r = send_locked(t, sig, info, false);
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+    return r;
+}
+
+int send_signal_group(struct task *t, int sig, const struct ksiginfo *info)
+{
+    if (sig < 1 || sig > NSIG) return -EINVAL;
+    if (!t->sighand) return -ESRCH;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    int r = send_locked(t, sig, info, true);
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+    return r;
+}
+
+struct pgrp_kill { int pgid, sig, sent, err; const struct ksiginfo *info; };
+
+static void kill_one_in_pgrp(struct task *t, void *arg)
+{
+    struct pgrp_kill *k = arg;
+    if (!t->group || !task_is_leader(t) || t->group->pgid != k->pgid) return;
+    if (t->state == TASK_ZOMBIE || t->state == TASK_DEAD) return;
+    int r = send_signal_group(t, k->sig, k->info);
+    if (r == 0) k->sent++;
+    else k->err = r;
+}
+
+int kill_pgrp(int pgid, int sig, const struct ksiginfo *info)
+{
+    struct pgrp_kill k = { pgid, sig, 0, -ESRCH, info };
+    for_each_task(kill_one_in_pgrp, &k);
+    return k.sent ? 0 : k.err;
+}
+
+void force_sig_fault(int sig, int code, uint64_t addr)
+{
+    struct task *t = current;
+    struct ksiginfo info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = sig;
+    info.si_code = code;
+    info.fault.addr = addr;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    /* A fault while the signal is blocked or ignored cannot be survived:
+     * reset to the default action so it kills (Linux does the same). */
+    struct k_sigaction *a = &t->sighand->action[sig - 1];
+    if ((t->blocked & SIGBIT(sig)) || a->handler == SIG_IGN) {
+        a->handler = SIG_DFL;
+        t->blocked &= ~SIGBIT(sig);
+    }
+    send_locked(t, sig, &info, false);
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+}
+
+bool signal_pending(struct task *t)
+{
+    if (!t->group) return false;
+    if (t->group->exiting || t->stop_pending) return true;
+    return ((t->pending.set | t->group->shared_pending.set) & ~t->blocked) != 0;
+}
+
+void set_blocked(sigset_t mask)
+{
+    struct task *t = current;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    t->blocked = mask & ~SIG_UNBLOCKABLE;
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+}
+
+/* ---- job control stops ---- */
+
+void do_signal_stop(int sig)
+{
+    struct task *t = current;
+    struct tgroup *g = t->group;
+    uint64_t f = spin_lock_irqsave(&tasklist_lock);
+    spin_lock(&t->sighand->lock);
+    if (!g->stop_signal && !t->stop_pending) {
+        /* First thread to see it: ask every thread to stop. */
+        g->stop_signal = sig;
+        g->stop_count = 0;
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &g->threads) {
+            struct task *th = deck_entry(pos, struct task, thread_node);
+            if (th->state == TASK_DEAD || th->state == TASK_ZOMBIE) continue;
+            g->stop_count++;
+            if (th != t) {
+                th->stop_pending = true;
+                signal_wake(th, false);
+            }
+        }
+    }
+    t->stop_pending = false;
+    if (--g->stop_count <= 0) {
+        g->stop_count = 0;
+        g->stop_unreported = true;
+        g->cont_unreported = false;
+        notify_parent_stop(g->leader, CLD_STOPPED, g->stop_signal);
+    }
+    t->state = TASK_STOPPED;
+    spin_unlock(&t->sighand->lock);
+    spin_unlock_irqrestore(&tasklist_lock, f);
+    schedule();
+}
+
+/* ---- delivery ---- */
+
+/* Linux's x86-64 signal frame. */
+struct ksigcontext {
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags;
+    uint16_t cs, gs, fs, ss;
+    uint64_t err, trapno, oldmask, cr2;
+    uint64_t fpstate;
+    uint64_t reserved1[8];
+};
+_Static_assert(sizeof(struct ksigcontext) == 256, "sigcontext");
+
+struct kstack_t { uint64_t ss_sp; int32_t ss_flags; int32_t pad; uint64_t ss_size; };
+
+struct kucontext {
+    uint64_t uc_flags;
+    uint64_t uc_link;
+    struct kstack_t uc_stack;
+    struct ksigcontext uc_mcontext;
+    sigset_t uc_sigmask;
+};
+
+struct rt_sigframe {
+    uint64_t pretcode;
+    struct kucontext uc;
+    struct ksiginfo info;
+};
+
+#define UC_FP_XSTATE 1
+#define UC_SIGCONTEXT_SS 2
+#define UC_STRICT_RESTORE_SS 4
+#define FP_XSTATE_MAGIC1 0x46505853u
+#define FP_XSTATE_MAGIC2 0x46505845u
+
+/* The 48 bytes at offset 464 of the FXSAVE image that software may use. */
+struct fpx_sw_bytes {
+    uint32_t magic1, extended_size;
+    uint64_t xfeatures;
+    uint32_t xstate_size, padding[7];
+};
+
+static bool on_altstack(struct task *t, uint64_t sp)
+{
+    return t->altstack_size && sp > t->altstack_sp && sp - t->altstack_sp <= t->altstack_size;
+}
+
+static void *fpu_buffer(void)
+{
+    size_t n = fpu_state_size();
+    void *b = kmalloc(n < 1024 ? 1024 : n);    /* 1 KiB slabs are 64-byte aligned */
+    if (b && ((uint64_t)b & 63)) panic("fpu buffer misaligned");
+    return b;
+}
+
+static bool setup_frame(int sig, struct ksiginfo *info, struct k_sigaction *ka,
+                        struct trap_frame *f, sigset_t oldmask)
+{
+    struct task *t = current;
+    uint64_t sp = f->rsp;
+    if ((ka->flags & SA_ONSTACK) && t->altstack_size && !(t->altstack_flags & SS_DISABLE) &&
+        !on_altstack(t, sp))
+        sp = t->altstack_sp + t->altstack_size;
+    else
+        sp -= 128;                                  /* the red zone below rsp */
+
+    bool xsave = fpu_xcr0() != 0;
+    size_t fpsize = fpu_state_size();
+    size_t fpspace = fpsize + (xsave ? 4 : 0);      /* MAGIC2 after the area */
+    sp = (sp - fpspace) & ~63ULL;
+    uint64_t fpaddr = sp;
+    sp = ((sp - sizeof(struct rt_sigframe)) & ~15ULL) - 8;     /* (sp + 8) % 16 == 0 */
+    struct rt_sigframe *uf = (struct rt_sigframe *)sp;
+
+    void *fpbuf = fpu_buffer();
+    if (!fpbuf) return false;
+    fpu_save(fpbuf);
+    if (xsave) {
+        struct fpx_sw_bytes *sw = (struct fpx_sw_bytes *)((uint8_t *)fpbuf + 464);
+        memset(sw, 0, sizeof *sw);
+        sw->magic1 = FP_XSTATE_MAGIC1;
+        sw->extended_size = (uint32_t)fpspace;
+        sw->xfeatures = fpu_xcr0();
+        sw->xstate_size = (uint32_t)fpsize;
+    }
+
+    struct rt_sigframe *k = kzalloc(sizeof *k);
+    if (!k) { kfree(fpbuf); return false; }
+    k->pretcode = ka->restorer;
+    k->uc.uc_flags = UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS | (xsave ? UC_FP_XSTATE : 0);
+    k->uc.uc_stack.ss_sp = t->altstack_sp;
+    k->uc.uc_stack.ss_size = t->altstack_size;
+    k->uc.uc_stack.ss_flags = t->altstack_size ? (on_altstack(t, f->rsp) ? SS_ONSTACK : 0)
+                                               : SS_DISABLE;
+    struct ksigcontext *sc = &k->uc.uc_mcontext;
+    sc->r8 = f->r8; sc->r9 = f->r9; sc->r10 = f->r10; sc->r11 = f->r11;
+    sc->r12 = f->r12; sc->r13 = f->r13; sc->r14 = f->r14; sc->r15 = f->r15;
+    sc->rdi = f->rdi; sc->rsi = f->rsi; sc->rbp = f->rbp; sc->rbx = f->rbx;
+    sc->rdx = f->rdx; sc->rax = f->rax; sc->rcx = f->rcx; sc->rsp = f->rsp;
+    sc->rip = f->rip; sc->eflags = f->rflags;
+    sc->cs = (uint16_t)f->cs; sc->ss = (uint16_t)f->ss;
+    bool syscall_frame = (int64_t)f->error < 0;
+    sc->err = syscall_frame ? 0 : f->error;
+    sc->trapno = syscall_frame ? 0 : f->vector;
+    sc->oldmask = oldmask;
+    sc->cr2 = (sig == SIGSEGV || sig == SIGBUS) ? info->fault.addr : 0;
+    sc->fpstate = fpaddr;
+    k->uc.uc_sigmask = oldmask;
+    k->info = *info;
+
+    bool ok = copy_to_user(uf, k, sizeof *k) == 0 && copy_to_user((void *)fpaddr, fpbuf, fpsize) == 0;
+    if (ok && xsave) {
+        uint32_t m2 = FP_XSTATE_MAGIC2;
+        ok = copy_to_user((uint8_t *)fpaddr + fpsize, &m2, 4) == 0;
+    }
+    kfree(k);
+    kfree(fpbuf);
+    if (!ok) return false;
+
+    f->rdi = (uint64_t)sig;
+    f->rsi = (uint64_t)&uf->info;
+    f->rdx = (uint64_t)&uf->uc;
+    f->rax = 0;
+    f->rsp = sp;
+    f->rip = ka->handler;
+    f->cs = SEL_UCODE;
+    f->ss = SEL_UDATA;
+    f->rflags &= ~(RFLAGS_TF | RFLAGS_DF | RFLAGS_RF | RFLAGS_AC);
+    f->error = 0;                                   /* no longer a syscall frame */
+
+    /* The handler starts with a clean FPU, as on Linux. */
+    void *clean = fpu_buffer();
+    if (clean) { fpu_state_init(clean); fpu_restore(clean); kfree(clean); }
+    return true;
+}
+
+/* Decide what an interrupted system call returns, now that we know
+ * whether a handler runs (ka) or not (NULL). */
+static void syscall_restart(struct trap_frame *f, struct k_sigaction *ka)
+{
+    if ((int64_t)f->error != -1) return;            /* not a syscall frame, or done */
+    int64_t r = (int64_t)f->rax;
+    bool restart = false;
+    switch (r) {
+    case -ERESTARTNOHAND:
+    case -ERESTART_RESTARTBLOCK:
+        if (ka) f->rax = (uint64_t)-EINTR;
+        else restart = true;
+        break;
+    case -ERESTARTSYS:
+        if (ka && !(ka->flags & SA_RESTART)) f->rax = (uint64_t)-EINTR;
+        else restart = true;
+        break;
+    case -ERESTARTNOINTR:
+        restart = true;
+        break;
+    default:
+        return;
+    }
+    if (restart) {
+        f->rax = r == -ERESTART_RESTARTBLOCK ? SYS_restart_syscall : f->vector;
+        f->rip -= 2;                                /* back onto the SYSCALL instruction */
+    }
+    f->error = (uint64_t)-2;                        /* handled */
+}
+
+void signal_deliver(struct trap_frame *f)
+{
+    struct task *t = current;
+    if (!t->group) return;
+    for (;;) {
+        struct sighand *h = t->sighand;
+        uint64_t fl = spin_lock_irqsave(&h->lock);
+        if (t->group->exiting) {
+            int st = t->group->exit_status;
+            spin_unlock_irqrestore(&h->lock, fl);
+            do_exit(st);
+        }
+        if (t->group->cld_continued) {
+            t->group->cld_continued = false;
+            spin_unlock_irqrestore(&h->lock, fl);
+            uint64_t tf = spin_lock_irqsave(&tasklist_lock);
+            if (t->group->leader) notify_parent_stop(t->group->leader, CLD_CONTINUED, SIGCONT);
+            spin_unlock_irqrestore(&tasklist_lock, tf);
+            continue;
+        }
+        if (t->stop_pending) {
+            spin_unlock_irqrestore(&h->lock, fl);
+            do_signal_stop(t->group->stop_signal ? t->group->stop_signal : SIGSTOP);
+            continue;
+        }
+        sigset_t ready = (t->pending.set | t->group->shared_pending.set) & ~t->blocked;
+        int sig = pick_signal(ready);
+        if (!sig) {
+            spin_unlock_irqrestore(&h->lock, fl);
+            break;
+        }
+        struct ksiginfo info;
+        if (t->pending.set & ~t->blocked & SIGBIT(sig)) take_signal(&t->pending, sig, &info);
+        else take_signal(&t->group->shared_pending, sig, &info);
+        struct k_sigaction ka = h->action[sig - 1];
+
+        if (ka.handler == SIG_IGN) { spin_unlock_irqrestore(&h->lock, fl); continue; }
+        if (ka.handler == SIG_DFL) {
+            int act = default_action(sig);
+            /* init only gets signals it handles, but a real fault (si_code > 0
+             * on a synchronous signal) still ends it: returning would fault
+             * again forever.  Linux does the same. */
+            bool forced = (SYNC_SIGNALS & SIGBIT(sig)) && info.si_code > 0;
+            bool is_init = init_task && t->group == init_task->group;
+            spin_unlock_irqrestore(&h->lock, fl);
+            if (act == ACT_IGN || act == ACT_CONT) continue;
+            if (is_init && sig != SIGKILL && !forced) continue;
+            if (act == ACT_STOP) {
+                if (sig != SIGSTOP && pgrp_is_orphaned(t->group->pgid)) continue;
+                do_signal_stop(sig);
+                continue;
+            }
+            do_group_exit(sig | (act == ACT_CORE ? WCOREFLAG : 0));
+        }
+
+        /* A handler runs. */
+        sigset_t old = t->restore_mask ? t->saved_mask : t->blocked;
+        t->restore_mask = false;
+        if (ka.flags & SA_RESETHAND) h->action[sig - 1].handler = SIG_DFL;
+        sigset_t nb = t->blocked | ka.mask;
+        if (!(ka.flags & SA_NODEFER)) nb |= SIGBIT(sig);
+        spin_unlock_irqrestore(&h->lock, fl);
+
+        syscall_restart(f, &ka);
+        if (!(ka.flags & SA_RESTORER) || !setup_frame(sig, &info, &ka, f, old)) {
+            force_sig_fault(SIGSEGV, SI_KERNEL, 0);
+            continue;
+        }
+        set_blocked(nb);
+    }
+    syscall_restart(f, NULL);
+    if (t->restore_mask) {
+        t->restore_mask = false;
+        set_blocked(t->saved_mask);
+    }
+}
+
+#define FIX_EFLAGS (RFLAGS_AC | (1u << 11) | RFLAGS_DF | RFLAGS_TF | (1u << 7) | (1u << 6) | \
+                    (1u << 4) | (1u << 2) | RFLAGS_CF | RFLAGS_RF)
+
+int64_t sys_rt_sigreturn(struct trap_frame *f)
+{
+    struct rt_sigframe *uf = (struct rt_sigframe *)(f->rsp - 8);
+    struct kucontext *uc = kmalloc(sizeof *uc);
+    if (!uc) goto bad;
+    if (copy_from_user(uc, &uf->uc, sizeof *uc)) goto bad;
+    struct ksigcontext *sc = &uc->uc_mcontext;
+    if (sc->rip >= USER_TOP || sc->rsp > USER_TOP) goto bad;   /* iretq would fault */
+
+    f->r8 = sc->r8; f->r9 = sc->r9; f->r10 = sc->r10; f->r11 = sc->r11;
+    f->r12 = sc->r12; f->r13 = sc->r13; f->r14 = sc->r14; f->r15 = sc->r15;
+    f->rdi = sc->rdi; f->rsi = sc->rsi; f->rbp = sc->rbp; f->rbx = sc->rbx;
+    f->rdx = sc->rdx; f->rax = sc->rax; f->rcx = sc->rcx; f->rsp = sc->rsp;
+    f->rip = sc->rip;
+    f->rflags = (f->rflags & ~FIX_EFLAGS) | (sc->eflags & FIX_EFLAGS) | RFLAGS_IF;
+    f->cs = SEL_UCODE;
+    f->ss = SEL_UDATA;
+    f->error = (uint64_t)-2;                        /* never restart this frame */
+
+    /* Floating-point state: accept only what the CPU can load. */
+    if (sc->fpstate) {
+        void *buf = fpu_buffer();
+        if (!buf) goto bad;
+        size_t n = fpu_state_size();
+        if (copy_from_user(buf, (void *)sc->fpstate, n)) { kfree(buf); goto bad; }
+        uint32_t *mxcsr = (uint32_t *)((uint8_t *)buf + 24);
+        *mxcsr &= 0xFFFF;                           /* reserved MXCSR bits fault */
+        if (fpu_xcr0()) {
+            uint64_t *hdr = (uint64_t *)((uint8_t *)buf + 512);
+            hdr[0] &= fpu_xcr0();                   /* XSTATE_BV */
+            for (int i = 1; i < 8; i++) hdr[i] = 0; /* XCOMP_BV and reserved */
+            struct fpx_sw_bytes *sw = (struct fpx_sw_bytes *)((uint8_t *)buf + 464);
+            if (sw->magic1 != FP_XSTATE_MAGIC1) hdr[0] &= 3;   /* legacy area only */
+        }
+        fpu_restore(buf);
+        kfree(buf);
+    }
+    set_blocked(uc->uc_sigmask);
+    kfree(uc);
+    return (int64_t)f->rax;
+bad:
+    kfree(uc);
+    force_sig_fault(SIGSEGV, SI_KERNEL, 0);
+    return 0;
+}
+
+/* ---- helpers for the system calls ---- */
+
+/* Take one pending signal in `mask` (thread queue first); 0 if none. */
+int signal_dequeue(sigset_t mask, struct ksiginfo *info)
+{
+    struct task *t = current;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    int sig = pick_signal(t->pending.set & mask);
+    if (sig) take_signal(&t->pending, sig, info);
+    else if ((sig = pick_signal(t->group->shared_pending.set & mask)))
+        take_signal(&t->group->shared_pending, sig, info);
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+    return sig;
+}
+
+/* rt_sigaction: install `act` (if non-NULL), return the old one in `old`. */
+int signal_set_action(int sig, const struct k_sigaction *act, struct k_sigaction *old)
+{
+    struct task *t = current;
+    if (sig < 1 || sig > NSIG) return -EINVAL;
+    if (act && (sig == SIGKILL || sig == SIGSTOP)) return -EINVAL;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    struct k_sigaction *a = &t->sighand->action[sig - 1];
+    if (old) *old = *a;
+    if (act) {
+        *a = *act;
+        a->mask &= ~SIG_UNBLOCKABLE;
+        /* POSIX: ignoring a signal discards it if pending, in every thread. */
+        if (a->handler == SIG_IGN || (a->handler == SIG_DFL && default_action(sig) == ACT_IGN)) {
+            flush_signal(&t->group->shared_pending, sig);
+            struct deck_node *pos, *tmp;
+            deck_for_each(pos, tmp, &t->group->threads)
+                flush_signal(&deck_entry(pos, struct task, thread_node)->pending, sig);
+        }
+    }
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+    return 0;
+}
+
+sigset_t signal_pending_set(void)
+{
+    struct task *t = current;
+    uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    sigset_t s = (t->pending.set | t->group->shared_pending.set) & t->blocked;
+    spin_unlock_irqrestore(&t->sighand->lock, f);
+    return s;
+}

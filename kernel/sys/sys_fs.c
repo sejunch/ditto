@@ -1,0 +1,881 @@
+/*
+ * sys_fs.c: file and directory system calls.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sys.h"
+#include <kernel/time.h>
+#include <lib/string.h>
+
+/* ---- helpers ---- */
+
+int user_path(const char *upath, char *kpath, bool allow_empty)
+{
+    if (!upath) return allow_empty ? (kpath[0] = 0, 0) : -EFAULT;
+    long n = strncpy_from_user(kpath, upath, PATH_MAX);
+    if (n < 0) return (int)n;
+    if (n >= PATH_MAX) return -ENAMETOOLONG;
+    if (n == 0 && !allow_empty) return -ENOENT;
+    return 0;
+}
+
+char *user_path_alloc(const char *upath, bool allow_empty)
+{
+    char *k = kmalloc(PATH_MAX);
+    if (!k) return ERR_PTR(-ENOMEM);
+    int r = user_path(upath, k, allow_empty);
+    if (r) { kfree(k); return ERR_PTR(r); }
+    return k;
+}
+
+int dirfd_base(int dirfd, const char *path, struct dentry **base)
+{
+    *base = NULL;
+    if (path[0] == '/' || dirfd == AT_FDCWD) return 0;
+    struct file *f = fd_get(dirfd);
+    if (!f) return -EBADF;
+    if (!S_ISDIR(f->inode->mode)) { file_put(f); return -ENOTDIR; }
+    *base = dget(f->dentry);
+    file_put(f);
+    return 0;
+}
+
+/* The common shape of a path call: copy the path, find the base. */
+struct patharg {
+    char *path;
+    struct dentry *base;
+};
+
+static int patharg_get(struct patharg *pa, int dirfd, const char *upath, bool allow_empty)
+{
+    pa->base = NULL;
+    pa->path = user_path_alloc(upath, allow_empty);
+    if (IS_ERR_VALUE(pa->path)) { int r = (int)PTR_ERR(pa->path); pa->path = NULL; return r; }
+    int r = dirfd_base(dirfd, pa->path, &pa->base);
+    if (r) { kfree(pa->path); pa->path = NULL; }
+    return r;
+}
+
+static void patharg_put(struct patharg *pa)
+{
+    if (pa->base) dput(pa->base);
+    kfree(pa->path);
+}
+
+/* ---- read and write ---- */
+
+int64_t sys_read(int fd, void *buf, uint64_t n)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = access_ok((uint64_t)buf, n) ? vfs_read(f, buf, n, true) : -EFAULT;
+    file_put(f);
+    return r;
+}
+
+int64_t sys_write(int fd, const void *buf, uint64_t n)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = access_ok((uint64_t)buf, n) ? vfs_write(f, buf, n, true) : -EFAULT;
+    file_put(f);
+    return r;
+}
+
+int64_t sys_pread64(int fd, void *buf, uint64_t n, int64_t off)
+{
+    if (off < 0) return -EINVAL;
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = access_ok((uint64_t)buf, n) ? vfs_pread(f, buf, n, (uint64_t)off, true) : -EFAULT;
+    file_put(f);
+    return r;
+}
+
+int64_t sys_pwrite64(int fd, const void *buf, uint64_t n, int64_t off)
+{
+    if (off < 0) return -EINVAL;
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = access_ok((uint64_t)buf, n) ? vfs_pwrite(f, buf, n, (uint64_t)off, true) : -EFAULT;
+    file_put(f);
+    return r;
+}
+
+struct iovec_k { uint64_t base, len; };
+#define UIO_MAXIOV 1024
+
+/* readv/writev and their positioned forms; off < 0 means "at f->pos". */
+static int64_t do_rw_vec(int fd, const struct iovec_k *uiov, int cnt, int64_t off, bool write)
+{
+    if (cnt < 0 || cnt > UIO_MAXIOV) return -EINVAL;
+    if (cnt == 0) return 0;
+    struct iovec_k *iov = kmalloc((size_t)cnt * sizeof *iov);
+    if (!iov) return -ENOMEM;
+    int64_t total = 0, r = 0;
+    if (copy_from_user(iov, uiov, (size_t)cnt * sizeof *iov)) { kfree(iov); return -EFAULT; }
+    for (int i = 0; i < cnt; i++) {
+        if ((int64_t)iov[i].len < 0 || total + (int64_t)iov[i].len < total) { kfree(iov); return -EINVAL; }
+        if (!access_ok(iov[i].base, iov[i].len)) { kfree(iov); return -EFAULT; }
+    }
+    struct file *f = fd_get(fd);
+    if (!f) { kfree(iov); return -EBADF; }
+    for (int i = 0; i < cnt; i++) {
+        if (!iov[i].len) continue;
+        void *b = (void *)iov[i].base;
+        if (off >= 0) r = write ? vfs_pwrite(f, b, iov[i].len, (uint64_t)off + (uint64_t)total, true)
+                                : vfs_pread(f, b, iov[i].len, (uint64_t)off + (uint64_t)total, true);
+        else r = write ? vfs_write(f, b, iov[i].len, true) : vfs_read(f, b, iov[i].len, true);
+        if (r < 0) break;
+        total += r;
+        if ((uint64_t)r < iov[i].len) break;
+    }
+    file_put(f);
+    kfree(iov);
+    return total ? total : r;
+}
+
+int64_t sys_readv(int fd, const struct iovec_k *iov, int cnt) { return do_rw_vec(fd, iov, cnt, -1, false); }
+int64_t sys_writev(int fd, const struct iovec_k *iov, int cnt) { return do_rw_vec(fd, iov, cnt, -1, true); }
+
+int64_t sys_preadv(int fd, const struct iovec_k *iov, int cnt, int64_t off)
+{
+    return off < 0 ? -EINVAL : do_rw_vec(fd, iov, cnt, off, false);
+}
+
+int64_t sys_pwritev(int fd, const struct iovec_k *iov, int cnt, int64_t off)
+{
+    return off < 0 ? -EINVAL : do_rw_vec(fd, iov, cnt, off, true);
+}
+
+int64_t sys_lseek(int fd, int64_t off, int whence)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = vfs_lseek(f, off, whence);
+    file_put(f);
+    return r;
+}
+
+/* ---- open and close ---- */
+
+int64_t sys_openat(int dirfd, const char *upath, uint32_t flags, uint32_t mode)
+{
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, false);
+    if (r) return r;
+    struct file *f;
+    r = vfs_open_at(pa.base, pa.path, flags & ~O_CLOEXEC, mode, &f);
+    patharg_put(&pa);
+    if (r) return r;
+    r = fd_install(current->files, f, 0, flags & O_CLOEXEC);
+    if (r < 0) file_put(f);
+    return r;
+}
+
+int64_t sys_open(const char *path, uint32_t flags, uint32_t mode)
+{
+    return sys_openat(AT_FDCWD, path, flags, mode);
+}
+
+int64_t sys_creat(const char *path, uint32_t mode)
+{
+    return sys_openat(AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC, mode);
+}
+
+int64_t sys_close(int fd)
+{
+    return fd_close(current->files, fd);
+}
+
+int64_t sys_close_range(uint32_t first, uint32_t last, uint32_t flags)
+{
+    if (flags & ~4u /* CLOSE_RANGE_CLOEXEC */) return -EINVAL;
+    if (first > last) return -EINVAL;
+    struct files *fs = current->files;
+    for (uint64_t fd = first; fd <= last && fd < (uint64_t)fs->count; fd++) {
+        if (flags & 4u) fd_set_cloexec((int)fd, true);
+        else fd_close(fs, (int)fd);
+    }
+    return 0;
+}
+
+/* ---- stat ---- */
+
+static int lookup_for_stat(int dirfd, const char *upath, int flags, struct inode **ino,
+                           struct dentry **dout)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 /* AT_NO_AUTOMOUNT */ | 0x6000 /* sync */))
+        return -EINVAL;
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, flags & AT_EMPTY_PATH);
+    if (r) return r;
+    if (!pa.path[0]) {
+        /* AT_EMPTY_PATH: the file dirfd itself (any kind of file). */
+        patharg_put(&pa);
+        if (dirfd == AT_FDCWD) {
+            *dout = dget(current->fs->cwd);
+            *ino = (*dout)->inode;
+            return 0;
+        }
+        struct file *f = fd_get(dirfd);
+        if (!f) return -EBADF;
+        if (f->dentry) {
+            *dout = dget(f->dentry);
+            *ino = f->inode;
+            r = 0;
+        } else {
+            *dout = NULL;               /* an anonymous file (a pipe): hold the inode */
+            *ino = inode_get(f->inode);
+            r = 1;
+        }
+        file_put(f);
+        return r;
+    }
+    struct dentry *d;
+    r = vfs_lookup_at(pa.base, pa.path, (flags & AT_SYMLINK_NOFOLLOW) ? 0 : LOOKUP_FOLLOW, &d, NULL);
+    patharg_put(&pa);
+    if (r) return r;
+    *dout = d;
+    *ino = d->inode;
+    return 0;
+}
+
+/* lookup_for_stat returns 0 with a dentry reference in *d, or 1 with an
+ * inode reference only; this drops whichever it was. */
+static void stat_release(struct dentry *d, struct inode *ino, int how)
+{
+    if (how == 1) inode_put(ino);
+    else dput(d);
+}
+
+int64_t sys_newfstatat(int dirfd, const char *upath, struct linux_stat *ust, int flags)
+{
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
+    if (how < 0) return how;
+    struct linux_stat st;
+    vfs_fill_stat(ino, &st);
+    stat_release(d, ino, how);
+    return copy_to_user(ust, &st, sizeof st) ? -EFAULT : 0;
+}
+
+int64_t sys_stat(const char *p, struct linux_stat *st) { return sys_newfstatat(AT_FDCWD, p, st, 0); }
+int64_t sys_lstat(const char *p, struct linux_stat *st) { return sys_newfstatat(AT_FDCWD, p, st, AT_SYMLINK_NOFOLLOW); }
+
+int64_t sys_fstat(int fd, struct linux_stat *ust)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    struct linux_stat st;
+    vfs_fill_stat(f->inode, &st);
+    file_put(f);
+    return copy_to_user(ust, &st, sizeof st) ? -EFAULT : 0;
+}
+
+struct statx_ts { int64_t sec; uint32_t nsec; int32_t pad; };
+struct statx_k {
+    uint32_t mask, blksize;
+    uint64_t attributes;
+    uint32_t nlink, uid, gid;
+    uint16_t mode, pad1;
+    uint64_t ino, size, blocks, attributes_mask;
+    struct statx_ts atime, btime, ctime, mtime;
+    uint32_t rdev_major, rdev_minor, dev_major, dev_minor;
+    uint64_t spare[14];
+};
+_Static_assert(sizeof(struct statx_k) == 256, "statx");
+
+int64_t sys_statx(int dirfd, const char *upath, int flags, uint32_t mask, struct statx_k *ubuf)
+{
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
+    if (how < 0) return how;
+    struct linux_stat st;
+    vfs_fill_stat(ino, &st);
+    stat_release(d, ino, how);
+    struct statx_k x;
+    memset(&x, 0, sizeof x);
+    x.mask = 0x7FF;                 /* STATX_BASIC_STATS */
+    x.blksize = (uint32_t)st.st_blksize;
+    x.nlink = (uint32_t)st.st_nlink;
+    x.uid = st.st_uid;
+    x.gid = st.st_gid;
+    x.mode = (uint16_t)st.st_mode;
+    x.ino = st.st_ino;
+    x.size = (uint64_t)st.st_size;
+    x.blocks = (uint64_t)st.st_blocks;
+    x.atime.sec = st.st_atime;
+    x.mtime.sec = st.st_mtime;
+    x.ctime.sec = st.st_ctime;
+    x.rdev_major = MAJOR(st.st_rdev);
+    x.rdev_minor = MINOR(st.st_rdev);
+    x.dev_major = MAJOR(st.st_dev);
+    x.dev_minor = MINOR(st.st_dev);
+    return copy_to_user(ubuf, &x, sizeof x) ? -EFAULT : 0;
+}
+
+#define F_OK 0
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
+
+int64_t sys_faccessat2(int dirfd, const char *upath, int mode, int flags)
+{
+    if (mode & ~7) return -EINVAL;
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x200 /* AT_EACCESS */)) return -EINVAL;
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(dirfd, upath, flags & ~0x200, &ino, &d);
+    if (how < 0) return how;
+    int r = 0;
+    /* Everyone is root for now: only execute needs a permission bit. */
+    if ((mode & X_OK) && !S_ISDIR(ino->mode) && !(ino->mode & 0111)) r = -EACCES;
+    stat_release(d, ino, how);
+    return r;
+}
+
+int64_t sys_faccessat(int dirfd, const char *p, int mode) { return sys_faccessat2(dirfd, p, mode, 0); }
+int64_t sys_access(const char *p, int mode) { return sys_faccessat2(AT_FDCWD, p, mode, 0); }
+
+/* ---- the working directory ---- */
+
+int64_t sys_getcwd(char *ubuf, uint64_t size)
+{
+    char *k = kmalloc(PATH_MAX);
+    if (!k) return -ENOMEM;
+    int n = vfs_path_of(current->fs->cwd, k, PATH_MAX);
+    int64_t r;
+    if (n < 0) r = n;
+    else if ((uint64_t)n + 1 > size) r = -ERANGE;
+    else r = copy_to_user(ubuf, k, (size_t)n + 1) ? -EFAULT : n + 1;
+    kfree(k);
+    return r;
+}
+
+static int set_dir(struct dentry *d, bool root)
+{
+    if (!S_ISDIR(d->inode->mode)) { dput(d); return -ENOTDIR; }
+    if (!(d->inode->mode & 0111)) { dput(d); return -EACCES; }
+    struct fs_ctx *c = current->fs;
+    struct dentry **slot = root ? &c->root : &c->cwd;
+    struct dentry *old = *slot;
+    *slot = d;
+    if (old) dput(old);
+    return 0;
+}
+
+int64_t sys_chdir(const char *upath)
+{
+    struct patharg pa;
+    int r = patharg_get(&pa, AT_FDCWD, upath, false);
+    if (r) return r;
+    struct dentry *d;
+    r = vfs_lookup_at(NULL, pa.path, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &d, NULL);
+    patharg_put(&pa);
+    return r ? r : set_dir(d, false);
+}
+
+int64_t sys_fchdir(int fd)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    struct dentry *d = f->dentry ? dget(f->dentry) : NULL;
+    file_put(f);
+    return d ? set_dir(d, false) : -ENOTDIR;
+}
+
+int64_t sys_chroot(const char *upath)
+{
+    struct patharg pa;
+    int r = patharg_get(&pa, AT_FDCWD, upath, false);
+    if (r) return r;
+    struct dentry *d;
+    r = vfs_lookup_at(NULL, pa.path, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &d, NULL);
+    patharg_put(&pa);
+    return r ? r : set_dir(d, true);
+}
+
+/* ---- names ---- */
+
+int64_t sys_mkdirat(int dirfd, const char *upath, uint32_t mode)
+{
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, false);
+    if (r) return r;
+    uint32_t um = current->fs->umask;
+    r = vfs_mkdir_at(pa.base, pa.path, mode & 07777 & ~um);
+    patharg_put(&pa);
+    return r;
+}
+
+int64_t sys_mkdir(const char *p, uint32_t mode) { return sys_mkdirat(AT_FDCWD, p, mode); }
+
+int64_t sys_mknodat(int dirfd, const char *upath, uint32_t mode, uint32_t dev)
+{
+    uint32_t type = mode & S_IFMT;
+    if (type == 0) mode |= S_IFREG;
+    else if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO &&
+             type != S_IFSOCK) return -EINVAL;
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, false);
+    if (r) return r;
+    uint32_t um = current->fs->umask;
+    /* Linux's dev_t from mknod is (major << 8 | minor) for small numbers. */
+    r = vfs_mknod_at(pa.base, pa.path, (mode & S_IFMT) | (mode & 07777 & ~um),
+                     MKDEV((dev >> 8) & 0xFFF, dev & 0xFF));
+    patharg_put(&pa);
+    return r;
+}
+
+int64_t sys_mknod(const char *p, uint32_t mode, uint32_t dev) { return sys_mknodat(AT_FDCWD, p, mode, dev); }
+
+int64_t sys_unlinkat(int dirfd, const char *upath, int flags)
+{
+    if (flags & ~AT_REMOVEDIR) return -EINVAL;
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, false);
+    if (r) return r;
+    r = vfs_unlink_at(pa.base, pa.path, flags & AT_REMOVEDIR);
+    patharg_put(&pa);
+    return r;
+}
+
+int64_t sys_unlink(const char *p) { return sys_unlinkat(AT_FDCWD, p, 0); }
+int64_t sys_rmdir(const char *p) { return sys_unlinkat(AT_FDCWD, p, AT_REMOVEDIR); }
+
+int64_t sys_symlinkat(const char *utarget, int dirfd, const char *upath)
+{
+    char *target = user_path_alloc(utarget, false);
+    if (IS_ERR_VALUE(target)) return PTR_ERR(target);
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, false);
+    if (!r) {
+        r = vfs_symlink_at(pa.base, target, pa.path);
+        patharg_put(&pa);
+    }
+    kfree(target);
+    return r;
+}
+
+int64_t sys_symlink(const char *t, const char *p) { return sys_symlinkat(t, AT_FDCWD, p); }
+
+int64_t sys_readlinkat(int dirfd, const char *upath, char *ubuf, int64_t size)
+{
+    if (size <= 0) return -EINVAL;
+    struct patharg pa;
+    int r = patharg_get(&pa, dirfd, upath, false);
+    if (r) return r;
+    char *k = kmalloc(PATH_MAX);
+    int64_t n = k ? vfs_readlink_at(pa.base, pa.path, k, PATH_MAX) : -ENOMEM;
+    patharg_put(&pa);
+    if (n >= 0) {
+        if (n > size) n = size;
+        if (copy_to_user(ubuf, k, (size_t)n)) n = -EFAULT;
+    }
+    kfree(k);
+    return n;
+}
+
+int64_t sys_readlink(const char *p, char *b, int64_t n) { return sys_readlinkat(AT_FDCWD, p, b, n); }
+
+int64_t sys_linkat(int odirfd, const char *uold, int ndirfd, const char *unew, int flags)
+{
+    if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -EINVAL;
+    if (flags & AT_EMPTY_PATH) return -ENOENT;          /* needs CAP_DAC_READ_SEARCH-style lookup */
+    struct patharg o, n;
+    int r = patharg_get(&o, odirfd, uold, false);
+    if (r) return r;
+    r = patharg_get(&n, ndirfd, unew, false);
+    if (!r) {
+        r = vfs_link_at(o.base, o.path, n.base, n.path, flags);
+        patharg_put(&n);
+    }
+    patharg_put(&o);
+    return r;
+}
+
+int64_t sys_link(const char *o, const char *n) { return sys_linkat(AT_FDCWD, o, AT_FDCWD, n, 0); }
+
+#define RENAME_NOREPLACE 1
+#define RENAME_EXCHANGE 2
+#define RENAME_WHITEOUT 4
+
+int64_t sys_renameat2(int odirfd, const char *uold, int ndirfd, const char *unew, uint32_t flags)
+{
+    if (flags & ~RENAME_NOREPLACE) return -EINVAL;      /* EXCHANGE/WHITEOUT not supported */
+    struct patharg o, n;
+    int r = patharg_get(&o, odirfd, uold, false);
+    if (r) return r;
+    r = patharg_get(&n, ndirfd, unew, false);
+    if (!r) {
+        if (flags & RENAME_NOREPLACE) {
+            struct dentry *d;
+            if (vfs_lookup_at(n.base, n.path, 0, &d, NULL) == 0) { dput(d); r = -EEXIST; }
+        }
+        if (!r) r = vfs_rename_at(o.base, o.path, n.base, n.path);
+        patharg_put(&n);
+    }
+    patharg_put(&o);
+    return r;
+}
+
+int64_t sys_renameat(int od, const char *o, int nd, const char *n) { return sys_renameat2(od, o, nd, n, 0); }
+int64_t sys_rename(const char *o, const char *n) { return sys_renameat2(AT_FDCWD, o, AT_FDCWD, n, 0); }
+
+int64_t sys_getdents64(int fd, void *buf, uint64_t len)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = access_ok((uint64_t)buf, len) ? vfs_getdents(f, buf, len, true) : -EFAULT;
+    file_put(f);
+    return r;
+}
+
+/* ---- descriptors ---- */
+
+int64_t sys_dup(int fd) { return fd_dup(fd, 0, 0, false, false); }
+
+int64_t sys_dup3(int oldfd, int newfd, int flags)
+{
+    if (flags & ~O_CLOEXEC) return -EINVAL;
+    if (oldfd == newfd) return -EINVAL;
+    return fd_dup(oldfd, newfd, 0, flags & O_CLOEXEC, true);
+}
+
+int64_t sys_dup2(int oldfd, int newfd)
+{
+    if (oldfd == newfd) {
+        struct file *f = fd_get(oldfd);
+        if (!f) return -EBADF;
+        file_put(f);
+        return newfd;
+    }
+    return fd_dup(oldfd, newfd, 0, false, true);
+}
+
+#define F_DUPFD 0
+#define F_GETFD 1
+#define F_SETFD 2
+#define F_GETFL 3
+#define F_SETFL 4
+#define F_GETLK 5
+#define F_SETLK 6
+#define F_SETLKW 7
+#define F_SETOWN 8
+#define F_GETOWN 9
+#define F_DUPFD_CLOEXEC 1030
+#define F_GETPIPE_SZ 1032
+#define F_OFD_GETLK 36
+#define F_OFD_SETLK 37
+#define F_OFD_SETLKW 38
+#define FD_CLOEXEC 1
+#define F_UNLCK 2
+
+struct flock_k { int16_t type, whence; int64_t start, len; int32_t pid; };
+
+#define SETFL_MASK (O_APPEND | O_NONBLOCK | 020000 /* O_ASYNC */ | 040000 /* O_DIRECT */ | 01000000 /* O_NOATIME */)
+
+int64_t sys_fcntl(int fd, int cmd, uint64_t arg)
+{
+    switch (cmd) {
+    case F_DUPFD:
+    case F_DUPFD_CLOEXEC:
+        if ((int64_t)arg < 0 || arg >= FD_MAX) return -EINVAL;
+        return fd_dup(fd, 0, (int)arg, cmd == F_DUPFD_CLOEXEC, false);
+    }
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r = 0;
+    switch (cmd) {
+    case F_GETFD: r = fd_get_cloexec(fd) ? FD_CLOEXEC : 0; break;
+    case F_SETFD: fd_set_cloexec(fd, arg & FD_CLOEXEC); break;
+    case F_GETFL: r = f->flags & ~O_CLOEXEC; break;
+    case F_SETFL: {
+        uint32_t old, nw;
+        do {
+            old = __atomic_load_n(&f->flags, __ATOMIC_RELAXED);
+            nw = (old & ~SETFL_MASK) | ((uint32_t)arg & SETFL_MASK);
+        } while (!__atomic_compare_exchange_n(&f->flags, &old, nw, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+        break;
+    }
+    case F_GETLK:
+    case F_OFD_GETLK: {
+        /* Ditto has no byte-range locks yet: everything reads as unlocked. */
+        struct flock_k fl;
+        if (copy_from_user(&fl, (void *)arg, sizeof fl)) { r = -EFAULT; break; }
+        fl.type = F_UNLCK;
+        r = copy_to_user((void *)arg, &fl, sizeof fl) ? -EFAULT : 0;
+        break;
+    }
+    case F_SETLK: case F_SETLKW: case F_OFD_SETLK: case F_OFD_SETLKW:
+        r = 0;                       /* single-user system: advisory locks always succeed */
+        break;
+    case F_GETOWN: r = 0; break;
+    case F_SETOWN: r = 0; break;
+    case F_GETPIPE_SZ: r = S_ISFIFO(f->inode->mode) ? 65536 : -EBADF; break;
+    default: r = -EINVAL;
+    }
+    file_put(f);
+    return r;
+}
+
+#define FIONCLEX 0x5450
+#define FIOCLEX  0x5451
+#define FIONBIO  0x5421
+
+int64_t sys_ioctl(int fd, uint32_t cmd, uint64_t arg)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r;
+    switch (cmd) {
+    case FIOCLEX: fd_set_cloexec(fd, true); r = 0; break;
+    case FIONCLEX: fd_set_cloexec(fd, false); r = 0; break;
+    case FIONBIO: {
+        int on;
+        if (copy_from_user(&on, (void *)arg, sizeof on)) { r = -EFAULT; break; }
+        if (on) __atomic_or_fetch(&f->flags, O_NONBLOCK, __ATOMIC_RELAXED);
+        else __atomic_and_fetch(&f->flags, ~(uint32_t)O_NONBLOCK, __ATOMIC_RELAXED);
+        r = 0;
+        break;
+    }
+    default:
+        r = f->fops && f->fops->ioctl ? f->fops->ioctl(f, cmd, arg) : -ENOTTY;
+    }
+    file_put(f);
+    return r;
+}
+
+/* ---- sizes, modes and times ---- */
+
+int64_t sys_ftruncate(int fd, int64_t len)
+{
+    if (len < 0) return -EINVAL;
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int64_t r;
+    if ((f->flags & O_ACCMODE) == O_RDONLY) r = -EINVAL;
+    else if (!S_ISREG(f->inode->mode)) r = -EINVAL;
+    else r = vfs_truncate(f->inode, (uint64_t)len);
+    file_put(f);
+    return r;
+}
+
+int64_t sys_truncate(const char *upath, int64_t len)
+{
+    if (len < 0) return -EINVAL;
+    struct patharg pa;
+    int r = patharg_get(&pa, AT_FDCWD, upath, false);
+    if (r) return r;
+    struct dentry *d;
+    r = vfs_lookup_at(NULL, pa.path, LOOKUP_FOLLOW, &d, NULL);
+    patharg_put(&pa);
+    if (r) return r;
+    if (S_ISDIR(d->inode->mode)) r = -EISDIR;
+    else if (!S_ISREG(d->inode->mode)) r = -EINVAL;
+    else r = vfs_truncate(d->inode, (uint64_t)len);
+    dput(d);
+    return r;
+}
+
+int64_t sys_fsync(int fd)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int r = f->fops && f->fops->fsync ? f->fops->fsync(f) : 0;
+    file_put(f);
+    return r;
+}
+
+int64_t sys_fdatasync(int fd) { return sys_fsync(fd); }
+int64_t sys_sync(void) { return 0; }
+int64_t sys_syncfs(int fd) { return sys_fsync(fd); }
+
+int64_t sys_umask(uint32_t mask)
+{
+    struct fs_ctx *c = current->fs;
+    uint32_t old = c->umask;
+    c->umask = mask & 0777;
+    return old;
+}
+
+static int set_mode(struct inode *ino, uint32_t mode)
+{
+    mutex_lock(&ino->lock);
+    ino->mode = (ino->mode & S_IFMT) | (mode & 07777);
+    mutex_unlock(&ino->lock);
+    inode_touch(ino, false, true);
+    return 0;
+}
+
+int64_t sys_fchmod(int fd, uint32_t mode)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int r = set_mode(f->inode, mode);
+    file_put(f);
+    return r;
+}
+
+int64_t sys_fchmodat(int dirfd, const char *upath, uint32_t mode)
+{
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(dirfd, upath, 0, &ino, &d);
+    if (how < 0) return how;
+    int r = set_mode(ino, mode);
+    stat_release(d, ino, how);
+    return r;
+}
+
+int64_t sys_chmod(const char *p, uint32_t mode) { return sys_fchmodat(AT_FDCWD, p, mode); }
+
+static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
+{
+    mutex_lock(&ino->lock);
+    if (uid != (uint32_t)-1) ino->uid = uid;
+    if (gid != (uint32_t)-1) ino->gid = gid;
+    mutex_unlock(&ino->lock);
+    inode_touch(ino, false, true);
+    return 0;
+}
+
+int64_t sys_fchownat(int dirfd, const char *upath, uint32_t uid, uint32_t gid, int flags)
+{
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
+    if (how < 0) return how;
+    int r = set_owner(ino, uid, gid);
+    stat_release(d, ino, how);
+    return r;
+}
+
+int64_t sys_chown(const char *p, uint32_t u, uint32_t g) { return sys_fchownat(AT_FDCWD, p, u, g, 0); }
+int64_t sys_lchown(const char *p, uint32_t u, uint32_t g) { return sys_fchownat(AT_FDCWD, p, u, g, AT_SYMLINK_NOFOLLOW); }
+
+int64_t sys_fchown(int fd, uint32_t uid, uint32_t gid)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    int r = set_owner(f->inode, uid, gid);
+    file_put(f);
+    return r;
+}
+
+#define UTIME_NOW  ((1L << 30) - 1)
+#define UTIME_OMIT ((1L << 30) - 2)
+
+int64_t sys_utimensat(int dirfd, const char *upath, const struct timespec_k *utimes, int flags)
+{
+    struct timespec_k ts[2];
+    struct timespec_k now;
+    clock_realtime(&now);
+    if (utimes) {
+        if (copy_from_user(ts, utimes, sizeof ts)) return -EFAULT;
+        for (int i = 0; i < 2; i++) {
+            if (ts[i].nsec == UTIME_NOW) ts[i] = now;
+            else if (ts[i].nsec != UTIME_OMIT && (ts[i].nsec < 0 || ts[i].nsec >= 1000000000)) return -EINVAL;
+        }
+    } else {
+        ts[0] = ts[1] = now;
+    }
+    struct inode *ino;
+    struct dentry *d = NULL;
+    int how;
+    if (!upath) {
+        /* futimens: the file dirfd itself. */
+        struct file *f = fd_get(dirfd);
+        if (!f) return -EBADF;
+        ino = inode_get(f->inode);
+        file_put(f);
+        how = 1;
+    } else {
+        how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
+        if (how < 0) return how;
+    }
+    mutex_lock(&ino->lock);
+    if (ts[0].nsec != UTIME_OMIT) ino->atime = ts[0].sec;
+    if (ts[1].nsec != UTIME_OMIT) ino->mtime = ts[1].sec;
+    ino->ctime = now.sec;
+    mutex_unlock(&ino->lock);
+    stat_release(d, ino, how);
+    return 0;
+}
+
+/* ---- file systems ---- */
+
+struct statfs_k {
+    int64_t type, bsize;
+    uint64_t blocks, bfree, bavail, files, ffree;
+    int32_t fsid[2];
+    int64_t namelen, frsize, flags, spare[4];
+};
+
+static int fill_statfs(struct super *sb, struct statfs_k *s)
+{
+    memset(s, 0, sizeof *s);
+    uint64_t blocks = 0, bfree = 0, files = 0, ffree = 0;
+    uint32_t bsize = 4096;
+    if (sb->ops && sb->ops->statfs) {
+        int r = sb->ops->statfs(sb, &blocks, &bfree, &files, &ffree, &bsize);
+        if (r) return r;
+    }
+    if (!strcmp(sb->type, "tmpfs") || !strcmp(sb->type, "devtmpfs")) s->type = 0x01021994;
+    else if (!strcmp(sb->type, "ramfs")) s->type = 0x858458f6;
+    else if (!strcmp(sb->type, "proc")) s->type = 0x9fa0;
+    s->bsize = s->frsize = bsize;
+    s->blocks = blocks;
+    s->bfree = s->bavail = bfree;
+    s->files = files;
+    s->ffree = ffree;
+    s->fsid[0] = (int32_t)sb->dev;
+    s->namelen = NAME_MAX;
+    s->flags = sb->readonly ? 1 : 0;
+    return 0;
+}
+
+int64_t sys_statfs(const char *upath, struct statfs_k *ubuf)
+{
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(AT_FDCWD, upath, 0, &ino, &d);
+    if (how < 0) return how;
+    struct statfs_k s;
+    int r = fill_statfs(ino->sb, &s);
+    stat_release(d, ino, how);
+    if (r) return r;
+    return copy_to_user(ubuf, &s, sizeof s) ? -EFAULT : 0;
+}
+
+int64_t sys_fstatfs(int fd, struct statfs_k *ubuf)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    struct statfs_k s;
+    int r = fill_statfs(f->inode->sb, &s);
+    file_put(f);
+    if (r) return r;
+    return copy_to_user(ubuf, &s, sizeof s) ? -EFAULT : 0;
+}
+
+int64_t sys_mount(const char *usource, const char *utarget, const char *utype, uint64_t flags,
+                  const void *data)
+{
+    char src[64] = "none", type[32];
+    if (usource && strncpy_from_user(src, usource, sizeof src) < 0) return -EFAULT;
+    src[sizeof src - 1] = 0;
+    if (!utype) return -EINVAL;
+    long n = strncpy_from_user(type, utype, sizeof type);
+    if (n < 0) return n;
+    if (n >= (long)sizeof type) return -ENODEV;
+    char *target = user_path_alloc(utarget, false);
+    if (IS_ERR_VALUE(target)) return PTR_ERR(target);
+    int r = vfs_mount(src, target, type, (uint32_t)flags, NULL);
+    kfree(target);
+    (void)data;
+    return r;
+}

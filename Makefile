@@ -22,12 +22,12 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
 KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
-	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/net/*.c kernel/proc/*.c))
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/net/*.c kernel/proc/*.c kernel/sys/*.c))
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: all kernel run run-serial check test clean
-all: kernel
+.PHONY: all kernel user run run-serial check test clean
+all: kernel user
 
 kernel: $(BUILD)/ditto.bin
 
@@ -71,6 +71,32 @@ $(BUILD)/ditto.bin: $(BUILD)/ditto.elf
 	$(call msg,OBJCOPY,$@)
 	$(Q)$(OBJCOPY) -O binary $< $@
 
+# ---- user programs: static Linux binaries built against musl ----
+USER_CC     ?= musl-gcc
+USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+	-Wno-sign-compare -Iuser/lib
+USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
+USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
+
+user: $(USER_TESTS) $(USER_SBIN)
+
+$(BUILD)/user/test/%: user/tests/%.c user/lib/t.h
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
+
+$(BUILD)/user/sbin/%: user/sbin/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
+
+# The test initramfs: utest as PID 1 and every test program under /test.
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) tools/mkcpio.py
+	$(call msg,CPIO,$@)
+	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ tmp/ \
+	    sbin/init=$(BUILD)/user/sbin/utest \
+	    $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t))
+
 QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 
 run: kernel
@@ -85,6 +111,16 @@ check: kernel
 	@timeout 120 $(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -append ktest \
 	    -display none -serial file:$(BUILD)/ktest.log; st=$$?; \
 	    grep -E '^ktest:|FAILED|    ' $(BUILD)/ktest.log; \
+	    test $$st -eq 1
+
+# Boot with utest as PID 1 and run every user-space test program.
+# utest exits with the number of failures; the kernel turns init's exit
+# into QEMU's exit code (1 when it was 0).
+test: kernel $(BUILD)/test-initramfs.cpio
+	@timeout 300 $(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin \
+	    -initrd $(BUILD)/test-initramfs.cpio -append panic=exit \
+	    -display none -serial file:$(BUILD)/utest.log; st=$$?; \
+	    sed -n '/^utest:/,$$p' $(BUILD)/utest.log; \
 	    test $$st -eq 1
 
 clean:

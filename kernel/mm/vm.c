@@ -152,9 +152,10 @@ void mm_activate(struct mm *mm)
 
 void arch_switch_mm(struct task *prev, struct task *next)
 {
-    /* Kernel threads borrow whatever is loaded: the kernel half is the
-     * same everywhere.  Only user tasks need their own tables. */
-    if (next->mm && next->mm != prev->mm) mm_activate(next->mm);
+    /* Kernel threads run on the kernel's own tables, never on a borrowed
+     * user mm that could be freed under them on another CPU. */
+    (void)prev;
+    mm_activate(next->mm);
 }
 
 /* ---- VMAs ---- */

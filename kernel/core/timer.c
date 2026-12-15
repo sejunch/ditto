@@ -27,7 +27,7 @@ static spinlock_t wheel_lock = SPINLOCK_INIT("timer wheel");
 
 _Static_assert(HZ == 250, "ms_to_ticks in timer.h assumes HZ=250");
 
-__attribute__((weak)) void scheduler_tick(void) {}
+__attribute__((weak)) void scheduler_tick(bool user) { (void)user; }
 
 void ktimer_init(struct ktimer *t, void (*fn)(struct ktimer *), void *data)
 {
@@ -105,7 +105,7 @@ static void tick(struct trap_frame *frame, void *ctx)
         jiffies++;
         run_wheel();
     }
-    scheduler_tick();
+    scheduler_tick(trap_from_user(frame));
 }
 
 void timer_init(void)

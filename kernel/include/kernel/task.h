@@ -13,6 +13,7 @@
 #include <kernel/deck.h>
 #include <kernel/timer.h>
 #include <kernel/types.h>
+#include <kernel/signal.h>
 
 enum task_state {
     TASK_RUNNING,       /* running, or ready on a run queue */
@@ -28,8 +29,10 @@ enum task_state {
 struct mm;
 struct files;
 struct fs_ctx;
-struct signals;
+struct tgroup;
+struct sighand;
 struct rr_task;
+struct completion;
 
 /* One task's place in a wait queue.  Every task has one built in; poll()
  * allocates more so a task can wait on several queues at once. */
@@ -68,12 +71,38 @@ struct task {
     struct mm *mm;
     struct files *files;
     struct fs_ctx *fs;
-    struct signals *sig;
-    struct task *parent;
-    struct deck children;
+    struct tgroup *group;           /* the process this thread belongs to */
+    struct deck_node thread_node;   /* group->threads */
+    struct task *parent;            /* process leader that gets SIGCHLD */
+    struct deck children;           /* process leaders forked by this process */
     struct deck_node sibling;
+    int exit_signal;                /* sent to the parent on exit (SIGCHLD; 0 for threads) */
     int exit_code;                  /* wait status encoding */
+    uint64_t set_child_tid;         /* CLONE_CHILD_SETTID address */
     uint64_t clear_child_tid;       /* CLONE_CHILD_CLEARTID address */
+    uint64_t robust_list;           /* set_robust_list head (futex owner death) */
+    int pdeath_signal;              /* prctl(PR_SET_PDEATHSIG) */
+    uint64_t user_gs_base;
+    uint64_t utime_ticks, stime_ticks;
+    uint64_t start_ns;              /* monotonic time at creation */
+
+    /* -- signals -- */
+    struct sighand *sighand;
+    sigset_t blocked;
+    sigset_t saved_mask;            /* restored after sigsuspend/ppoll */
+    bool restore_mask;
+    struct sigpending pending;      /* sent to this thread only */
+    uint64_t altstack_sp, altstack_size;
+    int altstack_flags;
+    bool stop_pending;              /* group stop asked; guarded by sighand->lock */
+
+    struct completion *vfork_done;  /* parent waits on this after vfork */
+
+    /* -- system calls -- */
+    struct restart_block {
+        int64_t (*fn)(struct restart_block *r);
+        uint64_t arg[4];
+    } restart;
 
     /* -- waiting -- */
     struct wait_entry wait;         /* entry for wait_event() and friends */

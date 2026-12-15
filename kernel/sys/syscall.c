@@ -1,0 +1,80 @@
+/*
+ * syscall.c: the system-call table and dispatcher.
+ *
+ * syscall_entry (arch/x86_64/syscall.S) saves the user registers as a
+ * trap frame and calls syscall_dispatch with interrupts off.  We run the
+ * call with interrupts on, store the result in the frame's RAX, then do
+ * the usual return-to-user work (rescheduling, signals, restarts).
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "sys.h"
+#include <kernel/printk.h>
+#include <arch/cpu.h>
+#include <lib/string.h>
+
+/* Every sys_* in kernel/sys and kernel/proc. */
+#define X(name) int64_t sys_##name(void);
+#include "syscall_list.inc"
+#undef X
+
+static const char *const names[NR_SYSCALLS] = {
+#include "syscall_names.inc"
+};
+
+const char *syscall_name(uint64_t nr)
+{
+    return nr < NR_SYSCALLS && names[nr] ? names[nr] : "?";
+}
+
+/* Calls that need the trap frame itself. */
+static int64_t sys_rt_sigreturn_wrap(void)
+{
+    struct trap_frame *f = current->uregs;
+    int64_t r = sys_rt_sigreturn(f);
+    f->error = (uint64_t)-2;            /* the restored RAX is not a syscall result */
+    return r;
+}
+
+#define S(fn) ((syscall_fn)(void *)(fn))
+
+static const syscall_fn table[NR_SYSCALLS] = {
+#define X(name) [SYS_##name] = S(sys_##name),
+#include "syscall_list.inc"
+#undef X
+    [SYS_rt_sigreturn] = S(sys_rt_sigreturn_wrap),
+};
+
+bool syscall_trace_all;
+
+static void trace(struct task *t, uint64_t nr, const struct trap_frame *f, int64_t r)
+{
+    printk("[%d %s] %s(%#lx, %#lx, %#lx, %#lx) = %ld\n", t->tid, t->name, syscall_name(nr),
+           f->rdi, f->rsi, f->rdx, f->r10, r);
+}
+
+/* Linux's habit for calls we do not have: ENOSYS, once noted per number. */
+static uint64_t warned[(NR_SYSCALLS + 63) / 64];
+
+void syscall_dispatch(struct trap_frame *f)
+{
+    struct task *t = current;
+    uint64_t nr = f->vector;
+    t->uregs = f;
+    sti();
+    int64_t r;
+    syscall_fn fn = nr < NR_SYSCALLS ? table[nr] : NULL;
+    if (fn) {
+        r = fn(f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9);
+    } else {
+        r = -ENOSYS;
+        if (nr < NR_SYSCALLS && !(__atomic_fetch_or(&warned[nr / 64], 1ULL << (nr % 64), __ATOMIC_RELAXED) & (1ULL << (nr % 64))))
+            printk("syscall: %s (%lu) is not implemented (pid %d, %s)\n",
+                   syscall_name(nr), nr, t->tgid, t->name);
+    }
+    if (nr == SYS_rt_sigreturn) r = (int64_t)f->rax;
+    f->rax = (uint64_t)r;
+    if (syscall_trace_all) trace(t, nr, f, r);
+    cli();
+    trap_exit_to_user(f);
+}

@@ -96,6 +96,8 @@ static void hash_add(struct task *t)
     spin_unlock_irqrestore(&tasks_lock, f);
 }
 
+int task_count(void) { return ntasks; }
+
 static void hash_del(struct task *t)
 {
     uint64_t f = spin_lock_irqsave(&tasks_lock);
@@ -154,8 +156,12 @@ struct task *task_alloc(const char *name)
     return t;
 }
 
+/* Processes drop their group and signal-handler references here. */
+__attribute__((weak)) void process_free(struct task *t) { (void)t; }
+
 void task_free(struct task *t)
 {
+    process_free(t);
     hash_del(t);
     if (t->tid > 0 && t->tid == t->tgid) free_pid(t->tid);
     else if (t->tid > 0) free_pid(t->tid);
@@ -164,10 +170,12 @@ void task_free(struct task *t)
     kfree(t);
 }
 
-/* The first switch into a task pops these and returns into the trampoline. */
-static void prepare_stack(struct task *t, void (*entry)(void *), void *arg)
+/* The first switch into a task pops these and returns into the trampoline.
+ * A user task keeps its trap frame at the very top of the stack, so the
+ * kernel part starts below it. */
+void task_prepare_stack(struct task *t, void (*entry)(void *), void *arg)
 {
-    uint64_t *sp = (uint64_t *)(t->kstack_top - 16);
+    uint64_t *sp = (uint64_t *)(t->uregs ? (uint64_t)t->uregs : t->kstack_top - 16);
     *--sp = (uint64_t)task_trampoline;
     *--sp = 0;                      /* rbp */
     *--sp = (uint64_t)entry;        /* rbx */
@@ -210,10 +218,15 @@ static void kick_cpu(int cpu)
 
 bool wake_up_task(struct task *t)
 {
+    return wake_up_state(t, WAKE_SLEEPING | WAKE_UNINTERRUPTIBLE);
+}
+
+bool wake_up_state(struct task *t, unsigned states)
+{
     struct runq *rq = &runqs[t->cpu];
     uint64_t f = spin_lock_irqsave(&rq->lock);
     bool woke = false;
-    if (t->state == TASK_SLEEPING || t->state == TASK_UNINTERRUPTIBLE) {
+    if ((unsigned)t->state < 32 && (states & (1u << t->state))) {
         t->state = TASK_RUNNING;
         /* Still on its CPU (it has not finished switching out, or not even
          * started): it will see TASK_RUNNING in schedule() and stay. */
@@ -299,7 +312,11 @@ void schedule(void)
     arch_switch_mm(prev, next);
     if (prev->fpu) fpu_save(prev->fpu);
     if (next->fpu) fpu_restore(next->fpu);
-    if (next->mm) wrmsr(MSR_FS_BASE, next->fs_base);
+    if (next->mm) {
+        wrmsr(MSR_FS_BASE, next->fs_base);
+        /* In the kernel the user's GS base sits in KERNEL_GS_BASE (swapgs). */
+        wrmsr(MSR_KERNEL_GS_BASE, next->user_gs_base);
+    }
     c->tss.rsp[0] = next->kstack_top;
     c->kernel_rsp = next->kstack_top;
     c->curr = next;
@@ -328,12 +345,14 @@ void cond_resched(void)
 }
 
 /* Timer tick, interrupts off. */
-void scheduler_tick(void)
+void scheduler_tick(bool user)
 {
     struct cpu *c = this_cpu();
     struct task *t = c->curr;
     if (!t) return;
     t->runtime_ticks++;
+    if (user) t->utime_ticks++;
+    else if (!(t->flags & TF_IDLE)) t->stime_ticks++;
     if (t->flags & TF_IDLE) {
         c->idle_ticks++;
         if (!deck_empty(&runqs[c->id].queue)) c->need_resched = true;
@@ -374,6 +393,15 @@ void msleep(uint64_t ms)
 
 /* ---- kernel threads ---- */
 
+int task_register(struct task *t)
+{
+    int pid = alloc_pid();
+    if (pid < 0) return pid;
+    t->tid = pid;
+    hash_add(t);
+    return pid;
+}
+
 struct task *kthread_create(void (*fn)(void *), void *arg, const char *name)
 {
     struct task *t = task_alloc(name);
@@ -384,7 +412,7 @@ struct task *kthread_create(void (*fn)(void *), void *arg, const char *name)
     t->flags |= TF_KTHREAD;
     t->kfn = fn;
     t->karg = arg;
-    prepare_stack(t, fn, arg);
+    task_prepare_stack(t, fn, arg);
     hash_add(t);
     return t;
 }
@@ -472,10 +500,42 @@ void sched_stats(uint64_t *switches, uint64_t *idle_ticks)
     *idle_ticks = i;
 }
 
-/* Reschedule on the way back to user mode (signals join this later). */
+/* True if a system call left a restart code that must be resolved before
+ * user mode sees it (even when the signal that caused it is gone). */
+static bool restart_pending(const struct trap_frame *f)
+{
+    int64_t r = (int64_t)f->rax;
+    return (int64_t)f->error == -1 && r <= -ERESTARTSYS && r >= -ERESTART_RESTARTBLOCK;
+}
+
+/* Last stop before user mode: reschedule and deliver signals until there
+ * is nothing left to do.  Runs with interrupts off; sleeping is allowed. */
 void trap_exit_to_user(struct trap_frame *f)
 {
-    (void)f;
-    while (this_cpu()->need_resched)
-        schedule();
+    struct task *t = current;
+    for (;;) {
+        if (this_cpu()->need_resched) {
+            schedule();
+            continue;
+        }
+        if (t->group && (signal_pending(t) || restart_pending(f) || t->restore_mask)) {
+            sti();
+            signal_deliver(f);
+            cli();
+            if (this_cpu()->need_resched || signal_pending(t)) continue;
+        }
+        break;
+    }
+}
+
+/* execve by a non-leader thread: it takes over the leader's pid. */
+void task_swap_tids(struct task *a, struct task *b)
+{
+    hash_del(a);
+    hash_del(b);
+    int tid = a->tid;
+    a->tid = b->tid;
+    b->tid = tid;
+    hash_add(a);
+    hash_add(b);
 }
