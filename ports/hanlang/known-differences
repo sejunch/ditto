@@ -1,0 +1,7 @@
+# hanlang tests that differ under Ditto's toolchain (musl, das, dld), and why.
+# Each line: a part of the failure message, a tab, the reason.
+examples/demo5.han	HAN_SEED fixes rand()'s seed, and musl's rand() gives a different sequence from glibc's
+tests/t_rebad.han	the message for a bad regular expression comes from regerror(), whose text musl words differently
+tests/t_req.han	lib/요청.han links libcurl, which has no static musl build here (and Ditto has no network yet)
+tests/t_sound.han	lib/소리.han links libasound, which has no static musl build here
+bootstrap/hanc.s	the compiler is patched for Ditto (hanc-link.patch), so it no longer matches upstream's bootstrap assembly

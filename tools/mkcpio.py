@@ -3,6 +3,7 @@
 
 usage: mkcpio.py OUT SPEC...
   SPEC is  dest=src      a file (mode from src)
+           dest/=srcdir/ a directory and the files directly in srcdir
            dest/         a directory
            dest@target   a symbolic link
 """
@@ -29,7 +30,16 @@ def main():
         data.extend(body + pad4(len(body)))
         ino += 1
     for s in specs:
-        if "=" in s:
+        if "=" in s and s.split("=", 1)[0].endswith("/"):
+            dest, src = s.split("=", 1)
+            add(dest.strip("/"), stat.S_IFDIR | 0o755)
+            for name in sorted(os.listdir(src)):
+                path = os.path.join(src, name)
+                if os.path.isfile(path):
+                    with open(path, "rb") as f:
+                        add(dest.strip("/") + "/" + name,
+                            stat.S_IFREG | (os.stat(path).st_mode & 0o7777), f.read())
+        elif "=" in s:
             dest, src = s.split("=", 1)
             st = os.stat(src)
             with open(src, "rb") as f:

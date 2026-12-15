@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-das check-dld all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
+.PHONY: check-das check-dld check-hanlang all kernel user image run run-serial check check-boot check-screen check-fs check-disk host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -136,6 +136,61 @@ $(DLD_HOST): user/tc/dld.c
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $< -o $@
 
+# ditto-link (user/tc): das + dld + musl, in gcc's place for .s files.
+DLINK      := $(BUILD)/user/bin/ditto-link
+DLINK_HOST := $(BUILD)/host/ditto-link
+
+$(DLINK): user/tc/link.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
+
+$(DLINK_HOST): user/tc/link.c
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $< -o $@
+
+# hanlang (github.com/sejunch/hanlang), Ditto's scripting language.  Its
+# compiler is built from source by ports/hanlang/build.sh with das, dld
+# and musl, and goes into both images with its runtime and library.
+# HANLANG names the source; without it Ditto is built without hanlang.
+HANLANG ?= $(firstword $(wildcard ../ext/hanlang ../hanlang))
+HAN := $(BUILD)/user/bin/han
+
+$(HAN): user/tc/han.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
+
+ifneq ($(HANLANG),)
+HANC_OUT := $(BUILD)/hanlang
+HANC     := $(HANC_OUT)/bin/hanc
+HANLANG_DEPS := $(wildcard $(HANLANG)/bootstrap/* $(HANLANG)/compiler/* $(HANLANG)/runtime/* $(HANLANG)/lib/*) \
+	$(wildcard ports/hanlang/*)
+
+$(HANC): $(HANLANG_DEPS) $(DAS_HOST) $(DLD_HOST) $(DLINK_HOST)
+	$(call msg,HANLANG,$(HANLANG))
+	$(Q)sh ports/hanlang/build.sh $(HANLANG) $(HANC_OUT) $(BUILD)/host >/dev/null
+
+# hanlang's own test suite on this machine, with das, dld and musl.
+check-hanlang: $(HANC) $(DLINK_HOST)
+	@sh ports/hanlang/check.sh $(HANC_OUT) $(BUILD)/host
+
+# The language tests run in Ditto: hanlang's own example programs and
+# tests, with the output its test suite expects (tests/expected/), and
+# the compiler's own source (as patched for Ditto), which it rebuilds.
+HAN_TESTS := $(addprefix $(HANLANG)/,examples/demo.han examples/demo2.han examples/demo3.han \
+	tests/t_list.han tests/t_str.han tests/t_struct.han tests/t_dict.han tests/t_tree.han \
+	tests/t_lib.han tests/t_sortlib.han tests/t_thread2.han tests/t_relib.han tests/t_file.han \
+	tests/t_float.han tests/t_args.han tests/t_div0.han tests/t_try.han tests/t_gc.han)
+HAN_TESTS := $(wildcard $(HAN_TESTS))
+HAN_FILES := $(HANC) $(HAN)
+HAN_CPIO  := bin/hanc=$(HANC) bin/han=$(HAN) lib/ lib/hanlang/=$(HANC_OUT)/lib/hanlang/
+HAN_TEST_CPIO := test/hanc/ test/hanc/한랭.han=$(HANC_OUT)/work/compiler/한랭.han test/han/ \
+	$(foreach t,$(HAN_TESTS),test/han/$(notdir $(t))=$(t) \
+	    test/han/$(basename $(notdir $(t))).out=$(HANLANG)/tests/expected/$(subst /,_,$(patsubst $(HANLANG)/%,%,$(dir $(t))))$(basename $(notdir $(t))).out)
+endif
+
 # gcc -B$(DLD_BIN)/ links with dld instead of GNU ld.
 $(DLD_BIN)/ld: $(DLD_HOST)
 	@mkdir -p $(dir $@)
@@ -181,9 +236,9 @@ check-das: $(DAS_HOST)
 	    -Ikernel/include -Iuser/lib -Ikernel/include/uapi" user/tc/tests/*.s \
 	    $(sort $(wildcard kernel/*/*.c kernel/*/*/*.c user/*/*.c user/tc/tests/dld/*.c))
 
-user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD)
+user: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES)
 
-$(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD): | $(USER_PROGRAMS_LINK_DEP)
+$(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN): | $(USER_PROGRAMS_LINK_DEP)
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)
@@ -286,30 +341,30 @@ FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FO
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
-	    test/tc/ $(foreach t,$(TC_TESTS),test/tc/$(notdir $(t))=$(t)) $(MUSL_CPIO) \
+	    test/tc/ $(foreach t,$(TC_TESTS),test/tc/$(notdir $(t))=$(t)) $(MUSL_CPIO) $(HAN_CPIO) $(HAN_TEST_CPIO) \
 	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
 	        $(foreach a,$(BUSYBOX_APPLETS),'opt/busybox/bin/$(a)@busybox'))
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) $(MUSL_CPIO)
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(MUSL_CPIO) $(HAN_CPIO)
 
 image: $(DITTO_CPIO)
 
