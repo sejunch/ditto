@@ -183,6 +183,27 @@ static void demo_pipes(void)
     printf("pipe %zu %llx\n", have, (unsigned long long)fnv(1469598103934665603ull, got_, have));
 }
 
+/* A few small events, then one read bigger than half the recorder's
+ * buffer: the big event must land after the small ones in the trace. */
+static void demo_big(void)
+{
+    uint8_t r[8];
+    getrandom(r, sizeof r, 0);
+    printf("random %02x%02x%02x%02x\n", r[0], r[1], r[2], r[3]);
+    static uint8_t buf[160 << 10];   /* between half the buffer and all of it */
+    for (size_t i = 0; i < sizeof buf; i++) buf[i] = (uint8_t)(i * 7 + r[i % 8]);
+    int fd = open("/tmp/rr-big", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    write(fd, buf, sizeof buf);
+    lseek(fd, 0, SEEK_SET);
+    memset(buf, 0, sizeof buf);
+    size_t have = 0;
+    ssize_t n;
+    while (have < sizeof buf && (n = read(fd, buf + have, sizeof buf - have)) > 0) have += (size_t)n;
+    close(fd);
+    unlink("/tmp/rr-big");
+    printf("big %zu %llx\n", have, (unsigned long long)fnv(1469598103934665603ull, buf, have));
+}
+
 /* A process tree: fork and exec, a pipeline in a shell, posix_spawn
  * (which is vfork underneath). */
 static void demo_tree(void)
@@ -263,6 +284,7 @@ static int demo(const char *mode)
     else if (!strcmp(mode, "pipes")) demo_pipes();
     else if (!strcmp(mode, "tree")) demo_tree();
     else if (!strcmp(mode, "net")) demo_net();
+    else if (!strcmp(mode, "big")) demo_big();
     else if (!strcmp(mode, "exit")) return 42;
     else return 2;
     return 0;
@@ -371,6 +393,7 @@ T(process_tree)
     CHECK(strstr(o, "spawned\n") != NULL);
     CHECK(strstr(o, "child exited 3\n") != NULL);
 }
+T(big_event_after_small_ones) { CHECK(record_and_replay("big", 0)); }
 T(exit_status) { CHECK(record_and_replay("exit", 42)); }
 
 T(info_and_dump)
@@ -485,7 +508,7 @@ int main(int argc, char **argv)
     if (argc == 3 && !strcmp(argv[1], "demo")) return demo(argv[2]);
     unlink("/tmp/rr-stamp");
     static const struct t_case cases[] = {
-        TCASE(basic), TCASE(signals), TCASE(threads), TCASE(pipes), TCASE(process_tree), TCASE(exit_status), TCASE(network_replays_offline),
+        TCASE(basic), TCASE(signals), TCASE(threads), TCASE(pipes), TCASE(process_tree), TCASE(big_event_after_small_ones), TCASE(exit_status), TCASE(network_replays_offline),
         TCASE(info_and_dump), TCASE(divergence), TCASE(bad_file),
     };
     return t_run("rr", cases, (int)(sizeof cases / sizeof cases[0]));

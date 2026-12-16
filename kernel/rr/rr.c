@@ -207,7 +207,9 @@ static void emit(struct rr_session *s, const void *ev, size_t size)
 {
     mutex_lock(&s->io);
     if (!s->err) {
-        if (s->len + size > RR_OUTBUF) out_flush(s);
+        /* a big event goes straight to the file, but only after the
+         * events gathered before it, or the trace would be out of order */
+        if (s->len + size > RR_OUTBUF || size > RR_OUTBUF / 2) out_flush(s);
         if (size > RR_OUTBUF / 2) out_write(s, ev, size);
         else {
             memcpy(s->buf + s->len, ev, size);
