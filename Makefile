@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: winrun disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -325,6 +325,33 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
+# Windows programs (user/w64): winrun loads a 64-bit Windows .exe and
+# answers its calls into kernel32, ntdll and the other system DLLs.  The
+# table of those functions is made from the sources by tools/w64exports.py.
+W64_SRCS   := $(sort $(wildcard user/w64/*.c))
+W64_OBJS   := $(patsubst user/w64/%.c,$(BUILD)/user/w64/%.o,$(W64_SRCS))
+W64_H      := $(wildcard user/w64/*.h)
+WINRUN     := $(BUILD)/user/w64/winrun
+
+$(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) tools/w64exports.py
+	@mkdir -p $(dir $@)
+	$(call msg,GEN,$@)
+	$(Q)python3 tools/w64exports.py $(filter %.c,$^) > $@.tmp && mv $@.tmp $@
+
+$(BUILD)/user/w64/exports.o: $(BUILD)/user/w64/exports.inc
+
+$(BUILD)/user/w64/%.o: user/w64/%.c $(W64_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -I$(BUILD)/user/w64 -c $< -o $@
+
+$(WINRUN): $(W64_OBJS)
+	@mkdir -p $(dir $@)
+	$(call msg,ULD,$@)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
+
+winrun: $(WINRUN)
+
 # DittoFS tools (user/fs): mkfs.dittofs and fsck.dittofs, built for Ditto
 # and for the build machine from the same source and the kernel's
 # on-disk format header.
@@ -412,14 +439,14 @@ FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FO
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) bin/winrun=$(WINRUN) $(foreach t,$(USER_TESTS),test/$(notdir $(t))=$(t)) \
 	    $(foreach t,$(SH_TESTS),test/sh/$(notdir $(t))=$(t)) \
 	    test/tc/ $(foreach t,$(TC_TESTS),test/tc/$(notdir $(t))=$(t)) $(MUSL_CPIO) $(HAN_CPIO) $(HAN_TEST_CPIO) \
 	    $(if $(BUSYBOX),opt/ opt/busybox/ opt/busybox/bin/ opt/busybox/bin/busybox=$(BUSYBOX) \
@@ -428,14 +455,14 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN)
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(WIN_BINS) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) $(MUSL_CPIO) $(HAN_CPIO)
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) bin/winrun=$(WINRUN) $(MUSL_CPIO) $(HAN_CPIO)
 
 image: $(DITTO_CPIO)
 

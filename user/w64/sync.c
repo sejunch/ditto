@@ -1,0 +1,1240 @@
+/*
+ * sync.c: threads, thread-local and fiber-local storage, and the ways
+ * Windows threads wait for each other: critical sections, slim
+ * reader/writer locks, condition variables, WaitOnAddress, and the
+ * kernel objects (events, mutexes, semaphores, threads, waitable timers)
+ * that WaitForSingleObject and WaitForMultipleObjects wait on.
+ *
+ * The lock-shaped ones (critical sections, SRW locks, condition
+ * variables, WaitOnAddress) live in the program's own memory and are
+ * built on futexes.  The kernel objects share one mutex and one
+ * condition variable: any change to any of them wakes every waiter,
+ * which then looks again.  That is simple and correct, if not fast with
+ * many threads.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "w64.h"
+#include "handle.h"
+
+#define WAIT_OBJECT_0 0
+#define WAIT_ABANDONED 0x80
+#define WAIT_IO_COMPLETION 0xC0
+#define WAIT_TIMEOUT 0x102
+#define WAIT_FAILED 0xFFFFFFFFu
+#define INFINITE 0xFFFFFFFFu
+
+/* our own fields at the end of each TEB */
+struct teb_private {
+    void **fls;                     /* fiber-local values, by index */
+    struct thread *thread;
+    struct apc *apcs;
+};
+#define TP(t) ((struct teb_private *)((uint8_t *)(t) + TEB_SIZE - 64))
+
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#define FUTEX_PRIVATE_FLAG 128
+
+static long futex(void *addr, int op, int val, const struct timespec *ts)
+{
+    return syscall(SYS_futex, addr, op | FUTEX_PRIVATE_FLAG, val, ts, NULL, 0);
+}
+
+static struct timespec *rel_ts(DWORD ms, struct timespec *ts)
+{
+    if (ms == INFINITE) return NULL;
+    ts->tv_sec = ms / 1000;
+    ts->tv_nsec = (ms % 1000) * 1000000L;
+    return ts;
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+/* ---- thread-local storage ---- */
+
+#define TLS_SLOTS (TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS)
+static uint8_t tls_used[TLS_SLOTS];
+static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
+
+WINAPI DWORD k32_TlsAlloc(void)
+{
+    pthread_mutex_lock(&tls_lock);
+    for (int i = 0; i < TLS_SLOTS; i++) {
+        if (!tls_used[i]) {
+            tls_used[i] = 1;
+            pthread_mutex_unlock(&tls_lock);
+            return i;
+        }
+    }
+    pthread_mutex_unlock(&tls_lock);
+    set_error(ERROR_NO_MORE_ITEMS);
+    return 0xFFFFFFFF;
+}
+
+static void **tls_slot(DWORD i, int create)
+{
+    struct teb *t = w64_teb();
+    if (i < TLS_MINIMUM_AVAILABLE) return &t->tls_slots[i];
+    if (i >= TLS_SLOTS) return NULL;
+    if (!t->tls_expansion_slots) {
+        if (!create) return NULL;
+        t->tls_expansion_slots = calloc(TLS_EXPANSION_SLOTS, sizeof(void *));
+    }
+    return &t->tls_expansion_slots[i - TLS_MINIMUM_AVAILABLE];
+}
+
+WINAPI BOOL k32_TlsFree(DWORD i)
+{
+    if (i >= TLS_SLOTS || !tls_used[i]) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tls_used[i] = 0;
+    void **s = tls_slot(i, 0);
+    if (s) *s = NULL;
+    return TRUE;
+}
+
+WINAPI void *k32_TlsGetValue(DWORD i)
+{
+    if (i >= TLS_SLOTS) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    void **s = tls_slot(i, 0);
+    set_error(0);
+    return s ? *s : NULL;
+}
+
+WINAPI BOOL k32_TlsSetValue(DWORD i, void *v)
+{
+    void **s = tls_slot(i, 1);
+    if (!s) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *s = v;
+    return TRUE;
+}
+
+/* fiber-local storage: TLS with a destructor per index */
+typedef void (WINAPI *fls_callback)(void *);
+#define FLS_SLOTS 128
+static fls_callback fls_cb[FLS_SLOTS];
+static uint8_t fls_used[FLS_SLOTS];
+
+WINAPI DWORD k32_FlsAlloc(fls_callback cb)
+{
+    pthread_mutex_lock(&tls_lock);
+    for (int i = 0; i < FLS_SLOTS; i++) {
+        if (!fls_used[i]) {
+            fls_used[i] = 1;
+            fls_cb[i] = cb;
+            pthread_mutex_unlock(&tls_lock);
+            return i;
+        }
+    }
+    pthread_mutex_unlock(&tls_lock);
+    set_error(ERROR_NO_MORE_ITEMS);
+    return 0xFFFFFFFF;
+}
+
+static void **fls_values(int create)
+{
+    struct teb_private *p = TP(w64_teb());
+    if (!p->fls && create) p->fls = calloc(FLS_SLOTS, sizeof(void *));
+    return p->fls;
+}
+
+WINAPI void *k32_FlsGetValue(DWORD i)
+{
+    if (i >= FLS_SLOTS) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    void **v = fls_values(0);
+    set_error(0);
+    return v ? v[i] : NULL;
+}
+
+WINAPI BOOL k32_FlsSetValue(DWORD i, void *val)
+{
+    if (i >= FLS_SLOTS || !fls_used[i]) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    fls_values(1)[i] = val;
+    return TRUE;
+}
+
+WINAPI BOOL k32_FlsFree(DWORD i)
+{
+    if (i >= FLS_SLOTS || !fls_used[i]) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    void **v = fls_values(0);
+    if (v && v[i] && fls_cb[i]) fls_cb[i](v[i]);
+    if (v) v[i] = NULL;
+    fls_used[i] = 0;
+    return TRUE;
+}
+
+void fls_thread_exit(struct teb *t)
+{
+    void **v = TP(t)->fls;
+    if (!v) return;
+    for (int i = 0; i < FLS_SLOTS; i++) {
+        if (v[i] && fls_cb[i]) {
+            void *x = v[i];
+            v[i] = NULL;
+            fls_cb[i](x);
+        }
+    }
+}
+
+/* ---- kernel objects ---- */
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cond;
+static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+
+static void g_init(void)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_cond, &a);
+}
+
+struct event {
+    struct wobj o;
+    int manual, signaled;
+};
+
+struct mutex {
+    struct wobj o;
+    long owner;     /* thread id, 0 when free */
+    int count;
+    int abandoned;
+};
+
+struct semaphore {
+    struct wobj o;
+    long count, max;
+};
+
+struct thread {
+    struct wobj o;
+    pthread_t pt;
+    long tid;
+    int done;
+    DWORD code;
+    int suspended;
+    DWORD (WINAPI *fn)(void *);
+    void *arg;
+    size_t stack;
+    struct teb *teb;
+};
+
+struct timer {
+    struct wobj o;
+    int manual, signaled;
+    uint64_t due;           /* CLOCK_MONOTONIC ns; 0 when not set */
+    uint64_t period;        /* ns */
+};
+
+static void plain_destroy(struct wobj *o)
+{
+    free(o);
+}
+
+static void changed(void)
+{
+    pthread_cond_broadcast(&g_cond);
+}
+
+static HANDLE new_obj(enum h_kind k, struct wobj *o)
+{
+    pthread_once(&g_once, g_init);
+    o->refs = 1;
+    if (!o->destroy) o->destroy = plain_destroy;
+    HANDLE h = h_new(k, o, -1);
+    if (!h) free(o);
+    return h;
+}
+
+WINAPI HANDLE k32_CreateEventW(void *sa, BOOL manual, BOOL initial, const WCHAR *name)
+{
+    struct event *e = calloc(1, sizeof *e);
+    e->manual = manual;
+    e->signaled = initial;
+    set_error(0);
+    return new_obj(H_EVENT, &e->o);
+}
+
+WINAPI HANDLE k32_CreateEventA(void *sa, BOOL manual, BOOL initial, const char *name)
+{
+    return k32_CreateEventW(sa, manual, initial, NULL);
+}
+
+WINAPI HANDLE k32_CreateEventExW(void *sa, const WCHAR *name, DWORD flags, DWORD access)
+{
+    return k32_CreateEventW(sa, flags & 1, flags & 2, name);
+}
+
+static BOOL event_op(HANDLE h, int v)
+{
+    struct event *e = h_obj(h, H_EVENT);
+    if (!e) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_lock);
+    e->signaled = v;
+    changed();
+    pthread_mutex_unlock(&g_lock);
+    return TRUE;
+}
+
+void w64_event_set(HANDLE h)
+{
+    if (h_get(h, H_EVENT)) event_op(h, 1);
+}
+
+WINAPI BOOL k32_SetEvent(HANDLE h)
+{
+    return event_op(h, 1);
+}
+
+WINAPI BOOL k32_ResetEvent(HANDLE h)
+{
+    return event_op(h, 0);
+}
+
+WINAPI HANDLE k32_CreateMutexW(void *sa, BOOL owned, const WCHAR *name)
+{
+    struct mutex *m = calloc(1, sizeof *m);
+    if (owned) {
+        m->owner = syscall(SYS_gettid);
+        m->count = 1;
+    }
+    set_error(0);
+    return new_obj(H_MUTEX, &m->o);
+}
+
+WINAPI HANDLE k32_CreateMutexA(void *sa, BOOL owned, const char *name)
+{
+    return k32_CreateMutexW(sa, owned, NULL);
+}
+
+WINAPI BOOL k32_ReleaseMutex(HANDLE h)
+{
+    struct mutex *m = h_obj(h, H_MUTEX);
+    if (!m) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (m->owner != syscall(SYS_gettid)) {
+        pthread_mutex_unlock(&g_lock);
+        set_error(ERROR_NOT_OWNER);
+        return FALSE;
+    }
+    if (!--m->count) m->owner = 0;
+    changed();
+    pthread_mutex_unlock(&g_lock);
+    return TRUE;
+}
+
+WINAPI HANDLE k32_CreateSemaphoreW(void *sa, LONG initial, LONG max, const WCHAR *name)
+{
+    if (max <= 0 || initial < 0 || initial > max) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    struct semaphore *s = calloc(1, sizeof *s);
+    s->count = initial;
+    s->max = max;
+    set_error(0);
+    return new_obj(H_SEMAPHORE, &s->o);
+}
+
+WINAPI HANDLE k32_CreateSemaphoreExW(void *sa, LONG initial, LONG max, const WCHAR *name, DWORD f, DWORD a)
+{
+    return k32_CreateSemaphoreW(sa, initial, max, name);
+}
+
+WINAPI BOOL k32_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
+{
+    struct semaphore *s = h_obj(h, H_SEMAPHORE);
+    if (!s) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (n <= 0 || s->count + n > s->max) {
+        pthread_mutex_unlock(&g_lock);
+        set_error(298);     /* ERROR_TOO_MANY_POSTS */
+        return FALSE;
+    }
+    if (prev) *prev = s->count;
+    s->count += n;
+    changed();
+    pthread_mutex_unlock(&g_lock);
+    return TRUE;
+}
+
+WINAPI HANDLE k32_CreateWaitableTimerExW(void *sa, const WCHAR *name, DWORD flags, DWORD access)
+{
+    struct timer *t = calloc(1, sizeof *t);
+    t->manual = flags & 1;
+    set_error(0);
+    return new_obj(H_TIMER, &t->o);
+}
+
+WINAPI HANDLE k32_CreateWaitableTimerW(void *sa, BOOL manual, const WCHAR *name)
+{
+    return k32_CreateWaitableTimerExW(sa, name, manual ? 1 : 0, 0);
+}
+
+WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void *fn, void *arg, BOOL resume)
+{
+    struct timer *t = h_obj(h, H_TIMER);
+    if (!t) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    uint64_t when;
+    if (*due < 0) {
+        when = now_ns() + (uint64_t)(-*due) * 100;
+    } else {
+        struct timespec rt;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        int64_t now_ft = unix_to_filetime(rt.tv_sec, rt.tv_nsec);
+        int64_t d = *due - now_ft;
+        when = now_ns() + (d > 0 ? (uint64_t)d * 100 : 0);
+    }
+    pthread_mutex_lock(&g_lock);
+    t->due = when ? when : 1;
+    t->period = period > 0 ? (uint64_t)period * 1000000 : 0;
+    t->signaled = 0;
+    changed();
+    pthread_mutex_unlock(&g_lock);
+    return TRUE;
+}
+
+WINAPI BOOL k32_SetWaitableTimerEx(HANDLE h, const int64_t *due, LONG period, void *fn, void *arg, void *ctx,
+                                   ULONG delay)
+{
+    return k32_SetWaitableTimer(h, due, period, fn, arg, FALSE);
+}
+
+WINAPI BOOL k32_CancelWaitableTimer(HANDLE h)
+{
+    struct timer *t = h_obj(h, H_TIMER);
+    if (!t) return FALSE;
+    pthread_mutex_lock(&g_lock);
+    t->due = 0;
+    pthread_mutex_unlock(&g_lock);
+    return TRUE;
+}
+
+/* Under g_lock: is it signaled?  Consume it if so (auto-reset events,
+ * mutexes, semaphores, auto timers).  *wake_at gets the next time a
+ * timer goes off. */
+static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandoned)
+{
+    switch (e->kind) {
+    case H_EVENT: {
+        struct event *ev = e->obj;
+        if (!ev->signaled) return 0;
+        if (take && !ev->manual) ev->signaled = 0;
+        return 1;
+    }
+    case H_MUTEX: {
+        struct mutex *m = e->obj;
+        long me = syscall(SYS_gettid);
+        if (m->owner && m->owner != me) {
+            /* a thread that ended while holding it abandons it */
+            if (syscall(SYS_tgkill, getpid(), m->owner, 0) == 0 || errno != ESRCH) return 0;
+            if (abandoned) *abandoned = 1;
+            m->owner = 0;
+            m->count = 0;
+        }
+        if (take) {
+            m->owner = me;
+            m->count++;
+        }
+        return 1;
+    }
+    case H_SEMAPHORE: {
+        struct semaphore *s = e->obj;
+        if (!s->count) return 0;
+        if (take) s->count--;
+        return 1;
+    }
+    case H_THREAD:
+        return ((struct thread *)e->obj)->done;
+    case H_TIMER: {
+        struct timer *t = e->obj;
+        if (t->signaled) {
+            if (take && !t->manual) t->signaled = 0;
+            return 1;
+        }
+        if (!t->due) return 0;
+        uint64_t now = now_ns();
+        if (now >= t->due) {
+            t->due = t->period ? t->due + t->period : 0;
+            if (t->manual || !take) t->signaled = 1;
+            return 1;
+        }
+        if (!*wake_at || t->due < *wake_at) *wake_at = t->due;
+        return 0;
+    }
+    case H_PROCESS: {
+        int w64_proc_done(void *obj);
+        return w64_proc_done(e->obj);
+    }
+    case H_FILE:
+        return 1;       /* file handles are signaled when no I/O is pending: always, here */
+    default:
+        return -1;
+    }
+}
+
+int w64_run_apcs(void);
+
+static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alertable)
+{
+    pthread_once(&g_once, g_init);
+    if (n == 0 || n > 64) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return WAIT_FAILED;
+    }
+    struct handle *e[64];
+    struct handle self_thread;
+    for (DWORD i = 0; i < n; i++) {
+        if (hs[i] == PSEUDO_THREAD || hs[i] == PSEUDO_PROCESS) {
+            /* waiting on oneself never ends */
+            self_thread.kind = H_PROCESS;
+            e[i] = &self_thread;
+            continue;
+        }
+        e[i] = h_get(hs[i], H_FREE);
+        if (!e[i]) {
+            set_error(ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
+    }
+    uint64_t deadline = ms == INFINITE ? 0 : now_ns() + (uint64_t)ms * 1000000;
+    pthread_mutex_lock(&g_lock);
+    for (;;) {
+        if (alertable) {
+            pthread_mutex_unlock(&g_lock);
+            if (w64_run_apcs()) return WAIT_IO_COMPLETION;
+            pthread_mutex_lock(&g_lock);
+        }
+        uint64_t wake_at = 0;
+        int abandoned = 0;
+        if (all) {
+            DWORD ready = 0;
+            for (DWORD i = 0; i < n; i++) {
+                int r = try_take(e[i], 0, &wake_at, &abandoned);
+                if (r < 0) goto bad;
+                ready += r;
+            }
+            if (ready == n) {
+                for (DWORD i = 0; i < n; i++) try_take(e[i], 1, &wake_at, &abandoned);
+                changed();
+                pthread_mutex_unlock(&g_lock);
+                return abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0;
+            }
+        } else {
+            for (DWORD i = 0; i < n; i++) {
+                int r = try_take(e[i], 1, &wake_at, &abandoned);
+                if (r < 0) goto bad;
+                if (r) {
+                    pthread_mutex_unlock(&g_lock);
+                    return (abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0) + i;
+                }
+            }
+        }
+        uint64_t now = now_ns();
+        if (deadline && now >= deadline) {
+            pthread_mutex_unlock(&g_lock);
+            return WAIT_TIMEOUT;
+        }
+        uint64_t until = deadline;
+        if (wake_at && (!until || wake_at < until)) until = wake_at;
+        /* look again now and then: a thread holding a mutex may have died,
+         * and an APC may have been queued */
+        uint64_t poll = now + (alertable ? 20000000ULL : 200000000ULL);
+        if (!until || poll < until) until = poll;
+        struct timespec ts = {until / 1000000000ULL, until % 1000000000ULL};
+        pthread_cond_timedwait(&g_cond, &g_lock, &ts);
+    }
+bad:
+    pthread_mutex_unlock(&g_lock);
+    set_error(ERROR_INVALID_HANDLE);
+    return WAIT_FAILED;
+}
+
+WINAPI DWORD k32_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable)
+{
+    return wait_many(1, &h, FALSE, ms, alertable);
+}
+
+WINAPI DWORD k32_WaitForSingleObject(HANDLE h, DWORD ms)
+{
+    return wait_many(1, &h, FALSE, ms, FALSE);
+}
+
+WINAPI DWORD k32_WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms)
+{
+    return wait_many(n, hs, all, ms, FALSE);
+}
+
+WINAPI DWORD k32_WaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alertable)
+{
+    return wait_many(n, hs, all, ms, alertable);
+}
+
+/* ---- APCs (completion routines of ReadFileEx and WriteFileEx) ---- */
+
+typedef void (WINAPI *completion_fn)(DWORD err, DWORD n, void *ov);
+typedef void (WINAPI *papcfunc)(ULONG_PTR);
+
+struct apc {
+    completion_fn io;
+    papcfunc user;
+    DWORD err, n;
+    void *ov;
+    ULONG_PTR arg;
+    struct apc *next;
+};
+
+void w64_queue_apc_io(completion_fn fn, DWORD err, DWORD n, void *ov)
+{
+    if (!fn) return;
+    struct apc *a = calloc(1, sizeof *a), **pp = &TP(w64_teb())->apcs;
+    a->io = fn;
+    a->err = err;
+    a->n = n;
+    a->ov = ov;
+    while (*pp) pp = &(*pp)->next;
+    *pp = a;
+}
+
+int w64_run_apcs(void)
+{
+    struct teb_private *p = TP(w64_teb());
+    int ran = 0;
+    while (p->apcs) {
+        struct apc *a = p->apcs;
+        p->apcs = a->next;
+        if (a->io) a->io(a->err, a->n, a->ov);
+        else a->user(a->arg);
+        free(a);
+        ran = 1;
+    }
+    return ran;
+}
+
+WINAPI DWORD k32_QueueUserAPC(papcfunc fn, HANDLE thread, ULONG_PTR arg)
+{
+    if (thread != PSEUDO_THREAD) {
+        struct thread *t = h_obj(thread, H_THREAD);
+        if (!t || t->tid != syscall(SYS_gettid)) {
+            set_error(ERROR_NOT_SUPPORTED);
+            return 0;
+        }
+    }
+    struct apc *a = calloc(1, sizeof *a), **pp = &TP(w64_teb())->apcs;
+    a->user = fn;
+    a->arg = arg;
+    while (*pp) pp = &(*pp)->next;
+    *pp = a;
+    return 1;
+}
+
+/* ---- sleeping ---- */
+
+WINAPI void k32_Sleep(DWORD ms)
+{
+    if (!ms) {
+        sched_yield();
+        return;
+    }
+    struct timespec ts, rem;
+    rel_ts(ms, &ts);
+    if (ms == INFINITE) {
+        for (;;) pause();
+    }
+    while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
+}
+
+WINAPI DWORD k32_SleepEx(DWORD ms, BOOL alertable)
+{
+    if (alertable && w64_run_apcs()) return WAIT_IO_COMPLETION;
+    k32_Sleep(ms);
+    if (alertable && w64_run_apcs()) return WAIT_IO_COMPLETION;
+    return 0;
+}
+
+WINAPI BOOL k32_SwitchToThread(void)
+{
+    sched_yield();
+    return TRUE;
+}
+
+/* ---- critical sections (40 bytes: debug info, lock word, recursion,
+ * owner, semaphore, spin count) ---- */
+
+struct critsec {
+    void *debug;
+    int32_t lock;       /* 0 free, 1 held, 2 held with waiters */
+    int32_t recursion;
+    uint64_t owner;
+    void *sem;
+    uint64_t spin;
+};
+
+WINAPI void k32_InitializeCriticalSection(struct critsec *c)
+{
+    memset(c, 0, sizeof *c);
+}
+
+WINAPI BOOL k32_InitializeCriticalSectionAndSpinCount(struct critsec *c, DWORD spin)
+{
+    memset(c, 0, sizeof *c);
+    c->spin = spin;
+    return TRUE;
+}
+
+WINAPI BOOL k32_InitializeCriticalSectionEx(struct critsec *c, DWORD spin, DWORD flags)
+{
+    return k32_InitializeCriticalSectionAndSpinCount(c, spin);
+}
+
+WINAPI void k32_DeleteCriticalSection(struct critsec *c)
+{
+}
+
+static long my_tid(void)
+{
+    return (long)w64_teb()->client_tid;
+}
+
+WINAPI void k32_EnterCriticalSection(struct critsec *c)
+{
+    long me = my_tid();
+    if (c->owner == (uint64_t)me) {
+        c->recursion++;
+        return;
+    }
+    int v = 0;
+    if (!__atomic_compare_exchange_n(&c->lock, &v, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (v != 2) v = __atomic_exchange_n(&c->lock, 2, __ATOMIC_ACQUIRE);
+        while (v) {
+            futex(&c->lock, FUTEX_WAIT, 2, NULL);
+            v = __atomic_exchange_n(&c->lock, 2, __ATOMIC_ACQUIRE);
+        }
+    }
+    c->owner = me;
+    c->recursion = 1;
+}
+
+WINAPI BOOL k32_TryEnterCriticalSection(struct critsec *c)
+{
+    long me = my_tid();
+    if (c->owner == (uint64_t)me) {
+        c->recursion++;
+        return TRUE;
+    }
+    int v = 0;
+    if (!__atomic_compare_exchange_n(&c->lock, &v, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return FALSE;
+    c->owner = me;
+    c->recursion = 1;
+    return TRUE;
+}
+
+WINAPI void k32_LeaveCriticalSection(struct critsec *c)
+{
+    if (--c->recursion > 0) return;
+    c->owner = 0;
+    if (__atomic_exchange_n(&c->lock, 0, __ATOMIC_RELEASE) == 2) futex(&c->lock, FUTEX_WAKE, 1, NULL);
+}
+
+/* ---- slim reader/writer locks (one pointer: a 32-bit word is enough) ---- */
+
+#define SRW_WRITER 0x80000000u
+
+WINAPI void k32_InitializeSRWLock(uint32_t *l)
+{
+    l[0] = l[1] = 0;
+}
+
+WINAPI void k32_AcquireSRWLockExclusive(uint32_t *l)
+{
+    for (;;) {
+        uint32_t v = 0;
+        if (__atomic_compare_exchange_n(l, &v, SRW_WRITER, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        /* l[1] counts waiters so a release knows to wake */
+        __atomic_add_fetch(&l[1], 1, __ATOMIC_SEQ_CST);
+        v = __atomic_load_n(l, __ATOMIC_RELAXED);
+        if (v) futex(l, FUTEX_WAIT, v, NULL);
+        __atomic_sub_fetch(&l[1], 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+WINAPI BOOL k32_TryAcquireSRWLockExclusive(uint32_t *l)
+{
+    uint32_t v = 0;
+    return __atomic_compare_exchange_n(l, &v, SRW_WRITER, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+WINAPI void k32_ReleaseSRWLockExclusive(uint32_t *l)
+{
+    __atomic_store_n(l, 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&l[1], __ATOMIC_SEQ_CST)) futex(l, FUTEX_WAKE, INT_MAX, NULL);
+}
+
+WINAPI void k32_AcquireSRWLockShared(uint32_t *l)
+{
+    for (;;) {
+        uint32_t v = __atomic_load_n(l, __ATOMIC_RELAXED);
+        if (!(v & SRW_WRITER)) {
+            if (__atomic_compare_exchange_n(l, &v, v + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        __atomic_add_fetch(&l[1], 1, __ATOMIC_SEQ_CST);
+        v = __atomic_load_n(l, __ATOMIC_RELAXED);
+        if (v & SRW_WRITER) futex(l, FUTEX_WAIT, v, NULL);
+        __atomic_sub_fetch(&l[1], 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+WINAPI BOOL k32_TryAcquireSRWLockShared(uint32_t *l)
+{
+    uint32_t v = __atomic_load_n(l, __ATOMIC_RELAXED);
+    while (!(v & SRW_WRITER))
+        if (__atomic_compare_exchange_n(l, &v, v + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return TRUE;
+    return FALSE;
+}
+
+WINAPI void k32_ReleaseSRWLockShared(uint32_t *l)
+{
+    if (__atomic_sub_fetch(l, 1, __ATOMIC_RELEASE) == 0 && __atomic_load_n(&l[1], __ATOMIC_SEQ_CST))
+        futex(l, FUTEX_WAKE, INT_MAX, NULL);
+}
+
+/* ---- condition variables (a sequence number) ---- */
+
+WINAPI void k32_InitializeConditionVariable(uint32_t *cv)
+{
+    cv[0] = cv[1] = 0;
+}
+
+static BOOL cv_wait(uint32_t *cv, DWORD ms, void (*unlock)(void *), void (*relock)(void *), void *lock)
+{
+    uint32_t seq = __atomic_load_n(cv, __ATOMIC_ACQUIRE);
+    unlock(lock);
+    struct timespec ts;
+    long r = futex(cv, FUTEX_WAIT, seq, rel_ts(ms, &ts));
+    int timed_out = r < 0 && errno == ETIMEDOUT;
+    relock(lock);
+    if (timed_out) {
+        set_error(ERROR_TIMEOUT);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void srw_ux(void *l) { k32_ReleaseSRWLockExclusive(l); }
+static void srw_lx(void *l) { k32_AcquireSRWLockExclusive(l); }
+static void srw_us(void *l) { k32_ReleaseSRWLockShared(l); }
+static void srw_ls(void *l) { k32_AcquireSRWLockShared(l); }
+static void cs_u(void *c) { k32_LeaveCriticalSection(c); }
+static void cs_l(void *c) { k32_EnterCriticalSection(c); }
+
+WINAPI BOOL k32_SleepConditionVariableSRW(uint32_t *cv, uint32_t *l, DWORD ms, ULONG flags)
+{
+    return flags & 1 ? cv_wait(cv, ms, srw_us, srw_ls, l) : cv_wait(cv, ms, srw_ux, srw_lx, l);
+}
+
+WINAPI BOOL k32_SleepConditionVariableCS(uint32_t *cv, struct critsec *c, DWORD ms)
+{
+    /* a recursively held section is let go of entirely, then taken back */
+    int rec = c->recursion;
+    c->recursion = 1;
+    BOOL r = cv_wait(cv, ms, cs_u, cs_l, c);
+    c->recursion = rec;
+    return r;
+}
+
+WINAPI void k32_WakeConditionVariable(uint32_t *cv)
+{
+    __atomic_add_fetch(cv, 1, __ATOMIC_RELEASE);
+    futex(cv, FUTEX_WAKE, 1, NULL);
+}
+
+WINAPI void k32_WakeAllConditionVariable(uint32_t *cv)
+{
+    __atomic_add_fetch(cv, 1, __ATOMIC_RELEASE);
+    futex(cv, FUTEX_WAKE, INT_MAX, NULL);
+}
+
+/* ---- WaitOnAddress: 64 buckets of sequence numbers ---- */
+
+static uint32_t buckets[64];
+
+static uint32_t *bucket(const void *addr)
+{
+    uintptr_t a = (uintptr_t)addr;
+    return &buckets[(a >> 3 ^ a >> 9) & 63];
+}
+
+WINAPI BOOL k32_WaitOnAddress(volatile void *addr, const void *cmp, SIZE_T size, DWORD ms)
+{
+    uint32_t *b = bucket((const void *)addr);
+    uint32_t seq = __atomic_load_n(b, __ATOMIC_ACQUIRE);
+    if (memcmp((const void *)addr, cmp, size)) return TRUE;
+    struct timespec ts;
+    long r = futex(b, FUTEX_WAIT, seq, rel_ts(ms, &ts));
+    if (r < 0 && errno == ETIMEDOUT) {
+        set_error(ERROR_TIMEOUT);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+WINAPI void k32_WakeByAddressAll(void *addr)
+{
+    uint32_t *b = bucket(addr);
+    __atomic_add_fetch(b, 1, __ATOMIC_RELEASE);
+    futex(b, FUTEX_WAKE, INT_MAX, NULL);
+}
+
+WINAPI void k32_WakeByAddressSingle(void *addr)
+{
+    /* others in the same bucket may wait on other addresses: wake all */
+    k32_WakeByAddressAll(addr);
+}
+
+/* ---- one-time initialization ---- */
+
+typedef BOOL (WINAPI *init_once_fn)(void *once, void *param, void **ctx);
+
+WINAPI BOOL k32_InitOnceExecuteOnce(uint64_t *once, init_once_fn fn, void *param, void **ctx)
+{
+    /* 0 not started, 1 running, 2 done (the context is kept above bit 2) */
+    for (;;) {
+        uint64_t v = __atomic_load_n(once, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2) {
+            if (ctx) *ctx = (void *)(v & ~3ull);
+            return TRUE;
+        }
+        if (v == 0 && __atomic_compare_exchange_n(once, &v, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            void *c = NULL;
+            BOOL ok = fn(once, param, &c);
+            __atomic_store_n(once, ok ? ((uint64_t)c & ~3ull) | 2 : 0, __ATOMIC_RELEASE);
+            futex(once, FUTEX_WAKE, INT_MAX, NULL);
+            if (ctx) *ctx = c;
+            return ok;
+        }
+        futex(once, FUTEX_WAIT, 1, NULL);
+    }
+}
+
+WINAPI void k32_InitOnceInitialize(uint64_t *once)
+{
+    *once = 0;
+}
+
+/* ---- threads ---- */
+
+static void thread_destroy(struct wobj *o)
+{
+    free(o);
+}
+
+static void *thread_main(void *p)
+{
+    struct thread *th = p;
+    pthread_attr_t a;
+    void *lo = NULL;
+    size_t sz = 0;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        pthread_attr_getstack(&a, &lo, &sz);
+        pthread_attr_destroy(&a);
+    }
+    struct teb *t = w64_new_teb(lo, (uint8_t *)lo + sz);
+    if (!t) w64_die("no memory for a thread's environment block");
+    th->teb = t;
+    th->tid = t->client_tid;
+    TP(t)->thread = th;
+    w64_set_gs(t);
+    void w64_altstack(void);
+    w64_altstack();
+    pthread_mutex_lock(&g_lock);
+    while (th->suspended) pthread_cond_wait(&g_cond, &g_lock);
+    pthread_mutex_unlock(&g_lock);
+    w64_thread_attach(t);
+    DWORD code = th->fn(th->arg);
+    WINAPI void k32_ExitThread(DWORD);
+    k32_ExitThread(code);
+    return NULL;
+}
+
+WINAPI HANDLE k32_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *fn)(void *), void *arg, DWORD flags,
+                               DWORD *tid)
+{
+    pthread_once(&g_once, g_init);
+    struct thread *th = calloc(1, sizeof *th);
+    th->o.refs = 2;         /* the handle and the thread itself */
+    th->o.destroy = thread_destroy;
+    th->fn = fn;
+    th->arg = arg;
+    th->suspended = flags & 4;      /* CREATE_SUSPENDED */
+    size_t ss = stack ? stack : w64_image.stack_reserve ? w64_image.stack_reserve : (1u << 20);
+    if (ss < (256u << 10)) ss = 256u << 10;
+    ss = (ss + 0xffff) & ~0xffffull;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, ss);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    HANDLE h = h_new(H_THREAD, th, -1);
+    if (!h) {
+        free(th);
+        return NULL;
+    }
+    int r = pthread_create(&th->pt, &a, thread_main, th);
+    pthread_attr_destroy(&a);
+    if (r) {
+        h_close(h);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    /* the thread id: wait for the thread to report it */
+    while (!__atomic_load_n(&th->tid, __ATOMIC_ACQUIRE)) sched_yield();
+    if (tid) *tid = th->tid;
+    return h;
+}
+
+WINAPI HANDLE k32_CreateRemoteThreadEx(HANDLE proc, void *sa, SIZE_T stack, DWORD (WINAPI *fn)(void *),
+                                       void *arg, DWORD flags, void *attrs, DWORD *tid)
+{
+    if (proc != PSEUDO_PROCESS) {
+        set_error(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    return k32_CreateThread(sa, stack, fn, arg, flags, tid);
+}
+
+WINAPI DWORD k32_ResumeThread(HANDLE h)
+{
+    struct thread *th = h_obj(h, H_THREAD);
+    if (!th) {
+        set_error(ERROR_INVALID_HANDLE);
+        return (DWORD)-1;
+    }
+    pthread_mutex_lock(&g_lock);
+    DWORD prev = th->suspended ? 1 : 0;
+    th->suspended = 0;
+    changed();
+    pthread_mutex_unlock(&g_lock);
+    return prev;
+}
+
+WINAPI DWORD k32_SuspendThread(HANDLE h)
+{
+    set_error(ERROR_NOT_SUPPORTED);
+    return (DWORD)-1;
+}
+
+WINAPI _Noreturn void k32_ExitThread(DWORD code)
+{
+    struct teb *t = w64_teb();
+    struct thread *th = TP(t)->thread;
+    w64_thread_detach(t);
+    if (!th) {
+        /* the main thread: Windows lets the others go on; Ditto's process
+         * would end with its first thread's exit, so wait for them */
+        pthread_exit(NULL);
+    }
+    pthread_mutex_lock(&g_lock);
+    th->code = code;
+    th->done = 1;
+    changed();
+    pthread_mutex_unlock(&g_lock);
+    struct handle fake = {.kind = H_THREAD, .obj = th};
+    void h_release_obj(struct handle *e);
+    h_release_obj(&fake);
+    pthread_exit(NULL);
+}
+
+WINAPI BOOL k32_GetExitCodeThread(HANDLE h, DWORD *code)
+{
+    struct thread *th = h_obj(h, H_THREAD);
+    if (!th) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_lock);
+    *code = th->done ? th->code : STATUS_PENDING;
+    pthread_mutex_unlock(&g_lock);
+    return TRUE;
+}
+
+WINAPI DWORD k32_GetCurrentThreadId(void)
+{
+    return (DWORD)w64_teb()->client_tid;
+}
+
+WINAPI HANDLE k32_GetCurrentThread(void)
+{
+    return PSEUDO_THREAD;
+}
+
+WINAPI DWORD k32_GetThreadId(HANDLE h)
+{
+    if (h == PSEUDO_THREAD) return k32_GetCurrentThreadId();
+    struct thread *th = h_obj(h, H_THREAD);
+    return th ? th->tid : 0;
+}
+
+WINAPI BOOL k32_SetThreadStackGuarantee(ULONG *size)
+{
+    if (size) *size = 0;
+    return TRUE;
+}
+
+WINAPI BOOL k32_SetThreadPriority(HANDLE h, int p)
+{
+    return TRUE;
+}
+
+WINAPI int k32_GetThreadPriority(HANDLE h)
+{
+    return 0;
+}
+
+WINAPI NTSTATUS k32_SetThreadDescription(HANDLE h, const WCHAR *d)
+{
+    if (h == PSEUDO_THREAD && d) {
+        char *u = w2u(d, -1);
+        pthread_setname_np(pthread_self(), u);
+        free(u);
+    }
+    return 0;
+}
+
+WINAPI uint64_t k32_SetThreadAffinityMask(HANDLE h, uint64_t mask)
+{
+    return 1;
+}
+
+WINAPI BOOL k32_GetThreadTimes(HANDLE h, uint64_t *c, uint64_t *e, uint64_t *k, uint64_t *u)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    *c = *e = *k = 0;
+    *u = (uint64_t)ts.tv_sec * 10000000ULL + ts.tv_nsec / 100;
+    return TRUE;
+}
+
+/* ---- interlocked singly-linked lists (SLIST_HEADER: 16 bytes) ---- */
+
+struct slist_entry {
+    struct slist_entry *next;
+};
+
+static pthread_mutex_t slist_lock = PTHREAD_MUTEX_INITIALIZER;
+
+WINAPI void k32_InitializeSListHead(uint64_t *head)
+{
+    head[0] = head[1] = 0;
+}
+
+WINAPI struct slist_entry *k32_InterlockedPushEntrySList(uint64_t *head, struct slist_entry *e)
+{
+    pthread_mutex_lock(&slist_lock);
+    struct slist_entry *old = (struct slist_entry *)head[1];
+    e->next = old;
+    head[1] = (uint64_t)e;
+    head[0] = ((head[0] & 0xffff) + 1) | (head[0] & ~0xffffull);   /* depth */
+    pthread_mutex_unlock(&slist_lock);
+    return old;
+}
+
+WINAPI struct slist_entry *k32_InterlockedPopEntrySList(uint64_t *head)
+{
+    pthread_mutex_lock(&slist_lock);
+    struct slist_entry *e = (struct slist_entry *)head[1];
+    if (e) {
+        head[1] = (uint64_t)e->next;
+        head[0] = ((head[0] & 0xffff) - 1) | (head[0] & ~0xffffull);
+    }
+    pthread_mutex_unlock(&slist_lock);
+    return e;
+}
+
+WINAPI struct slist_entry *k32_InterlockedFlushSList(uint64_t *head)
+{
+    pthread_mutex_lock(&slist_lock);
+    struct slist_entry *e = (struct slist_entry *)head[1];
+    head[1] = 0;
+    head[0] &= ~0xffffull;
+    pthread_mutex_unlock(&slist_lock);
+    return e;
+}
+
+WINAPI WORD k32_QueryDepthSList(uint64_t *head)
+{
+    return head[0] & 0xffff;
+}
+
+/* A real handle for the calling thread, for DuplicateHandle(GetCurrentThread()).
+ * Threads made by CreateThread have an object already; the first thread
+ * gets one the first time it is asked for. */
+HANDLE w64_current_thread_handle(void)
+{
+    pthread_once(&g_once, g_init);
+    struct teb *t = w64_teb();
+    struct thread *th = TP(t)->thread;
+    if (!th) {
+        th = calloc(1, sizeof *th);
+        if (!th) {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
+        th->o.refs = 1;     /* the thread itself */
+        th->o.destroy = thread_destroy;
+        th->pt = pthread_self();
+        th->tid = t->client_tid;
+        th->teb = t;
+        TP(t)->thread = th;
+    }
+    __atomic_add_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
+    HANDLE h = h_new(H_THREAD, th, -1);
+    if (!h) __atomic_sub_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
+    return h;
+}

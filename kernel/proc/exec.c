@@ -1,6 +1,7 @@
 /*
  * exec.c: execve.  Loads ELF64 programs (static, static-PIE and dynamic
- * with a PT_INTERP loader) and "#!" scripts.
+ * with a PT_INTERP loader), "#!" scripts, and Windows PE programs
+ * (handed to /bin/winrun).
  *
  * Load addresses are fixed rather than randomised: a PIE always lands at
  * 0x555555554000 and the dynamic loader at 0x7ffff7000000.  Record/replay
@@ -143,6 +144,9 @@ static int bprm_copy_vec(struct bprm *b, char *const *vec, bool user, int *count
     }
     return 0;
 }
+
+/* Windows programs (PE files) run under this loader; see user/w64. */
+#define WINRUN_PATH "/bin/winrun"
 
 /* Replace argv[0] with the interpreter line: interp [arg] path argv[1..]. */
 static int bprm_shebang(struct bprm *b, const char *interp, const char *arg, const char *path)
@@ -555,6 +559,23 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
             file_put(exe->file);
             exe->file = NULL;
             continue;
+        }
+        if (n >= 64 && head[0] == 'M' && head[1] == 'Z' && depth < SHEBANG_DEPTH &&
+            strcmp(path, WINRUN_PATH) != 0) {
+            /* A Windows program (PE): run it under winrun, as if it began
+             * with "#!/bin/winrun".  Only a real PE header counts, so an
+             * ordinary file that happens to start with "MZ" stays ENOEXEC. */
+            uint32_t lfanew;
+            char sig[4];
+            memcpy(&lfanew, head + 0x3c, 4);
+            if (lfanew < 0x10000000 && file_read_at(exe->file, sig, 4, lfanew) == 4 &&
+                !memcmp(sig, "PE\0\0", 4)) {
+                if ((r = bprm_shebang(b, WINRUN_PATH, NULL, path))) goto out;
+                strlcpy(path, WINRUN_PATH, sizeof path);
+                file_put(exe->file);
+                exe->file = NULL;
+                continue;
+            }
         }
         break;
     }

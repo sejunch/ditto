@@ -1,0 +1,210 @@
+/*
+ * exports.c: the system DLLs' functions by name, for the loader and for
+ * GetProcAddress.
+ *
+ * The table itself is made at build time from the other files here (see
+ * tools/w64exports.py).  Windows keeps one function in several DLLs:
+ * kernel32 forwards many of its exports to ntdll and kernelbase, and the
+ * "API sets" (api-ms-win-core-synch-l1-2-0.dll and the like) are names
+ * for groups of kernelbase's functions.  So a lookup in kernel32,
+ * kernelbase or an API set tries kernel32, then ntdll, then advapi32.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <ctype.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "w64.h"
+#include "exports.inc"
+
+#define NEXPORTS (sizeof w64_exports / sizeof *w64_exports)
+
+/* "C:\Windows\System32\KERNEL32.dll" -> "kernel32" */
+void w64_dll_base(const char *dll, char *out, size_t n)
+{
+    const char *s = dll;
+    for (const char *p = dll; *p; p++)
+        if (*p == '\\' || *p == '/') s = p + 1;
+    size_t k = 0;
+    for (; s[k] && k + 1 < n; k++) out[k] = tolower((unsigned char)s[k]);
+    out[k] = 0;
+    if (k > 4 && !strcmp(out + k - 4, ".dll")) out[k - 4] = 0;
+}
+
+static const char *const groups[][4] = {
+    {"kernel32", "kernel32", "ntdll", "advapi32"},
+    {"kernelbase", "kernel32", "ntdll", "advapi32"},
+    {"ntdll", "ntdll", "kernel32", NULL},
+    {"advapi32", "advapi32", "kernel32", NULL},
+    {"bcryptprimitives", "bcryptprimitives", NULL, NULL},
+    {"bcrypt", "bcrypt", NULL, NULL},
+    {"userenv", "userenv", NULL, NULL},
+    {"shell32", "shell32", NULL, NULL},
+    {"user32", "user32", NULL, NULL},
+    {"ws2_32", "ws2_32", NULL, NULL},
+    {"ole32", "ole32", NULL, NULL},
+    {"vcruntime140", "vcruntime140", "ntdll", NULL},
+};
+
+static const char *const *group(const char *dll)
+{
+    static const char *const api_set[] = {"api-ms", "kernel32", "ntdll", "advapi32"};
+    if (!strncmp(dll, "api-ms-win-crt-", 15)) return NULL;     /* the C runtime: not provided */
+    if (!strncmp(dll, "api-ms-win-", 11) || !strncmp(dll, "ext-ms-win-", 11)) return api_set;
+    for (size_t i = 0; i < sizeof groups / sizeof *groups; i++)
+        if (!strcmp(groups[i][0], dll)) return groups[i];
+    return NULL;
+}
+
+int w64_known_dll(const char *dll)
+{
+    return group(dll) != NULL;
+}
+
+static void *find(const char *dll, const char *name)
+{
+    long lo = 0, hi = NEXPORTS - 1;
+    while (lo <= hi) {
+        long mid = (lo + hi) / 2;
+        int c = strcmp(w64_exports[mid].dll, dll);
+        if (!c) c = strcmp(w64_exports[mid].name, name);
+        if (!c) return w64_exports[mid].fn;
+        if (c < 0) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return NULL;
+}
+
+/* ---- small pieces of machine code, made at load time ---- */
+
+static uint8_t *code_page, *code_next;
+static pthread_mutex_t code_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint8_t *code_alloc(size_t n)
+{
+    pthread_mutex_lock(&code_lock);
+    if (!code_page || code_next + n > code_page + 65536) {
+        code_page = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (code_page == MAP_FAILED) w64_die("no memory for call stubs");
+        code_next = code_page;
+    }
+    uint8_t *p = code_next;
+    code_next += (n + 15) & ~15;
+    pthread_mutex_unlock(&code_lock);
+    return p;
+}
+
+static uint8_t *emit(uint8_t *p, const void *bytes, size_t n)
+{
+    memcpy(p, bytes, n);
+    return p + n;
+}
+
+static uint8_t *emit_imm64(uint8_t *p, const uint8_t op[2], uint64_t v)
+{
+    p = emit(p, op, 2);
+    memcpy(p, &v, 8);
+    return p + 8;
+}
+
+static const uint8_t MOV_RDI[2] = {0x48, 0xbf}, MOV_RAX[2] = {0x48, 0xb8}, MOV_R11[2] = {0x49, 0xbb};
+
+static _Noreturn void missing_called(const char *what)
+{
+    void w64_console_restore(void);
+    w64_console_restore();
+    const char *l = getenv("LANG");
+    if (l && !strncmp(l, "en", 2))
+        fprintf(stderr, "winrun: the program called %s, which Ditto doesn't provide yet\n", what);
+    else
+        fprintf(stderr, "winrun: 프로그램이 부른 %s는 Ditto에 아직 없습니다\n", what);
+    _exit(127);
+}
+
+void *w64_missing_stub(const char *dll, const char *name)
+{
+    char *what;
+    if (asprintf(&what, "%s.dll!%s", dll, name) < 0) w64_die("out of memory");
+    uint8_t *code = code_alloc(32), *p = code;
+    p = emit_imm64(p, MOV_RDI, (uint64_t)what);
+    p = emit(p, "\x48\x83\xe4\xf0", 4);     /* and $-16,%rsp */
+    p = emit_imm64(p, MOV_RAX, (uint64_t)missing_called);
+    p = emit(p, "\xff\xd0", 2);             /* call *%rax */
+    return code;
+}
+
+/* --trace: log each call's name, then go on to the function */
+static void trace_call(const char *name)
+{
+    static __thread int depth;
+    if (depth) return;
+    depth = 1;
+    char buf[200];
+    int n = snprintf(buf, sizeof buf, "[winrun] %s\n", name);
+    if (write(2, buf, n) < 0) {
+    }
+    depth = 0;
+}
+
+/* movdqu between each xmm register and its slot at 16*N(%rsp) */
+static uint8_t *xmm_all(uint8_t *p, uint8_t op)
+{
+    for (int i = 0; i < 16; i++) {
+        *p++ = 0xf3;
+        if (i >= 8) *p++ = 0x44;
+        *p++ = 0x0f;
+        *p++ = op;
+        *p++ = 0x84 | ((i & 7) << 3);
+        *p++ = 0x24;
+        uint32_t d = 16 * i;
+        memcpy(p, &d, 4);
+        p += 4;
+    }
+    return p;
+}
+
+static void *trace_stub(const char *dll, const char *name, void *fn)
+{
+    char *what;
+    if (asprintf(&what, "%s!%s", dll, name) < 0) w64_die("out of memory");
+    uint8_t *code = code_alloc(320), *p = code;
+    /* save the argument registers, rax, rsi, rdi and every xmm register */
+    static const uint8_t save[] = {
+        0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x50, 0x56, 0x57,     /* push rcx rdx r8 r9 rax rsi rdi */
+        0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00,                   /* sub $0x100,%rsp */
+    };
+    p = emit(p, save, sizeof save);
+    p = xmm_all(p, 0x7f);      /* movdqu %xmmN,16N(%rsp) */
+    p = emit_imm64(p, MOV_RDI, (uint64_t)what);
+    p = emit_imm64(p, MOV_RAX, (uint64_t)trace_call);
+    p = emit(p, "\xff\xd0", 2);
+    p = xmm_all(p, 0x6f);      /* movdqu 16N(%rsp),%xmmN */
+    static const uint8_t restore[] = {
+        0x48, 0x81, 0xc4, 0x00, 0x01, 0x00, 0x00,                   /* add $0x100,%rsp */
+        0x5f, 0x5e, 0x58, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59,     /* pop rdi rsi rax r9 r8 rdx rcx */
+    };
+    p = emit(p, restore, sizeof restore);
+    p = emit_imm64(p, MOV_R11, (uint64_t)fn);
+    p = emit(p, "\x41\xff\xe3", 3);         /* jmp *%r11 */
+    if (p > code + 320) w64_die("trace stub too long");
+    return code;
+}
+
+void *w64_lookup(const char *dll, const char *name)
+{
+    const char *const *g = group(dll);
+    if (!g) return NULL;
+    void *fn = NULL;
+    const char *where = NULL;
+    for (int i = 1; i < 4 && g[i] && !fn; i++) {
+        fn = find(g[i], name);
+        where = g[i];
+    }
+    if (fn && w64_trace) return trace_stub(where, name, fn);
+    return fn;
+}

@@ -1,0 +1,500 @@
+/*
+ * mem.c: kernel32's memory: heaps, VirtualAlloc and file mappings.
+ *
+ * Every heap is the C library's malloc (it is thread-safe and returns
+ * 16-byte aligned blocks, as Windows' heaps do on x64).  VirtualAlloc
+ * reserves address space with mmap(PROT_NONE) on 64 KB boundaries and
+ * commits it with mprotect; the reservations are remembered so that
+ * MEM_RELEASE and VirtualQuery know their extent.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <errno.h>
+#include <malloc.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "w64.h"
+#include "handle.h"
+
+#define HEAP_ZERO_MEMORY 0x8
+#define HEAP_REALLOC_IN_PLACE_ONLY 0x10
+
+static int heap_marker;
+#define PROCESS_HEAP ((HANDLE)&heap_marker)
+
+WINAPI HANDLE k32_GetProcessHeap(void)
+{
+    return PROCESS_HEAP;
+}
+
+WINAPI DWORD k32_GetProcessHeaps(DWORD n, HANDLE *out)
+{
+    if (n) out[0] = PROCESS_HEAP;
+    return 1;
+}
+
+WINAPI HANDLE k32_HeapCreate(DWORD opts, SIZE_T initial, SIZE_T max)
+{
+    int *h = malloc(16);
+    return h;
+}
+
+WINAPI BOOL k32_HeapDestroy(HANDLE h)
+{
+    if (h != PROCESS_HEAP) free(h);
+    return TRUE;
+}
+
+WINAPI void *k32_HeapAlloc(HANDLE heap, DWORD flags, SIZE_T n)
+{
+    void *p = flags & HEAP_ZERO_MEMORY ? calloc(1, n ? n : 1) : malloc(n ? n : 1);
+    if (!p) set_error(ERROR_NOT_ENOUGH_MEMORY);
+    return p;
+}
+
+WINAPI BOOL k32_HeapFree(HANDLE heap, DWORD flags, void *p)
+{
+    free(p);
+    return TRUE;
+}
+
+WINAPI SIZE_T k32_HeapSize(HANDLE heap, DWORD flags, const void *p)
+{
+    return p ? malloc_usable_size((void *)p) : (SIZE_T)-1;
+}
+
+WINAPI void *k32_HeapReAlloc(HANDLE heap, DWORD flags, void *p, SIZE_T n)
+{
+    if (!p) return k32_HeapAlloc(heap, flags, n);
+    size_t old = malloc_usable_size(p);
+    if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
+        if (n <= old) return p;
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    void *q = realloc(p, n ? n : 1);
+    if (!q) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    if ((flags & HEAP_ZERO_MEMORY) && n > old) memset((char *)q + old, 0, n - old);
+    return q;
+}
+
+WINAPI BOOL k32_HeapValidate(HANDLE heap, DWORD flags, const void *p)
+{
+    return TRUE;
+}
+
+WINAPI BOOL k32_HeapSetInformation(HANDLE heap, int cls, void *info, SIZE_T n)
+{
+    return TRUE;
+}
+
+/* LocalAlloc and GlobalAlloc: LMEM_FIXED blocks only (LMEM_ZEROINIT 0x40) */
+WINAPI void *k32_LocalAlloc(UINT flags, SIZE_T n)
+{
+    return k32_HeapAlloc(PROCESS_HEAP, flags & 0x40 ? HEAP_ZERO_MEMORY : 0, n);
+}
+
+WINAPI void *k32_LocalFree(void *p)
+{
+    free(p);
+    return NULL;
+}
+
+WINAPI void *k32_LocalReAlloc(void *p, SIZE_T n, UINT flags)
+{
+    return k32_HeapReAlloc(PROCESS_HEAP, flags & 0x40 ? HEAP_ZERO_MEMORY : 0, p, n);
+}
+
+WINAPI void *k32_GlobalAlloc(UINT flags, SIZE_T n)
+{
+    return k32_LocalAlloc(flags, n);
+}
+
+WINAPI void *k32_GlobalFree(void *p)
+{
+    free(p);
+    return NULL;
+}
+
+WINAPI void *k32_GlobalLock(void *p)
+{
+    return p;
+}
+
+WINAPI BOOL k32_GlobalUnlock(void *p)
+{
+    return TRUE;
+}
+
+/* ---- VirtualAlloc ---- */
+
+#define MEM_COMMIT 0x1000
+#define MEM_RESERVE 0x2000
+#define MEM_DECOMMIT 0x4000
+#define MEM_RELEASE 0x8000
+#define MEM_FREE 0x10000
+#define MEM_PRIVATE 0x20000
+#define MEM_MAPPED 0x40000
+#define MEM_IMAGE 0x1000000
+#define MEM_RESET 0x80000
+
+struct region {
+    uint8_t *base;
+    size_t size;
+    DWORD protect;      /* at reservation */
+    struct region *next;
+};
+
+static struct region *regions;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int prot_of(DWORD p)
+{
+    switch (p & 0xff) {
+    case 0x01: return PROT_NONE;
+    case 0x02: return PROT_READ;
+    case 0x04: case 0x08: return PROT_READ | PROT_WRITE;
+    case 0x10: return PROT_EXEC;
+    case 0x20: return PROT_READ | PROT_EXEC;
+    case 0x40: case 0x80: return PROT_READ | PROT_WRITE | PROT_EXEC;
+    default: return -1;
+    }
+}
+
+static struct region *find_region(const void *p)
+{
+    for (struct region *r = regions; r; r = r->next)
+        if ((uint8_t *)p >= r->base && (uint8_t *)p < r->base + r->size) return r;
+    return NULL;
+}
+
+WINAPI void *k32_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect)
+{
+    int prot = prot_of(protect);
+    if (!size || prot < 0) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (protect & 0x100) prot = PROT_NONE;     /* PAGE_GUARD: no access until touched */
+    if (type & MEM_RESET) return addr;
+    pthread_mutex_lock(&lock);
+    if (!(type & MEM_RESERVE) && addr) {
+        /* commit inside an existing reservation */
+        struct region *r = find_region(addr);
+        if (!r) {
+            pthread_mutex_unlock(&lock);
+            set_error(ERROR_INVALID_ADDRESS);
+            return NULL;
+        }
+        uint8_t *start = (uint8_t *)((uintptr_t)addr & ~0xfffull);
+        uint8_t *end = (uint8_t *)(((uintptr_t)addr + size + 0xfff) & ~0xfffull);
+        pthread_mutex_unlock(&lock);
+        if (mprotect(start, end - start, prot) < 0) {
+            fail_errno();
+            return NULL;
+        }
+        return start;
+    }
+    size_t len = (size + 0xffff) & ~0xffffull;
+    uint8_t *base;
+    if (addr) {
+        uint8_t *want = (uint8_t *)((uintptr_t)addr & ~0xffffull);
+        base = mmap(want, len, (type & MEM_COMMIT) ? prot : PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (base != MAP_FAILED && base != want) {
+            munmap(base, len);
+            pthread_mutex_unlock(&lock);
+            set_error(ERROR_INVALID_ADDRESS);
+            return NULL;
+        }
+    } else {
+        uint8_t *raw = mmap(NULL, len + 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == MAP_FAILED) {
+            base = MAP_FAILED;
+        } else {
+            base = (uint8_t *)(((uintptr_t)raw + 0xffff) & ~0xffffull);
+            if (base > raw) munmap(raw, base - raw);
+            munmap(base + len, raw + len + 0x10000 - (base + len));
+            if ((type & MEM_COMMIT) && prot != PROT_NONE) mprotect(base, len, prot);
+        }
+    }
+    if (base == MAP_FAILED) {
+        pthread_mutex_unlock(&lock);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    struct region *r = malloc(sizeof *r);
+    r->base = base;
+    r->size = len;
+    r->protect = protect;
+    r->next = regions;
+    regions = r;
+    pthread_mutex_unlock(&lock);
+    return base;
+}
+
+WINAPI BOOL k32_VirtualFree(void *addr, SIZE_T size, DWORD type)
+{
+    pthread_mutex_lock(&lock);
+    struct region **pp = &regions, *r;
+    while ((r = *pp) && !((uint8_t *)addr >= r->base && (uint8_t *)addr < r->base + r->size)) pp = &r->next;
+    if (!r) {
+        pthread_mutex_unlock(&lock);
+        set_error(ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    if (type & MEM_RELEASE) {
+        if (size || addr != r->base) {
+            pthread_mutex_unlock(&lock);
+            set_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        munmap(r->base, r->size);
+        *pp = r->next;
+        free(r);
+    } else if (type & MEM_DECOMMIT) {
+        uint8_t *start = (uint8_t *)((uintptr_t)addr & ~0xfffull);
+        size_t len = size ? (((uintptr_t)addr + size + 0xfff) & ~0xfffull) - (uintptr_t)start
+                          : (size_t)(r->base + r->size - start);
+        mmap(start, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+    }
+    pthread_mutex_unlock(&lock);
+    return TRUE;
+}
+
+WINAPI BOOL k32_VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *old)
+{
+    int prot = prot_of(protect);
+    if (prot < 0) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (protect & 0x100) prot = PROT_NONE;
+    uint8_t *start = (uint8_t *)((uintptr_t)addr & ~0xfffull);
+    uint8_t *end = (uint8_t *)(((uintptr_t)addr + size + 0xfff) & ~0xfffull);
+    if (old) {
+        struct region *r = find_region(addr);
+        *old = r ? r->protect : 0x04;
+        if (!r && (uint8_t *)addr >= w64_image.base && (uint8_t *)addr < w64_image.base + w64_image.size)
+            *old = 0x20;
+    }
+    if (mprotect(start, end - start, prot) < 0) return fail_errno();
+    return TRUE;
+}
+
+struct mbi {
+    void *base, *alloc_base;
+    DWORD alloc_protect;
+    WORD partition, pad;
+    SIZE_T size;
+    DWORD state, protect, type, pad2;
+};
+
+WINAPI SIZE_T k32_VirtualQuery(const void *addr, struct mbi *m, SIZE_T len)
+{
+    if (len < sizeof *m) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    memset(m, 0, sizeof *m);
+    uintptr_t page = (uintptr_t)addr & ~0xfffull;
+    m->base = (void *)page;
+    pthread_mutex_lock(&lock);
+    struct region *r = find_region(addr);
+    if (r) {
+        m->alloc_base = r->base;
+        m->alloc_protect = r->protect;
+        m->size = r->base + r->size - (uint8_t *)page;
+        m->state = MEM_COMMIT;
+        m->protect = r->protect;
+        m->type = MEM_PRIVATE;
+    } else if ((uint8_t *)addr >= w64_image.base && (uint8_t *)addr < w64_image.base + w64_image.size) {
+        m->alloc_base = w64_image.base;
+        m->alloc_protect = 0x80;
+        m->size = w64_image.base + w64_image.size - (uint8_t *)page;
+        m->state = MEM_COMMIT;
+        m->protect = 0x20;
+        m->type = MEM_IMAGE;
+    } else {
+        /* mincore says whether the page is mapped */
+        unsigned char v;
+        if (mincore((void *)page, 4096, &v) == 0) {
+            m->alloc_base = (void *)page;
+            m->alloc_protect = 0x04;
+            m->size = 4096;
+            m->state = MEM_COMMIT;
+            m->protect = 0x04;
+            m->type = MEM_PRIVATE;
+        } else {
+            m->size = 4096;
+            m->state = MEM_FREE;
+            m->protect = 0x01;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return sizeof *m;
+}
+
+WINAPI BOOL k32_FlushInstructionCache(HANDLE p, const void *a, SIZE_T n)
+{
+    return TRUE;
+}
+
+/* ---- file mappings ---- */
+
+struct mapping {
+    struct wobj o;
+    int fd;
+    uint64_t size;
+    DWORD protect;
+};
+
+struct view {
+    void *base;
+    size_t len;
+    struct view *next;
+};
+
+static struct view *views;
+
+static void mapping_destroy(struct wobj *o)
+{
+    struct mapping *m = (struct mapping *)o;
+    if (m->fd >= 0) close(m->fd);
+    free(m);
+}
+
+WINAPI HANDLE k32_CreateFileMappingW(HANDLE file, void *sa, DWORD protect, DWORD max_high, DWORD max_low,
+                                     const WCHAR *name)
+{
+    uint64_t size = (uint64_t)max_high << 32 | max_low;
+    int fd;
+    if (file == INVALID_HANDLE_VALUE) {
+        if (!size) {
+            set_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        fd = memfd_create("winrun-mapping", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, size) < 0) {
+            if (fd >= 0) close(fd);
+            fail_errno();
+            return NULL;
+        }
+    } else {
+        int f = h_fd(file);
+        if (f < 0) {
+            set_error(ERROR_INVALID_HANDLE);
+            return NULL;
+        }
+        struct stat st;
+        if (fstat(f, &st) < 0) {
+            fail_errno();
+            return NULL;
+        }
+        if (!size) {
+            if (!st.st_size) {
+                set_error(1006);    /* ERROR_FILE_INVALID: an empty file can't be mapped */
+                return NULL;
+            }
+            size = st.st_size;
+        } else if (size > (uint64_t)st.st_size && (protect & 0xff) != 0x02 && (protect & 0xff) != 0x20) {
+            if (ftruncate(f, size) < 0) {
+                fail_errno();
+                return NULL;
+            }
+        }
+        fd = dup(f);
+    }
+    struct mapping *m = calloc(1, sizeof *m);
+    m->o.refs = 1;
+    m->o.destroy = mapping_destroy;
+    m->fd = fd;
+    m->size = size;
+    m->protect = protect;
+    HANDLE h = h_new(H_MAPPING, m, -1);
+    if (!h) mapping_destroy(&m->o);
+    set_error(0);
+    return h;
+}
+
+WINAPI HANDLE k32_CreateFileMappingA(HANDLE file, void *sa, DWORD protect, DWORD hi, DWORD lo, const char *name)
+{
+    return k32_CreateFileMappingW(file, sa, protect, hi, lo, NULL);
+}
+
+WINAPI void *k32_MapViewOfFile(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n)
+{
+    struct mapping *m = h_obj(hm, H_MAPPING);
+    if (!m) {
+        set_error(ERROR_INVALID_HANDLE);
+        return NULL;
+    }
+    uint64_t off = (uint64_t)off_high << 32 | off_low;
+    if (off & 0xffff) {
+        set_error(ERROR_MAPPED_ALIGNMENT);
+        return NULL;
+    }
+    if (!n) n = m->size - off;
+    if (off + n > m->size) {
+        set_error(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    int prot = PROT_READ, flags = MAP_SHARED;
+    if (access & 2) prot |= PROT_WRITE;                 /* FILE_MAP_WRITE */
+    if (access & 1) { prot |= PROT_WRITE; flags = MAP_PRIVATE; }    /* FILE_MAP_COPY */
+    if (access & 0x20) prot |= PROT_EXEC;
+    void *p = mmap(NULL, n, prot, flags, m->fd, off);
+    if (p == MAP_FAILED) {
+        fail_errno();
+        return NULL;
+    }
+    struct view *v = malloc(sizeof *v);
+    v->base = p;
+    v->len = n;
+    pthread_mutex_lock(&lock);
+    v->next = views;
+    views = v;
+    pthread_mutex_unlock(&lock);
+    return p;
+}
+
+WINAPI void *k32_MapViewOfFileEx(HANDLE hm, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *base)
+{
+    if (base) {
+        set_error(ERROR_INVALID_ADDRESS);
+        return NULL;
+    }
+    return k32_MapViewOfFile(hm, access, hi, lo, n);
+}
+
+WINAPI BOOL k32_UnmapViewOfFile(const void *p)
+{
+    pthread_mutex_lock(&lock);
+    struct view **pp = &views, *v;
+    while ((v = *pp) && v->base != p) pp = &v->next;
+    if (!v) {
+        pthread_mutex_unlock(&lock);
+        set_error(ERROR_INVALID_ADDRESS);
+        return FALSE;
+    }
+    *pp = v->next;
+    pthread_mutex_unlock(&lock);
+    munmap(v->base, v->len);
+    free(v);
+    return TRUE;
+}
+
+WINAPI BOOL k32_FlushViewOfFile(const void *p, SIZE_T n)
+{
+    uintptr_t start = (uintptr_t)p & ~0xfffull;
+    if (msync((void *)start, n ? n + ((uintptr_t)p - start) : 4096, MS_SYNC) < 0) return fail_errno();
+    return TRUE;
+}
