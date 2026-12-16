@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: winrun disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: winrun check-pe disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -490,6 +490,39 @@ check-boot: kernel $(DITTO_CPIO)
 # back by matching each cell against the font (Hangul input end to end).
 check-screen: kernel $(DITTO_CPIO)
 	@timeout 300 python3 tools/screentest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+
+# Windows programs on Ditto: user/w64/test/pecheck.exe, built here with
+# clang and lld-link for Windows (no Windows SDK or C library needed), and
+# the Windows build of ripgrep when the build machine has one (RG_EXE).
+# See tools/petest.py.  Without clang and lld-link the test is skipped.
+PE_CC      ?= clang
+PE_LINK    ?= lld-link
+PE_DLLTOOL ?= llvm-dlltool
+PE_DIR     := $(BUILD)/pe
+PE_CHECK   := $(PE_DIR)/pecheck.exe
+PE_LIBS    := $(patsubst user/w64/test/%.def,$(PE_DIR)/%.lib,$(wildcard user/w64/test/*.def))
+RG_EXE     ?= $(firstword $(wildcard /opt/*/lib/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/x64-win32/rg.exe))
+
+$(PE_DIR)/%.lib: user/w64/test/%.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386:x86-64 -d $< -l $@
+
+$(PE_DIR)/pecheck.obj: user/w64/test/pecheck.c user/w64/test/win.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
+	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Werror -c $< -o $@
+
+$(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x400000 /out:$@ $^
+
+check-pe: kernel $(DITTO_CPIO)
+	@if command -v $(PE_CC) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
+	    $(MAKE) --no-print-directory $(PE_CHECK) && \
+	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(RG_EXE); \
+	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU
 # monitor and check the screen dumps.  See tools/wintest.py.

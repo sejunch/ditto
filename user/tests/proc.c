@@ -5,6 +5,7 @@
  */
 #include "t.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -252,6 +253,34 @@ T(groups_and_sessions)
     CHECK(WIFSIGNALED(st));
 }
 
+/* A pipeline's second command joins the group of the first even when the
+ * first has already exited: the group lives on while its leader is a
+ * zombie (Linux does the same; shells depend on it). */
+T(pgrp_outlives_its_leader_until_reaped)
+{
+    int st;
+    pid_t a = fork();
+    if (a == 0) _exit(0);
+    CHECK_EQ(setpgid(a, a), 0);
+    msleep(50);                                     /* a is now a zombie */
+    pid_t b = fork();
+    if (b == 0) { for (;;) pause(); }
+    CHECK_EQ(setpgid(b, a), 0);
+    CHECK_EQ(getpgid(b), a);
+    CHECK_EQ(waitpid(a, &st, 0), a);
+    /* with the leader reaped, b keeps the group alive and is waited by it */
+    CHECK_EQ(kill(-a, SIGKILL), 0);
+    CHECK_EQ(waitpid(-a, &st, 0), b);
+    CHECK(WIFSIGNALED(st));
+    /* now the group is gone */
+    pid_t c = fork();
+    if (c == 0) { for (;;) pause(); }
+    CHECK_EQ(setpgid(c, a), -1);
+    CHECK_EQ(errno, EPERM);
+    kill(c, SIGKILL);
+    waitpid(c, &st, 0);
+}
+
 /* Re-executed modes, entered through argv[1]. */
 T(waitid_reports_state_changes)
 {
@@ -319,7 +348,8 @@ int main(int argc, char **argv)
         TCASE(many_children), TCASE(wnohang_and_rusage), TCASE(getppid_and_orphans),
         TCASE(killed_by_signal), TCASE(stop_and_continue), TCASE(vfork_shares_until_exec),
         TCASE(execve_runs_program), TCASE(exec_closes_cloexec), TCASE(shebang_script),
-        TCASE(groups_and_sessions), TCASE(waitid_reports_state_changes),
+        TCASE(groups_and_sessions), TCASE(pgrp_outlives_its_leader_until_reaped),
+        TCASE(waitid_reports_state_changes),
     };
     return t_run("proc", cases, sizeof cases / sizeof cases[0]);
 }

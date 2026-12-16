@@ -186,7 +186,8 @@ struct pe_image {
 
 extern struct pe_image w64_image;
 extern struct peb w64_peb;
-extern int w64_trace;               /* WINRUN_TRACE=1: log every call by name */
+extern int w64_trace;
+extern const char *w64_self;            /* the winrun program itself */               /* WINRUN_TRACE=1: log every call by name */
 
 /* loader.c */
 struct teb *w64_new_teb(void *stack_low, void *stack_high);

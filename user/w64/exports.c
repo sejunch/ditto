@@ -172,7 +172,7 @@ static void *trace_stub(const char *dll, const char *name, void *fn)
 {
     char *what;
     if (asprintf(&what, "%s!%s", dll, name) < 0) w64_die("out of memory");
-    uint8_t *code = code_alloc(320), *p = code;
+    uint8_t *code = code_alloc(384), *p = code;
     /* save the argument registers, rax, rsi, rdi and every xmm register */
     static const uint8_t save[] = {
         0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x50, 0x56, 0x57,     /* push rcx rdx r8 r9 rax rsi rdi */
@@ -191,7 +191,7 @@ static void *trace_stub(const char *dll, const char *name, void *fn)
     p = emit(p, restore, sizeof restore);
     p = emit_imm64(p, MOV_R11, (uint64_t)fn);
     p = emit(p, "\x41\xff\xe3", 3);         /* jmp *%r11 */
-    if (p > code + 320) w64_die("trace stub too long");
+    if (p > code + 384) w64_die("trace stub too long");
     return code;
 }
 

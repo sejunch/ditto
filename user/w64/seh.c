@@ -273,6 +273,20 @@ __asm__(
             "    mov %rsp,%rdi\n"                                                                                  \
             "    lea 0x4e0(%rsp),%rsi\n"                                                                           \
             "    call " #cfunc "\n"                                                                                \
+            /* rsi, rdi and xmm6-15 belong to the Windows caller, and the C                                        \
+             * function (System V) may have used them: put them back */                                             \
+            "    mov 0xa8(%rsp),%rsi\n"                                                                            \
+            "    mov 0xb0(%rsp),%rdi\n"                                                                            \
+            "    movdqu 0x200(%rsp),%xmm6\n"                                                                     \
+            "    movdqu 0x210(%rsp),%xmm7\n"                                                                     \
+            "    movdqu 0x220(%rsp),%xmm8\n"                                                                     \
+            "    movdqu 0x230(%rsp),%xmm9\n"                                                                     \
+            "    movdqu 0x240(%rsp),%xmm10\n"                                                                    \
+            "    movdqu 0x250(%rsp),%xmm11\n"                                                                    \
+            "    movdqu 0x260(%rsp),%xmm12\n"                                                                    \
+            "    movdqu 0x270(%rsp),%xmm13\n"                                                                    \
+            "    movdqu 0x280(%rsp),%xmm14\n"                                                                    \
+            "    movdqu 0x290(%rsp),%xmm15\n"                                                                    \
             "    add $0x4d8,%rsp\n"                                                                                \
             "    ret\n")
 
@@ -1049,13 +1063,16 @@ void w64_backtrace_c(struct context *c, uint64_t *args)
     struct dispatcher_context d;
     ULONG got = 0, h = 0;
     memset(&d, 0, sizeof d);
+    /* walk a copy: the stub gives the caller back its registers from c */
+    static __thread struct context w;
+    w = *c;
     /* the first frame is the caller's */
-    for (ULONG i = 0; got < n && c->rip && i < 4096; i++) {
+    for (ULONG i = 0; got < n && w.rip && i < 4096; i++) {
         if (i >= skip) {
-            outp[got++] = (void *)c->rip;
-            h += (ULONG)c->rip;
+            outp[got++] = (void *)w.rip;
+            h += (ULONG)w.rip;
         }
-        if (!in_image(c->rip) || !virtual_unwind(UNW_FLAG_NHANDLER, &d, c)) break;
+        if (!in_image(w.rip) || !virtual_unwind(UNW_FLAG_NHANDLER, &d, &w)) break;
     }
     if (hash) *hash = h;
     c->rax = got;
@@ -1079,6 +1096,18 @@ __asm__(".text\n"
         "    lea 0x4e0(%rsp),%rsi\n"
         "    call w64_backtrace_c\n"
         "    mov 0x78(%rsp),%rax\n"
+        "    mov 0xa8(%rsp),%rsi\n"
+        "    mov 0xb0(%rsp),%rdi\n"
+        "    movdqu 0x200(%rsp),%xmm6\n"
+        "    movdqu 0x210(%rsp),%xmm7\n"
+        "    movdqu 0x220(%rsp),%xmm8\n"
+        "    movdqu 0x230(%rsp),%xmm9\n"
+        "    movdqu 0x240(%rsp),%xmm10\n"
+        "    movdqu 0x250(%rsp),%xmm11\n"
+        "    movdqu 0x260(%rsp),%xmm12\n"
+        "    movdqu 0x270(%rsp),%xmm13\n"
+        "    movdqu 0x280(%rsp),%xmm14\n"
+        "    movdqu 0x290(%rsp),%xmm15\n"
         "    add $0x4d8,%rsp\n"
         "    ret\n");
 

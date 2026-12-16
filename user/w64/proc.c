@@ -804,12 +804,13 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
         if (pe) {
             /* the Windows program sees exactly the command line asked for */
             setenv("WINRUN_CMDLINE", ucmd ? ucmd : uapp, 1);
-            char *wn[argc + 3];
+            char *wn[argc + 4];
             wn[0] = "winrun";
-            wn[1] = prog;
-            for (int i = 1; i < argc; i++) wn[i + 1] = argv[i];
-            wn[argc + 1] = NULL;
-            execv("/bin/winrun", wn);
+            wn[1] = "--";
+            wn[2] = prog;
+            for (int i = 1; i < argc; i++) wn[i + 2] = argv[i];
+            wn[argc + 2] = NULL;
+            execv(w64_self, wn);
         } else {
             /* a Ditto program: PATH goes back to Ditto's form */
             const char *p = env_get("PATH");

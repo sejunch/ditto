@@ -77,16 +77,18 @@ static void itimer_real_fire(struct ktimer *tm)
 
 /* ---- process groups ---- */
 
-struct pgrp_scan { int pgid, sid; bool found; bool orphaned; };
+struct pgrp_scan { int pgid, sid; bool found; bool orphaned; bool zombies; };
 
 static void scan_pgrp(struct task *t, void *arg)
 {
     struct pgrp_scan *s = arg;
     if (!t->group || !task_is_leader(t) || t->state == TASK_DEAD) return;
-    if (t->state == TASK_ZOMBIE && t->group->nr_threads == 0) return;
+    bool zombie = t->state == TASK_ZOMBIE && t->group->nr_threads == 0;
+    if (zombie && !s->zombies) return;
     if (s->pgid && t->group->pgid != s->pgid) return;
     if (s->sid && t->group->sid != s->sid) return;
     s->found = true;
+    if (zombie) return;
     /* A group is orphaned if no member has a parent in a different group
      * of the same session (POSIX 2.2.2.52). */
     struct task *p = t->parent;
@@ -94,16 +96,19 @@ static void scan_pgrp(struct task *t, void *arg)
         s->orphaned = false;
 }
 
+/* As on Linux, a process group lasts until its last member is reaped: a
+ * shell puts the second command of a pipeline into the group of the first
+ * even when the first has already exited (and is a zombie). */
 bool pgrp_exists_in_session(int pgid, int sid)
 {
-    struct pgrp_scan s = { pgid, sid, false, true };
+    struct pgrp_scan s = { pgid, sid, false, true, true };
     for_each_task(scan_pgrp, &s);
     return s.found;
 }
 
 int pgrp_is_orphaned(int pgid)
 {
-    struct pgrp_scan s = { pgid, 0, false, true };
+    struct pgrp_scan s = { pgid, 0, false, true, false };
     for_each_task(scan_pgrp, &s);
     return s.found && s.orphaned;
 }

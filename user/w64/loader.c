@@ -355,8 +355,24 @@ static void usage(void)
     exit(2);
 }
 
+/* winrun's own file, to start Windows children with */
+const char *w64_self = "/bin/winrun";
+
+static void find_self(const char *argv0)
+{
+    static char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+        buf[n] = 0;
+        w64_self = buf;
+    } else if (argv0 && strchr(argv0, '/') && realpath(argv0, buf)) {
+        w64_self = buf;
+    }
+}
+
 int main(int argc, char **argv)
 {
+    find_self(argv[0]);
     const char *lang = getenv("LANG");
     quiet_ko = lang && !strncmp(lang, "en", 2);
     int i = 1;

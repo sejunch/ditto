@@ -1,0 +1,568 @@
+/*
+ * pecheck.exe: a Windows program that tests Ditto's Windows layer.
+ *
+ * Built on the build machine with clang for x86_64-pc-windows-msvc and
+ * lld-link, with no C library at all: everything it does goes through
+ * kernel32, ntdll and shell32 as a Windows program's would.  It prints a
+ * line per check ("통과" or "실패") and exits with the number of
+ * failures.  It is linked at 0x400000, where winrun itself lives, so the
+ * loader has to move it and apply its relocations.
+ *
+ *   pecheck.exe              run every check
+ *   pecheck.exe child ...    (used by the process check) echo arguments
+ *   pecheck.exe crash        touch address 0 with no handler
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "win.h"
+
+int _fltused;
+
+/* clang may call these for struct copies and zeroing */
+void *memset(void *d, int c, SIZE_T n)
+{
+    volatile unsigned char *p = d;
+    while (n--) *p++ = (unsigned char)c;
+    return d;
+}
+
+void *memcpy(void *d, const void *s, SIZE_T n)
+{
+    volatile unsigned char *p = d;
+    const unsigned char *q = s;
+    while (n--) *p++ = *q++;
+    return d;
+}
+
+/* ---- output ---- */
+
+static HANDLE out;
+
+static void put(const char *s)
+{
+    DWORD n = 0, w;
+    while (s[n]) n++;
+    WriteFile(out, s, n, &w, NULL);
+}
+
+static void putw(const WCHAR *s)
+{
+    char buf[1024];
+    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, buf, sizeof buf, NULL, NULL);
+    if (n > 0) put(buf);
+}
+
+static void putn(long long v)
+{
+    char b[24];
+    int i = 23;
+    int neg = v < 0;
+    unsigned long long u = neg ? -(unsigned long long)v : (unsigned long long)v;
+    b[i] = 0;
+    do b[--i] = '0' + u % 10; while (u /= 10);
+    if (neg) b[--i] = '-';
+    put(b + i);
+}
+
+static void puthex(unsigned long long v)
+{
+    char b[20];
+    int i = 19;
+    b[i] = 0;
+    do b[--i] = "0123456789abcdef"[v & 15]; while (v >>= 4);
+    put("0x");
+    put(b + i);
+}
+
+static int failures, checks;
+
+static void check(int ok, const char *what)
+{
+    checks++;
+    if (!ok) failures++;
+    put(ok ? "통과: " : "실패: ");
+    put(what);
+    if (!ok) {
+        put(" (마지막 오류 ");
+        putn(GetLastError());
+        put(")");
+    }
+    put("\n");
+}
+
+static int weq(const WCHAR *a, const WCHAR *b)
+{
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+
+static int wends(const WCHAR *s, const WCHAR *tail)
+{
+    int n = lstrlenW(s), m = lstrlenW(tail);
+    return n >= m && weq(s + n - m, tail);
+}
+
+static int ceq(const char *a, const char *b)
+{
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+
+/* ---- static thread-local storage, with a TLS callback ----
+ *
+ * The C library normally supplies _tls_used, the TLS directory; here it
+ * is written out.  The linker sorts .tls$ and .CRT$XL? sections by name. */
+ULONG _tls_index;
+#pragma section(".tls", read, write)
+#pragma section(".tls$ZZZ", read, write)
+__declspec(allocate(".tls")) char _tls_start = 0;
+__declspec(allocate(".tls$ZZZ")) char _tls_end = 0;
+
+typedef void (WINAPI *TLS_CB)(void *, DWORD, void *);
+static volatile long attach_calls, thread_attach_calls;
+static void WINAPI tls_cb(void *mod, DWORD why, void *res)
+{
+    (void)mod, (void)res;
+    if (why == 1) attach_calls++;
+    if (why == 2) _InterlockedIncrement(&thread_attach_calls);
+}
+#pragma section(".CRT$XLA", read)
+#pragma section(".CRT$XLB", read)
+#pragma section(".CRT$XLZ", read)
+__declspec(allocate(".CRT$XLA")) const TLS_CB __xl_a = 0;
+__declspec(allocate(".CRT$XLB")) const TLS_CB __xl_b = tls_cb;
+__declspec(allocate(".CRT$XLZ")) const TLS_CB __xl_z = 0;
+
+#pragma section(".rdata$T", read)
+__declspec(allocate(".rdata$T")) const struct {
+    ULONGLONG start, end, index, callbacks;
+    DWORD zero_fill, characteristics;
+} _tls_used = {
+    (ULONGLONG)&_tls_start, (ULONGLONG)&_tls_end, (ULONGLONG)&_tls_index, (ULONGLONG)(&__xl_a + 1), 0, 0
+};
+
+static __declspec(thread) int tls_counter = 42;
+static __declspec(thread) char tls_zero[64];
+
+/* ---- checks ---- */
+
+static void check_basics(void)
+{
+    check(attach_calls == 1, "TLS 콜백이 프로세스 시작 때 한 번 불림");
+    check(tls_counter == 42 && tls_zero[63] == 0, "정적 TLS 변수의 초기값");
+    /* relocations: the address of a function, taken from data */
+    static void (*const fp)(const char *) = put;
+    check((ULONG_PTR)fp == (ULONG_PTR)&put, "재배치된 함수 포인터");
+    HMODULE self = GetModuleHandleW(NULL);
+    check(self != NULL && (ULONG_PTR)self != 0x400000, "0x400000에서 다른 주소로 옮겨 실림");
+    WCHAR path[512];
+    DWORD n = GetModuleFileNameW(NULL, path, 512);
+    check(n > 0 && wends(path, L"pecheck.exe"), "GetModuleFileNameW");
+    check(GetACP() == 65001, "ANSI 코드 페이지는 UTF-8");
+    struct { DWORD size, major, minor, build, platform; WCHAR csd[128]; } v = {sizeof v};
+    check(RtlGetVersion(&v) == 0 && v.major == 10, "RtlGetVersion은 윈도우 10");
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    check(si.page_size == 4096 && si.granularity == 65536 && si.ncpu >= 1, "GetSystemInfo");
+    LONGLONG f = 0, a = 0, b = 0;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    Sleep(20);
+    QueryPerformanceCounter(&b);
+    check(f > 0 && (b - a) * 1000 / f >= 15, "QueryPerformanceCounter와 Sleep");
+    void *k = GetModuleHandleW(L"kernel32.dll");
+    check(k && GetProcAddress(k, "CreateFileW") != NULL && GetProcAddress(k, "NoSuchFunction") == NULL,
+          "GetProcAddress");
+}
+
+static void check_console(void)
+{
+    DWORD mode, w = 0;
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (GetConsoleMode(h, &mode)) {
+        BOOL ok = WriteConsoleW(h, L"콘솔에 한글: 가나다 ✓\n", 15, &w, NULL);
+        check(ok && w == 15, "WriteConsoleW로 한글 출력");
+    } else {
+        put("콘솔에 한글: 가나다 ✓ (콘솔이 아님)\n");
+    }
+    check(GetConsoleOutputCP() == 65001, "콘솔 코드 페이지는 UTF-8");
+    char u8[64];
+    int n = WideCharToMultiByte(CP_UTF8, 0, L"천세준", -1, u8, sizeof u8, NULL, NULL);
+    WCHAR back[16];
+    int m = MultiByteToWideChar(CP_UTF8, 0, u8, -1, back, 16);
+    check(n == 10 && m == 4 && weq(back, L"천세준"), "UTF-8과 UTF-16 변환");
+}
+
+static void check_files(void)
+{
+    WCHAR tmp[300];
+    check(GetTempPathW(300, tmp) > 0, "GetTempPathW");
+    SetCurrentDirectoryW(tmp);
+    CreateDirectoryW(L"pe_시험", NULL);
+    check(SetCurrentDirectoryW(L"pe_시험"), "한글 이름 디렉터리를 만들고 들어감");
+    HANDLE h = CreateFileW(L"자료.txt", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    check(h != INVALID_HANDLE_VALUE, "CreateFileW로 파일을 만듦");
+    DWORD w = 0, r = 0;
+    const char text[] = "첫 줄\r\n둘째 줄\r\n";
+    check(WriteFile(h, text, sizeof text - 1, &w, NULL) && w == sizeof text - 1, "WriteFile");
+    LONGLONG pos = -1, size = -1;
+    check(SetFilePointerEx(h, 4, &pos, FILE_BEGIN) && pos == 4, "SetFilePointerEx");
+    char buf[64] = {0};
+    check(ReadFile(h, buf, 3, &r, NULL) && r == 3 && ceq(buf, "줄"), "ReadFile은 옮긴 위치부터 읽음");
+    check(GetFileSizeEx(h, &size) && size == (LONGLONG)sizeof text - 1, "GetFileSizeEx");
+    SetFilePointerEx(h, 0, NULL, FILE_END);
+    r = 99;
+    check(ReadFile(h, buf, 10, &r, NULL) && r == 0, "파일 끝에서 ReadFile은 0바이트");
+    SetFilePointerEx(h, 5, NULL, FILE_BEGIN);
+    check(SetEndOfFile(h) && GetFileSizeEx(h, &size) && size == 5, "SetEndOfFile");
+    CloseHandle(h);
+
+    check(CreateFileW(L"자료.txt", GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_FILE_EXISTS, "CREATE_NEW는 있는 파일에 ERROR_FILE_EXISTS");
+    check(CreateFileW(L"없는파일", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_FILE_NOT_FOUND, "없는 파일은 ERROR_FILE_NOT_FOUND");
+    check(CreateFileW(L"없는곳\\x", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_PATH_NOT_FOUND, "없는 디렉터리는 ERROR_PATH_NOT_FOUND");
+    WCHAR msg[256];
+    DWORD ml = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, 2, 0, msg, 256, NULL);
+    check(ml > 0 && msg[0] == L'지', "FormatMessageW는 한국어 오류 문장");
+    if (ml) {
+        put("  오류 2: ");
+        putw(msg);
+    }
+
+    check(CopyFileW(L"자료.txt", L"사본.txt", TRUE), "CopyFileW");
+    check(MoveFileExW(L"사본.txt", L"옮김.txt", MOVEFILE_REPLACE_EXISTING), "MoveFileExW");
+    check(GetFileAttributesW(L"사본.txt") == INVALID_FILE_ATTRIBUTES, "옮긴 뒤 옛 이름은 없음");
+    CreateDirectoryW(L"속", NULL);
+    check(GetFileAttributesW(L"속") & FILE_ATTRIBUTE_DIRECTORY, "GetFileAttributesW: 디렉터리");
+
+    WIN32_FIND_DATAW fd;
+    HANDLE s = FindFirstFileW(L"*.txt", &fd);
+    int found = 0, both = 0;
+    if (s != INVALID_HANDLE_VALUE) {
+        do {
+            found++;
+            if (weq(fd.name, L"자료.txt") || weq(fd.name, L"옮김.txt")) both++;
+        } while (FindNextFileW(s, &fd));
+        check(GetLastError() == ERROR_NO_MORE_FILES, "FindNextFileW는 ERROR_NO_MORE_FILES로 끝남");
+        FindClose(s);
+    }
+    check(found == 2 && both == 2, "FindFirstFileW(*.txt)는 두 파일을 찾음");
+
+    WCHAR full[300];
+    check(GetFullPathNameW(L"..\\pe_시험\\자료.txt", 300, full, NULL) > 0 && wends(full, L"\\pe_시험\\자료.txt") &&
+          full[1] == L':', "GetFullPathNameW는 드라이브 문자가 붙은 경로");
+
+    /* a file mapping sees what the file holds */
+    h = CreateFileW(L"자료.txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE map = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    const char *view = map ? MapViewOfFile(map, 4 /* FILE_MAP_READ */, 0, 0, 0) : NULL;
+    check(view && view[0] == text[0] && view[4] == text[4], "CreateFileMappingW와 MapViewOfFile");
+    if (view) UnmapViewOfFile(view);
+    if (map) CloseHandle(map);
+    CloseHandle(h);
+
+    check(DeleteFileW(L"자료.txt") && DeleteFileW(L"옮김.txt") && RemoveDirectoryW(L"속"), "DeleteFileW와 RemoveDirectoryW");
+    SetCurrentDirectoryW(L"..");
+    check(RemoveDirectoryW(L"pe_시험"), "빈 디렉터리 지우기");
+}
+
+static void check_memory(void)
+{
+    char *p = VirtualAlloc(NULL, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    check(p && ((ULONG_PTR)p & 0xffff) == 0, "VirtualAlloc은 64K 경계의 주소");
+    if (p) {
+        p[0] = 1, p[(1 << 20) - 1] = 2;
+        DWORD old;
+        check(VirtualProtect(p, 4096, PAGE_READONLY, &old) && old == PAGE_READWRITE, "VirtualProtect");
+        check(VirtualFree(p, 0, MEM_RELEASE), "VirtualFree");
+    }
+    HANDLE heap = GetProcessHeap();
+    char *a = HeapAlloc(heap, 8 /* HEAP_ZERO_MEMORY */, 100);
+    int zero = a != NULL;
+    for (int i = 0; a && i < 100; i++) zero &= a[i] == 0;
+    check(zero, "HeapAlloc(HEAP_ZERO_MEMORY)");
+    a[99] = 7;
+    a = HeapReAlloc(heap, 0, a, 100000);
+    check(a && a[99] == 7 && HeapSize(heap, 0, a) >= 100000, "HeapReAlloc과 HeapSize");
+    check(HeapFree(heap, 0, a), "HeapFree");
+}
+
+/* ---- threads ---- */
+
+static CRITICAL_SECTION cs;
+static long shared_count;
+static SRWLOCK srw;
+static CONDITION_VARIABLE cv;
+static int ready;
+static DWORD tls_slot;
+
+static DWORD WINAPI worker(void *arg)
+{
+    int id = (int)(ULONG_PTR)arg;
+    TlsSetValue(tls_slot, (void *)(ULONG_PTR)(id + 100));
+    tls_counter = id;   /* each thread has its own copy */
+    for (int i = 0; i < 20000; i++) {
+        EnterCriticalSection(&cs);
+        shared_count++;
+        LeaveCriticalSection(&cs);
+    }
+    AcquireSRWLockExclusive(&srw);
+    while (!ready) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0);
+    ReleaseSRWLockExclusive(&srw);
+    int ok = tls_counter == id && (ULONG_PTR)TlsGetValue(tls_slot) == (ULONG_PTR)id + 100;
+    return ok ? (DWORD)id : 1000;
+}
+
+static volatile LONG apc_ran;
+static void WINAPI apc(ULONG_PTR v)
+{
+    apc_ran = (LONG)v;
+}
+
+static void check_threads(void)
+{
+    InitializeCriticalSection(&cs);
+    tls_slot = TlsAlloc();
+    HANDLE t[4];
+    for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, worker, (void *)(ULONG_PTR)(i + 1), 0, NULL);
+    Sleep(50);
+    AcquireSRWLockExclusive(&srw);
+    ready = 1;
+    WakeAllConditionVariable(&cv);
+    ReleaseSRWLockExclusive(&srw);
+    DWORD wr = WaitForMultipleObjects(4, t, TRUE, 20000);
+    check(wr == WAIT_OBJECT_0, "WaitForMultipleObjects로 스레드 네 개를 기다림");
+    int codes = 1;
+    for (int i = 0; i < 4; i++) {
+        DWORD c = 0;
+        GetExitCodeThread(t[i], &c);
+        codes &= c == (DWORD)i + 1;
+        CloseHandle(t[i]);
+    }
+    check(codes, "스레드마다 자기 TLS 값 (TlsAlloc과 __declspec(thread))");
+    check(shared_count == 80000, "임계 구역으로 지킨 카운터");
+    check(tls_counter == 42, "주 스레드의 TLS 변수는 그대로");
+    check(thread_attach_calls >= 4, "스레드가 생길 때 TLS 콜백");
+    DeleteCriticalSection(&cs);
+
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(WaitForSingleObject(ev, 30) == WAIT_TIMEOUT, "신호 없는 이벤트는 시간 초과");
+    SetEvent(ev);
+    check(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0, "SetEvent 뒤에는 바로 통과");
+    CloseHandle(ev);
+    HANDLE sem = CreateSemaphoreW(NULL, 0, 2, NULL);
+    LONG prev = -1;
+    check(ReleaseSemaphore(sem, 2, &prev) && prev == 0 && WaitForSingleObject(sem, 0) == 0 &&
+          WaitForSingleObject(sem, 0) == 0 && WaitForSingleObject(sem, 0) == WAIT_TIMEOUT, "세마포어");
+    CloseHandle(sem);
+    HANDLE mx = CreateMutexW(NULL, TRUE, NULL);
+    check(WaitForSingleObject(mx, 0) == 0 && ReleaseMutex(mx) && ReleaseMutex(mx) && !ReleaseMutex(mx),
+          "뮤텍스는 재진입하고 소유자만 놓음");
+    CloseHandle(mx);
+
+    HANDLE me = NULL;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, 0, FALSE, 2);
+    check(me != NULL && QueueUserAPC(apc, me, 7) && SleepEx(0, TRUE) == 0xC0 /* WAIT_IO_COMPLETION */ &&
+          apc_ran == 7, "QueueUserAPC와 SleepEx(경보 가능)");
+    if (me) CloseHandle(me);
+}
+
+/* ---- structured exception handling ---- */
+
+static volatile int finally_ran;
+static volatile int zero;
+
+static int filter(DWORD code, DWORD want)
+{
+    return code == want ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static __declspec(noinline) void inner_raise(void)
+{
+    __try {
+        RaiseException(0xE0001234, 0, 0, NULL);
+    } __finally {
+        finally_ran++;
+    }
+}
+
+/* clang's __try sees exceptions only from calls (as MSVC without /EHa),
+ * so the faults happen in functions of their own */
+static __declspec(noinline) void write_null(void)
+{
+    *(volatile int *)0 = 1;
+}
+
+static __declspec(noinline) int divide(int a, int b)
+{
+    return a / b;
+}
+
+static __declspec(noinline) int deep(int n)
+{
+    if (n == 0) {
+        volatile int *p = (int *)(ULONG_PTR)0x10;
+        return *p;
+    }
+    return deep(n - 1) + 1;
+}
+
+static volatile LONG veh_calls;
+static LONG WINAPI veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->record->code == EXCEPTION_BREAKPOINT) {
+        veh_calls++;
+        /* step over int3 and carry on */
+        *(DWORD64 *)((char *)ep->context + 0xf8) += 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void check_seh(void)
+{
+    int caught = 0;
+    DWORD code = 0;
+    __try {
+        write_null();
+    } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        caught = 1;
+    }
+    check(caught && code == EXCEPTION_ACCESS_VIOLATION, "__try/__except로 잘못된 메모리 접근을 잡음");
+
+    caught = 0;
+    __try {
+        caught = divide(10, zero);
+    } __except (filter(GetExceptionCode(), EXCEPTION_INT_DIVIDE_BY_ZERO)) {
+        caught = -1;
+    }
+    check(caught == -1, "0으로 나누기를 잡음");
+
+    caught = 0;
+    finally_ran = 0;
+    __try {
+        inner_raise();
+    } __except (filter(GetExceptionCode(), 0xE0001234)) {
+        caught = 1;
+    }
+    check(caught && finally_ran == 1, "RaiseException과, 되감으며 도는 __finally");
+
+    caught = 0;
+    __try {
+        __try {
+            deep(20);
+        } __except (filter(GetExceptionCode(), 0xE0000000)) {
+            caught = 2;     /* not this one */
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        caught = 1;
+    }
+    check(caught == 1, "스무 겹 깊은 곳의 예외를 바깥 처리기가 잡음");
+
+    void *h = AddVectoredExceptionHandler(1, veh);
+    __debugbreak();
+    __debugbreak();
+    RemoveVectoredExceptionHandler(h);
+    check(veh_calls == 2, "벡터 예외 처리기가 int3를 넘기고 계속함");
+
+    void *frames[16];
+    WORD nf = RtlCaptureStackBackTrace(0, 16, frames, NULL);
+    check(nf >= 2, "RtlCaptureStackBackTrace");
+}
+
+/* ---- processes and pipes ---- */
+
+static void check_process(const WCHAR *self)
+{
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE rd, wr;
+    check(CreatePipe(&rd, &wr, &sa, 0), "CreatePipe");
+    WCHAR cmd[600];
+    int n = 0;
+    cmd[n++] = '"';
+    for (const WCHAR *p = self; *p; p++) cmd[n++] = *p;
+    /* three backslashes and a quote: one backslash and a quote */
+    const WCHAR *rest = L"\" child \"두 단어\" a\\\\\\\"b";
+    for (const WCHAR *p = rest; *p; p++) cmd[n++] = *p;
+    cmd[n] = 0;
+    STARTUPINFOW si = {sizeof si};
+    si.flags = STARTF_USESTDHANDLES;
+    si.in = GetStdHandle(STD_INPUT_HANDLE);
+    si.out = wr;
+    si.err = wr;
+    PROCESS_INFORMATION pi;
+    SetEnvironmentVariableW(L"PECHECK_VALUE", L"환경 변수 값");
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    check(ok, "CreateProcessW로 자기 자신을 실행");
+    CloseHandle(wr);
+    char buf[512];
+    DWORD got = 0, r;
+    while (got < sizeof buf - 1 && ReadFile(rd, buf + got, sizeof buf - 1 - got, &r, NULL) && r) got += r;
+    buf[got] = 0;
+    check(GetLastError() == ERROR_BROKEN_PIPE || got > 0, "파이프는 끝에서 ERROR_BROKEN_PIPE");
+    CloseHandle(rd);
+    if (ok) {
+        check(WaitForSingleObject(pi.process, 20000) == 0, "자식 프로세스를 기다림");
+        DWORD code = 0;
+        GetExitCodeProcess(pi.process, &code);
+        check(code == 3, "자식의 종료 코드");
+        CloseHandle(pi.process);
+        CloseHandle(pi.thread);
+    }
+    check(ceq(buf, "인자 3개|두 단어|a\\\"b|환경 변수 값\n"), "자식이 받은 인자와 환경 변수");
+    if (!ceq(buf, "인자 3개|두 단어|a\\\"b|환경 변수 값\n")) {
+        put("  받은 것: ");
+        put(buf);
+    }
+}
+
+static int child(void)
+{
+    int argc;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    char num[2] = {(char)('0' + argc - 1), 0};
+    put("인자 ");
+    put(num);
+    put("개");
+    for (int i = 2; i < argc; i++) {
+        put("|");
+        putw(argv[i]);
+    }
+    WCHAR v[64];
+    put("|");
+    if (GetEnvironmentVariableW(L"PECHECK_VALUE", v, 64)) putw(v);
+    put("\n");
+    LocalFree(argv);
+    return argc - 1;
+}
+
+void start(void)
+{
+    out = GetStdHandle(STD_OUTPUT_HANDLE);
+    int argc;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc >= 2 && weq(argv[1], L"child")) ExitProcess(child());
+    if (argc >= 2 && weq(argv[1], L"crash")) {
+        put("이제 0번지를 씁니다\n");
+        *(volatile int *)0 = 1;
+        ExitProcess(0);
+    }
+    put("pecheck: Ditto의 윈도우 호환 층 검사\n");
+    check_basics();
+    check_console();
+    check_files();
+    check_memory();
+    check_threads();
+    check_seh();
+    check_process(argv[0]);
+    put("검사 ");
+    putn(checks);
+    put("개 중 실패 ");
+    putn(failures);
+    put("개\n");
+    (void)puthex;
+    ExitProcess(failures);
+}
