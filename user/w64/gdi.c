@@ -2595,8 +2595,44 @@ WINAPI int gdi32_GetDeviceCaps(HANDLE h, int i)
     return 0;
 }
 
-/* OpenGL's pixel formats: none here */
-WINAPI int gdi32_ChoosePixelFormat(HANDLE dc, const void *pfd) { return 0; }
-WINAPI BOOL gdi32_SetPixelFormat(HANDLE dc, int fmt, const void *pfd) { return FALSE; }
-WINAPI int gdi32_DescribePixelFormat(HANDLE dc, int fmt, UINT n, void *pfd) { return 0; }
-WINAPI BOOL gdi32_SwapBuffers(HANDLE dc) { return FALSE; }
+/* OpenGL's pixel formats: there is one, drawn by gl.c (opengl32) */
+typedef struct {
+    WORD nSize, nVersion;
+    DWORD dwFlags;
+    BYTE iPixelType, cColorBits, cRedBits, cRedShift, cGreenBits, cGreenShift, cBlueBits, cBlueShift, cAlphaBits,
+        cAlphaShift, cAccumBits, cAccumRedBits, cAccumGreenBits, cAccumBlueBits, cAccumAlphaBits, cDepthBits,
+        cStencilBits, cAuxBuffers, iLayerType, bReserved;
+    DWORD dwLayerMask, dwVisibleMask, dwDamageMask;
+} PIXELFORMATDESCRIPTOR;
+
+WINAPI int gdi32_ChoosePixelFormat(HANDLE dc, const void *pfd) { return pfd ? 1 : 0; }
+WINAPI BOOL gdi32_SetPixelFormat(HANDLE dc, int fmt, const void *pfd) { return fmt == 1; }
+WINAPI int gdi32_GetPixelFormat(HANDLE dc) { return O_type(dc, O_DC) ? 1 : 0; }
+
+WINAPI int gdi32_DescribePixelFormat(HANDLE dc, int fmt, UINT n, void *out)
+{
+    if (out && fmt == 1 && n >= sizeof(PIXELFORMATDESCRIPTOR)) {
+        /* 32-bit colour (8 bits of alpha), 24 bits of depth, double
+         * buffered, drawn into a window; no stencil or accumulation */
+        PIXELFORMATDESCRIPTOR p = { .nSize = sizeof p, .nVersion = 1, .dwFlags = 0x4 | 0x20 | 0x1, .cColorBits = 32,
+                                    .cRedBits = 8, .cRedShift = 16, .cGreenBits = 8, .cGreenShift = 8,
+                                    .cBlueBits = 8, .cAlphaBits = 8, .cAlphaShift = 24, .cDepthBits = 24 };
+        memcpy(out, &p, sizeof p);
+    }
+    return 1;                           /* how many there are */
+}
+
+WINAPI BOOL gdi32_SwapBuffers(HANDLE dc) { return gl_swap(dc); }
+
+HANDLE gdi_dc_window(HANDLE dc)
+{
+    gui_lock();
+    gobj *o = O_type(dc, O_DC);
+    HANDLE w = o && o->u.dc.window ? o->u.dc.hwnd : NULL;
+    gui_unlock();
+    return w;
+}
+
+WINAPI HANDLE user32_WindowFromDC(HANDLE dc) { return gdi_dc_window(dc); }
+
+const uint8_t *gdi_glyph(uint32_t cp, int *w) { return glyph(cp, w); }

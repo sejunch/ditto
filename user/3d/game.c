@@ -372,7 +372,7 @@ static int box_hidden(const view *v, const float mn[3], const float mx[3], float
     return all != 0;
 }
 
-static void billboard(r3d *r, const view *v, float x, float y, float z, float size, float spin, float cr, float cg,
+static void billboard(const game_gfx *r, const view *v, float x, float y, float z, float size, float spin, float cr, float cg,
                       float cb, const r3d_tex *t)
 {
     float c = cosf(spin) * size, s = sinf(spin) * size;
@@ -385,11 +385,11 @@ static void billboard(r3d *r, const view *v, float x, float y, float z, float si
     for (int i = 0; i < 4; i++) vs[i] = (r3d_vert){ q[i].x, q[i].y, q[i].z, uv[i][0], uv[i][1], cr, cg, cb };
     static const uint16_t idx[6] = { 0, 1, 2, 0, 2, 3 };
     /* glows aren't dimmed by fog: they show the way from afar */
-    r3d_draw(r, &v->vp, vs, 4, idx, 6, t, R3D_ADD | R3D_CULL_NONE | R3D_NO_MIPMAP | R3D_NO_FOG);
+    r->draw(r->ctx, &v->vp, vs, 4, idx, 6, t, R3D_ADD | R3D_CULL_NONE | R3D_NO_MIPMAP | R3D_NO_FOG);
 }
 
 /* an octahedron, turned and stretched: a crystal */
-static void draw_crystal(r3d *r, const view *v, const crystal *c, float t)
+static void draw_crystal(const game_gfx *r, const view *v, const crystal *c, float t)
 {
     static const float pts[6][3] = { { 0, 1.6f, 0 }, { 0, -1.6f, 0 }, { 1, 0, 0 }, { 0, 0, 1 }, { -1, 0, 0 }, { 0, 0, -1 } };
     static const uint16_t faces[8][3] = { { 0, 3, 2 }, { 0, 4, 3 }, { 0, 5, 4 }, { 0, 2, 5 },
@@ -409,11 +409,11 @@ static void draw_crystal(r3d *r, const view *v, const crystal *c, float t)
             idx[f * 3 + k] = (uint16_t)(f * 3 + k);
         }
     }
-    r3d_draw(r, &v->vp, vs, 24, idx, 24, tex[ART_CRYSTAL], R3D_NO_FOG);
+    r->draw(r->ctx, &v->vp, vs, 24, idx, 24, tex[ART_CRYSTAL], R3D_NO_FOG);
     billboard(r, v, c->x, y, c->z, 0.9f + 0.1f * sinf(t * 3), 0, 0.25f, 0.6f, 0.9f, tex[ART_GLOW]);
 }
 
-static void draw_shade(r3d *r, const game *g, const view *v, const shade *s)
+static void draw_shade(const game_gfx *r, const game *g, const view *v, const shade *s)
 {
     enum { SEG = 10, RING = 6 };
     r3d_vert vs[(SEG + 1) * (RING + 1)];
@@ -441,7 +441,7 @@ static void draw_shade(r3d *r, const game *g, const view *v, const shade *s)
             idx[k++] = a; idx[k++] = c; idx[k++] = b;
             idx[k++] = b; idx[k++] = c; idx[k++] = d;
         }
-    r3d_draw(r, &v->vp, vs, n, idx, k, tex[ART_SHADE], 0);
+    r->draw(r->ctx, &v->vp, vs, n, idx, k, tex[ART_SHADE], 0);
     /* two eyes, toward the player */
     float dx = v->eye.x - s->x, dz = v->eye.z - s->z, d = sqrtf(dx * dx + dz * dz) + 1e-6f;
     dx /= d;
@@ -454,26 +454,34 @@ static void draw_shade(r3d *r, const game *g, const view *v, const shade *s)
 
 static const unsigned cave_tex[NTEX_CAVE] = { ART_WALL, ART_FLOOR, ART_CEIL };
 
-/* draw the world as the player sees it */
-void game_render(game *g, r3d *r)
+/* draw the world as the player sees it, through gx (r3d, or another 3D library) */
+void game_render_gfx(game *g, const game_gfx *gx)
 {
+    const game_gfx *r = gx;
     cave *cv = &g->cv;
     view v;
     float bob = sinf(g->bob) * 0.05f;
+    game_frame fr;
     v.eye = v3_make(g->x, g->y + EYE + bob, g->z);
-    float aspect = (float)r->w / r->h, fovy = aspect > 1.5f ? 1.0f : 1.15f;
-    v.vp = m4_mul(m4_perspective(fovy, aspect), m4_camera(v.eye, g->yaw, g->pitch));
+    fr.eye = v.eye;
+    fr.yaw = g->yaw;
+    fr.pitch = g->pitch;
+    fr.aspect = (float)gx->w / gx->h;
+    fr.fovy = fr.aspect > 1.5f ? 1.0f : 1.15f;
+    fr.near = gx->near;
+    fr.camera = m4_camera(v.eye, g->yaw, g->pitch);
+    v.vp = m4_mul(m4_perspective(fr.fovy, fr.aspect), fr.camera);
     float cy = cosf(g->yaw), sy = sinf(g->yaw), cp = cosf(g->pitch), sp = sinf(g->pitch);
     v.fwd = v3_make(sy * cp, sp, -cy * cp);
     v.right = v3_make(cy, 0, sy);
     v.up = v3_cross(v.right, v.fwd);
     v.lantern = 7 + g->hp / 100 * 4 + 0.3f * sinf(g->t * 9) * sinf(g->t * 5.3f);
 
-    uint32_t dark = 0x06070b;
-    r->fog_color = dark;
-    r->fog_near = 5;
-    r->fog_far = 26;
-    r3d_clear(r, getenv("DCAVE_HOLES") ? 0xff00ff : dark);
+    fr.fog_color = 0x06070b;
+    fr.fog_near = 5;
+    fr.fog_far = 26;
+    fr.clear = getenv("DCAVE_HOLES") ? 0xff00ff : fr.fog_color;
+    gx->begin(gx->ctx, &fr);
 
     /* rock, chunk by chunk */
     for (int cz = 0; cz < NCHUNK; cz++)
@@ -483,8 +491,8 @@ void game_render(game *g, r3d *r)
             /* past the fog, or out of the view */
             float nx = v.eye.x < ch->min[0] ? ch->min[0] : v.eye.x > ch->max[0] ? ch->max[0] : v.eye.x;
             float nz = v.eye.z < ch->min[2] ? ch->min[2] : v.eye.z > ch->max[2] ? ch->max[2] : v.eye.z;
-            if ((nx - v.eye.x) * (nx - v.eye.x) + (nz - v.eye.z) * (nz - v.eye.z) > r->fog_far * r->fog_far) continue;
-            if (box_hidden(&v, ch->min, ch->max, r->near)) continue;
+            if ((nx - v.eye.x) * (nx - v.eye.x) + (nz - v.eye.z) * (nz - v.eye.z) > fr.fog_far * fr.fog_far) continue;
+            if (box_hidden(&v, ch->min, ch->max, fr.near)) continue;
             for (int t = 0; t < NTEX_CAVE; t++) {
                 cave_mesh *m = &ch->mesh[t];
                 if (!m->ni) continue;
@@ -495,7 +503,7 @@ void game_render(game *g, r3d *r)
                     lit(g, &v, cvv->x, cvv->y, cvv->z, cvv->nx, cvv->ny, cvv->nz, &lr, &lg, &lb);
                     vs[i] = (r3d_vert){ cvv->x, cvv->y, cvv->z, cvv->u, cvv->v, lr, lg, lb };
                 }
-                r3d_draw(r, &v.vp, vs, m->nv, m->idx, m->ni, tex[cave_tex[t]], 0);
+                r->draw(r->ctx, &v.vp, vs, m->nv, m->idx, m->ni, tex[cave_tex[t]], 0);
             }
         }
 
@@ -529,6 +537,29 @@ void game_render(game *g, r3d *r)
     }
 }
 
+
+/* ---- the r3d back end ---- */
+
+static void r3d_begin(void *ctx, const game_frame *f)
+{
+    r3d *r = ctx;
+    r->fog_color = f->fog_color;
+    r->fog_near = f->fog_near;
+    r->fog_far = f->fog_far;
+    r3d_clear(r, f->clear);
+}
+
+static void r3d_out(void *ctx, const m4 *vp, const r3d_vert *verts, int nverts, const uint16_t *idx, int nidx,
+                    const r3d_tex *t, unsigned flags)
+{
+    r3d_draw(ctx, vp, verts, nverts, idx, nidx, t, flags);
+}
+
+void game_render(game *g, r3d *r)
+{
+    game_gfx gx = { r, r->w, r->h, r->near, r3d_begin, r3d_out };
+    game_render_gfx(g, &gx);
+}
 
 /* ---- the HUD ---- */
 
@@ -836,6 +867,11 @@ void game_look(game *g, float dyaw, float dpitch)
 
 int game_bench(uint32_t seed, int frames, int w, int h, const char *shot, int posed)
 {
+    return game_bench_out(seed, frames, w, h, shot, posed, NULL);
+}
+
+int game_bench_out(uint32_t seed, int frames, int w, int h, const char *shot, int posed, const game_bench_to *to)
+{
     static game g;
     memset(&g, 0, sizeof g);
     g.bench = 1;
@@ -859,7 +895,10 @@ int game_bench(uint32_t seed, int frames, int w, int h, const char *shot, int po
         }
         game_step(&g, &in);
         double t0 = game_now_ms();
-        game_render(&g, &r);
+        if (to)
+            game_render_gfx(&g, to->gx);
+        else
+            game_render(&g, &r);
         double ms = game_now_ms() - t0;
         total += ms;
         if (ms > worst) worst = ms;
@@ -867,12 +906,14 @@ int game_bench(uint32_t seed, int frames, int w, int h, const char *shot, int po
         drawn += r.tris_drawn;
         pixels += r.pixels;
     }
+    if (to) to->read(to->gx->ctx, px);      /* its picture in place of r3d's */
     uint32_t hsh = 2166136261u;
     for (int i = 0; i < w * h; i++) hsh = (hsh ^ px[i]) * 16777619u;
-    printf("dcave 시험: %dx%d, %d장, 한 장에 평균 %.2f ms (가장 오래 %.2f ms), 초당 %.1f장\n", w, h, frames,
-           total / frames, worst, 1000 * frames / total);
-    printf("한 장에 삼각형 평균 %llu개 중 %llu개를 그림, 점 %llu개\n", (unsigned long long)(tris / frames),
-           (unsigned long long)(drawn / frames), (unsigned long long)(pixels / frames));
+    printf("%s 시험: %dx%d, %d장, 한 장에 평균 %.2f ms (가장 오래 %.2f ms), 초당 %.1f장\n", to ? to->name : "dcave", w,
+           h, frames, total / frames, worst, 1000 * frames / total);
+    if (!to)
+        printf("한 장에 삼각형 평균 %llu개 중 %llu개를 그림, 점 %llu개\n", (unsigned long long)(tris / frames),
+               (unsigned long long)(drawn / frames), (unsigned long long)(pixels / frames));
     int open = 0;
     for (int z = 0; z < CAVE_N; z++)
         for (int x = 0; x < CAVE_N; x++) open += g.cv.open[z][x];

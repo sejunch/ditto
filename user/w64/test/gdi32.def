@@ -36,3 +36,8 @@ RestoreDC
 IntersectClipRect
 SetViewportOrgEx
 GdiFlush
+ChoosePixelFormat
+SetPixelFormat
+DescribePixelFormat
+GetPixelFormat
+SwapBuffers

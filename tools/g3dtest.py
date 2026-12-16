@@ -2,7 +2,8 @@
 """g3dtest: Ditto's software 3D renderer and the game "빛 동굴" (dcave).
 
     python3 tools/g3dtest.py build/ditto.bin build/ditto-initramfs.cpio \\
-        build/user/3d/r3dtest build/user/3d/dcave [build/pe/dcave.exe build/user/w64/winrun]
+        build/user/3d/r3dtest build/user/3d/dcave \\
+        [build/pe/dcave.exe build/user/w64/winrun [build/pe/dcave_gl.exe]]
 
 1. The same static programs run on this machine first: r3dtest's checks
    and the hash of its scene, and the hash of the last picture of a
@@ -21,6 +22,12 @@ machine through winrun, on Ditto from the shell, both ending on the very
 same picture as the Ditto build, and from the start menu's sixth row in a
 window of its own.
 
+With dcave_gl.exe, the game drawn through OpenGL 1.1 (opengl32 and glu32,
+Ditto's own CPU renderer) is checked too: its picture of a posed scene is
+held against the Ditto renderer's (two renderers, so close rather than
+equal), it runs on Ditto from the shell, and it is played from the start
+menu's seventh row.
+
 SPDX-License-Identifier: MIT
 """
 import os
@@ -30,6 +37,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+GL_BENCH = ["--bench", "30", "--seed", "3", "--size", "320x240"]
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dittovm  # noqa: E402
@@ -53,7 +62,38 @@ def field(text, pattern):
     return m.group(1) if m else None
 
 
-def host_runs(r3dtest, dcave, exe=None, winrun=None):
+def read_ppm(path):
+    data = open(path, "rb").read()
+    parts = data.split(maxsplit=4)
+    return int(parts[1]), int(parts[2]), parts[4]
+
+
+def host_gl(dcave, gl, env):
+    """The OpenGL build against the Ditto renderer, on one posed scene."""
+    with tempfile.TemporaryDirectory(prefix="g3dgl.") as tmp:
+        ref, pic = os.path.join(tmp, "r3d.ppm"), os.path.join(tmp, "gl.ppm")
+        r = subprocess.run([dcave] + GL_BENCH + ["--pose", "--shot", ref], capture_output=True, text=True, timeout=120)
+        g = subprocess.run([env["WINRUN"], gl] + GL_BENCH + ["--pose", "--shot", pic], capture_output=True, text=True,
+                           timeout=300, env=env)
+        ok = r.returncode == 0 and g.returncode == 0 and os.path.exists(ref) and os.path.exists(pic)
+        check("host_dcave_gl_bench_runs", ok and "OpenGL" in g.stdout, g.stdout.splitlines() + [g.stderr])
+        if not ok:
+            return
+        print("      " + g.stdout.splitlines()[0])
+        w, h, a = read_ppm(ref)
+        w2, h2, b = read_ppm(pic)
+        if (w, h) != (w2, h2) or len(a) != len(b):
+            check("host_dcave_gl_picture_matches_r3d", False, [(w, h), (w2, h2)])
+            return
+        diff = [abs(x - y) for x, y in zip(a, b)]
+        mean = sum(diff) / len(diff)
+        far = sum(1 for i in range(0, len(diff), 3) if max(diff[i:i + 3]) > 48) / (w * h)
+        check("host_dcave_gl_picture_matches_r3d", mean < 4 and far < 0.01,
+              ["mean difference %.2f, %.3f%% of pixels off by more than 48" % (mean, far * 100)])
+        print("      OpenGL과 Ditto 렌더러의 그림 차이: 평균 %.2f, 크게 다른 화소 %.3f%%" % (mean, far * 100))
+
+
+def host_runs(r3dtest, dcave, exe=None, winrun=None, gl=None):
     print("이 컴퓨터에서:")
     t = subprocess.run([r3dtest], capture_output=True, text=True, timeout=120)
     check("host_r3dtest_passes", t.returncode == 0 and "실패 0개" in t.stdout, t.stdout.splitlines()[-4:])
@@ -69,10 +109,12 @@ def host_runs(r3dtest, dcave, exe=None, winrun=None):
         check("host_dcave_exe_same_picture_as_dcave", w.returncode == 0 and h == cave_hash,
               w.stdout.splitlines() + [w.stderr, cave_hash])
         print("      " + "\n      ".join(w.stdout.splitlines()[:2]))
+        if gl:
+            host_gl(dcave, gl, dict(env, WINRUN=winrun))
     return field(t.stdout, r"그림 해시: ([0-9a-f]{8})"), cave_hash
 
 
-def serial_runs(kernel, initrd, r3d_hash, cave_hash, exe=None):
+def serial_runs(kernel, initrd, r3d_hash, cave_hash, exe=None, gl=None):
     print("Ditto (직렬 콘솔):")
     m = dittovm.Ditto(kernel, initrd)
     try:
@@ -103,6 +145,12 @@ def serial_runs(kernel, initrd, r3d_hash, cave_hash, exe=None):
             check("ditto_dcave_exe_same_picture_as_host", status == 0 and h == cave_hash,
                   out.splitlines() + [cave_hash])
             print("      " + "\n      ".join(out.splitlines()[:2]))
+
+        if gl:
+            out, status = m.run("/bin/dcave_gl.exe " + " ".join(GL_BENCH[:4]), 900)
+            check("ditto_dcave_gl_bench_runs", status == 0 and "OpenGL" in out and "그림 해시" in out,
+                  out.splitlines())
+            print("      " + "\n      ".join(out.splitlines()[:1]))
 
         check("ditto_rr_replays_the_walk_exactly", s1 == 0 and s2 == 0 and len(game_lines(rec)) == 4 and
               game_lines(rec) == game_lines(rep), game_lines(rec) + ["--"] + game_lines(rep) + [rep[-300:]])
@@ -202,7 +250,7 @@ def play(m, p, desk, row, name, tag):
 LOG = [None]
 
 
-def screen_runs(kernel, initrd, exe):
+def screen_runs(kernel, initrd, exe, gl=None):
     print("Ditto (화면):")
     with tempfile.TemporaryDirectory(prefix="g3dtest.") as tmp:
         m = st.Machine(kernel, initrd, tmp)
@@ -223,21 +271,27 @@ def screen_runs(kernel, initrd, exe):
                 # in a window of its own through winrun's user32 and gdi32
                 time.sleep(2)
                 play(m, p, desk, 5, "dcave.exe", "windows_game_")
+            if gl:
+                # the seventh row: drawn through opengl32 and glu32
+                time.sleep(2)
+                play(m, p, desk, 6, "dcave_gl.exe", "opengl_game_")
         finally:
             m.stop()
 
 
 def main():
-    if len(sys.argv) not in (5, 7):
+    if len(sys.argv) not in (5, 7, 8):
         print(__doc__)
         return 2
     kernel, initrd, r3dtest, dcave = sys.argv[1:5]
-    exe = winrun = None
-    if len(sys.argv) == 7:
-        exe, winrun = sys.argv[5:]
-    r3d_hash, cave_hash = host_runs(r3dtest, dcave, exe, winrun)
-    serial_runs(kernel, initrd, r3d_hash, cave_hash, exe)
-    screen_runs(kernel, initrd, exe)
+    exe = winrun = gl = None
+    if len(sys.argv) >= 7:
+        exe, winrun = sys.argv[5:7]
+    if len(sys.argv) == 8:
+        gl = sys.argv[7]
+    r3d_hash, cave_hash = host_runs(r3dtest, dcave, exe, winrun, gl)
+    serial_runs(kernel, initrd, r3d_hash, cave_hash, exe, gl)
+    screen_runs(kernel, initrd, exe, gl)
     bad = results.count(False)
     print("g3dtest: %d개 중 %d개 통과" % (len(results), len(results) - bad))
     return 1 if bad else 0

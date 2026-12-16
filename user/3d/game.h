@@ -97,6 +97,32 @@ void game_step(game *g, const game_input *in);
 /* Turn the view (mouse look). */
 void game_look(game *g, float dyaw, float dpitch);
 void game_render(game *g, r3d *r);
+
+/* One frame as game_render_gfx sees it: the camera and the fog. */
+typedef struct {
+    v3 eye;
+    float yaw, pitch;           /* as m4_camera's */
+    float fovy, aspect, near;   /* as m4_perspective's; nothing nearer than near */
+    m4 camera;                  /* m4_camera(eye, yaw, pitch): world to eye */
+    uint32_t clear;             /* the colour to clear the picture to */
+    uint32_t fog_color;
+    float fog_near, fog_far;    /* by distance in front of the eye */
+} game_frame;
+
+/* Where the world is drawn: r3d (game_render), or any other 3D library.
+ * draw gets what r3d_draw does: world-space triangles, vp being the
+ * frame's whole transform, light 1.0 = the texel as it is (up to 4.0),
+ * and r3d's flags.  The textures are game_make_art's, the same pointers
+ * from frame to frame, so a back end may keep its own copies. */
+typedef struct {
+    void *ctx;
+    int w, h;
+    float near;
+    void (*begin)(void *ctx, const game_frame *f);
+    void (*draw)(void *ctx, const m4 *vp, const r3d_vert *verts, int nverts, const uint16_t *idx, int nidx,
+                 const r3d_tex *t, unsigned flags);
+} game_gfx;
+void game_render_gfx(game *g, const game_gfx *gx);
 /* r's picture made s times bigger into dst (w x h pixels). */
 void game_scale_up(uint32_t *dst, int w, int h, int stride, const r3d *r, int s);
 void game_hud_draw(game *g, game_hud *h, float fps, float ms);
@@ -104,5 +130,13 @@ void game_script_input(game *g, game_script *sc, game_input *in);
 /* --bench: draw `frames` pictures of the scripted walk, print the speed and
  * the picture's hash; save the last one to `shot` (PPM) if given. */
 int game_bench(uint32_t seed, int frames, int w, int h, const char *shot, int posed);
+/* The same, drawn through another back end: gx (w x h), whose picture
+ * read copies out top-down as 0x00RRGGBB for the hash and the shot. */
+typedef struct {
+    const game_gfx *gx;
+    void (*read)(void *ctx, uint32_t *px);
+    const char *name;           /* in the report, for "dcave" */
+} game_bench_to;
+int game_bench_out(uint32_t seed, int frames, int w, int h, const char *shot, int posed, const game_bench_to *to);
 
 #endif

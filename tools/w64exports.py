@@ -21,6 +21,8 @@ PREFIX = {
     "shell32": "shell32",
     "user32": "user32",
     "gdi32": "gdi32",
+    "opengl32": "opengl32",
+    "glu32": "glu32",
     "ws2": "ws2_32",
     "ole32": "ole32",
     "shlwapi": "shlwapi",

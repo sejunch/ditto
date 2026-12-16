@@ -382,4 +382,25 @@ IMP int WINAPI IntersectClipRect(HDC, int, int, int, int);
 IMP BOOL WINAPI SetViewportOrgEx(HDC, int, int, POINT *);
 IMP BOOL WINAPI GdiFlush(void);
 
+/* OpenGL's pixel formats and SwapBuffers (gdi32) */
+typedef struct {
+    WORD nSize, nVersion;
+    DWORD dwFlags;
+    BYTE iPixelType, cColorBits, cRedBits, cRedShift, cGreenBits, cGreenShift, cBlueBits, cBlueShift, cAlphaBits,
+        cAlphaShift, cAccumBits, cAccumRedBits, cAccumGreenBits, cAccumBlueBits, cAccumAlphaBits, cDepthBits,
+        cStencilBits, cAuxBuffers, iLayerType, bReserved;
+    DWORD dwLayerMask, dwVisibleMask, dwDamageMask;
+} PIXELFORMATDESCRIPTOR;
+#define PFD_DOUBLEBUFFER 0x1
+#define PFD_DRAW_TO_WINDOW 0x4
+#define PFD_SUPPORT_OPENGL 0x20
+#define PFD_TYPE_RGBA 0
+#define PFD_MAIN_PLANE 0
+IMP int WINAPI ChoosePixelFormat(HDC, const PIXELFORMATDESCRIPTOR *);
+IMP BOOL WINAPI SetPixelFormat(HDC, int, const PIXELFORMATDESCRIPTOR *);
+IMP int WINAPI DescribePixelFormat(HDC, int, UINT, PIXELFORMATDESCRIPTOR *);
+IMP int WINAPI GetPixelFormat(HDC);
+IMP BOOL WINAPI SwapBuffers(HDC);
+IMP HWND WINAPI WindowFromDC(HDC);
+
 #endif

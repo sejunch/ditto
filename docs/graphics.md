@@ -95,8 +95,9 @@ QEMU TCG는 CPU를 소프트웨어로 흉내 내므로 호스트보다 열 배 �
 
 - 한 코어로만 그립니다. Ditto가 아직 여러 CPU를 쓰지 않습니다.
 - 그림자 맵, 법선 맵, 픽셀 단위 빛은 없습니다. 빛은 꼭짓점마다 계산합니다.
-- OpenGL, Vulkan, DirectX는 없습니다. 그래서 그래픽 카드 API를 쓰는 시중의 3D
-  게임은 아직 돌지 않습니다.
+- 그래픽 카드를 쓰지 않습니다. 윈도우 프로그램의 OpenGL 1.1은 CPU로 그려
+  주지만(아래 OpenGL판), Vulkan, DirectX, OpenGL 1.2 이상은 없어서 셰이더를 쓰는
+  요즘 3D 게임은 돌지 않습니다.
 
 ## 윈도우판
 
@@ -113,6 +114,25 @@ $ WINRUN_HEADLESS=1 build/user/w64/winrun build/pe/dcave.exe --bench 120 --seed 
 ```
 
 자세한 것은 [windows.md](windows.md)의 "창이 있는 프로그램"을 보세요.
+
+## OpenGL판
+
+세 번째 판 `dcave_gl.exe`(`user/3d/dcave_gl.c`)는 게임 부분은 그대로 두고
+그리기만 OpenGL 1.1로 합니다. 게임은 그릴 것을 그리기 백엔드(`game_gfx`: 한 장의
+시작과 그리기 호출 하나)에 넘기고, r3d 백엔드와 OpenGL 백엔드가 그것을 받습니다.
+OpenGL 쪽은 텍스처 객체와 밉맵, `gluPerspective`, 선형 안개, 정점 배열과
+`glDrawElements`를 쓰고, 1보다 밝은 빛은 더하기 블렌딩으로 여러 번 그립니다.
+OpenGL 자체는 Ditto가 CPU로 그립니다(`user/w64/gl.c`,
+[windows.md](windows.md)의 "OpenGL 1.1").
+
+두 렌더러라서 그림이 비트 단위로 같지는 않고, 같은 자리의 320×240 그림에서
+화소 차이가 평균 1.5(255 중)입니다. Ditto 안에서 320×240 한 장에 약 98 ms로,
+r3d를 쓰는 윈도우판(약 53 ms)의 두 배쯤 걸립니다.
+
+```
+$ WINRUN_HEADLESS=1 build/user/w64/winrun build/pe/dcave_gl.exe --bench 30 --seed 3
+dcave_gl (OpenGL) 시험: 320x240, 30장, ...
+```
 
 ## 시험
 
@@ -131,6 +151,10 @@ make check-3d
    winrun으로, Ditto 셸에서 `dcave.exe --bench`로 리눅스판과 같은 그림 해시가
    나오는지, 시작 메뉴의 "빛 동굴 (Windows 판)"이 창으로 열려 걷고 지도를
    보이고 Esc로 끝나는지.
+5. OpenGL판(`dcave_gl.exe`): 호스트에서 r3d 그림과 같은 자리를 찍어 차이가 작은지
+   (평균 4 미만, 48 넘게 다른 화소 1% 미만), Ditto 셸에서 시험 걷기가 도는지,
+   시작 메뉴의 "빛 동굴 (OpenGL 판)"이 창으로 열려 걷고 지도를 보이고 Esc로
+   끝나는지.
 
 ## 소스
 
@@ -142,5 +166,6 @@ user/3d/art.c, art.h   절차적 텍스처 (바위, 바닥, 천장, 수정, 그�
 user/3d/game.c, game.h 게임 (화면과 상관없는 부분)
 user/3d/dcave.c        Ditto(dwin)판 바깥 부분
 user/3d/dcave_win.c    윈도우(Win32)판 바깥 부분
+user/3d/dcave_gl.c     윈도우 OpenGL판 바깥 부분 (그리기 백엔드)
 tools/g3dtest.py       make check-3d
 ```

@@ -70,3 +70,4 @@ MsgWaitForMultipleObjects
 MessageBoxA
 GetClassNameW
 IsWindowEnabled
+WindowFromDC

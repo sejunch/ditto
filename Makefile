@@ -298,8 +298,9 @@ PE_LINK    ?= lld-link
 PE_DLLTOOL ?= llvm-dlltool
 HAVE_PE    := $(and $(shell command -v $(PE_CC)),$(shell command -v $(PE_LINK)),$(shell command -v $(PE_DLLTOOL)))
 ifneq ($(HAVE_PE),)
-IMAGE_EXES := $(BUILD)/pe/dcave.exe
-WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe
+IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe
+WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe bin/dcave_gl.exe=$(BUILD)/pe/dcave_gl.exe \
+	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe
 endif
 
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
@@ -314,7 +315,7 @@ win: $(WIN_BINS)
 # played in a window with the keyboard.  See tools/g3dtest.py.
 check-3d: kernel $(DITTO_CPIO)
 	@timeout 1500 python3 tools/g3dtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave \
-	    $(if $(HAVE_PE),$(IMAGE_EXES) $(WINRUN))
+	    $(if $(HAVE_PE),$(BUILD)/pe/dcave.exe $(WINRUN) $(BUILD)/pe/dcave_gl.exe)
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)
@@ -620,6 +621,21 @@ $(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.l
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
+# glcheck.exe: OpenGL (opengl32, glu32) drawn and read back, against
+# msvcrt.dll with the headers in user/w64/test/inc (GL/*.h: tools/glheaders.py)
+PE_GLCHECK := $(PE_DIR)/glcheck.exe
+$(PE_DIR)/glcheck.obj: user/w64/test/glcheck.c $(wildcard user/w64/test/inc/*.h user/w64/test/inc/GL/*.h) \
+	    user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers -Werror -c $< -o $@
+$(PE_GLCHECK): $(PE_DIR)/glcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib \
+	    $(PE_DIR)/gdi32.lib $(PE_DIR)/opengl32.lib $(PE_DIR)/glu32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
 # dcave.exe: the light cave game (user/3d) as a Windows program: the
 # game's core compiled unchanged for Windows, with the user32/gdi32
 # front end dcave_win.c, against msvcrt.dll (headers: user/w64/test/inc)
@@ -636,15 +652,25 @@ $(PE_DCAVE): $(PE_3D_OBJS) $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
+# dcave_gl.exe: the same game drawn with OpenGL 1.1 (opengl32, glu32)
+PE_DCAVE_GL := $(PE_DIR)/dcave_gl.exe
+PE_3DGL_OBJS := $(patsubst user/3d/%.c,$(PE_DIR)/3d/%.obj,user/3d/dcave_gl.c user/3d/game.c user/3d/cave.c user/3d/art.c \
+	    user/3d/r3d.c)
+$(PE_DIR)/3d/dcave_gl.obj: $(wildcard user/w64/test/inc/GL/*.h)
+$(PE_DCAVE_GL): $(PE_3DGL_OBJS) $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib \
+	    $(PE_DIR)/opengl32.lib $(PE_DIR)/glu32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
 
 check-pe: kernel $(DITTO_CPIO)
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) && \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) && \
 	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

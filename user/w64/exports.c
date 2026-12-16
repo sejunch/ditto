@@ -48,6 +48,8 @@ static const char *const groups[][5] = {
     {"user32", "user32", NULL, NULL},
     {"gdi32", "gdi32", NULL, NULL},
     {"msimg32", "gdi32", NULL, NULL},
+    {"opengl32", "opengl32", "gdi32", NULL},
+    {"glu32", "glu32", NULL, NULL},
     {"ws2_32", "ws2_32", NULL, NULL},
     {"ole32", "ole32", NULL, NULL},
     {"shlwapi", "shlwapi", NULL, NULL},

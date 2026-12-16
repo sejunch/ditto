@@ -88,4 +88,12 @@ BOOL gdi_fill_rect(HANDLE hdc, const RECT *r, HANDLE brush);
 int gdi_text_width(const WCHAR *s, int n, int scale);
 int gdi_text_height(int scale);
 
+/* gdi.c, for gl.c: the window a DC draws on (NULL for a memory DC), and
+ * a glyph of Ditto's font (rows of 1 or 2 bytes, the leftmost pixel in
+ * the top bit; gdi_text_height(1) rows) */
+HANDLE gdi_dc_window(HANDLE dc);
+const uint8_t *gdi_glyph(uint32_t cp, int *w);
+/* gl.c, for gdi.c: SwapBuffers */
+BOOL gl_swap(HANDLE dc);
+
 #endif

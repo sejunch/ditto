@@ -32,6 +32,10 @@ elsewhere: the loader must find them, bind them to each other, run their
 DllMain and TLS, and all of dlltest's checks must pass; then, with one
 DLL taken away, the program must not start and the message must name it.
 
+With glcheck=build/pe/glcheck.exe (user/w64/test/glcheck.c), an OpenGL
+program (opengl32, glu32: Ditto's CPU renderer) must pass all its checks,
+each read back from the frame with glReadPixels.
+
 With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
 program checks user32 and gdi32 with no window system running: classes,
 windows and child buttons, messages and timers, keys and clicks made with
@@ -61,6 +65,7 @@ The .exe files are run by name, as any program; the kernel hands them to
 SPDX-License-Identifier: MIT
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -261,6 +266,14 @@ def main():
                     ok(f"guicheck.exe (windows, messages, SendInput, timers, GDI drawing read back, MessageBox): {passed} checks passed")
                 else:
                     fail(f"guicheck.exe (status {st})", out)
+            if "glcheck" in EXTRA:
+                out, st = vm.run("/mnt/glcheck.exe", 300)
+                m = re.search(r"glcheck: (\d+)개 통과, (\d+)개 실패", out)
+                passed = int(m.group(1)) if m else 0
+                if st == 0 and m and m.group(2) == "0" and passed >= 55:
+                    ok(f"glcheck.exe (OpenGL 1.1 through opengl32 and glu32, read back with glReadPixels): {passed} checks passed")
+                else:
+                    fail(f"glcheck.exe (status {st})", out)
             for name in ("clipboard", "fastlist", "cli", "t64", "w64"):
                 if name not in EXTRA:
                     print(f"petest: {name}.exe not found; skipped")

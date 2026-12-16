@@ -344,6 +344,7 @@ static const struct menu_item menu[] = {
     { "그림판", "/bin/dpaint" },
     { "빛 동굴 (3D 게임)", "/bin/dcave" },
     { "빛 동굴 (Windows 판)", "/bin/dcave.exe" },
+    { "빛 동굴 (OpenGL 판)", "/bin/dcave_gl.exe" },
     { NULL, NULL },                             /* a line */
     { "창 시스템 끝내기", NULL },
 };

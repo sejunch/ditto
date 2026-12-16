@@ -112,6 +112,76 @@ $ dcave.exe                    # 창 시스템 안에서: 시작 메뉴의 "빛 
 $ dcave.exe --bench 120 --seed 3   # 창 없이 걷고 그림 해시만
 ```
 
+## OpenGL 1.1 (opengl32, glu32)
+
+![OpenGL판 빛 동굴이 Ditto의 창 시스템 안에서 도는 모습](img/dcave-gl.png)
+
+(`make check-3d`가 QEMU 안의 Ditto에서 시작 메뉴의 "빛 동굴 (OpenGL 판)"을 켜고
+W를 눌러 걸은 뒤 찍은 실제 화면입니다.)
+
+Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램의 OpenGL 호출은 winrun 안의
+`user/w64/gl.c`가 CPU로 그립니다. 프로그램은 진짜 윈도우에서처럼 `opengl32.dll`과
+`glu32.dll`을 가져다 쓰고, `ChoosePixelFormat`, `SetPixelFormat`, `wglCreateContext`,
+`wglMakeCurrent`로 창의 DC에 그릴 곳을 만든 뒤 `SwapBuffers`로 창에 보냅니다.
+
+되는 것은 OpenGL 1.1의 고정 기능 파이프라인 전체입니다. 함수 약 330개.
+
+- 행렬 세 가지와 스택, `glFrustum`·`glOrtho`, glu의 `gluPerspective`·`gluLookAt`·
+  `gluProject`·`gluUnProject`
+- 빛 8개(방향·점·스포트, 감쇠), 재질, `GL_COLOR_MATERIAL`, 양면 빛, 안개(선형, EXP, EXP2)
+- 텍스처: 2D, 밉맵(`gluBuild2DMipmaps`), 거르기 여섯 가지, 감싸기, 텍스처 객체,
+  `glTexSubImage2D`, `glCopyTexImage2D`, 환경 모드 네 가지
+- 블렌딩, 알파·깊이 검사, 시저, 색 마스크, 면 버리기, `glPolygonOffset`, 점·선·다각형
+  모드
+- 디스플레이 리스트, 정점 배열(`glDrawArrays`, `glDrawElements`, `glInterleavedArrays`)
+- `glReadPixels`, `glDrawPixels`(`glPixelZoom` 포함), `glBitmap`, `glRasterPos`
+- glu의 2차 곡면(구, 원기둥, 원판)
+
+삼각형은 클립 공간에서 여섯 면에 맞춰 자르고, 틈도 겹침도 없게(top-left 규칙)
+채우며, 색과 텍스처 좌표는 원근 보정을 합니다. 보통의 경우(알파 검사·색 마스크·
+삼선형 거르기가 없고, 텍스처 크기가 2의 거듭제곱)는 빠른 길을 탑니다. 한 줄의
+16화소마다 정확히 계산하고 그 사이는 고정소수점으로 이어 가며, 깊이 버퍼는
+24비트 정수입니다. 정확한 길과의 차이는 255단계 중 한두 단계이고,
+`DITTO_GL_EXACT=1`을 주면 모든 화소가 정확한 길을 탑니다.
+
+`glcheck.exe`(`user/w64/test/glcheck.c`)가 55가지를 그려서 `glReadPixels`로
+읽어 맞춰 봅니다. 공유 변에 빈틈이나 두 번 칠한 화소가 없는지, 깊이 값,
+밉맵 단계 선택, 빛의 세기, 안개, 리스트, 배열 같은 것들입니다. 호스트에서도,
+Ditto 안에서도 모두 통과합니다(`make check-pe`).
+
+### OpenGL판 "빛 동굴"
+
+`user/3d/dcave_gl.c`는 같은 게임을 OpenGL로 그리는 윈도우판입니다. 게임은
+그릴 것을 그리기 백엔드(`game_gfx`)에 넘기고, 이 판의 백엔드가 그것을 텍스처
+객체, 정점 배열, `glDrawElements`로 바꿉니다. 빛이 1보다 밝은 곳은 더하기
+블렌딩으로 두 번(많으면 네 번) 그립니다. 점수와 지도는 `glReadPixels`로 그림을
+받아 GDI 글자를 얹고 `glDrawPixels`로 돌려 놓습니다.
+
+두 렌더러의 그림은 같지 않고 가깝습니다. 같은 자리에서 찍은 320x240 그림의
+화소 차이는 평균 1.5(255 중), 크게(48 넘게) 다른 화소는 0.01% 아래입니다.
+`make check-3d`가 이 차이를 잽니다.
+
+속도는 솔직하게 적습니다.
+
+| 어디서 | 320x240 한 장 | 비고 |
+|---|---|---|
+| 호스트, Ditto 렌더러(dcave) | 약 2.5 ms | |
+| 호스트, OpenGL판 | 약 5.8 ms | 480x360에서 정확한 길 25.9 ms → 8.4 ms |
+| QEMU 안의 Ditto, 윈도우판(dcave.exe) | 약 53 ms | |
+| QEMU 안의 Ditto, OpenGL판 | 약 98 ms(초당 10장) | 처음 121 ms |
+
+QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터보다 20~30배
+느립니다. OpenGL판이 Ditto 렌더러보다 두 배쯤 느린 것은 OpenGL의 규칙(정점마다
+행렬 두 번, 클리핑, 깊이와 블렌딩을 규격대로)을 지키는 값입니다. 그래픽 카드가
+없으니, OpenGL 1.x 시절 게임이 이 방식으로 실제 속도를 내려면 진짜 하드웨어의
+여러 코어나 JIT 같은 다음 단계가 필요합니다.
+
+```sh
+$ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (OpenGL 판)"
+$ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
+$ glcheck.exe                          # OpenGL 검사 55가지
+```
+
 ## DLL
 
 대부분의 윈도우 프로그램은 자기 DLL을 함께 가져옵니다. winrun은 윈도우
@@ -195,10 +265,12 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 
 솔직하게 적습니다.
 
-- **DirectX, OpenGL, Vulkan**: 없습니다. GDI로 그리는 게임(위의 "빛 동굴"처럼
-  스스로 3D를 계산해 비트맵으로 그리는 것)은 되지만, 그래픽 카드 API를 쓰는
-  상용 윈도우 게임은 시작하지 못합니다. `ChoosePixelFormat` 같은 OpenGL 준비
-  함수는 실패를 돌려줘서 프로그램이 스스로 포기하게 합니다.
+- **DirectX, Vulkan, OpenGL 1.2 이상**: 없습니다. OpenGL은 1.1까지를 CPU로
+  그립니다(위). 확장(`wglGetProcAddress`는 NULL)과 스텐실·누적 버퍼, 피드백과
+  선택, 평가자, 텍스처 좌표 생성, 1D·3D 텍스처는 없고, 사용자 클리핑 평면
+  (`glClipPlane`)과 선 점무늬(`glLineStipple`)는 받기만 하고 무시해서, 이것들을 꼭 써야 하는
+  게임이나 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드 가속도
+  없어서 빠르지 않습니다.
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
@@ -224,7 +296,7 @@ make check-pe
 ```
 
 빌드한 컴퓨터의 clang, lld-link, llvm-dlltool로 `pecheck.exe`, `cxxcheck.exe`,
-`dlltest.exe`와 DLL들, `guicheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
+`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
 `user/w64/test/win.h`에 직접 적었습니다), ext4 디스크에 담아 Ditto를 부팅한 뒤
 Ditto의 셸에서 실행합니다. winrun은 정적 링크된 ELF이므로 리눅스 호스트에서도
 `build/user/w64/winrun 프로그램.exe`로 바로 돌려 볼 수 있습니다.

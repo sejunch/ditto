@@ -25,7 +25,7 @@ import screentest as st  # noqa: E402
 W, H = 1024, 768
 # Where things are on a 1024x768 screen (see user/win/server.c).
 START = (36, 753)                       # the 시작 button
-MENU_TOP = 478                          # 8 rows: H - 30 - 8 - 8 * 28 - 28
+MENU_TOP = 450                          # 9 rows: H - 30 - 8 - 9 * 28 - 28
 MENU_CLOCK = (100, MENU_TOP + 30 + 1 * 28 + 14)
 MENU_PAINT = (100, MENU_TOP + 30 + 3 * 28 + 14)
 PAINT = (124, 116)                      # the third window: where its picture starts
