@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: winrun check-pe check-3d check-quake disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -331,6 +331,22 @@ check-quake: kernel $(DITTO_CPIO) $(WINRUN)
 	    { [ $(QUAKE_OUT)/glquake.exe -nt ports/quake/glquake-ditto.patch ] || sh ports/quake/build.sh $(QUAKE_OUT); } && \
 	    timeout 3600 python3 tools/quaketest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) \
 	        $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME) $(if $(QUAKE_ALL_MAPS),--all-maps); \
+	fi
+
+# Quake III Arena's engine (ioquake3) and the OpenArena game, built as a
+# Windows .exe and three DLLs by ports/ioq3/build.sh and played on winrun
+# and on Ditto: a game with bots recorded and played back as a timedemo on
+# this machine, the same demo in Ditto, and the window on Ditto's screen.
+# The data is not in the tree: Q3_GAME=DIR names a directory with baseoa/
+# in it (ports/ioq3/data.sh fetches OpenArena's).  See ports/ioq3/README.md.
+Q3_OUT ?= $(BUILD)/ioq3
+check-q3: kernel $(DITTO_CPIO) $(WINRUN)
+	@if [ -z "$(Q3_GAME)" ]; then echo "check-q3: skipped (set Q3_GAME=DIR with baseoa/ in it, see ports/ioq3/README.md)"; \
+	elif ! command -v $(PE_CC) >/dev/null || ! command -v $(PE_LINK) >/dev/null || ! command -v $(PE_DLLTOOL) >/dev/null; then \
+	    echo "check-q3: skipped (needs clang, lld-link and llvm-dlltool)"; \
+	else \
+	    { [ $(Q3_OUT)/ioquake3.exe -nt ports/ioq3/sdl_ditto.c ] || sh ports/ioq3/build.sh $(Q3_OUT); } && \
+	    timeout 7200 python3 tools/q3test.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) $(Q3_OUT) $(Q3_GAME); \
 	fi
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc

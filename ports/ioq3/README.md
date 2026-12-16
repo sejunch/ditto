@@ -14,11 +14,55 @@ MSVC도 없이 clang과 Ditto의 헤더(`ports/sdk`)로 빌드하고, 가져오�
 |---|---|
 | 엔진 `ioquake3.exe` 빌드 | 됨. 엔진 120개 파일 + JPEG·zlib + `sdl_ditto.c`, 1.3MB |
 | 게임 모듈 3개(DLL) 빌드 | 됨. `qagamex86_64.dll`, `cgamex86_64.dll`, `uix86_64.dll` |
-| 호스트의 winrun에서 실행 | **아직 안 함.** 작업 환경의 자동 검사기가 이 실행을 막아서, 마왕님 확인을 기다리는 중 |
-| Ditto 안에서 실행 | 호스트 실행 다음 |
+| 이 컴퓨터의 winrun | **됨.** 메뉴, 맵, 봇 3명과 자유 대전, 데모 녹화와 재생(320x240에서 초당 40~70장, 녹화마다 장면이 다름), 엔진의 스크린샷 |
+| Ditto 안 (직렬 콘솔) | **됨.** 같은 데모가 끝까지, 호스트와 같은 장 수로 재생됨(초당 2~4장, KVM 없는 QEMU) |
+| Ditto의 창 시스템 | **됨.** 터미널에서 띄우면 자기 창을 열고 맵을 그림 |
 
-실행해 보기 전이라 "돈다"고 말할 수 없습니다. 아래는 빌드가 끝난 것까지의
-설명입니다.
+![Ditto의 창 시스템에서 도는 ioquake3와 OpenArena](../../docs/img/openarena-ditto.png)
+
+*Ditto의 터미널에서 `winrun ioquake3.exe ... +map oasago2`로 띄운 Quake III
+엔진(윈도우용 .exe 그대로)과 OpenArena. 그림은 winrun의 OpenGL이 CPU로
+그립니다.*
+
+![winrun에서 찍은 게임 화면](../../docs/img/openarena-winrun.png)
+
+*봇 셋과 하는 자유 대전, 640x480. 엔진의 `screenshot` 명령이
+`glReadPixels`로 읽어 저장한 그림입니다.*
+
+### 검사 (`make check-q3`)
+
+```sh
+make check-q3 Q3_GAME=DIR     # DIR 안에 baseoa/ (ports/ioq3/data.sh가 만듦)
+```
+
+[`tools/q3test.py`](../../tools/q3test.py)가 하는 일:
+
+1. **이 컴퓨터, winrun**: oasago2 맵에서 봇 셋(Sarge, Angelyss, Grism)과
+   자유 대전을 열고, 셋이 게임에 들어오는지 보고, 그 게임을 데모로 녹화합니다.
+   그 데모를 timedemo로 끝까지 재생하고 속도를 적습니다. 640x480에서 엔진의
+   스크린샷을 찍어 맵이 그려졌는지(색 수) 봅니다. 이때 `fs_debug`로 엔진이 연
+   파일을 모두 적어 둡니다.
+2. **Ditto, 직렬 콘솔**: 1에서 연 파일(약 700개, 52MB)과 .exe, DLL, 데모를
+   ext4 디스크에 담아 Ditto에서 같은 데모를 재생하고, 장 수가 호스트와 같은지
+   봅니다.
+3. **Ditto의 화면**: 창 시스템의 터미널에서 ioquake3를 띄워, 창이 열리고 맵이
+   그려지는지 화면을 읽어 봅니다.
+
+데이터에 들어 있는 OpenArena 데모(`flyby_*.dm_70`, `demo088-test1.dm_71`)는
+쓰지 않습니다. 앞의 것은 이 엔진이 읽지 않는 프로토콜 70이고, 뒤의 것은 다른
+판의 게임 코드로 녹화되어 이 게임 코드로는 아이템 번호가 맞지 않습니다
+(`CG_RegisterItemVisuals: itemNum 100 out of range`). 그래서 검사가 그때그때
+직접 녹화합니다.
+
+### 처음 실행하며 고친 것
+
+- **winrun의 OpenGL**: 하늘처럼 텍스처 좌표가 무한대(또는 NaN)가 되는 면에서
+  빠른 경로가 밉맵 층 번호를 `(int)lod`로 먼저 바꿔 `INT_MIN`층을 읽고
+  죽었습니다. 실수로 먼저 비교하도록 고치고 `glcheck`에 그런 삼각형을
+  넣었습니다.
+- OpenArena 데이터의 `botfiles/syn.c` 229번째 줄에 괄호가 하나 빠져 있어 봇
+  라이브러리가 경고를 냅니다(`expected ), found ,`). 데이터 쪽 문제라 고치지
+  않았고, 봇은 그대로 잘 돕니다.
 
 ## 무엇으로 만드나
 
@@ -90,12 +134,12 @@ Quake III의 게임 코드는 보통 QVM(가상 머신 바이트코드)으로 �
 ```sh
 make build/user/w64/winrun
 sh ports/ioq3/build.sh build/ioq3          # ioquake3와 게임 코드를 받아 빌드
-sh ports/ioq3/data.sh build/ioq3           # OpenArena 데이터(약 1.2GB)
+sh ports/ioq3/data.sh build/ioq3           # OpenArena 데이터(약 0.8GB)
 ```
 
 필요한 것: git, patch, python3, clang, lld-link, llvm-nm, llvm-dlltool.
 
-## 실행 (확인 후)
+## 실행
 
 ```sh
 cd build/ioq3
@@ -103,3 +147,9 @@ winrun ioquake3.exe +set fs_basepath . +set fs_homepath . \
     +set com_basegame baseoa +set com_standalone 1 \
     +set vm_game 0 +set vm_cgame 0 +set vm_ui 0 +set s_useOpenAL 0
 ```
+
+창 안에서 바로 맵을 열려면 `+map oasago2`, 봇을 넣으려면 게임 콘솔(`~`)에서
+`addbot sarge 3`처럼 씁니다. 화면 크기는 `+set r_mode -1 +set r_customwidth 640
++set r_customheight 480`. 프로토콜 71(ioquake3, OpenArena 0.8.8과 같음)로
+녹화한 데모는 `+demo 이름`으로 재생됩니다.
+

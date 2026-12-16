@@ -45,6 +45,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
 | **3D와 게임** | CPU로 그리는 3D 엔진 r3d(원근 보정 텍스처, 밉맵, 빛, 안개, 틈 없는 래스터화)와 1인칭 동굴 게임 "빛 동굴". 같은 게임을 윈도우 .exe로도, OpenGL로 그리는 .exe로도 빌드해 Ditto의 Win32 계층으로 창에 띄움. 호스트, Ditto, 윈도우판에서 같은 그림이 비트 단위로 나오고, 한 판을 녹화해 그대로 재생 (`make check-3d`, [docs/graphics.md](docs/graphics.md)) |
 | **GLQuake** | id Software의 GLQuake(1997, GPL 소스)를 윈도우 .exe 그대로 빌드해 Ditto 창 안에서 실행. 게임 데이터는 자유 데이터 LibreQuake를 소스에서 빌드. 데모 세 개를 끝까지 재생 (`make check-quake`, [ports/quake](ports/quake/README.md)) |
+| **Quake III 엔진** | Quake III Arena의 엔진(ioquake3, GPL)을 윈도우 .exe와 DLL로 빌드하고, SDL 대신 Win32 위에 새로 쓴 작은 층으로 돌림. 자유 게임 OpenArena로 봇과 대전, 데모 녹화·재생, Ditto 창 안에서 실행 (`make check-q3`, [ports/ioq3](ports/ioq3/README.md)) |
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
@@ -58,6 +59,10 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 ![Ditto의 창 시스템에서 도는 GLQuake](docs/img/glquake-ditto.png)
 
 *Ditto의 터미널에서 `winrun glquake.exe`로 띄운 GLQuake(윈도우용 .exe 그대로). 그림은 winrun의 OpenGL이 CPU로 그립니다.*
+
+![Ditto의 창 시스템에서 도는 Quake III 엔진과 OpenArena](docs/img/openarena-ditto.png)
+
+*Ditto의 터미널에서 `winrun ioquake3.exe`로 띄운 Quake III 엔진(ioquake3)과 OpenArena. 역시 윈도우용 .exe 그대로입니다.*
 
 ## 빠르게 해 보기
 
@@ -108,6 +113,7 @@ make check-pe         # 윈도우 프로그램 (ripgrep, C++ 예외, DLL, 창과
 make check-win        # 창 시스템을 키보드와 마우스로 써 보기
 make check-3d         # 3D 엔진과 게임: 호스트와 같은 그림인지, 녹화·재생, 화면에서 걷기
 make check-quake QUAKE_GAME=DIR  # GLQuake: 데모 끝까지, Ditto 안에서, 창에 그리기 (데이터는 ports/quake)
+make check-q3 Q3_GAME=DIR        # Quake III 엔진 + OpenArena: 봇 대전 녹화, 재생, Ditto 창 (데이터는 ports/ioq3)
 make check-fs check-disk check-das check-dld check-hanlang
 ```
 
@@ -162,7 +168,9 @@ own window system and a software 3D engine with a first-person cave game
 that draws bit-identical frames on the host, in Ditto, and as a Windows
 .exe running in a Ditto window. id Software's GLQuake (1997), built from its
 GPL source as an unmodified Win32 .exe, plays its demos to the end in a Ditto
-window on the free LibreQuake data (ports/quake). Its distinctive
+window on the free LibreQuake data (ports/quake), and the Quake III Arena
+engine (ioquake3) with the free OpenArena game runs the same way, bots,
+demos and all (ports/ioq3). Its distinctive
 feature is deterministic record and replay built into the kernel: record
 any process tree once, replay it exactly (time, randomness, file contents,
 signals, thread interleaving, network input), and step backwards through it

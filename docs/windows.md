@@ -36,6 +36,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox 71가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 시작 메뉴에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
+| ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
 
 ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
 도구에 딸려 온 것을 찾아서 씁니다. Ditto 저장소에는 들어 있지 않습니다.
@@ -279,12 +280,19 @@ GEQUAL 깊이 비교로 그려지는데, 처음에는 이것 때문에 모든 �
 Ditto 안의 값이 2.2 fps에서 3.4 fps로 올랐습니다.
 빌드, 데이터, 실행 방법은 [ports/quake](../ports/quake/README.md)에 있습니다.
 
-### Quake III Arena 엔진 (진행 중)
+### Quake III Arena 엔진
 
-ioquake3 엔진과 OpenArena 게임 코드를 윈도우 .exe와 DLL 세 개로 빌드하는
-데까지 왔습니다. SDL2는 Ditto가 윈도우 API 위에 새로 쓴 작은 층
-(`ports/ioq3/sdl_ditto.c`)으로 바꿨습니다. 아직 실행해 보지 않았습니다.
-상태와 빌드 방법은 [ports/ioq3](../ports/ioq3/README.md)에 있습니다.
+![Ditto의 창 시스템에서 도는 ioquake3와 OpenArena](img/openarena-ditto.png)
+
+Quake III Arena(1999)의 엔진을 이어 관리하는 ioquake3를 64비트 윈도우
+.exe로, 자유 게임 OpenArena의 게임 코드를 DLL 세 개로 빌드해 돌립니다.
+SDL 2는 Ditto가 윈도우 API 위에 새로 쓴 작은 층(`ports/ioq3/sdl_ditto.c`,
+함수 약 90개)으로 바꿨습니다. 봇 셋과 하는 대전을 녹화해 timedemo로
+재생하면 이 컴퓨터에서 320x240 초당 40~70장(녹화마다 장면이 다름), KVM
+없는 QEMU 안의 Ditto에서 같은 장 수로 초당 2~4장입니다. 창 시스템의 터미널에서 띄우면 자기 창에 맵을
+그립니다 (`make check-q3`). 이 게임을 처음 돌리며 winrun의 OpenGL에서
+무한대 텍스처 좌표로 죽는 버그를 하나 찾아 고쳤습니다. 빌드, 데이터,
+실행 방법은 [ports/ioq3](../ports/ioq3/README.md)에 있습니다.
 
 ## DLL
 
