@@ -39,7 +39,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 |---|---|
 | **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
 | **리눅스 호환** | 리눅스 시스템 호출, ELF 실행(동적 링크 포함), `/proc`, `chroot`. 우분투 24.04의 bash, coreutils, python3, perl, git, gcc, make, vim이 고치지 않고 돌아감 (`make check-linux`) |
-| **윈도우 호환** | 64비트 윈도우 프로그램(.exe)을 이름만 쳐서 실행. Wine 없이 kernel32·ntdll·C 런타임·user32·gdi32 등 함수 약 2,000개를 직접 짬. 창을 여는 프로그램은 Ditto 창 시스템 안에 자기 창으로 뜸. OpenGL 1.1(opengl32·glu32)을 CPU로 그려 줌. 프로그램이 가져온 DLL 불러오기, 구조적 예외, C++ 예외(FH3·FH4)와 RTTI. 윈도우용 ripgrep 등이 고치지 않고 돌아감 (`make check-pe`, [docs/windows.md](docs/windows.md)) |
+| **윈도우 호환** | 64비트 윈도우 프로그램(.exe)을 이름만 쳐서 실행. Wine 없이 kernel32·ntdll·C 런타임·user32·gdi32 등 함수 약 2,000개를 직접 짬. 창을 여는 프로그램은 Ditto 창 시스템 안에 자기 창으로 뜸. OpenGL 1.1(opengl32·glu32)의 함수 336개 전부와 멀티텍스처 등 확장을 CPU로 그려 줌. 프로그램이 가져온 DLL 불러오기, 구조적 예외, C++ 예외(FH3·FH4)와 RTTI. 윈도우용 ripgrep 등이 고치지 않고 돌아감 (`make check-pe`, [docs/windows.md](docs/windows.md)) |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk ([docs/filesystems.md](docs/filesystems.md)) |
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
@@ -126,13 +126,13 @@ user/w64       윈도우 프로그램 실행기 winrun (PE 로더, kernel32, C �
 tools/         이미지 만들기와 시험 도구
 ```
 
-커널 약 4만 9천 줄, 사용자 공간 약 7만 6천 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 3만 3천 줄(OpenGL 4천 2백 줄 포함), 3D가 약 4천 5백 줄).
+커널 약 4만 9천 줄, 사용자 공간 약 8만 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 3만 6천 줄(OpenGL 6천 8백 줄 포함), 3D가 약 4천 5백 줄).
 
 ## 아직 없는 것
 
 SMP(여러 CPU), UEFI 부트로더, IPv6, 커널 TLS, 사운드, NTFS·ISO 쓰기.
 윈도우의 DirectX·Vulkan과 OpenGL 1.2 이상(그래서 셰이더를 쓰는 요즘 3D 게임),
-GPU 가속은 아직 없습니다. OpenGL 1.1까지는 CPU로 그리지만 빠르지 않습니다(QEMU
+GPU 가속은 아직 없습니다. OpenGL 1.1 전체는 CPU로 그리지만 빠르지 않습니다(QEMU
 안에서 320x240 한 장에 약 0.1초). 3D는 CPU로만 그립니다([docs/graphics.md](docs/graphics.md),
 [docs/windows.md](docs/windows.md)의 "아직 안 되는 것").
 

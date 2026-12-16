@@ -124,18 +124,41 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
 `glu32.dll`을 가져다 쓰고, `ChoosePixelFormat`, `SetPixelFormat`, `wglCreateContext`,
 `wglMakeCurrent`로 창의 DC에 그릴 곳을 만든 뒤 `SwapBuffers`로 창에 보냅니다.
 
-되는 것은 OpenGL 1.1의 고정 기능 파이프라인 전체입니다. 함수 약 330개.
+되는 것은 OpenGL 1.1 전체입니다. 규격의 함수 336개를 모두 내보내고, 각각이 실제로
+그 일을 합니다(받기만 하고 무시하는 함수는 없습니다).
 
 - 행렬 세 가지와 스택, `glFrustum`·`glOrtho`, glu의 `gluPerspective`·`gluLookAt`·
-  `gluProject`·`gluUnProject`
+  `gluProject`·`gluUnProject`, 사용자 클리핑 평면 6개(`glClipPlane`)
 - 빛 8개(방향·점·스포트, 감쇠), 재질, `GL_COLOR_MATERIAL`, 양면 빛, 안개(선형, EXP, EXP2)
-- 텍스처: 2D, 밉맵(`gluBuild2DMipmaps`), 거르기 여섯 가지, 감싸기, 텍스처 객체,
-  `glTexSubImage2D`, `glCopyTexImage2D`, 환경 모드 네 가지
-- 블렌딩, 알파·깊이 검사, 시저, 색 마스크, 면 버리기, `glPolygonOffset`, 점·선·다각형
-  모드
+- 텍스처: 1D와 2D, 밉맵(`gluBuild1DMipmaps`·`gluBuild2DMipmaps`), 거르기 여섯 가지,
+  감싸기, 텍스처 객체, `glTexSubImage*`, `glCopyTexImage*`, 환경 모드 네 가지,
+  텍스처 좌표 자동 생성(`glTexGen`: 물체 공간, 눈 공간, 구 매핑)
+- 블렌딩, 알파·깊이·스텐실 검사(8비트 스텐실 버퍼), 시저, 색 마스크, 논리 연산
+  (`glLogicOp` 16가지), 면 버리기, `glPolygonOffset`, 점·선·다각형 모드, 선과 다각형의
+  점무늬(`glLineStipple`, `glPolygonStipple`), 에지 플래그
+- 누적 버퍼(`glAccum`, 채널마다 16비트): 모션 블러나 안티에일리어싱에 쓰는 것
+- 앞 버퍼와 뒤 버퍼(`glDrawBuffer`, `glReadBuffer`): 앞 버퍼에 그린 것은 `glFlush`에
+  창으로 나갑니다
+- 선택과 피드백 모드(`glRenderMode`, 이름 스택, `glPassThrough`): 마우스로 물체를
+  고르는 옛 방식
+- 이밸류에이터(`glMap1`·`glMap2`, `glEvalCoord`, `glEvalMesh`, 자동 법선):
+  베지에 곡선과 곡면
 - 디스플레이 리스트, 정점 배열(`glDrawArrays`, `glDrawElements`, `glInterleavedArrays`)
-- `glReadPixels`, `glDrawPixels`(`glPixelZoom` 포함), `glBitmap`, `glRasterPos`
+- 픽셀: `glReadPixels`, `glDrawPixels`, `glCopyPixels`(색·깊이·스텐실 모두), `glBitmap`,
+  `glRasterPos`, `glPixelZoom`, 저장 옵션 12가지(`glPixelStore`: 건너뛰기, 줄 길이,
+  바이트 순서, LSB 먼저), 전송(`glPixelTransfer`: 채널별 배율과 치우침, 색 번호 이동),
+  픽셀 지도 10가지(`glPixelMap`)
+- 상태 읽기: `glGet*`, `glGetLight*`, `glGetMaterial*`, `glGetTexGen*`, `glGetMap*`,
+  `glGetPixelMap*`, `glPushAttrib`·`glPushClientAttrib`의 모든 비트
 - glu의 2차 곡면(구, 원기둥, 원판)
+
+확장도 있습니다. `wglGetProcAddress`로 `GL_ARB_multitexture`(텍스처 유닛 2개),
+GLQuake가 쓰는 `GL_SGIS_multitexture`, `GL_EXT_compiled_vertex_array`
+(`glLockArraysEXT`), `GL_EXT_texture_env_add`, `GL_EXT_bgra`, `GL_EXT_texture_object`의
+함수를 줍니다. 1990년대 후반 OpenGL 게임이 흔히 찾는 것들입니다.
+
+색 번호 모드(팔레트 창)는 없습니다. 윈도우의 픽셀 형식이 모두 RGBA이기 때문이고,
+색 번호 그림은 `glDrawPixels`에서 픽셀 지도를 거쳐 RGBA로 바뀝니다.
 
 삼각형은 클립 공간에서 여섯 면에 맞춰 자르고, 틈도 겹침도 없게(top-left 규칙)
 채우며, 색과 텍스처 좌표는 원근 보정을 합니다. 보통의 경우(알파 검사·색 마스크·
@@ -144,10 +167,12 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
 24비트 정수입니다. 정확한 길과의 차이는 255단계 중 한두 단계이고,
 `DITTO_GL_EXACT=1`을 주면 모든 화소가 정확한 길을 탑니다.
 
-`glcheck.exe`(`user/w64/test/glcheck.c`)가 55가지를 그려서 `glReadPixels`로
+`glcheck.exe`(`user/w64/test/glcheck.c`)가 94가지를 그려서 `glReadPixels`로
 읽어 맞춰 봅니다. 공유 변에 빈틈이나 두 번 칠한 화소가 없는지, 깊이 값,
-밉맵 단계 선택, 빛의 세기, 안개, 리스트, 배열 같은 것들입니다. 호스트에서도,
-Ditto 안에서도 모두 통과합니다(`make check-pe`).
+밉맵 단계 선택, 빛의 세기, 안개, 리스트, 배열, 스텐실 그림자 볼륨, 클리핑 평면,
+멀티텍스처, 누적 버퍼, 선택 모드의 맞은 기록, 피드백 값, 이밸류에이터 곡면,
+픽셀 전송, 앞 버퍼 같은 것들입니다. 빠른 길과 정확한 길(`DITTO_GL_EXACT=1`) 모두,
+호스트에서도 Ditto 안에서도 통과합니다(`make check-pe`).
 
 ### OpenGL판 "빛 동굴"
 
@@ -179,7 +204,7 @@ QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터
 ```sh
 $ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (OpenGL 판)"
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
-$ glcheck.exe                          # OpenGL 검사 55가지
+$ glcheck.exe                          # OpenGL 검사 94가지
 ```
 
 ## DLL
@@ -265,12 +290,10 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 
 솔직하게 적습니다.
 
-- **DirectX, Vulkan, OpenGL 1.2 이상**: 없습니다. OpenGL은 1.1까지를 CPU로
-  그립니다(위). 확장(`wglGetProcAddress`는 NULL)과 스텐실·누적 버퍼, 피드백과
-  선택, 평가자, 텍스처 좌표 생성, 1D·3D 텍스처는 없고, 사용자 클리핑 평면
-  (`glClipPlane`)과 선 점무늬(`glLineStipple`)는 받기만 하고 무시해서, 이것들을 꼭 써야 하는
-  게임이나 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드 가속도
-  없어서 빠르지 않습니다.
+- **DirectX, Vulkan, OpenGL 1.2 이상**: 없습니다. OpenGL은 1.1 전체와 1990년대
+  후반 게임이 쓰던 확장 몇 가지까지를 CPU로 그립니다(위). 3D 텍스처, 색 번호
+  모드, 셰이더는 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
+  가속도 없어서 빠르지 않습니다.
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴

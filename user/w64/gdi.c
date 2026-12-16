@@ -2613,11 +2613,13 @@ WINAPI int gdi32_DescribePixelFormat(HANDLE dc, int fmt, UINT n, void *out)
 {
     if (out && fmt == 1 && n >= sizeof(PIXELFORMATDESCRIPTOR)) {
         /* 32-bit colour (8 bits of alpha), 24 bits of depth, double
-         * buffered, 8 bits of stencil, drawn into a window; no accumulation */
+         * buffered, 8 bits of stencil, 64 bits of accumulation, drawn
+         * into a window */
         PIXELFORMATDESCRIPTOR p = { .nSize = sizeof p, .nVersion = 1, .dwFlags = 0x4 | 0x20 | 0x1, .cColorBits = 32,
                                     .cRedBits = 8, .cRedShift = 16, .cGreenBits = 8, .cGreenShift = 8,
                                     .cBlueBits = 8, .cAlphaBits = 8, .cAlphaShift = 24, .cDepthBits = 24,
-                                    .cStencilBits = 8 };
+                                    .cStencilBits = 8, .cAccumBits = 64, .cAccumRedBits = 16,
+                                    .cAccumGreenBits = 16, .cAccumBlueBits = 16, .cAccumAlphaBits = 16 };
         memcpy(out, &p, sizeof p);
     }
     return 1;                           /* how many there are */

@@ -29,6 +29,27 @@ typedef void GLvoid;
 #define GL_DEPTH_BUFFER_BIT 0x100
 #define GL_STENCIL_BUFFER_BIT 0x400
 #define GL_COLOR_BUFFER_BIT 0x4000
+#define GL_ACCUM_BUFFER_BIT 0x200
+#define GL_ACCUM 0x100
+#define GL_LOAD 0x101
+#define GL_RETURN 0x102
+#define GL_MULT 0x103
+#define GL_RENDER 0x1C00
+#define GL_FEEDBACK 0x1C01
+#define GL_SELECT 0x1C02
+#define GL_PASS_THROUGH_TOKEN 0x700
+#define GL_POINT_TOKEN 0x701
+#define GL_LINE_TOKEN 0x702
+#define GL_POLYGON_TOKEN 0x703
+#define GL_BITMAP_TOKEN 0x704
+#define GL_DRAW_PIXEL_TOKEN 0x705
+#define GL_COPY_PIXEL_TOKEN 0x706
+#define GL_LINE_RESET_TOKEN 0x707
+#define GL_2D 0x600
+#define GL_3D 0x601
+#define GL_3D_COLOR 0x602
+#define GL_3D_COLOR_TEXTURE 0x603
+#define GL_4D_COLOR_TEXTURE 0x604
 #define GL_NEVER 0x200
 #define GL_LESS 0x201
 #define GL_EQUAL 0x202
@@ -237,21 +258,30 @@ typedef void GLvoid;
 #define GL_GENERATE_MIPMAP 0x8191
 #define GL_COLOR_MATERIAL_FACE 0xB55
 #define GL_COLOR_MATERIAL_PARAMETER 0xB56
-#define GL_TRUE 0x1
 #define GL_FALSE 0x0
+#define GL_TRUE 0x1
 #define GL_NO_ERROR 0x0
-#define GL_RED 0x1903
-#define GL_GREEN 0x1904
-#define GL_BLUE 0x1905
-#define GL_DEPTH_COMPONENT 0x1902
-#define GL_RGB8 0x8051
-#define GL_RGBA8 0x8058
-#define GL_BGR_EXT 0x80E0
-#define GL_BGRA_EXT 0x80E1
-#define GL_LIST_BASE 0xB30
-#define GL_POINT_SMOOTH 0xB10
-#define GL_TEXTURE_1D 0xDE0
-#define GL_PROXY_TEXTURE_2D 0x8064
+#define GL_NONE 0x0
+#define GL_VERTEX_ARRAY_SIZE 0x807A
+#define GL_VERTEX_ARRAY_TYPE 0x807B
+#define GL_VERTEX_ARRAY_STRIDE 0x807C
+#define GL_NORMAL_ARRAY_TYPE 0x807E
+#define GL_NORMAL_ARRAY_STRIDE 0x807F
+#define GL_COLOR_ARRAY_SIZE 0x8081
+#define GL_COLOR_ARRAY_TYPE 0x8082
+#define GL_COLOR_ARRAY_STRIDE 0x8083
+#define GL_INDEX_ARRAY_TYPE 0x8085
+#define GL_INDEX_ARRAY_STRIDE 0x8086
+#define GL_TEXTURE_COORD_ARRAY_SIZE 0x8088
+#define GL_TEXTURE_COORD_ARRAY_TYPE 0x8089
+#define GL_TEXTURE_COORD_ARRAY_STRIDE 0x808A
+#define GL_EDGE_FLAG_ARRAY_STRIDE 0x808C
+#define GL_VERTEX_ARRAY_POINTER 0x808E
+#define GL_NORMAL_ARRAY_POINTER 0x808F
+#define GL_COLOR_ARRAY_POINTER 0x8090
+#define GL_INDEX_ARRAY_POINTER 0x8091
+#define GL_TEXTURE_COORD_ARRAY_POINTER 0x8092
+#define GL_EDGE_FLAG_ARRAY_POINTER 0x8093
 #define GL_V2F 0x2A20
 #define GL_V3F 0x2A21
 #define GL_C4UB_V2F 0x2A22
@@ -266,20 +296,19 @@ typedef void GLvoid;
 #define GL_T2F_N3F_V3F 0x2A2B
 #define GL_T2F_C4F_N3F_V3F 0x2A2C
 #define GL_T4F_C4F_N3F_V4F 0x2A2D
-#define GL_CURRENT_BIT 0x1
-#define GL_POINT_BIT 0x2
-#define GL_LINE_BIT 0x4
-#define GL_POLYGON_BIT 0x8
-#define GL_LIGHTING_BIT 0x40
-#define GL_FOG_BIT 0x80
-#define GL_VIEWPORT_BIT 0x800
-#define GL_TRANSFORM_BIT 0x1000
-#define GL_ENABLE_BIT 0x2000
-#define GL_HINT_BIT 0x8000
-#define GL_TEXTURE_BIT 0x40000
-#define GL_SCISSOR_BIT 0x80000
-#define GL_ALL_ATTRIB_BITS 0xFFFFFFFF
-#define GL_CLIENT_VERTEX_ARRAY_BIT 0x2
+#define GL_POINT_SMOOTH 0xB10
+#define GL_POINT_SIZE_GRANULARITY 0xB13
+#define GL_POINT_SIZE_RANGE 0xB12
+#define GL_LINE_STIPPLE_PATTERN 0xB25
+#define GL_LINE_STIPPLE_REPEAT 0xB26
+#define GL_LINE_WIDTH_GRANULARITY 0xB23
+#define GL_LINE_WIDTH_RANGE 0xB22
+#define GL_POLYGON_STIPPLE 0xB42
+#define GL_EDGE_FLAG 0xB43
+#define GL_LIST_BASE 0xB32
+#define GL_LIST_INDEX 0xB33
+#define GL_LIST_MODE 0xB30
+#define GL_DEPTH_COMPONENT 0x1902
 #define GL_LIGHT1 0x4001
 #define GL_LIGHT2 0x4002
 #define GL_LIGHT3 0x4003
@@ -287,7 +316,253 @@ typedef void GLvoid;
 #define GL_LIGHT5 0x4005
 #define GL_LIGHT6 0x4006
 #define GL_LIGHT7 0x4007
+#define GL_COLOR_INDEXES 0x1603
+#define GL_CLIP_PLANE1 0x3001
+#define GL_CLIP_PLANE2 0x3002
+#define GL_CLIP_PLANE3 0x3003
+#define GL_CLIP_PLANE4 0x3004
+#define GL_CLIP_PLANE5 0x3005
+#define GL_ACCUM_RED_BITS 0xD58
+#define GL_ACCUM_GREEN_BITS 0xD59
+#define GL_ACCUM_BLUE_BITS 0xD5A
+#define GL_ACCUM_ALPHA_BITS 0xD5B
+#define GL_ACCUM_CLEAR_VALUE 0xB80
+#define GL_FEEDBACK_BUFFER_POINTER 0xDF0
+#define GL_FEEDBACK_BUFFER_SIZE 0xDF1
+#define GL_FEEDBACK_BUFFER_TYPE 0xDF2
+#define GL_SELECTION_BUFFER_POINTER 0xDF3
+#define GL_SELECTION_BUFFER_SIZE 0xDF4
+#define GL_FOG_INDEX 0xB61
+#define GL_LOGIC_OP 0xBF1
+#define GL_INDEX_LOGIC_OP 0xBF1
+#define GL_COLOR_LOGIC_OP 0xBF2
+#define GL_LOGIC_OP_MODE 0xBF0
+#define GL_CLEAR 0x1500
+#define GL_SET 0x150F
+#define GL_COPY 0x1503
+#define GL_COPY_INVERTED 0x150C
+#define GL_NOOP 0x1505
+#define GL_AND 0x1501
+#define GL_NAND 0x150E
+#define GL_OR 0x1507
+#define GL_NOR 0x1508
+#define GL_XOR 0x1506
+#define GL_EQUIV 0x1509
+#define GL_AND_REVERSE 0x1502
+#define GL_AND_INVERTED 0x1504
+#define GL_OR_REVERSE 0x150B
+#define GL_OR_INVERTED 0x150D
+#define GL_LEFT 0x406
+#define GL_RIGHT 0x407
+#define GL_FRONT_LEFT 0x400
+#define GL_FRONT_RIGHT 0x401
+#define GL_BACK_LEFT 0x402
+#define GL_BACK_RIGHT 0x403
+#define GL_AUX0 0x409
+#define GL_AUX1 0x40A
+#define GL_AUX2 0x40B
+#define GL_AUX3 0x40C
+#define GL_COLOR_INDEX 0x1900
+#define GL_RED 0x1903
+#define GL_GREEN 0x1904
+#define GL_BLUE 0x1905
+#define GL_INDEX_BITS 0xD51
+#define GL_SUBPIXEL_BITS 0xD50
+#define GL_AUX_BUFFERS 0xC00
+#define GL_READ_BUFFER 0xC02
+#define GL_DRAW_BUFFER 0xC01
+#define GL_STEREO 0xC33
+#define GL_BITMAP 0x1A00
+#define GL_MAX_ATTRIB_STACK_DEPTH 0xD35
+#define GL_MAX_NAME_STACK_DEPTH 0xD37
+#define GL_MAX_EVAL_ORDER 0xD30
+#define GL_MAX_PIXEL_MAP_TABLE 0xD34
+#define GL_MAX_CLIENT_ATTRIB_STACK_DEPTH 0xD3B
+#define GL_ATTRIB_STACK_DEPTH 0xBB0
+#define GL_CLIENT_ATTRIB_STACK_DEPTH 0xBB1
+#define GL_CURRENT_INDEX 0xB01
+#define GL_CURRENT_RASTER_COLOR 0xB04
+#define GL_CURRENT_RASTER_DISTANCE 0xB09
+#define GL_CURRENT_RASTER_INDEX 0xB05
+#define GL_CURRENT_RASTER_POSITION 0xB07
+#define GL_CURRENT_RASTER_TEXTURE_COORDS 0xB06
+#define GL_CURRENT_RASTER_POSITION_VALID 0xB08
+#define GL_INDEX_CLEAR_VALUE 0xC20
+#define GL_INDEX_MODE 0xC30
+#define GL_INDEX_WRITEMASK 0xC21
+#define GL_NAME_STACK_DEPTH 0xD70
+#define GL_RENDER_MODE 0xC40
+#define GL_RGBA_MODE 0xC31
+#define GL_TEXTURE_STACK_DEPTH 0xBA5
+#define GL_AUTO_NORMAL 0xD80
+#define GL_MAP1_COLOR_4 0xD90
+#define GL_MAP1_INDEX 0xD91
+#define GL_MAP1_NORMAL 0xD92
+#define GL_MAP1_TEXTURE_COORD_1 0xD93
+#define GL_MAP1_TEXTURE_COORD_2 0xD94
+#define GL_MAP1_TEXTURE_COORD_3 0xD95
+#define GL_MAP1_TEXTURE_COORD_4 0xD96
+#define GL_MAP1_VERTEX_3 0xD97
+#define GL_MAP1_VERTEX_4 0xD98
+#define GL_MAP2_COLOR_4 0xDB0
+#define GL_MAP2_INDEX 0xDB1
+#define GL_MAP2_NORMAL 0xDB2
+#define GL_MAP2_TEXTURE_COORD_1 0xDB3
+#define GL_MAP2_TEXTURE_COORD_2 0xDB4
+#define GL_MAP2_TEXTURE_COORD_3 0xDB5
+#define GL_MAP2_TEXTURE_COORD_4 0xDB6
+#define GL_MAP2_VERTEX_3 0xDB7
+#define GL_MAP2_VERTEX_4 0xDB8
+#define GL_MAP1_GRID_DOMAIN 0xDD0
+#define GL_MAP1_GRID_SEGMENTS 0xDD1
+#define GL_MAP2_GRID_DOMAIN 0xDD2
+#define GL_MAP2_GRID_SEGMENTS 0xDD3
+#define GL_COEFF 0xA00
+#define GL_ORDER 0xA01
+#define GL_DOMAIN 0xA02
+#define GL_POINT_SMOOTH_HINT 0xC51
+#define GL_LINE_SMOOTH_HINT 0xC52
+#define GL_POLYGON_SMOOTH_HINT 0xC53
+#define GL_FOG_HINT 0xC54
+#define GL_MAP_COLOR 0xD10
+#define GL_MAP_STENCIL 0xD11
+#define GL_INDEX_SHIFT 0xD12
+#define GL_INDEX_OFFSET 0xD13
+#define GL_RED_SCALE 0xD14
+#define GL_RED_BIAS 0xD15
+#define GL_GREEN_SCALE 0xD18
+#define GL_GREEN_BIAS 0xD19
+#define GL_BLUE_SCALE 0xD1A
+#define GL_BLUE_BIAS 0xD1B
+#define GL_ALPHA_SCALE 0xD1C
+#define GL_ALPHA_BIAS 0xD1D
+#define GL_DEPTH_SCALE 0xD1E
+#define GL_DEPTH_BIAS 0xD1F
+#define GL_PIXEL_MAP_S_TO_S_SIZE 0xCB1
+#define GL_PIXEL_MAP_I_TO_I_SIZE 0xCB0
+#define GL_PIXEL_MAP_I_TO_R_SIZE 0xCB2
+#define GL_PIXEL_MAP_I_TO_G_SIZE 0xCB3
+#define GL_PIXEL_MAP_I_TO_B_SIZE 0xCB4
+#define GL_PIXEL_MAP_I_TO_A_SIZE 0xCB5
+#define GL_PIXEL_MAP_R_TO_R_SIZE 0xCB6
+#define GL_PIXEL_MAP_G_TO_G_SIZE 0xCB7
+#define GL_PIXEL_MAP_B_TO_B_SIZE 0xCB8
+#define GL_PIXEL_MAP_A_TO_A_SIZE 0xCB9
+#define GL_PIXEL_MAP_S_TO_S 0xC71
+#define GL_PIXEL_MAP_I_TO_I 0xC70
+#define GL_PIXEL_MAP_I_TO_R 0xC72
+#define GL_PIXEL_MAP_I_TO_G 0xC73
+#define GL_PIXEL_MAP_I_TO_B 0xC74
+#define GL_PIXEL_MAP_I_TO_A 0xC75
+#define GL_PIXEL_MAP_R_TO_R 0xC76
+#define GL_PIXEL_MAP_G_TO_G 0xC77
+#define GL_PIXEL_MAP_B_TO_B 0xC78
+#define GL_PIXEL_MAP_A_TO_A 0xC79
+#define GL_PACK_LSB_FIRST 0xD01
+#define GL_PACK_SKIP_PIXELS 0xD04
+#define GL_PACK_SKIP_ROWS 0xD03
+#define GL_PACK_SWAP_BYTES 0xD00
+#define GL_UNPACK_LSB_FIRST 0xCF1
+#define GL_UNPACK_SWAP_BYTES 0xCF0
+#define GL_ZOOM_X 0xD16
+#define GL_ZOOM_Y 0xD17
+#define GL_TEXTURE_1D 0xDE0
+#define GL_TEXTURE_GEN_S 0xC60
+#define GL_TEXTURE_GEN_T 0xC61
+#define GL_TEXTURE_GEN_R 0xC62
+#define GL_TEXTURE_GEN_Q 0xC63
+#define GL_TEXTURE_GEN_MODE 0x2500
+#define GL_TEXTURE_BORDER_COLOR 0x1004
+#define GL_TEXTURE_BORDER 0x1005
+#define GL_TEXTURE_COMPONENTS 0x1003
+#define GL_TEXTURE_RED_SIZE 0x805C
+#define GL_TEXTURE_GREEN_SIZE 0x805D
+#define GL_TEXTURE_BLUE_SIZE 0x805E
+#define GL_TEXTURE_ALPHA_SIZE 0x805F
+#define GL_TEXTURE_LUMINANCE_SIZE 0x8060
+#define GL_TEXTURE_INTENSITY_SIZE 0x8061
+#define GL_OBJECT_LINEAR 0x2401
+#define GL_OBJECT_PLANE 0x2501
+#define GL_EYE_LINEAR 0x2400
+#define GL_EYE_PLANE 0x2502
+#define GL_SPHERE_MAP 0x2402
+#define GL_S 0x2000
+#define GL_T 0x2001
+#define GL_R 0x2002
+#define GL_Q 0x2003
+#define GL_CURRENT_BIT 0x1
+#define GL_POINT_BIT 0x2
+#define GL_LINE_BIT 0x4
+#define GL_POLYGON_BIT 0x8
+#define GL_POLYGON_STIPPLE_BIT 0x10
+#define GL_PIXEL_MODE_BIT 0x20
+#define GL_LIGHTING_BIT 0x40
+#define GL_FOG_BIT 0x80
+#define GL_VIEWPORT_BIT 0x800
+#define GL_TRANSFORM_BIT 0x1000
+#define GL_ENABLE_BIT 0x2000
+#define GL_HINT_BIT 0x8000
+#define GL_EVAL_BIT 0x10000
+#define GL_LIST_BIT 0x20000
+#define GL_TEXTURE_BIT 0x40000
+#define GL_SCISSOR_BIT 0x80000
+#define GL_ALL_ATTRIB_BITS 0xFFFFFFFF
+#define GL_TEXTURE_PRIORITY 0x8066
+#define GL_TEXTURE_RESIDENT 0x8067
+#define GL_TEXTURE_BINDING_1D 0x8068
+#define GL_TEXTURE_INTERNAL_FORMAT 0x1003
+#define GL_PROXY_TEXTURE_1D 0x8063
+#define GL_PROXY_TEXTURE_2D 0x8064
+#define GL_ALPHA4 0x803B
+#define GL_ALPHA8 0x803C
+#define GL_ALPHA12 0x803D
+#define GL_ALPHA16 0x803E
+#define GL_LUMINANCE4 0x803F
+#define GL_LUMINANCE8 0x8040
+#define GL_LUMINANCE12 0x8041
+#define GL_LUMINANCE16 0x8042
+#define GL_LUMINANCE4_ALPHA4 0x8043
+#define GL_LUMINANCE6_ALPHA2 0x8044
+#define GL_LUMINANCE8_ALPHA8 0x8045
+#define GL_LUMINANCE12_ALPHA4 0x8046
+#define GL_LUMINANCE12_ALPHA12 0x8047
+#define GL_LUMINANCE16_ALPHA16 0x8048
+#define GL_INTENSITY 0x8049
+#define GL_INTENSITY4 0x804A
+#define GL_INTENSITY8 0x804B
+#define GL_INTENSITY12 0x804C
+#define GL_INTENSITY16 0x804D
+#define GL_R3_G3_B2 0x2A10
+#define GL_RGB4 0x804F
+#define GL_RGB5 0x8050
+#define GL_RGB8 0x8051
+#define GL_RGB10 0x8052
+#define GL_RGB12 0x8053
+#define GL_RGB16 0x8054
+#define GL_RGBA2 0x8055
+#define GL_RGBA4 0x8056
+#define GL_RGB5_A1 0x8057
+#define GL_RGBA8 0x8058
+#define GL_RGB10_A2 0x8059
+#define GL_RGBA12 0x805A
+#define GL_RGBA16 0x805B
+#define GL_CLIENT_PIXEL_STORE_BIT 0x1
+#define GL_CLIENT_VERTEX_ARRAY_BIT 0x2
+#define GL_CLIENT_ALL_ATTRIB_BITS 0xFFFFFFFF
+#define GL_BGR_EXT 0x80E0
+#define GL_BGRA_EXT 0x80E1
 
+void APIENTRY glLineStipple(GLint factor, GLushort pattern);
+void APIENTRY glLogicOp(GLenum op);
+void APIENTRY glClearAccum(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
+void APIENTRY glAccum(GLenum op, GLfloat v);
+void APIENTRY glInitNames(void);
+void APIENTRY glLoadName(GLuint n);
+void APIENTRY glPushName(GLuint n);
+void APIENTRY glPopName(void);
+void APIENTRY glPassThrough(GLfloat t);
+void APIENTRY glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type);
+void APIENTRY glPixelZoom(GLfloat x, GLfloat y);
 void APIENTRY glBegin(GLenum mode);
 void APIENTRY glEnd(void);
 void APIENTRY glMatrixMode(GLenum m);
@@ -333,6 +608,7 @@ void APIENTRY glPointSize(GLfloat s);
 void APIENTRY glHint(GLenum target, GLenum mode);
 void APIENTRY glLineStipple(GLint factor, GLushort pattern);
 void APIENTRY glPolygonStipple(const GLubyte *mask);
+void APIENTRY glGetPolygonStipple(GLubyte *mask);
 void APIENTRY glClipPlane(GLenum which, const GLdouble *eq);
 void APIENTRY glGetClipPlane(GLenum which, GLdouble *eq);
 void APIENTRY glStencilFunc(GLenum f, GLint ref, GLuint mask);
@@ -345,6 +621,14 @@ void APIENTRY glEdgeFlag(GLboolean f);
 void APIENTRY glEdgeFlagv(const GLboolean *f);
 void APIENTRY glIndexi(GLint c);
 void APIENTRY glIndexf(GLfloat c);
+void APIENTRY glIndexd(GLdouble c);
+void APIENTRY glIndexs(GLshort c);
+void APIENTRY glIndexub(GLubyte c);
+void APIENTRY glIndexiv(const GLint *c);
+void APIENTRY glIndexfv(const GLfloat *c);
+void APIENTRY glIndexdv(const GLdouble *c);
+void APIENTRY glIndexsv(const GLshort *c);
+void APIENTRY glIndexubv(const GLubyte *c);
 void APIENTRY glIndexMask(GLuint m);
 void APIENTRY glTexGeni(GLenum c, GLenum p, GLint v);
 void APIENTRY glTexGenf(GLenum c, GLenum p, GLfloat v);
@@ -352,18 +636,29 @@ void APIENTRY glTexGend(GLenum c, GLenum p, GLdouble v);
 void APIENTRY glTexGenfv(GLenum c, GLenum p, const GLfloat *v);
 void APIENTRY glTexGeniv(GLenum c, GLenum p, const GLint *v);
 void APIENTRY glTexGendv(GLenum c, GLenum p, const GLdouble *v);
+void APIENTRY glGetTexGendv(GLenum c, GLenum p, GLdouble *v);
+void APIENTRY glGetTexGenfv(GLenum c, GLenum p, GLfloat *v);
+void APIENTRY glGetTexGeniv(GLenum c, GLenum p, GLint *v);
 void APIENTRY glAccum(GLenum op, GLfloat v);
 void APIENTRY glPixelZoom(GLfloat x, GLfloat y);
 void APIENTRY glPixelTransferf(GLenum p, GLfloat v);
 void APIENTRY glPixelTransferi(GLenum p, GLint v);
+void APIENTRY glPixelMapfv(GLenum map, GLsizei n, const GLfloat *v);
+void APIENTRY glPixelMapuiv(GLenum map, GLsizei n, const GLuint *v);
+void APIENTRY glPixelMapusv(GLenum map, GLsizei n, const GLushort *v);
+void APIENTRY glGetPixelMapfv(GLenum map, GLfloat *v);
+void APIENTRY glGetPixelMapuiv(GLenum map, GLuint *v);
+void APIENTRY glGetPixelMapusv(GLenum map, GLushort *v);
 void APIENTRY glFlush(void);
 void APIENTRY glFinish(void);
 void APIENTRY glInitNames(void);
 void APIENTRY glLoadName(GLuint n);
 void APIENTRY glPushName(GLuint n);
 void APIENTRY glPopName(void);
-GLint APIENTRY glRenderMode(GLenum m);
+void APIENTRY glPassThrough(GLfloat t);
 void APIENTRY glSelectBuffer(GLsizei n, GLuint *b);
+void APIENTRY glFeedbackBuffer(GLsizei n, GLenum type, GLfloat *b);
+GLint APIENTRY glRenderMode(GLenum m);
 GLenum APIENTRY glGetError(void);
 void APIENTRY glLightfv(GLenum l, GLenum p, const GLfloat *v);
 void APIENTRY glLightf(GLenum l, GLenum p, GLfloat v);
@@ -380,6 +675,31 @@ void APIENTRY glLightModeliv(GLenum p, const GLint *v);
 void APIENTRY glColorMaterial(GLenum face, GLenum mode);
 void APIENTRY glGetLightfv(GLenum li, GLenum p, GLfloat *v);
 void APIENTRY glGetMaterialfv(GLenum face, GLenum p, GLfloat *v);
+void APIENTRY glGetLightiv(GLenum li, GLenum p, GLint *v);
+void APIENTRY glGetMaterialiv(GLenum face, GLenum p, GLint *v);
+void APIENTRY glMap1f(GLenum t, GLfloat u1, GLfloat u2, GLint stride, GLint order, const GLfloat *p);
+void APIENTRY glMap1d(GLenum t, GLdouble u1, GLdouble u2, GLint stride, GLint order, const GLdouble *p);
+void APIENTRY glMap2f(GLenum t, GLfloat u1, GLfloat u2, GLint us, GLint uo, GLfloat v1, GLfloat v2, GLint vs, GLint vo, const GLfloat *p);
+void APIENTRY glMap2d(GLenum t, GLdouble u1, GLdouble u2, GLint us, GLint uo, GLdouble v1, GLdouble v2, GLint vs, GLint vo, const GLdouble *p);
+void APIENTRY glMapGrid1f(GLint n, GLfloat u1, GLfloat u2);
+void APIENTRY glMapGrid1d(GLint n, GLdouble u1, GLdouble u2);
+void APIENTRY glMapGrid2f(GLint un, GLfloat u1, GLfloat u2, GLint vn, GLfloat v1, GLfloat v2);
+void APIENTRY glMapGrid2d(GLint un, GLdouble u1, GLdouble u2, GLint vn, GLdouble v1, GLdouble v2);
+void APIENTRY glEvalCoord1f(GLfloat u);
+void APIENTRY glEvalCoord1d(GLdouble u);
+void APIENTRY glEvalCoord1fv(const GLfloat *u);
+void APIENTRY glEvalCoord1dv(const GLdouble *u);
+void APIENTRY glEvalCoord2f(GLfloat u, GLfloat v);
+void APIENTRY glEvalCoord2d(GLdouble u, GLdouble v);
+void APIENTRY glEvalCoord2fv(const GLfloat *u);
+void APIENTRY glEvalCoord2dv(const GLdouble *u);
+void APIENTRY glEvalPoint1(GLint i);
+void APIENTRY glEvalPoint2(GLint i, GLint j);
+void APIENTRY glEvalMesh1(GLenum mode, GLint i1, GLint i2);
+void APIENTRY glEvalMesh2(GLenum mode, GLint i1, GLint i2, GLint j1, GLint j2);
+void APIENTRY glGetMapdv(GLenum t, GLenum q, GLdouble *v);
+void APIENTRY glGetMapfv(GLenum t, GLenum q, GLfloat *v);
+void APIENTRY glGetMapiv(GLenum t, GLenum q, GLint *v);
 void APIENTRY glFogfv(GLenum p, const GLfloat *v);
 void APIENTRY glFogf(GLenum p, GLfloat v);
 void APIENTRY glFogi(GLenum p, GLint v);
@@ -392,14 +712,18 @@ void APIENTRY glPrioritizeTextures(GLsizei n, const GLuint *names, const GLclamp
 void APIENTRY glBindTexture(GLenum target, GLuint name);
 void APIENTRY glTexImage2D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *pixels);
 void APIENTRY glTexImage1D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLint border, GLenum format, GLenum type, const void *pixels);
+void APIENTRY glTexSubImage1D(GLenum target, GLint lvl, GLint x, GLsizei w, GLenum format, GLenum type, const void *pixels);
 void APIENTRY glTexSubImage2D(GLenum target, GLint lvl, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels);
 void APIENTRY glCopyTexImage2D(GLenum target, GLint lvl, GLenum internal, GLint x, GLint y, GLsizei w, GLsizei h, GLint border);
+void APIENTRY glCopyTexImage1D(GLenum target, GLint lvl, GLenum internal, GLint x, GLint y, GLsizei w, GLint border);
 void APIENTRY glCopyTexSubImage2D(GLenum target, GLint lvl, GLint xo, GLint yo, GLint x, GLint y, GLsizei w, GLsizei h);
+void APIENTRY glCopyTexSubImage1D(GLenum target, GLint lvl, GLint xo, GLint x, GLint y, GLsizei w);
 void APIENTRY glTexParameterf(GLenum target, GLenum p, GLfloat v);
 void APIENTRY glTexParameteri(GLenum target, GLenum p, GLint v);
 void APIENTRY glTexParameterfv(GLenum target, GLenum p, const GLfloat *v);
 void APIENTRY glTexParameteriv(GLenum target, GLenum p, const GLint *v);
 void APIENTRY glGetTexParameteriv(GLenum target, GLenum p, GLint *v);
+void APIENTRY glGetTexParameterfv(GLenum target, GLenum p, GLfloat *v);
 void APIENTRY glGetTexLevelParameteriv(GLenum target, GLint lvl, GLenum p, GLint *v);
 void APIENTRY glGetTexLevelParameterfv(GLenum target, GLint lvl, GLenum p, GLfloat *v);
 void APIENTRY glGetTexImage(GLenum target, GLint lvl, GLenum format, GLenum type, void *out);

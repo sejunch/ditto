@@ -99,6 +99,427 @@ static void quad(float x0, float y0, float x1, float y1, float z)
     glEnd();
 }
 
+/* the rest of OpenGL 1.1: 1D textures, texture coordinate generation,
+ * stipples, logic ops, edge flags, the accumulation buffer, selection
+ * and feedback, evaluators, pixel transfer and storage, depth and
+ * stencil pixels, and the state getters that go with them */
+static void gl11_rest(void)
+{
+    /* a 1D texture: red, green, blue, white across the quad */
+    reset();
+    static const unsigned char row[16] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
+    GLuint t1 = 0;
+    glGenTextures(1, &t1);
+    glBindTexture(GL_TEXTURE_1D, t1);
+    glTexImage1D(GL_TEXTURE_1D, 0, GL_RGBA, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, row);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_1D);
+    quad(0, 0, 80, 20, 0);
+    GLint b1 = 0, w1 = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_1D, &b1);
+    glGetTexLevelParameteriv(GL_TEXTURE_1D, 0, GL_TEXTURE_WIDTH, &w1);
+    check(px(10, 10) == 0xFF0000 && px(30, 10) == 0x00FF00 && px(50, 10) == 0x0000FF && px(70, 10) == 0xFFFFFF &&
+              b1 == (GLint)t1 && w1 == 4,
+          "1D 텍스처 (glTexImage1D, GL_TEXTURE_BINDING_1D)");
+
+    /* the same texture, its coordinate made from the vertex: object space */
+    static const float plane[4] = { 1.0f / 80, 0, 0, 0 };
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+    glTexGenfv(GL_S, GL_OBJECT_PLANE, plane);
+    glEnable(GL_TEXTURE_GEN_S);
+    glBegin(GL_QUADS);
+    glTexCoord1f(0.9f);                 /* ignored: S is generated */
+    glVertex2f(0, 30), glVertex2f(80, 30), glVertex2f(80, 50), glVertex2f(0, 50);
+    glEnd();
+    float got[4] = { 0, 0, 0, 0 };
+    GLint mode = 0;
+    glGetTexGenfv(GL_S, GL_OBJECT_PLANE, got);
+    glGetTexGeniv(GL_S, GL_TEXTURE_GEN_MODE, &mode);
+    check(px(10, 40) == 0xFF0000 && px(30, 40) == 0x00FF00 && px(70, 40) == 0xFFFFFF && mode == GL_OBJECT_LINEAR &&
+              fabsf(got[0] - plane[0]) < 1e-7f,
+          "텍스처 좌표 자동 생성 (GL_OBJECT_LINEAR, glGetTexGenfv)");
+
+    /* eye space: the plane is fixed when given, so moving the quad 80
+     * pixels left and the view 80 right gives the same colours */
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_EYE_LINEAR);
+    glTexGenfv(GL_S, GL_EYE_PLANE, plane);
+    glPushMatrix();
+    glTranslatef(80, 0, 0);
+    glBegin(GL_QUADS);
+    glVertex2f(-80, 60), glVertex2f(0, 60), glVertex2f(0, 80), glVertex2f(-80, 80);
+    glEnd();
+    glPopMatrix();
+    check(px(10, 70) == 0xFF0000 && px(50, 70) == 0x0000FF && px(70, 70) == 0xFFFFFF, "텍스처 좌표 자동 생성 (GL_EYE_LINEAR)");
+    glDisable(GL_TEXTURE_GEN_S);
+    glDisable(GL_TEXTURE_1D);
+    glDeleteTextures(1, &t1);
+
+    /* a stippled line: 8 pixels on, 8 off */
+    reset();
+    glEnable(GL_LINE_STIPPLE);
+    glLineStipple(1, 0x00FF);
+    glBegin(GL_LINES);
+    glVertex2f(0, 60.5f), glVertex2f(64, 60.5f);
+    glEnd();
+    GLint pat = 0;
+    glGetIntegerv(GL_LINE_STIPPLE_PATTERN, &pat);
+    glDisable(GL_LINE_STIPPLE);
+    check(px(3, 60) == 0xFFFFFF && px(11, 60) == 0 && px(19, 60) == 0xFFFFFF && pat == 0xFF, "선 스티플 (glLineStipple)");
+
+    /* a stippled polygon: every other column */
+    unsigned char stip[128];
+    memset(stip, 0xAA, sizeof stip);
+    glPolygonStipple(stip);
+    glEnable(GL_POLYGON_STIPPLE);
+    quad(20, 70, 60, 100, 0);
+    glDisable(GL_POLYGON_STIPPLE);
+    unsigned char back[128];
+    memset(back, 0, sizeof back);
+    glGetPolygonStipple(back);
+    check(px(32, 80) == 0xFFFFFF && px(33, 80) == 0 && px(40, 90) == 0xFFFFFF && back[5] == 0xAA,
+          "다각형 스티플 (glPolygonStipple, glGetPolygonStipple)");
+
+    /* logic ops: yellow XOR yellow is black; INVERT turns yellow blue */
+    reset();
+    glEnable(GL_COLOR_LOGIC_OP);
+    glLogicOp(GL_XOR);
+    glColor3f(1, 1, 0);
+    quad(10, 10, 50, 50, 0);
+    quad(10, 10, 30, 50, 0);
+    unsigned once = px(40, 30), twice = px(20, 30);
+    glLogicOp(GL_INVERT);
+    quad(60, 10, 100, 50, 0);           /* black inverted: white */
+    unsigned inv = px(80, 30);
+    GLint lop = 0;
+    glGetIntegerv(GL_LOGIC_OP_MODE, &lop);
+    int col_on = glIsEnabled(GL_COLOR_LOGIC_OP), idx_on = glIsEnabled(GL_LOGIC_OP);
+    glDisable(GL_COLOR_LOGIC_OP);
+    report("xor once", once, 0xFFFF00);
+    check(once == 0xFFFF00 && twice == 0 && inv == 0xFFFFFF && lop == GL_INVERT && col_on && !idx_on,
+          "논리 연산 (GL_COLOR_LOGIC_OP, GL_XOR, GL_INVERT)");
+
+    /* edge flags: the outline of a quad without its right side */
+    reset();
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    glBegin(GL_POLYGON);
+    glEdgeFlag(GL_TRUE), glVertex2f(10.5f, 10.5f);
+    glEdgeFlag(GL_FALSE), glVertex2f(50.5f, 10.5f);
+    glEdgeFlag(GL_TRUE), glVertex2f(50.5f, 40.5f);
+    glVertex2f(10.5f, 40.5f);
+    glEnd();
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    check(px(30, 10) == 0xFFFFFF && px(10, 25) == 0xFFFFFF && px(30, 40) == 0xFFFFFF && px(50, 25) == 0 && px(30, 25) == 0,
+          "에지 플래그 (glEdgeFlag): 선으로 그릴 때 감춘 변은 안 그림");
+
+    /* the accumulation buffer: half red plus half blue, then halved */
+    reset();
+    GLint abits = 0;
+    glGetIntegerv(GL_ACCUM_RED_BITS, &abits);
+    glClearAccum(0, 0, 0, 0);
+    glClear(GL_ACCUM_BUFFER_BIT);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glAccum(GL_LOAD, 0.5f);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glAccum(GL_ACCUM, 0.5f);
+    glAccum(GL_RETURN, 1);
+    unsigned mix = px(80, 60);
+    glAccum(GL_MULT, 0.5f);
+    glAccum(GL_RETURN, 1);
+    unsigned half = px(80, 60);
+    glAccum(GL_ADD, 0.25f);
+    glAccum(GL_RETURN, 1);
+    unsigned plus = px(80, 60);
+    report("accum", mix, 0x800080);
+    report("accum mult", half, 0x400040);
+    check(abits >= 8 && near(mix, 0x800080, 1) && near(half, 0x400040, 1) && near(plus, 0x804080, 1),
+          "누적 버퍼 (glAccum: GL_LOAD, GL_ACCUM, GL_RETURN, GL_MULT, GL_ADD)");
+    glClearAccum(0.25f, 0.5f, 0.75f, 1);
+    glPushAttrib(GL_ACCUM_BUFFER_BIT);
+    glClearAccum(0, 0, 0, 0);
+    glPopAttrib();
+    float acv[4] = { 0, 0, 0, 0 };
+    glGetFloatv(GL_ACCUM_CLEAR_VALUE, acv);
+    check(acv[0] == 0.25f && acv[2] == 0.75f, "glPushAttrib(GL_ACCUM_BUFFER_BIT): 누적 버퍼 지우는 값");
+
+    /* selection: which named quads fall in the view */
+    reset();
+    GLuint sel[64];
+    memset(sel, 0xEE, sizeof sel);
+    glSelectBuffer(64, sel);
+    glRenderMode(GL_SELECT);
+    glInitNames();
+    glPushName(0);
+    glLoadName(7);
+    quad(10, 10, 50, 50, 0);
+    glLoadName(8);
+    quad(500, 500, 600, 600, 0);        /* outside the view: no hit */
+    glLoadName(9);
+    glPushName(3);
+    quad(60, 10, 70, 20, 0.5f);
+    GLint depth = 0;
+    glGetIntegerv(GL_NAME_STACK_DEPTH, &depth);
+    GLint hits = glRenderMode(GL_RENDER);
+    report("hits", (unsigned)hits, 2);
+    check(hits == 2 && sel[0] == 1 && sel[3] == 7 && sel[4] == 2 && sel[7] == 9 && sel[8] == 3 && depth == 2 &&
+              sel[5] < sel[1] && px(30, 30) == 0,
+          "선택 모드 (glRenderMode(GL_SELECT), 이름 스택, 맞은 기록, 그리지는 않음)");
+
+    /* feedback: what would be drawn, as numbers */
+    float fb[32];
+    memset(fb, 0, sizeof fb);
+    glFeedbackBuffer(32, GL_2D, fb);
+    glRenderMode(GL_FEEDBACK);
+    glPassThrough(5);
+    glBegin(GL_POINTS);
+    glVertex2f(10.5f, 20.5f);
+    glEnd();
+    glBegin(GL_LINES);
+    glVertex2f(1, 2), glVertex2f(3, 4);
+    glEnd();
+    GLint vals = glRenderMode(GL_RENDER);
+    report("feedback", (unsigned)vals, 10);
+    check(vals == 10 && fb[0] == GL_PASS_THROUGH_TOKEN && fb[1] == 5 && fb[2] == GL_POINT_TOKEN && fabsf(fb[3] - 10.5f) < 1e-4f &&
+              fabsf(fb[4] - 20.5f) < 1e-4f && fb[5] == GL_LINE_RESET_TOKEN && fabsf(fb[6] - 1) < 1e-4f && fabsf(fb[9] - 4) < 1e-4f,
+          "피드백 모드 (glFeedbackBuffer, glPassThrough, 점과 선 토큰)");
+
+    /* evaluators: a line from a degree-1 curve, coloured red to blue */
+    reset();
+    static const float ends[6] = { 10, 100.5f, 0, 150, 100.5f, 0 };
+    static const float cols[8] = { 1, 0, 0, 1, 0, 0, 1, 1 };
+    glMap1f(GL_MAP1_VERTEX_3, 0, 1, 3, 2, ends);
+    glMap1f(GL_MAP1_COLOR_4, 0, 1, 4, 2, cols);
+    glEnable(GL_MAP1_VERTEX_3);
+    glEnable(GL_MAP1_COLOR_4);
+    glMapGrid1f(14, 0, 1);
+    glEvalMesh1(GL_LINE, 0, 14);
+    glDisable(GL_MAP1_COLOR_4);
+    unsigned l0 = px(12, 100), lm = px(80, 100), l1 = px(148, 100);
+    report("eval mid", lm, 0x800080);
+    check((l0 >> 16) > 0xF0 && near(lm, 0x800080, 3) && (l1 & 255) > 0xF0 && px(80, 98) == 0,
+          "이밸류에이터 곡선 (glMap1f, glMapGrid1f, glEvalMesh1, 색 지도)");
+
+    /* a patch, filled */
+    static const float corners[12] = { 10, 10, 0, 60, 10, 0, 10, 50, 0, 60, 50, 0 };
+    glMap2f(GL_MAP2_VERTEX_3, 0, 1, 3, 2, 0, 1, 6, 2, corners);
+    glEnable(GL_MAP2_VERTEX_3);
+    glColor3f(0, 1, 0);
+    glMapGrid2f(4, 0, 1, 4, 0, 1);
+    glEvalMesh2(GL_FILL, 0, 4, 0, 4);
+    GLint ord[2] = { 0, 0 }, segs[2] = { 0, 0 };
+    glGetMapiv(GL_MAP2_VERTEX_3, GL_ORDER, ord);
+    glGetIntegerv(GL_MAP2_GRID_SEGMENTS, segs);
+    float dom[4] = { 0, 0, 0, 0 };
+    glGetMapfv(GL_MAP2_VERTEX_3, GL_DOMAIN, dom);
+    glDisable(GL_MAP2_VERTEX_3);
+    glDisable(GL_MAP1_VERTEX_3);
+    check(px(30, 30) == 0x00FF00 && px(59, 49) == 0x00FF00 && px(70, 30) == 0 && px(30, 55) == 0 && ord[0] == 2 &&
+              ord[1] == 2 && segs[0] == 4 && dom[1] == 1,
+          "이밸류에이터 면 (glMap2f, glEvalMesh2(GL_FILL), glGetMapiv)");
+
+    /* one point of the curve by hand */
+    glEnable(GL_MAP1_VERTEX_3);
+    glColor3f(1, 1, 0);
+    glBegin(GL_POINTS);
+    glEvalCoord1f(0.5f);                /* (80, 100.5) */
+    glEnd();
+    glDisable(GL_MAP1_VERTEX_3);
+    check(px(80, 100) == 0xFFFF00, "glEvalCoord1f");
+
+    /* pixel transfer: red halved on the way in */
+    reset();
+    static const unsigned char white[64] = {
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    };
+    glRasterPos2i(10, 10);
+    glPixelTransferf(GL_RED_SCALE, 0.5f);
+    glDrawPixels(4, 4, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    float rs = 0;
+    glGetFloatv(GL_RED_SCALE, &rs);
+    glPixelTransferf(GL_RED_SCALE, 1);
+    unsigned scaled = px(11, 11);
+    report("red scale", scaled, 0x80FFFF);
+    check(near(scaled, 0x80FFFF, 1) && rs == 0.5f, "픽셀 전송 (glPixelTransferf(GL_RED_SCALE))");
+
+    /* the red-to-red map turns red off; with GL_MAP_COLOR on, the other
+     * three maps apply too, so they are set to leave their colour alone */
+    static const float off[2] = { 1, 0 }, same[2] = { 0, 1 };
+    glPixelMapfv(GL_PIXEL_MAP_R_TO_R, 2, off);
+    glPixelMapfv(GL_PIXEL_MAP_G_TO_G, 2, same);
+    glPixelMapfv(GL_PIXEL_MAP_B_TO_B, 2, same);
+    glPixelMapfv(GL_PIXEL_MAP_A_TO_A, 2, same);
+    glPixelTransferi(GL_MAP_COLOR, GL_TRUE);
+    glRasterPos2i(20, 10);
+    glDrawPixels(4, 4, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glPixelTransferi(GL_MAP_COLOR, GL_FALSE);
+    GLint msz = 0;
+    glGetIntegerv(GL_PIXEL_MAP_R_TO_R_SIZE, &msz);
+    float mv[2] = { 0, 0 };
+    glGetPixelMapfv(GL_PIXEL_MAP_R_TO_R, mv);
+    report("r map", px(21, 11), 0x00FFFF);
+    check(px(21, 11) == 0x00FFFF && msz == 2 && mv[0] == 1 && mv[1] == 0, "픽셀 지도 (glPixelMapfv, GL_MAP_COLOR)");
+
+    /* colour indices through the I_TO_* maps: index 2 is green */
+    static const float ir[4] = { 0, 0, 0, 0 }, ig[4] = { 0, 0, 1, 0 }, ia[4] = { 1, 1, 1, 1 };
+    glPixelMapfv(GL_PIXEL_MAP_I_TO_R, 4, ir);
+    glPixelMapfv(GL_PIXEL_MAP_I_TO_G, 4, ig);
+    glPixelMapfv(GL_PIXEL_MAP_I_TO_B, 4, ir);
+    glPixelMapfv(GL_PIXEL_MAP_I_TO_A, 4, ia);
+    static const unsigned char idx[4] = { 2, 2, 2, 2 };
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glRasterPos2i(30, 10);
+    glDrawPixels(2, 2, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, idx);
+    unsigned ci = px(30, 10);
+    /* and the same index moved by GL_INDEX_OFFSET: 1 + 1 */
+    static const unsigned char one[4] = { 1, 1, 1, 1 };
+    glPixelTransferi(GL_INDEX_OFFSET, 1);
+    glRasterPos2i(40, 10);
+    glDrawPixels(2, 2, GL_COLOR_INDEX, GL_UNSIGNED_BYTE, one);
+    glPixelTransferi(GL_INDEX_OFFSET, 0);
+    check(ci == 0x00FF00 && px(41, 11) == 0x00FF00, "색 번호 그림 (GL_COLOR_INDEX, GL_PIXEL_MAP_I_TO_G, GL_INDEX_OFFSET)");
+
+    /* unpacking from the middle of a bigger image */
+    static const unsigned char strip[16] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255 };
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 4);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 2);
+    glRasterPos2i(50, 10);
+    glDrawPixels(2, 1, GL_RGBA, GL_UNSIGNED_BYTE, strip);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    /* and packing into the middle of one */
+    unsigned char outp[16];
+    memset(outp, 0x11, sizeof outp);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    glReadPixels(50, 10, 2, 1, GL_RGB, GL_UNSIGNED_BYTE, outp);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    check(px(50, 10) == 0x0000FF && px(51, 10) == 0xFFFF00 && outp[0] == 0x11 && outp[2] == 0x11 && outp[5] == 255 &&
+              outp[6] == 255 && outp[8] == 0,
+          "픽셀 저장 옵션 (GL_UNPACK_SKIP_PIXELS, GL_UNPACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS)");
+
+    /* a 1-bit bitmap, least significant bit first */
+    glPixelStorei(GL_UNPACK_LSB_FIRST, GL_TRUE);
+    static const unsigned char bits[1] = { 0x01 };   /* the leftmost pixel only */
+    glColor3f(1, 0, 1);
+    glRasterPos2i(60, 10);
+    glBitmap(8, 1, 0, 0, 0, 0, bits);
+    glPixelStorei(GL_UNPACK_LSB_FIRST, GL_FALSE);
+    check(px(60, 10) == 0xFF00FF && px(61, 10) == 0 && px(67, 10) == 0, "glBitmap (GL_UNPACK_LSB_FIRST)");
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    /* depth and stencil values written with glDrawPixels */
+    reset();
+    glClearStencil(0);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    static const float quarter[4] = { 0.25f, 0.25f, 0.25f, 0.25f };
+    glColor3f(0, 1, 1);
+    glRasterPos2i(100, 10);
+    glDrawPixels(2, 2, GL_DEPTH_COMPONENT, GL_FLOAT, quarter);
+    float dv = 0;
+    glReadPixels(101, 11, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &dv);
+    unsigned dc_col = px(101, 11);
+    static const unsigned char five[4] = { 5, 5, 5, 5 };
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glRasterPos2i(120, 10);
+    glDrawPixels(2, 2, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, five);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    unsigned char sv = 0;
+    glReadPixels(121, 11, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &sv);
+    check(fabsf(dv - 0.25f) < 1e-5f && dc_col == 0x00FFFF && sv == 5 && px(121, 11) == 0,
+          "깊이·스텐실 값 그리기 (glDrawPixels(GL_DEPTH_COMPONENT, GL_STENCIL_INDEX))");
+
+    /* glCopyPixels: colour, depth and stencil */
+    glColor3f(1, 0, 0);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_DEPTH_TEST);
+    quad(10, 60, 20, 70, 0);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glRasterPos2i(40, 60);
+    glCopyPixels(10, 60, 10, 10, GL_COLOR);
+    glRasterPos2i(110, 10);
+    glCopyPixels(100, 10, 2, 2, GL_DEPTH);
+    glRasterPos2i(130, 10);
+    glCopyPixels(120, 10, 2, 2, GL_STENCIL);
+    float dv2 = 0;
+    unsigned char sv2 = 0;
+    glReadPixels(111, 11, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &dv2);
+    glReadPixels(131, 11, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &sv2);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_DEPTH_TEST);
+    check(px(45, 65) == 0xFF0000 && px(35, 65) == 0 && fabsf(dv2 - 0.25f) < 1e-5f && sv2 == 5,
+          "glCopyPixels (GL_COLOR, GL_DEPTH, GL_STENCIL)");
+
+    /* the new commands in a display list: they record their data, so
+     * changing the arrays afterwards changes nothing */
+    reset();
+    float lends[6] = { 10, 30.5f, 0, 90, 30.5f, 0 };
+    unsigned char img[16];
+    memset(img, 255, sizeof img);
+    GLuint dl = glGenLists(1);
+    glNewList(dl, GL_COMPILE);
+    glMap1f(GL_MAP1_VERTEX_3, 0, 1, 3, 2, lends);
+    glEnable(GL_MAP1_VERTEX_3);
+    glMapGrid1f(8, 0, 1);
+    glEvalMesh1(GL_LINE, 0, 8);
+    glDisable(GL_MAP1_VERTEX_3);
+    glPixelTransferf(GL_GREEN_SCALE, 0);
+    glRasterPos2i(10, 60);
+    glDrawPixels(2, 2, GL_RGBA, GL_UNSIGNED_BYTE, img);
+    glPixelTransferf(GL_GREEN_SCALE, 1);
+    glClearAccum(0, 0, 1, 1);
+    glEndList();
+    lends[1] = lends[4] = 80.5f;
+    memset(img, 0, sizeof img);
+    unsigned before = px(50, 30);
+    glCallList(dl);
+    float acc[4] = { 0, 0, 0, 0 };
+    glGetFloatv(GL_ACCUM_CLEAR_VALUE, acc);
+    unsigned dlp = px(11, 61);
+    report("list pixels", dlp, 0xFF00FF);
+    check(before == 0 && px(50, 30) == 0xFFFFFF && px(50, 80) == 0 && dlp == 0xFF00FF && acc[2] == 1,
+          "디스플레이 리스트 안의 glMap1f, glEvalMesh1, glDrawPixels, glPixelTransferf, glClearAccum");
+    glDeleteLists(dl, 1);
+
+    /* getters */
+    GLint ldif[4] = { 0, 0, 0, 0 }, cut = 0, mspec[4] = { 0, 0, 0, 0 };
+    glGetLightiv(GL_LIGHT0, GL_DIFFUSE, ldif);
+    glGetLightiv(GL_LIGHT0, GL_SPOT_CUTOFF, &cut);
+    glGetMaterialiv(GL_FRONT, GL_SPECULAR, mspec);
+    check(ldif[0] == 0x7FFFFFFF && cut == 180 && mspec[0] == 0 && mspec[3] == 0x7FFFFFFF,
+          "glGetLightiv, glGetMaterialiv");
+
+    GLuint lst = glGenLists(1);
+    glListBase(5);
+    glNewList(lst, GL_COMPILE);
+    GLint lmode = 0, lindex = 0;
+    glGetIntegerv(GL_LIST_MODE, &lmode);
+    glGetIntegerv(GL_LIST_INDEX, &lindex);
+    glEndList();
+    GLint lbase = 0, lmode2 = 1;
+    glGetIntegerv(GL_LIST_BASE, &lbase);
+    glGetIntegerv(GL_LIST_MODE, &lmode2);
+    glListBase(0);
+    glDeleteLists(lst, 1);
+    check(lmode == GL_COMPILE && lindex == (GLint)lst && lbase == 5 && lmode2 == 0, "GL_LIST_MODE, GL_LIST_INDEX, GL_LIST_BASE");
+
+    GLint align = 0, cdepth = 1;
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glGetIntegerv(GL_CLIENT_ATTRIB_STACK_DEPTH, &cdepth);
+    glPopClientAttrib();
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    check(align == 4 && cdepth == 1 && glGetError() == GL_NO_ERROR, "glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT)");
+}
+
 static LRESULT WINAPI proc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
 
 static int run(void)
@@ -834,6 +1255,8 @@ static int run(void)
         }
     }
 
+    gl11_rest();
+
     /* SwapBuffers: what was drawn shows in the window */
     reset();
     glClearColor(0, 0, 1, 1);
@@ -845,6 +1268,25 @@ static int run(void)
     report("swap tl", tl, 0xFF0000);
     report("swap bl", bl, 0x00FFFF);
     check(tl == 0xFF0000 && bl == 0x00FFFF, "창에 보인 그림: 위는 파랑, 왼쪽 아래 모서리는 노랑 (아래에서 위로 뒤집힘 없음)");
+
+    /* drawing to the front buffer: it shows at glFlush, without a swap */
+    glDrawBuffer(GL_FRONT);
+    GLint dbuf = 0;
+    glGetIntegerv(GL_DRAW_BUFFER, &dbuf);
+    glColor3f(0, 1, 0);
+    quad(0, 0, 40, 30, 0);
+    glFlush();
+    COLORREF fr = GetPixel(dc, 10, H - 5);
+    glReadBuffer(GL_FRONT);
+    unsigned rf = px(10, 5);
+    glReadBuffer(GL_BACK);
+    unsigned rb = px(10, 5);
+    GLint rbuf = 0;
+    glGetIntegerv(GL_READ_BUFFER, &rbuf);
+    glDrawBuffer(GL_BACK);
+    report("front", fr, 0x00FF00);
+    check(dbuf == GL_FRONT && fr == 0x00FF00 && rf == 0x00FF00 && rb == 0xFFFF00 && rbuf == GL_BACK,
+          "앞 버퍼에 그리기 (glDrawBuffer(GL_FRONT), glFlush, glReadBuffer)");
 
     wglMakeCurrent(NULL, NULL);
     check(wglGetCurrentContext() == NULL && wglDeleteContext(rc), "wglDeleteContext");
