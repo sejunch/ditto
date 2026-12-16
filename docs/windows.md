@@ -289,10 +289,10 @@ Quake III Arena(1999)의 엔진을 이어 관리하는 ioquake3를 64비트 윈�
 SDL 2는 Ditto가 윈도우 API 위에 새로 쓴 작은 층(`ports/ioq3/sdl_ditto.c`,
 함수 약 90개)으로 바꿨습니다. 봇 셋과 하는 대전을 녹화해 timedemo로
 재생하면 이 컴퓨터에서 320x240 초당 40~70장(녹화마다 장면이 다름), KVM
-없는 QEMU 안의 Ditto에서 같은 장 수로 초당 2~4장입니다. 창 시스템의 터미널에서 띄우면 자기 창에 맵을
-그리고, 키보드와 마우스로 돌고 걷습니다 (`make check-q3`). 이 게임을 처음 돌리며 winrun의 OpenGL에서
-무한대 텍스처 좌표로 죽는 버그를 하나 찾아 고쳤습니다. 빌드, 데이터,
-실행 방법은 [ports/ioq3](../ports/ioq3/README.md)에 있습니다.
+없는 QEMU 안의 Ditto에서 같은 장 수로 초당 2~4장입니다. 창 시스템의
+터미널에서 띄우면 자기 창에 맵을 그리고, 키보드와 마우스로 돌고 걷습니다
+(`make check-q3`). 이 게임을 처음 돌리며 winrun의 OpenGL에서 무한대 텍스처
+좌표로 죽는 버그를 하나 찾아 고쳤습니다. 빌드, 데이터, 실행 방법은 [ports/ioq3](../ports/ioq3/README.md)에 있습니다.
 
 ## DLL
 
