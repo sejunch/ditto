@@ -68,7 +68,9 @@ make check-q3 Q3_GAME=DIR     # DIR 안에 baseoa/ (ports/ioq3/data.sh가 만듦
 2. **Ditto, 직렬 콘솔**: 1에서 연 파일(약 700개, 52MB)과 .exe, DLL, 데모를
    ext4 디스크에 담아 Ditto에서 같은 데모를 재생하고, 장 수가 호스트와 같은지
    봅니다. `CPUS=4`처럼 CPU를 여럿 주면 같은 데모를 CPU 하나로도 재생해, 여럿일
-   때가 1.5배 넘게 빠른지 봅니다.
+   때가 1.5배 넘게 빠른지 봅니다. 이때 QEMU에 출력을 WAV 파일로 녹음하는
+   AC'97 사운드 카드를 붙여, 게임 소리(총소리, 발소리, 아이템)가 실제로
+   녹음됐는지도 봅니다([docs/sound.md](../../docs/sound.md)).
 3. **Ditto의 화면**: 창 시스템의 터미널에서 ioquake3를 띄워, 창이 열리고 맵이
    그려지는지 화면을 읽어 봅니다. 그다음 QEMU로 키와 마우스를 넣어 왼쪽
    화살표와 마우스로 시점이 돌고, 위 화살표로 앞으로 걷는지 봅니다(하늘과
@@ -117,7 +119,8 @@ ioquake3는 창·입력·소리를 SDL 2로 다룹니다. SDL 라이브러리를
 - **마우스 보기**: SDL의 상대 모드처럼, 매 프레임 커서가 창 가운데에서 움직인
   거리를 보내고 가운데로 되돌림(GLQuake와 같은 방식).
 - **소리**: `SDL_OpenAudioDevice`의 콜백을 따로 도는 스레드가 불러서
-  `waveOut` 버퍼 4개에 채움. `SDL_LockAudioDevice`는 임계 구역.
+  `waveOut` 버퍼 4개에 채움. `SDL_LockAudioDevice`는 임계 구역. Ditto에
+  사운드 카드가 있으면 winmm이 그대로 `/dev/dsp`로 보내 소리가 납니다.
 - **게임 모듈**: `SDL_LoadObject`/`SDL_LoadFunction`을 `LoadLibraryA`/
   `GetProcAddress`로.
 - **없는 것**: 조이스틱·게임패드(0개로 보고), 하드웨어 감마(실패로 보고하면

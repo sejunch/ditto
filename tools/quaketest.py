@@ -32,6 +32,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dittovm  # noqa: E402
+import wavinfo  # noqa: E402
 import screentest as st  # noqa: E402
 import wintest  # noqa: E402
 
@@ -137,9 +138,24 @@ def ext4_image(exe, game, tmp):
     return img
 
 
+def heard(wav, name, took):
+    """the game's sound reached the AC'97 card through winmm's waveOut and
+    Ditto's driver, all through the demo.  The demos in LibreQuake's paks
+    are nearly silent under timedemo (on this machine too: about 0.1 s of
+    the third is above -40 dB), so this asks for a recording as long as
+    the run with something in it, not for loud sound; q3test.py checks
+    loudness."""
+    secs, loud, peak = wavinfo.loudness(wav)
+    check("ditto_%s_sound_reaches_the_card" % name, secs >= 0.8 * took and 0.001 < peak < 0.99,
+          [secs, took, loud, peak])
+    print("      소리: %.1f초 녹음, 그중 %.1f초가 -40dB보다 큼, 가장 큰 곳 %.1f%%" % (secs, loud, peak * 100))
+
+
 def serial_runs(kernel, initrd, img, demo, want):
     print("Ditto (직렬 콘솔):")
-    m = dittovm.Ditto(kernel, initrd, disks=[img], mem="1536M")
+    wav = os.path.join(os.path.dirname(img), "quake.wav")
+    m = dittovm.Ditto(kernel, initrd, disks=[img], mem="1536M", extra=wavinfo.card(wav))
+    took = 0
     try:
         out, status = m.run("mount /dev/vda /mnt", 120)
         check("ditto_mounts_the_game_disk", status == 0, [out])
@@ -156,6 +172,7 @@ def serial_runs(kernel, initrd, img, demo, want):
             print("      %s: %d장, %.1f초, %.1f fps (320x240, 전체 %.0f초)" % (demo, r[0], r[1], r[2], took))
     finally:
         m.close()
+    heard(wav, "glquake", took)
 
 
 def screen_runs(kernel, initrd, img, keep):

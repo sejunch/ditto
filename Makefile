@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -298,9 +298,9 @@ PE_LINK    ?= lld-link
 PE_DLLTOOL ?= llvm-dlltool
 HAVE_PE    := $(and $(shell command -v $(PE_CC)),$(shell command -v $(PE_LINK)),$(shell command -v $(PE_DLLTOOL)))
 ifneq ($(HAVE_PE),)
-IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe
+IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe $(BUILD)/pe/wavecheck.exe
 WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe bin/dcave_gl.exe=$(BUILD)/pe/dcave_gl.exe \
-	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe
+	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe bin/wavecheck.exe=$(BUILD)/pe/wavecheck.exe
 endif
 
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
@@ -548,9 +548,12 @@ QEMU_FLAGS ?= -m 512M -smp $(CPUS) -no-reboot -device isa-debug-exit,iobase=0xf4
 # A virtio-net card on QEMU's user network; the host's 127.0.0.1:8080 is
 # forwarded to Ditto's port 8080.  RUN_NET= boots without a card.
 RUN_NET ?= -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0
+# An AC'97 sound card on QEMU's default audio output (docs/sound.md).
+# RUN_SOUND= boots without one.
+RUN_SOUND ?= -device AC97
 
 run: kernel $(DITTO_CPIO)
-	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio $(RUN_NET)
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio $(RUN_NET) $(RUN_SOUND)
 
 # Boot Ditto in this terminal only (the console on the serial line).
 run-serial: kernel $(DITTO_CPIO)
@@ -561,6 +564,12 @@ run-serial: kernel $(DITTO_CPIO)
 # answers, ending with poweroff.  See tools/boottest.py.
 check-boot: kernel $(DITTO_CPIO)
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+
+# Sound: boot with an AC'97 card that records to a WAV file, run
+# /test/sound, and measure the tones it played.  See tools/soundtest.py.
+check-sound: kernel $(BUILD)/test-initramfs.cpio
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 300 python3 tools/soundtest.py $(BUILD)/ditto.bin \
+	    $(BUILD)/test-initramfs.cpio
 
 # Type on the screen console through the QEMU monitor and read the screen
 # back by matching each cell against the font (Hangul input end to end).
@@ -686,6 +695,19 @@ $(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.l
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
 
+# wavecheck.exe: tones through winmm's waveOut, which check-sound hears
+# (user/w64/test/wavecheck.c)
+PE_WAVECHECK := $(PE_DIR)/wavecheck.exe
+$(PE_DIR)/wavecheck.obj: user/w64/test/wavecheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers -Werror -c $< -o $@
+$(PE_WAVECHECK): $(PE_DIR)/wavecheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/winmm.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+
 # dcave.exe: the light cave game (user/3d) as a Windows program: the
 # game's core compiled unchanged for Windows, with the user32/gdi32
 # front end dcave_win.c, against msvcrt.dll (headers: user/w64/test/inc)
@@ -778,7 +800,7 @@ $(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/m
 
 # Boot the disk image the way a PC would: BIOS, MBR, Ditto's loader.
 run-disk: $(DISK_IMG)
-	$(QEMU) $(QEMU_FLAGS) -drive file=$(DISK_IMG),format=raw,if=virtio,snapshot=on -serial stdio $(RUN_NET)
+	$(QEMU) $(QEMU_FLAGS) -drive file=$(DISK_IMG),format=raw,if=virtio,snapshot=on -serial stdio $(RUN_NET) $(RUN_SOUND)
 
 # The boot test again, but through the BIOS and the boot loader, setting
 # the command line in the loader's editor over the serial line.

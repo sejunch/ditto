@@ -109,8 +109,11 @@ grep fps id1/qconsole.log
 mkdir -p disk/quake && cp -r WORK/game/id1 OUT/glquake.exe disk/quake/
 mke2fs -q -t ext4 -L quake -d disk quake.img 300M
 qemu-system-x86_64 -m 1536M -kernel build/ditto.bin -initrd build/ditto-initramfs.cpio \
-    -drive file=quake.img,if=virtio,format=raw ...
+    -drive file=quake.img,if=virtio,format=raw -device AC97 ...
 ```
+
+`-device AC97`은 사운드 카드입니다. 있으면 게임 소리가 winmm의 `waveOut`을
+거쳐 Ditto의 `/dev/dsp`로 나와 들립니다([docs/sound.md](../../docs/sound.md)).
 
 Ditto 안에서:
 
@@ -156,13 +159,15 @@ make check-quake QUAKE_GAME=WORK/game        # tools/quaketest.py
 1. 이 컴퓨터: 데이터에 든 데모 세 개가 끝까지 재생되고 프레임 수가 맞는지,
    오류가 없는지. `QUAKE_ALL_MAPS=1`이면 맵을 모두 하나씩 엽니다.
 2. Ditto 직렬 콘솔: ext4 디스크를 붙여 세 번째 데모를 끝까지 재생하고 프레임
-   수가 이 컴퓨터와 같은지 (약 10분).
+   수가 이 컴퓨터와 같은지 (약 10분). QEMU에 출력을 WAV 파일로 녹음하는
+   AC'97 사운드 카드를 붙여, 데모가 도는 내내 게임의 소리가 카드로 나가
+녹음됐는지도 봅니다(데이터의 데모는 timedemo에서 거의 무음이라 크기는 보지
+않습니다).
 3. Ditto 화면: 창 시스템의 터미널에서 GLQuake를 띄워, 창에 레벨이 그려지는지
    화면 픽셀로 확인.
 
 ## 아직 안 되는 것
 
-- 소리: winmm 소리 버퍼는 받지만 Ditto에 소리 장치가 없어 들리지 않습니다.
 - 하늘 상자 그림(LibreQuake 데이터에 없음), 엔티티 투명도와 크기 조절은
   읽기만 하고 그리지 않습니다.
 - `lqdm3`은 맵에 구멍이 있어 가시성 정보 없이 빌드됩니다(그래서 가장 느림).

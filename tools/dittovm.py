@@ -15,7 +15,7 @@ QEMU = os.environ.get("QEMU", "qemu-system-x86_64")
 
 class Ditto:
     def __init__(self, kernel, initrd, disks=(), mem="1024M", append="console=ttyS0",
-                 drives=(), cpus=None):
+                 drives=(), cpus=None, extra=()):
         cpus = cpus or int(os.environ.get("DITTO_CPUS", "1"))
         cmd = [QEMU, "-m", mem, "-smp", str(cpus), "-no-reboot", "-kernel", kernel, "-initrd", initrd,
                "-append", append, "-display", "none", "-serial", "stdio", "-monitor", "none"]
@@ -23,6 +23,7 @@ class Ditto:
             cmd += ["-drive", f"file={d},if=virtio,format=raw"]
         for d in drives:            # raw -drive specs, e.g. fat:rw:16:DIR
             cmd += ["-drive", d]
+        cmd += list(extra)          # more QEMU options, e.g. a sound card
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
         self.buf = b""
@@ -73,5 +74,11 @@ class Ditto:
             return False
 
     def close(self):
-        self.p.kill()
-        self.p.wait()
+        # SIGTERM first: QEMU then finishes its files (a WAV recording's
+        # header gets its sizes); kill only if it does not go.
+        self.p.terminate()
+        try:
+            self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()

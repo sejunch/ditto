@@ -36,6 +36,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dittovm  # noqa: E402
+import wavinfo  # noqa: E402
 import screentest as st  # noqa: E402
 import wintest  # noqa: E402
 
@@ -181,10 +182,19 @@ def ext4_image(run_dir, demo, files, tmp):
     return img
 
 
+def heard(wav, name):
+    """the AC'97 card recorded the game: Ditto's driver and winmm's waveOut
+    carried its sound out of the machine"""
+    secs, loud, peak = wavinfo.loudness(wav)
+    check("ditto_%s_is_heard" % name, loud >= 2.0 and peak < 0.99, [secs, loud, peak])
+    print("      소리: %.1f초 녹음, 그중 %.1f초가 소리, 가장 큰 곳 %.0f%%" % (secs, loud, peak * 100))
+
+
 def serial_runs(kernel, initrd, img, want, cpus=None, tag=""):
     """the timedemo in Ditto; returns its fps"""
     print("Ditto (직렬 콘솔%s):" % tag)
-    m = dittovm.Ditto(kernel, initrd, disks=[img], mem="2048M", cpus=cpus)
+    wav = os.path.join(os.path.dirname(img), "q3%s.wav" % (cpus or ""))
+    m = dittovm.Ditto(kernel, initrd, disks=[img], mem="2048M", cpus=cpus, extra=wavinfo.card(wav))
     fps = None
     try:
         out, status = m.run("mount /dev/vda /mnt", 120)
@@ -204,6 +214,7 @@ def serial_runs(kernel, initrd, img, want, cpus=None, tag=""):
             fps = r[2]
     finally:
         m.close()
+    heard(wav, "ioquake3")
     return fps
 
 

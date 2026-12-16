@@ -2,13 +2,21 @@
  * winmm.c: the Windows multimedia library (winmm.dll): its timers, wave
  * output, joysticks and MCI.
  *
- * Ditto has no sound card yet, so wave output goes to a null device that
- * plays in real time: each buffer a program writes is "played" for as
- * long as its samples last, then marked done and handed back the way the
+ * Wave output plays on Ditto's sound card through /dev/dsp.  Each open
+ * device has a player thread that takes the buffers in order, turns their
+ * samples (8, 16, 24 or 32-bit integers or 32-bit floats, one to eight
+ * channels, any rate) into 16-bit stereo at a rate the card plays, and
+ * writes them to /dev/dsp in pieces.  The card's queue is kept to about
+ * 90 ms (SNDCTL_DSP_SETFRAGMENT), so a buffer is handed back the way the
  * program asked (a callback function, a window or thread message, or an
- * event), so a game's mixer runs at the speed it expects and its music
- * keeps time.  When Ditto gets a sound driver, the device's player
- * thread is where the samples go to it.
+ * event) as its last samples go to the card, and a game's mixer is never
+ * far ahead of what you hear.  The position a program asks for is what
+ * the card has really played (SNDCTL_DSP_GETODELAY).
+ *
+ * Without a card, or when another program has /dev/dsp, the device is a
+ * null one that plays in real time: each buffer is "played" for as long
+ * as its samples last, so the game runs at the speed it expects and its
+ * music keeps time, silently.
  *
  * There are no joysticks and no CD drive: they are reported as absent,
  * which programs are written to handle.
@@ -16,12 +24,16 @@
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
+#include <unistd.h>
 
+#include "../../kernel/include/uapi/linux/soundcard.h"
 #include "handle.h"
 #include "w64.h"
 
@@ -278,6 +290,18 @@ struct waveout {
     int quit;
     DWORD volume;
     HANDLE thread;
+
+    /* the sound card; dsp < 0 is the null device */
+    int dsp;
+    int dev_rate;                   /* what /dev/dsp plays */
+    int is_float;                   /* samples are IEEE floats */
+    int in_frame;                   /* bytes of one source frame */
+    struct wavehdr *wr;             /* the first buffer not yet fully sent to the card */
+    uint64_t head_off;              /* bytes of that buffer already sent */
+    struct wavehdr *loop_hdr;       /* the buffer loops_left counts for */
+    DWORD loops_left;
+    uint64_t sent_bytes;            /* source bytes sent to the card since open or reset */
+    uint64_t phase;                 /* resampler position */
 };
 
 #define WAVE_MAGIC 0x574f5554u      /* "WOUT" */
@@ -315,10 +339,176 @@ static uint64_t play_ns(struct waveout *w, struct wavehdr *h)
     return w->fmt.avg_bytes ? n * 1000000000ull / w->fmt.avg_bytes : 0;
 }
 
+/* One sample of channel c in frame p, as a 16-bit value. */
+static int sample16(const struct waveout *w, const unsigned char *p, int c)
+{
+    int bits = w->fmt.bits;
+    const unsigned char *q = p + c * (bits / 8);
+    if (w->is_float) {
+        float f;
+        memcpy(&f, q, 4);
+        if (!(f == f)) return 0;            /* NaN */
+        f *= 32767.0f;
+        return f > 32767.0f ? 32767 : f < -32768.0f ? -32768 : (int)f;
+    }
+    switch (bits) {
+    case 8: return (q[0] - 128) << 8;
+    case 16: return (int16_t)(q[0] | q[1] << 8);
+    case 24: return (int16_t)(q[1] | q[2] << 8);
+    default: return (int16_t)(q[2] | q[3] << 8);
+    }
+}
+
+/* Turn up to n source frames at src into 16-bit stereo frames at out
+ * (room for max of them), at the card's rate and the device's volume.
+ * Returns the frames made; *used gets the source frames taken. */
+static int convert_frames(struct waveout *w, const unsigned char *src, uint64_t n, int16_t *out, int max,
+                          uint64_t *used)
+{
+    int ch = w->fmt.channels;
+    int vl = (int)(w->volume & 0xFFFF), vr = (int)(w->volume >> 16);
+    uint64_t u = 0;
+    int k = 0;
+    while (u < n && k < max) {
+        const unsigned char *p = src + u * (uint64_t)w->in_frame;
+        int l = sample16(w, p, 0), r = ch > 1 ? sample16(w, p, 1) : l;
+        if (ch > 2) {                       /* the centre goes half to each side */
+            int c = sample16(w, p, 2) / 2;
+            l += c;
+            r += c;
+        }
+        l = l * vl / 65535;
+        r = r * vr / 65535;
+        out[2 * k] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        out[2 * k + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+        k++;
+        if ((int)w->fmt.rate == w->dev_rate) {
+            u++;
+        } else {
+            /* nearest frame: each card frame moves rate steps of phase */
+            w->phase += w->fmt.rate;
+            while (w->phase >= (uint64_t)w->dev_rate) {
+                w->phase -= (uint64_t)w->dev_rate;
+                u++;
+            }
+        }
+    }
+    if (u > n) u = n;
+    *used = u;
+    return k;
+}
+
+/* The head buffer is done: hand it back.  Lock held, dropped for the call. */
+static void finish_head(struct waveout *w, struct wavehdr *h, uint64_t end)
+{
+    w->head = h->next;
+    if (!w->head) w->tail = NULL;
+    w->head_start = end;
+    w->done_bytes += h->length;
+    h->next = NULL;
+    h->flags = (h->flags & ~WHDR_INQUEUE) | WHDR_DONE;
+    pthread_mutex_unlock(&w->lock);
+    notify(w, WOM_DONE, h);
+    pthread_mutex_lock(&w->lock);
+}
+
+/* Source bytes the card has really played since open or reset.  Lock held. */
+static uint64_t card_played(struct waveout *w)
+{
+    int delay = 0;
+    if (ioctl(w->dsp, SNDCTL_DSP_GETODELAY, &delay) < 0) delay = 0;
+    uint64_t frames = (uint64_t)delay / 4 * w->fmt.rate / (uint64_t)w->dev_rate;
+    uint64_t behind = frames * (uint64_t)w->in_frame;
+    return w->sent_bytes > behind ? w->sent_bytes - behind : 0;
+}
+
+/*
+ * The player of a device with a sound card.  The queue head..tail holds
+ * the buffers not yet handed back; w->wr is the first one not yet fully
+ * sent to the card.  A sent buffer is done once the card has played up
+ * to its last byte, whose position is kept in its reserved field (the
+ * one WAVEHDR keeps for the driver).
+ */
+static void play_on_card(struct waveout *w)
+{
+    int16_t out[2048];
+    while (!w->quit) {
+        /* hand back what has been heard */
+        if (w->head && w->head != w->wr) {
+            uint64_t played = card_played(w);
+            if (played >= w->head->reserved) {
+                finish_head(w, w->head, 0);
+                continue;
+            }
+        }
+        struct wavehdr *h = w->wr;
+        if (!h || w->paused_at) {
+            if (w->head && w->head != w->wr) {
+                /* the last piece may be shorter than the card's buffer: send it */
+                ioctl(w->dsp, SNDCTL_DSP_POST, 0);
+                struct timespec ts;
+                deadline_after(&ts, now_ns() + 5000000u);
+                pthread_cond_timedwait(&w->cond, &w->lock, &ts);
+            } else {
+                pthread_cond_wait(&w->cond, &w->lock);
+            }
+            continue;
+        }
+        if (w->loop_hdr != h) {
+            w->loop_hdr = h;
+            w->loops_left = (h->flags & (WHDR_BEGINLOOP | WHDR_ENDLOOP)) == (WHDR_BEGINLOOP | WHDR_ENDLOOP) &&
+                            h->loops > 1 ? h->loops : 1;
+        }
+        uint64_t avail = (h->length - w->head_off) / (uint64_t)w->in_frame;
+        if (!avail) {
+            if (w->loops_left > 1) {
+                w->loops_left--;
+                w->head_off = 0;
+                continue;
+            }
+            h->reserved = w->sent_bytes;        /* done when the card gets here */
+            w->wr = h->next;
+            w->head_off = 0;
+            continue;
+        }
+        audio_buf_info bi;
+        if (ioctl(w->dsp, SNDCTL_DSP_GETOSPACE, &bi) < 0) bi.bytes = 4096;
+        int room = bi.bytes / 4;
+        if (room <= 0) {
+            /* the card's queue is full: come back when some of it is played */
+            struct timespec ts;
+            deadline_after(&ts, now_ns() + 5000000u);
+            pthread_cond_timedwait(&w->cond, &w->lock, &ts);
+            continue;
+        }
+        uint64_t used;
+        int k = convert_frames(w, (const unsigned char *)h->data + w->head_off, avail, out,
+                               room < 1024 ? room : 1024, &used);
+        w->head_off += used * (uint64_t)w->in_frame;
+        w->sent_bytes += used * (uint64_t)w->in_frame;
+        pthread_mutex_unlock(&w->lock);
+        const char *b = (const char *)out;
+        size_t left = (size_t)k * 4;
+        while (left) {
+            ssize_t r = write(w->dsp, b, left);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            b += r;
+            left -= (size_t)r;
+        }
+        pthread_mutex_lock(&w->lock);
+    }
+}
+
 static WINAPI DWORD wave_thread(void *arg)
 {
     struct waveout *w = arg;
     pthread_mutex_lock(&w->lock);
+    if (w->dsp >= 0) {
+        play_on_card(w);
+        pthread_mutex_unlock(&w->lock);
+        return 0;
+    }
     while (!w->quit) {
         struct wavehdr *h = w->head;
         if (!h || w->paused_at) {
@@ -332,16 +522,7 @@ static WINAPI DWORD wave_thread(void *arg)
             pthread_cond_timedwait(&w->cond, &w->lock, &ts);
             continue;               /* reset, pause and new buffers all wake us */
         }
-        /* played: the samples would go to the sound card here */
-        w->head = h->next;
-        if (!w->head) w->tail = NULL;
-        w->head_start = end;
-        w->done_bytes += h->length;
-        h->next = NULL;
-        h->flags = (h->flags & ~WHDR_INQUEUE) | WHDR_DONE;
-        pthread_mutex_unlock(&w->lock);
-        notify(w, WOM_DONE, h);
-        pthread_mutex_lock(&w->lock);
+        finish_head(w, h, end);
     }
     pthread_mutex_unlock(&w->lock);
     return 0;
@@ -371,7 +552,7 @@ WINAPI MMRESULT winmm_waveOutGetDevCapsA(uint64_t dev, BYTE *caps, UINT size)
     memcpy(c, &mid, 2);
     memcpy(c + 2, &pid, 2);
     memcpy(c + 4, &ver, 4);
-    strcpy((char *)c + 8, "Ditto wave output");
+    strcpy((char *)c + 8, access("/dev/dsp", F_OK) == 0 ? "Ditto AC97 sound" : "Ditto wave output");
     memcpy(c + 40, &formats, 4);
     memcpy(c + 44, &ch, 2);
     memcpy(c + 48, &support, 4);
@@ -400,6 +581,27 @@ WINAPI MMRESULT winmm_waveOutGetDevCapsW(uint64_t dev, BYTE *caps, UINT size)
     return MMSYSERR_NOERROR;
 }
 
+/* Give the device the sound card if there is one and nobody else has it. */
+static void open_card(struct waveout *w)
+{
+    if (getenv("DITTO_NO_SOUND")) return;
+    int fd = open("/dev/dsp", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    int rate = (int)w->fmt.rate > 48000 ? 48000 : (int)w->fmt.rate;
+    /* fragments of about 25 ms (2^n bytes of 16-bit stereo), four of them */
+    int shift = 7;
+    while ((1 << (shift + 1)) <= rate * 4 / 40 && shift < 12) shift++;
+    int frag = 4 << 16 | shift, fmt = AFMT_S16_LE, ch = 2;
+    if (ioctl(fd, SNDCTL_DSP_SETFRAGMENT, &frag) < 0 || ioctl(fd, SNDCTL_DSP_SETFMT, &fmt) < 0 ||
+        ioctl(fd, SNDCTL_DSP_CHANNELS, &ch) < 0 || ioctl(fd, SNDCTL_DSP_SPEED, &rate) < 0 ||
+        fmt != AFMT_S16_LE || ch != 2 || rate < 1000) {
+        close(fd);
+        return;
+    }
+    w->dsp = fd;
+    w->dev_rate = rate;
+}
+
 WINAPI MMRESULT winmm_waveOutOpen(void **out, UINT dev, const struct waveformatex *fmt, uint64_t cb, uint64_t inst,
                                   DWORD flags)
 {
@@ -416,10 +618,29 @@ WINAPI MMRESULT winmm_waveOutOpen(void **out, UINT dev, const struct waveformate
     w->cb = (void *)(uintptr_t)cb;
     w->inst = inst;
     w->volume = 0xffffffffu;
+    w->dsp = -1;
+    w->in_frame = fmt->align ? fmt->align : fmt->channels * (fmt->bits / 8);
+    w->is_float = fmt->tag == WAVE_FORMAT_IEEE_FLOAT;
+    if (fmt->tag == WAVE_FORMAT_EXTENSIBLE) {
+        /* WAVEFORMATEXTENSIBLE: the sub-format GUID starts with the tag */
+        WORD sub;
+        memcpy(&sub, (const char *)fmt + 24, 2);
+        if (sub != WAVE_FORMAT_PCM && sub != WAVE_FORMAT_IEEE_FLOAT) {
+            free(w);
+            return WAVERR_BADFORMAT;
+        }
+        w->is_float = sub == WAVE_FORMAT_IEEE_FLOAT;
+    }
+    if (w->is_float && fmt->bits != 32) {
+        free(w);
+        return WAVERR_BADFORMAT;
+    }
+    open_card(w);
     pthread_mutex_init(&w->lock, NULL);
     pthread_cond_init(&w->cond, NULL);
     w->thread = k32_CreateThread(NULL, 0, wave_thread, w, 0, NULL);
     if (!w->thread) {
+        if (w->dsp >= 0) close(w->dsp);
         free(w);
         return MMSYSERR_NOMEM;
     }
@@ -462,6 +683,7 @@ WINAPI MMRESULT winmm_waveOutWrite(void *h, struct wavehdr *hdr, UINT size)
         w->head_start = w->paused_at ? w->paused_at : now_ns();
     }
     w->tail = hdr;
+    if (!w->wr) w->wr = hdr;
     pthread_cond_signal(&w->cond);
     pthread_mutex_unlock(&w->lock);
     return MMSYSERR_NOERROR;
@@ -502,6 +724,13 @@ WINAPI MMRESULT winmm_waveOutReset(void *h)
     w->head = w->tail = NULL;
     w->done_bytes = 0;
     w->paused_at = 0;
+    w->wr = NULL;
+    w->head_off = 0;
+    w->loop_hdr = NULL;
+    w->sent_bytes = 0;
+    w->phase = 0;
+    /* waits for a write in progress, then drops what the card has queued */
+    if (w->dsp >= 0) ioctl(w->dsp, SNDCTL_DSP_RESET, 0);
     pthread_cond_signal(&w->cond);
     pthread_mutex_unlock(&w->lock);
     while (q) {
@@ -533,6 +762,7 @@ WINAPI MMRESULT winmm_waveOutClose(void *h)
     pthread_mutex_unlock(&w->lock);
     k32_WaitForSingleObject(w->thread, 0xffffffffu);
     k32_CloseHandle(w->thread);
+    if (w->dsp >= 0) close(w->dsp);       /* plays out what is queued */
     notify(w, WOM_CLOSE, NULL);
     w->magic = 0;
     pthread_mutex_destroy(&w->lock);
@@ -548,7 +778,9 @@ WINAPI MMRESULT winmm_waveOutGetPosition(void *h, struct mmtime *t, UINT size)
     if (!t || size < 8) return MMSYSERR_INVALPARAM;
     pthread_mutex_lock(&w->lock);
     uint64_t bytes = w->done_bytes;
-    if (w->head) {
+    if (w->dsp >= 0) {
+        bytes = card_played(w);         /* sent, less what the card still has to play */
+    } else if (w->head) {
         uint64_t at = w->paused_at ? w->paused_at : now_ns();
         uint64_t ns = at > w->head_start ? at - w->head_start : 0;
         uint64_t in = ns * w->fmt.avg_bytes / 1000000000ull;

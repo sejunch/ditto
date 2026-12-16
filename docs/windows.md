@@ -388,10 +388,16 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   `gethostbyname`(64비트 윈도우의 `hostent`, `addrinfo` 배치)이 있습니다. 오류는
   `WSAE...` 번호로 돌려줍니다. 옛 게임이 쓰는 wsock32도 같은 함수입니다.
 - **winmm**: `timeGetTime`, 주기 타이머(`timeSetEvent`), 그리고 소리 출력
-  `waveOut...`. 소리 장치는 아직 없어서, 버퍼를 실제 시간에 맞춰 "재생한" 것으로
-  처리하는 무음 장치입니다. 버퍼가 끝날 때 `WHDR_DONE`과 콜백(함수, 창, 스레드,
-  이벤트)이 제때 오므로, 소리 버퍼가 비기를 기다리는 게임도 멈추지 않습니다.
-  조이스틱과 CD 음악(MCI)은 "없음"으로 답합니다.
+  `waveOut...`. 사운드 카드가 있으면([sound.md](sound.md)) 장치마다 `/dev/dsp`를
+  열어 16비트 스테레오로 바꿔 보냅니다. 8·16·24·32비트 정수, 32비트 실수,
+  `WAVEFORMATEXTENSIBLE`, 1~8채널(가운데 채널은 양쪽에 반씩)을 받고,
+  `waveOutSetVolume` 크기를 곱하고, 카드가 못 내는 빠르기는 바꿔서 냅니다.
+  버퍼는 카드에 보냈을 때가 아니라 *실제로 소리가 난* 때(`GETODELAY`로 셈)
+  `WHDR_DONE`과 콜백(함수, 창, 스레드, 이벤트)으로 돌려줘서, `waveOutGetPosition`과
+  게임의 소리 위치가 들리는 소리와 맞습니다. 카드가 없거나 다른 프로그램이 쓰고
+  있거나 `DITTO_NO_SOUND`가 있으면, 버퍼를 실제 시간에 맞춰 "재생한" 것으로
+  처리하는 무음 장치가 대신해서 소리 버퍼가 비기를 기다리는 게임도 멈추지
+  않습니다. 조이스틱과 CD 음악(MCI)은 "없음"으로 답합니다.
 - **콘솔 입력 레코드**: `ReadConsoleInput`, `PeekConsoleInput`,
   `GetNumberOfConsoleInputEvents`, `WriteConsoleInput`. 터미널에서 온 바이트를
   해석해(화살표, F1~F12, Ctrl 조합, UTF-8 한글) 키 누름과 뗌 두 레코드로
@@ -438,8 +444,9 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   프로그램은 됩니다).
 - **COM(ole32), 레지스트리**: 함수가 거의 없습니다. 소켓은 IPv4 위주이고
   `WSAAsyncSelect`, 겹친 입출력(`WSARecv`의 overlapped)은 없습니다.
-- **소리 장치**: 소리를 실제로 내는 장치가 없습니다(`waveOut`은 시간만 맞추는
-  무음 장치).
+- **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),
+  MIDI(`midiOut`)는 없습니다. 한 번에 한 프로그램만 카드를 쓰고, 둘째부터는
+  무음 장치로 갑니다.
 - **32비트(x86)와 ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다.
 - **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
   변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).

@@ -377,6 +377,13 @@ static int show_dittofs(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+static int show_sound(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    ac97_describe(s);
+    return 0;
+}
+
 static int show_pci(struct pctx *c, struct sbuf *s)
 {
     (void)c;
@@ -405,7 +412,7 @@ enum {
     E_STAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
-    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP,
+    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP, E_DITTO_SOUND,
     D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
     N_FIXED
 };
@@ -442,6 +449,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_DITTO_PCI] = { "pci", D_DITTO, FK_FILE, 0444, show_pci, NULL, NULL },
     [E_DITTO_DFS] = { "dittofs", D_DITTO, FK_FILE, 0444, show_dittofs, NULL, NULL },
     [E_DITTO_SMP] = { "smp", D_DITTO, FK_FILE, 0444, show_smp, NULL, NULL },
+    [E_DITTO_SOUND] = { "sound", D_DITTO, FK_FILE, 0444, show_sound, NULL, NULL },
     [D_NET] = { "net", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
     [E_NET_DEV] = { "dev", D_NET, FK_FILE, 0444, show_net_dev, NULL, NULL },
     [E_NET_ROUTE] = { "route", D_NET, FK_FILE, 0444, show_net_route, NULL, NULL },
