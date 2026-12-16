@@ -816,5 +816,9 @@ check-boot-disk: $(DISK_IMG)
 
 # Boot with a virtio-net card on QEMU's user network and use it: DHCP,
 # ping, HTTP both ways, nc, UDP.  See tools/nettest.py.
+# Every card driver: virtio-net and the Intel PRO/1000 family.
+NET_CARDS ?= virtio-net-pci e1000 e1000e
 check-net: kernel $(DITTO_CPIO)
-	@timeout 400 env QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/nettest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+	@for c in $(NET_CARDS); do \
+	    timeout 400 env NET_CARD=$$c QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
+	        python3 tools/nettest.py $(BUILD)/ditto.bin $(DITTO_CPIO) || exit 1; done

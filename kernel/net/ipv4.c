@@ -72,16 +72,22 @@ bad:
     nb_free(nb);
 }
 
-int ip_output(struct netbuf *nb, uint32_t src, uint32_t dst, uint8_t proto, const struct ip_opts *o)
+/* Where a datagram to dst leaves (and the next hop), honouring a socket's
+ * bound device; NULL if nowhere. */
+static struct netif *out_dev(uint32_t dst, const struct ip_opts *o, uint32_t *hop_out)
 {
     uint32_t hop;
     struct netif *dev;
     if (o && o->dev) {
         dev = o->dev;
         hop = dst;
-        uint32_t via;
-        struct netif *r = route_lookup(dst, &via);
-        if (r == dev) hop = via;
+        /* A broadcast stays a broadcast on the link, even when the
+         * default route goes out of the same card (DHCP renewing). */
+        if (dst != INADDR_BROADCAST && !(dev->broadcast && dst == dev->broadcast)) {
+            uint32_t via;
+            struct netif *r = route_lookup(dst, &via);
+            if (r == dev) hop = via;
+        }
     } else if (dst == INADDR_BROADCAST) {
         /* Limited broadcast: out of the first interface that is up (DHCP
          * uses this before anything is configured). */
@@ -94,6 +100,22 @@ int ip_output(struct netbuf *nb, uint32_t src, uint32_t dst, uint8_t proto, cons
     } else {
         dev = route_lookup(dst, &hop);
     }
+    *hop_out = hop;
+    return dev;
+}
+
+uint32_t ip_source(uint32_t dst, const struct ip_opts *o)
+{
+    uint32_t hop;
+    struct netif *dev = out_dev(dst, o, &hop);
+    if (!dev) return 0;
+    return dev == loopback_dev ? dst : dev->addr;
+}
+
+int ip_output(struct netbuf *nb, uint32_t src, uint32_t dst, uint8_t proto, const struct ip_opts *o)
+{
+    uint32_t hop;
+    struct netif *dev = out_dev(dst, o, &hop);
     if (!dev) {
         nb_free(nb);
         return -ENETUNREACH;

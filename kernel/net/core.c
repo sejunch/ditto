@@ -101,6 +101,12 @@ static struct netif *if_of(struct deck_node *n)
     return (struct netif *)((char *)n - __builtin_offsetof(struct netif, node));
 }
 
+void netif_eth_name(char *buf, size_t n)
+{
+    static int next_eth;
+    snprintf(buf, n, "eth%d", __atomic_fetch_add(&next_eth, 1, __ATOMIC_RELAXED));
+}
+
 int netif_register(struct netif *dev)
 {
     mutex_lock(&net_lock);

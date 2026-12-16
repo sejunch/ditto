@@ -15,6 +15,10 @@ shows, the network should already be up.  Then:
     forwarded port, and netstat shows it listening
   * a UDP datagram goes from Ditto to the host
 
+The card is NET_CARD from the environment, a QEMU device name:
+virtio-net-pci (the default), or e1000, e1000-82545em, e1000e (Intel
+PRO/1000 cards, drivers/e1000.c).
+
 usage: nettest.py KERNEL INITRD   (QEMU and QEMU_FLAGS from the environment)
 
 SPDX-License-Identifier: MIT
@@ -35,7 +39,8 @@ import urllib.request
 kernel, initrd = sys.argv[1], sys.argv[2]
 qemu = os.environ.get("QEMU", "qemu-system-x86_64")
 flags = shlex.split(os.environ.get("QEMU_FLAGS", "-m 512M -no-reboot"))
-log_path = os.path.join(os.path.dirname(kernel), "nettest.log")
+card = os.environ.get("NET_CARD", "virtio-net-pci")
+log_path = os.path.join(os.path.dirname(kernel), f"nettest-{card}.log")
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -132,7 +137,7 @@ proc = subprocess.Popen(
     [qemu, *flags, "-kernel", kernel, "-initrd", initrd, "-append", "console=ttyS0",
      "-display", "none", "-serial", "stdio", "-monitor", "none",
      "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{fwd_port}-:8080",
-     "-device", "virtio-net-pci,netdev=n0"],
+     "-device", f"{card},netdev=n0"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 log = open(log_path, "wb")
 seen = b""
@@ -208,7 +213,7 @@ def run(cmd, timeout=30):
     prompt(timeout)
 
 
-print("net: virtio-net 카드를 단 Ditto로 부팅해서 네트워크를 써 봅니다")
+print(f"net: {card} 카드를 단 Ditto로 부팅해서 네트워크를 써 봅니다")
 check("prompt", prompt(120) is not None)
 
 # DHCP ran from /etc/rc
@@ -218,6 +223,9 @@ ask("dhcp_netmask", "ifconfig eth0 | grep -o '마스크 [0-9.]*'", r"마스크 2
 ask("mac_address", "ifconfig eth0 | grep -c 'MAC 52:54:00'", r"1")
 ask("default_route", "route | grep -c '기본 *10.0.2.2 '", r"1")
 ask("resolv_conf", "grep -c 'nameserver 10.0.2.3' /etc/resolv.conf", r"1")
+# Asking again with an address already set (a renewal): the broadcast must
+# leave with a checksum that matches the source address it carries.
+ask("dhcp_again", "dhcp -q -t 8 eth0 && echo again-ok", r"again-ok", timeout=40)
 
 # ICMP
 ask("ping_gateway", "ping -c 3 -i 0.2 10.0.2.2 | grep -o '3개 받음'", r"3개 받음", 30)

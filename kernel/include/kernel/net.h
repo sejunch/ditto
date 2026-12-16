@@ -136,6 +136,8 @@ struct netif {
 };
 
 int netif_register(struct netif *dev);
+/* The next free Ethernet name, eth0, eth1, ... (shared by every driver). */
+void netif_eth_name(char *buf, size_t n);
 struct netif *netif_by_name(const char *name);
 struct netif *netif_by_index(int index);
 struct netif *netif_by_addr(uint32_t addr);
@@ -152,6 +154,7 @@ int netif_xmit(struct netif *dev, struct netbuf *nb);
 extern struct mutex net_lock;
 void net_init(void);                /* loopback, netd; called once at boot */
 void virtio_net_init(void);         /* network cards (drivers/virtio_net.c) */
+void e1000_init(void);              /* Intel PRO/1000 cards (drivers/e1000.c) */
 uint64_t net_now_ms(void);          /* monotonic milliseconds */
 /* Ask netd to run the protocol timers soon (net_lock held or not). */
 void net_timers_kick(void);
@@ -211,6 +214,9 @@ void ip_input(struct netif *dev, struct netbuf *nb);
 /* nb holds the transport payload; adds the IPv4 header and sends.
  * src 0 means "pick one".  Consumes nb. */
 int ip_output(struct netbuf *nb, uint32_t src, uint32_t dst, uint8_t proto, const struct ip_opts *o);
+/* The source address ip_output would give a datagram to dst (0: none).
+ * Callers that checksum a pseudo-header must use the same one. */
+uint32_t ip_source(uint32_t dst, const struct ip_opts *o);
 bool ip_is_local(uint32_t addr);
 void icmp_input(struct netif *dev, struct netbuf *nb, uint32_t src, uint32_t dst);
 /* An ICMP error about a packet we sent (port unreachable and so on). */

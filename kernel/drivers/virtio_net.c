@@ -257,7 +257,7 @@ static int vnet_probe(struct pci_dev *pci)
         uint64_t r = 0x020000000000ull | (uint64_t)(ncards + 1);
         for (int i = 0; i < 6; i++) v->dev.mac[i] = (uint8_t)(r >> (40 - 8 * i));
     }
-    snprintf(v->dev.name, sizeof v->dev.name, "eth%d", ncards);
+    netif_eth_name(v->dev.name, sizeof v->dev.name);
     v->dev.mtu = 1500;
     v->dev.flags = IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST;
     v->dev.ops = &vnet_ops;

@@ -2,7 +2,9 @@
 
 Ditto에는 커널이 직접 만든 TCP/IP가 있습니다. 리눅스와 같은 소켓 API를 쓰기
 때문에 리눅스용 프로그램(정적 링크된 musl 프로그램 등)이 그대로 네트워크를
-씁니다. QEMU의 virtio-net 카드를 쓰면 바깥 네트워크와도 통신합니다.
+씁니다. QEMU의 virtio-net 카드나 인텔 PRO/1000(e1000) 카드를 달면 바깥
+네트워크와도 통신합니다. e1000은 QEMU·VirtualBox·VMware가 따로 말하지 않으면
+다는 카드이고, 실제 PC의 인텔 랜카드 여럿도 같은 칩입니다.
 
 ## 빠르게 해 보기
 
@@ -62,7 +64,7 @@ netstat -a                     # 열린 소켓
                         │
                  ARP (arp.c), 인터페이스 (core.c)
                         │
-           lo (루프백)   eth0 (drivers/virtio_net.c)
+     lo (루프백)   eth0, eth1 ... (drivers/virtio_net.c, drivers/e1000.c)
 ```
 
 - **한 개의 자물쇠.** 프로토콜 상태는 모두 `net_lock` 하나가 지킵니다.
@@ -79,6 +81,12 @@ netstat -a                     # 열린 소켓
   특권 없이 ICMP 에코를 주고받습니다. `ping` 명령은 setuid가 필요 없습니다.
 - **virtio-net 드라이버**는 레거시 virtio-PCI 카드를 씁니다. 받기 큐는
   인터럽트가 깨우는 커널 스레드가 비웁니다.
+- **e1000 드라이버**는 인텔 8254x 집안(82540EM, 82544GC, 82545EM, 82541·82547
+  등)과 82574L을 씁니다. 받기와 보내기에 128칸짜리 기본(legacy) 서술자 고리를
+  하나씩 두고, MAC 주소는 카드가 EEPROM에서 읽어 둔 값이나 EEPROM 자체에서
+  가져옵니다. 연결 상태(속도, 전이중)가 바뀌면 커널 기록에 남깁니다. 요즘
+  노트북의 I217·I219(e1000e PCH)는 아직 아닙니다.
+- 카드 이름은 드라이버와 상관없이 찾은 순서대로 eth0, eth1, ...입니다.
 - `/proc/net/{dev,route,arp,tcp,udp,unix}`는 리눅스와 같은 형식이라 리눅스
   도구도 읽을 수 있습니다.
 
@@ -106,11 +114,13 @@ ditto-rr debug 받기.drr      # 응답을 파싱하던 순간으로 되감아 �
 ```sh
 make test T=net    # 소켓 시험 19개 (루프백, 유닉스 소켓, fork를 건너는 소켓 등)
 make test T=rr     # 네트워크 프로그램 녹화 후 서버 없이 재생
-make check-net     # virtio-net 카드로 부팅해서 실제로 써 보기
+make check-net     # virtio-net, e1000, e1000e(82574L) 카드로 차례로 부팅해서 써 보기
+make check-net NET_CARDS=e1000-82545em   # 카드 하나만
 ```
 
 `make check-net`은 QEMU의 사용자 네트워크에 카드를 달아 부팅하고, DHCP로 받은
-주소, 기본 경로, DNS 설정을 확인합니다. 그리고 게이트웨이에 ping, 호스트의
+주소, 기본 경로, DNS 설정을 확인하고, 주소가 있는 채로 DHCP를 다시 받아
+봅니다. 그리고 게이트웨이에 ping, 호스트의
 HTTP 서버에서 1 MB 받기(Content-Length, chunked, 옮겨 간 주소, 404),
 호스트의 TCP 서버와 `nc`로 주고받기, UDP 보내기, Ditto의 `httpd`를 호스트에서
 포트 포워딩으로 받기까지 25가지를 봅니다.

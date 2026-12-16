@@ -245,7 +245,7 @@ static int64_t udp_sendmsg(struct socket *s, struct kmsg *m, int flags, bool non
     struct netbuf *nb;
     if ((r = dgram_gather(m, UDP_HLEN, mtu - 20 - UDP_HLEN, &nb))) goto out;
     uint32_t src = is->laddr;
-    if (!src && dst != INADDR_BROADCAST) src = route_source(dst);
+    if (!src) src = ip_source(dst, &is->ipo);
     if (!src && dst != INADDR_BROADCAST) {
         nb_free(nb);
         r = -ENETUNREACH;
