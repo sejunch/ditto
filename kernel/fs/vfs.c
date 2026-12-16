@@ -1040,6 +1040,8 @@ void vfs_init(void)
     iso9660_register();
     extern void exfat_register(void);
     exfat_register();
+    extern void ntfs_register(void);
+    ntfs_register();
     /* Named "ramfs", not Linux's "rootfs": tools such as BusyBox's df
      * skip a mount called rootfs, so `df /` would find no mount. */
     int r = vfs_mount("ramfs", "/", "ramfs", 0, NULL);

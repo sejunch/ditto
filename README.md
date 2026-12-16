@@ -40,7 +40,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
 | **리눅스 호환** | 리눅스 시스템 호출 200여 개, ELF 실행, `/proc`. 우분투의 BusyBox 바이너리가 고치지 않고 돌아가고, musl로 정적 링크한 프로그램은 그대로 실행 |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
-| **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`), ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk |
+| **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk ([docs/filesystems.md](docs/filesystems.md)) |
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
@@ -84,12 +84,13 @@ Ditto 커널의 중심 자료 구조는 양쪽 끝에서 넣고 뺄 수 있는 �
 Ditto는 시험으로 지켜집니다. 모두 QEMU에서 진짜로 부팅해서 돌립니다.
 
 ```sh
-make check            # 커널 단위 시험 54개
-make test             # 사용자 공간 시험 20묶음 216개 (make test T=net 처럼 하나만)
+make check            # 커널 단위 시험 52개
+make test             # 사용자 공간 시험 21묶음 (make test T=net 처럼 하나만)
 make check-boot       # 부팅해서 사람처럼 명령을 쳐 보기
 make check-boot-disk  # BIOS와 자체 부트로더로 부팅해서 같은 시험
 make check-net        # 네트워크 카드로 DHCP, ping, HTTP 양방향, nc, UDP
 make check-screen     # 화면에 한글을 쳐서 화면 픽셀을 글꼴과 맞춰 읽기
+make check-ext4 check-fat check-exfat check-iso check-ntfs  # 다른 OS의 파일 시스템
 make check-fs check-disk check-das check-dld check-hanlang
 ```
 
@@ -133,7 +134,8 @@ any process tree once, replay it exactly (time, randomness, file contents,
 signals, thread interleaving, network input), and step backwards through it
 in a rewind debugger with watchpoints and reverse-continue.
 
-It also has a TCP/IP stack with the Linux socket API and a virtio-net
+It mounts ext2/3/4, FAT and exFAT read-write and ISO 9660 and NTFS
+read-only. It also has a TCP/IP stack with the Linux socket API and a virtio-net
 driver, the DittoFS journaling file system, a Hangul framebuffer console
 with Korean input, its own BIOS boot loader, a self-hosting toolchain (`das`
 assembler, `dld` linker) and the Korean programming language hanlang as its

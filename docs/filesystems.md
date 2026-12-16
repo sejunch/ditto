@@ -1,0 +1,96 @@
+# 파일 시스템
+
+Ditto는 자기 파일 시스템 DittoFS 말고도 다른 운영 체제가 쓰는 디스크를 그대로
+꽂아서 읽습니다. `mount /dev/vdb /mnt`처럼 종류를 적지 않으면 Ditto가 디스크
+첫머리를 보고 알아냅니다(`mount -t ext4 ...`처럼 적어도 됩니다).
+
+| 파일 시스템 | 읽기 | 쓰기 | 주로 쓰는 곳 | 시험 상대 |
+|---|---|---|---|---|
+| DittoFS | ✓ | ✓ (저널링) | Ditto 자신의 디스크 | `fsck.dittofs` (Ditto 것) |
+| ext2 / ext3 / ext4 | ✓ | ✓ (아래 조건) | 리눅스 | 호스트의 진짜 `mke2fs`, `e2fsck`, `debugfs` |
+| FAT12 / FAT16 / FAT32 (긴 이름) | ✓ | ✓ | USB 메모리, 카메라, 휴대폰 | 호스트의 `mkdosfs`와 Ditto가 명세로 짠 `fatcheck.py` |
+| exFAT | ✓ | ✓ | SD 카드, 큰 USB 메모리 | 명세로 짠 `mkexfat.py`, `exfatcheck.py` |
+| ISO 9660 (Rock Ridge, Joliet) | ✓ | — | CD, DVD, 설치 이미지 | 명세로 짠 `mkiso.py` |
+| NTFS | ✓ | — | 윈도우 디스크 | 명세로 짠 `mkntfs.py`, `ntfsls.py` |
+| ramfs, tmpfs, devfs, procfs | ✓ | ✓ | 메모리 위 | — |
+
+**솔직하게 적어 둘 것.** 빌드한 컴퓨터에는 exFAT, NTFS, ISO를 만드는 진짜
+도구(exfatprogs, ntfs-3g, xorriso)도, 그것을 마운트할 리눅스 커널도 없었습니다.
+그래서 이 셋은 Ditto 커널과 따로, 공개된 형식 설명만 보고 새로 짠 파이썬
+도구로 디스크를 만들고 결과를 맞춰 봤습니다. 커널과 도구가 같은 오해를 했다면
+시험은 그것을 잡지 못합니다. 윈도우나 리눅스가 만든 실제 디스크로는 아직
+확인하지 못했습니다. ext4는 호스트의 진짜 e2fsprogs로 만들고 검사했습니다.
+
+## ext2 / ext3 / ext4
+
+- 한 드라이버가 셋 다 읽습니다. 블록 포인터 방식(ext2/3)과 익스텐트 트리(ext4)
+  파일이 섞여 있어도 됩니다.
+- **쓰기**는 `mke2fs`가 기본으로 켜는 기능(extents, flex_bg, 64bit,
+  metadata_csum, huge_file, dir_nlink, extra_isize)만 있을 때 합니다. 그 밖의
+  기능이 있거나, 저널을 다시 돌려야 하는 상태면 읽기 전용으로 올립니다.
+- Ditto는 저널을 쓰지 않습니다. 쓰는 동안 "깨끗하지 않음"으로 표시해 두어서
+  갑자기 꺼진 뒤에는 `e2fsck`가 살펴보게 합니다.
+- 시험(`make check-ext4`): 블록 크기와 기능이 다른 7가지 파일 시스템에 Ditto가
+  쓰고, 호스트 `e2fsck -fn`이 깨끗하다고 하는지, 호스트 `debugfs`로 꺼낸 내용이
+  Ditto가 본 것과 같은지 봅니다.
+
+## FAT12 / FAT16 / FAT32
+
+- VFAT 긴 이름(한글 포함), 8.3 짧은 이름, 대소문자 무시, 두 FAT 사본 모두 갱신.
+- 시험(`make check-fat`): 클러스터 크기가 다른 볼륨에서 읽기·쓰기·이름 바꾸기(대소문자만
+  바꾸기 포함), 가득 찬 볼륨, 고리처럼 이어진 체인 같은 손상 볼륨.
+
+## exFAT
+
+- Microsoft exFAT 명세(2019)를 따랐습니다. 연속 파일("FAT 체인 없음"), 흩어진
+  체인, 업케이스 표로 대소문자 무시, 엔트리 세트 체크섬, 백업 부트 영역.
+- 쓸 때는 윈도우처럼 마운트하는 동안 "volume dirty"를 켜 둡니다.
+- 시간은 기록된 시간대 오프셋을 반영해 읽고, UTC로 씁니다.
+- 시험(`make check-exfat`): 4 KiB, 512 바이트, 128 KiB 클러스터 볼륨, 가득 찬
+  볼륨, 망가진 부트 체크섬(백업에서 읽기 전용으로), 손상 볼륨 3종.
+
+## ISO 9660
+
+- Rock Ridge가 있으면 리눅스처럼 POSIX 이름, 권한, 심볼릭 링크, 깊은 디렉터리
+  재배치까지 보여 줍니다. 없으면 Joliet(유니코드 긴 이름), 그것도 없으면
+  `README.TXT;1`을 `readme.txt`로 보여 줍니다.
+- 시험(`make check-iso`): 세 방식 각각과 손상된 디스크.
+
+## NTFS (읽기 전용)
+
+- 보이는 것: 긴 이름(대소문자 무시, $UpCase 표), 8.3 짧은 이름으로 찾기(목록에는
+  안 나옴), MFT 안에 든 작은 파일, 조각난 파일, 희소(sparse) 파일, LZNT1 압축
+  파일, 속성 목록으로 여러 레코드에 걸친 파일, 하드 링크, 심볼릭 링크와 정션,
+  WSL 심볼릭 링크, $STANDARD_INFORMATION의 시간, 볼륨 이름.
+- 절대 경로 링크(`C:\Users`)는 마운트한 곳 기준 상대 경로로 바꿔 보여 줍니다.
+- 읽지 않는 것: EFS로 암호화한 파일(권한 없음 오류와 안내 문장), 대체 데이터
+  스트림, 보안 설명자(모두 root 소유 0755로 보임), $LogFile.
+- 윈도우가 깨끗하게 끄지 않은 볼륨(빠른 시작, 최대 절전)은 경고를 내고 디스크에
+  있는 그대로 보여 줍니다. 윈도우에서 완전히 종료한 뒤 읽는 편이 안전합니다.
+- 쓰기는 하지 않습니다. 망가뜨렸을 때 되돌리기 어려운 윈도우 디스크라서 쓰기는
+  일부러 넣지 않았습니다.
+- 시험(`make check-ntfs`): 4 KiB 클러스터(위 기능 전부, 3단 B-트리 디렉터리),
+  512 바이트 클러스터(조각난 MFT, 이름 3000개 디렉터리), 64 KiB 클러스터. 손상
+  7종: 찢긴 MFT 레코드, 망가진 첫 MFT 레코드($MFTMirr에서 읽음), 망가진 부트
+  섹터(마지막 섹터의 백업), 볼륨 밖을 가리키는 런, 오래된 디렉터리 항목, 자기
+  자신을 가리키는 인덱스 B-트리, 깨끗하게 꺼지지 않은 볼륨. 모두 알리고, 나머지는
+  계속 읽히고, 멈추지 않아야 합니다.
+
+## 아직 없는 것
+
+UDF(블루레이), Btrfs, XFS, APFS, HFS+, NTFS와 ISO 쓰기.
+
+---
+
+## In English
+
+Besides its own journaling DittoFS, Ditto mounts ext2/3/4 (read-write for
+the features `mke2fs` enables by default), FAT12/16/32 with long names
+(read-write), exFAT (read-write), ISO 9660 with Rock Ridge and Joliet
+(read-only) and NTFS (read-only: compressed, sparse, fragmented and
+attribute-list files, hard links, symlinks, junctions and WSL links; not
+EFS-encrypted files or alternate data streams). ext4 is tested against the
+host's real e2fsprogs. exFAT, ISO 9660 and NTFS are tested against Python
+tools written for these tests from the published format descriptions,
+independently of the kernel drivers; no volume made by Windows or by Linux's
+own tools has been tried yet.
