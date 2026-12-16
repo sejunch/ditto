@@ -58,12 +58,14 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include "gui.h"
+#include <limits.h>
 
 typedef uint32_t GLenum, GLbitfield, GLuint;
 typedef int32_t GLint, GLsizei;
@@ -500,6 +502,7 @@ typedef struct glctx {
 } glctx;
 
 static __thread glctx *C;               /* the current context */
+static void rq_flush(void);              /* draws what is queued (the fast path's threads) */
 static __thread HANDLE cur_dc;
 
 static void err(GLenum e)
@@ -655,6 +658,7 @@ static void defaults(glctx *g)
  * buffer into that place, GL_NONE a scratch buffer nobody sees. */
 static void unswap_target(void)
 {
+    rq_flush();
     uint32_t *t;
     if (C->target == 1) t = C->color, C->color = C->front, C->front = t;
     if (C->target == 2) t = C->color, C->color = C->scratch, C->scratch = t;
@@ -670,6 +674,7 @@ static int is_front(GLenum b) { return b == GL_FRONT || b == 0x400 /* FRONT_LEFT
  * what the last swap put there, which was the back buffer */
 static void need_front(void)
 {
+    rq_flush();
     if (C->front || C->target == 1) return;
     C->front = malloc((size_t)C->w * C->h * 4);
     if (!C->front) {
@@ -681,6 +686,7 @@ static void need_front(void)
 
 static void apply_buffers(void)
 {
+    rq_flush();
     if (!C->color) return;
     unswap_target();
     if (is_front(C->read_buffer)) need_front();
@@ -724,6 +730,7 @@ static void fit(void)
     if (!C->hwnd || !user32_GetClientRect(C->hwnd, &r)) r.right = C->w > 0 ? C->w : 1, r.bottom = C->h > 0 ? C->h : 1;
     int w = r.right > 0 ? r.right : 1, h = r.bottom > 0 ? r.bottom : 1;
     if (w == C->w && h == C->h && C->color) return;
+    rq_flush();
     uint32_t *c = calloc((size_t)w * h, 4);
     uint32_t *d = malloc((size_t)w * h * sizeof *d);
     uint8_t *st = calloc((size_t)w * h, 1);
@@ -789,6 +796,7 @@ static texture *tex_find(GLuint name, int make)
     for (int i = 0; i < g->ntex; i++)
         if (!g->tex[i].used) k = i;
     if (k < 0) {
+        rq_flush();                     /* the queue points into the old array */
         texture *t = realloc(g->tex, (size_t)(g->ntex + 16) * sizeof *t);
         if (!t) return NULL;
         memset(t + g->ntex, 0, 16 * sizeof *t);
@@ -874,6 +882,7 @@ static level *image_levels(GLenum target, texture **tp)
 
 static void tex_free(texture *t)
 {
+    rq_flush();
     for (int l = 0; l < MAX_LEVELS; l++) lv_free(&t->lv[l]);
     if (t->faces) {
         for (int i = 0; i < 6 * MAX_LEVELS; i++) lv_free(&t->faces[i]);
@@ -1897,6 +1906,48 @@ static int fast_ok(const texture *t)
     return !C->t1 || fast_unit(C->t1, C->other.env_mode, C->other.env_lod_bias, 1);
 }
 
+/* What the fast path reads of the context while it draws, taken when a
+ * primitive is queued: the queue then holds many primitives, each drawn
+ * with the state it had, while the program goes on changing the state. */
+typedef struct {
+    uint32_t *color, *depth;
+    int w;
+    int ztest, zwrite, blend, fog, replace, atest;
+    GLenum zf, bsrc, bdst, mode1, afunc;
+    int E[3], F[3];                     /* unit 1's environment colour (for BLEND), the fog colour */
+    float aref;
+    gquery *query;
+    const texture *t, *t1;              /* the units' textures */
+    int lx0, ly0, lx1, ly1;             /* the window and scissor box */
+    int offset;                         /* POLYGON_OFFSET_FILL, and its factor and units */
+    float ofactor, ounits;
+} fstate;
+
+static void fstate_take(fstate *s, const texture *t, const texture *t1)
+{
+    s->color = C->color, s->depth = C->depth, s->w = C->w;
+    s->ztest = C->depth_test && C->depth_func != GL_ALWAYS;
+    s->zf = C->depth_func;
+    s->zwrite = C->depth_test && C->depth_write;
+    /* 1: ONE, ONE; 2: SRC_ALPHA, ONE_MINUS_SRC_ALPHA; 3: any other pair */
+    s->bsrc = C->blend_src, s->bdst = C->blend_dst;
+    s->blend = !C->blend ? 0 : s->bsrc == GL_ONE && s->bdst == GL_ONE ? 1
+               : s->bsrc == GL_SRC_ALPHA && s->bdst == GL_ONE_MINUS_SRC_ALPHA ? 2 : 3;
+    s->fog = C->fog, s->replace = t && C->env_mode == GL_REPLACE;
+    s->mode1 = t1 ? C->other.env_mode : 0;
+    for (int j = 0; j < 3; j++) {
+        s->E[j] = (int)(clamp01(C->other.env_color[j]) * 255 + 0.5f);
+        s->F[j] = (int)(clamp01(C->fog_color[j]) * 255 + 0.5f);
+    }
+    s->atest = C->alpha_test && C->alpha_func != GL_ALWAYS;
+    s->afunc = C->alpha_func;
+    s->aref = C->alpha_ref * 255.0f;
+    s->query = C->query;
+    s->t = t, s->t1 = t1;
+    limits(&s->lx0, &s->ly0, &s->lx1, &s->ly1);
+    s->offset = C->poly_offset_fill, s->ofactor = C->offset_factor, s->ounits = C->offset_units;
+}
+
 /* four texels mixed by fx, fy (0..255), two channels at a time */
 static inline uint32_t bilerp(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t fx, uint32_t fy)
 {
@@ -1923,6 +1974,7 @@ typedef struct {
     const texture *t1;                  /* unit 1, or NULL */
     float tw1, th1, S1_x, S1_y, T1_x, T1_y;
     int top1;
+    const fstate *fs;                   /* the state it is drawn with */
 } tri_setup;
 
 /* the attributes at a pixel whose edge values are e (rho: only if asked) */
@@ -1942,7 +1994,7 @@ static void attrs_at(const tri_setup *ts, const int64_t e[3], attrs *a, int want
         memcpy(a->c, ts->fc, sizeof a->c);
     else
         for (int j = 0; j < 4; j++) a->c[j] = q0 * v[0]->col[j] + q1 * v[1]->col[j] + q2 * v[2]->col[j];
-    a->fog = C->fog ? q0 * v[0]->fog + q1 * v[1]->fog + q2 * v[2]->fog : 1;
+    a->fog = ts->fs->fog ? q0 * v[0]->fog + q1 * v[1]->fog + q2 * v[2]->fog : 1;
     a->s = a->t = a->rho = 0;
     if (ts->t) {
         float S = l0 * v[0]->s * ts->iw[0] + l1 * v[1]->s * ts->iw[1] + l2 * v[2]->s * ts->iw[2];
@@ -2110,25 +2162,18 @@ static inline int fast_blend_factor(GLenum f, const int s[4], const int d[4], in
 static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e_in[3])
 {
     const texture *t = ts->t;
-    uint32_t *crow = C->color + (size_t)y * C->w;
-    uint32_t *drow = C->depth + (size_t)y * C->w;
-    int ztest = C->depth_test && C->depth_func != GL_ALWAYS;
-    GLenum zf = C->depth_func;
-    int zwrite = C->depth_test && C->depth_write;
-    /* 1: ONE, ONE; 2: SRC_ALPHA, ONE_MINUS_SRC_ALPHA; 3: any other pair */
-    GLenum bsrc = C->blend_src, bdst = C->blend_dst;
-    int blend = !C->blend ? 0 : bsrc == GL_ONE && bdst == GL_ONE ? 1
-                : bsrc == GL_SRC_ALPHA && bdst == GL_ONE_MINUS_SRC_ALPHA ? 2 : 3;
-    int fog = C->fog, replace = t && C->env_mode == GL_REPLACE;
+    const fstate *fs = ts->fs;
+    uint32_t *crow = fs->color + (size_t)y * fs->w;
+    uint32_t *drow = fs->depth + (size_t)y * fs->w;
+    int ztest = fs->ztest, zwrite = fs->zwrite, blend = fs->blend, fog = fs->fog, replace = fs->replace;
+    GLenum zf = fs->zf, bsrc = fs->bsrc, bdst = fs->bdst;
     const texture *t1 = ts->t1;
-    GLenum mode1 = t1 ? C->other.env_mode : 0;
-    int E[3];                           /* unit 1's environment colour, for BLEND */
-    for (int j = 0; j < 3; j++) E[j] = (int)(clamp01(C->other.env_color[j]) * 255 + 0.5f);
-    int atest = C->alpha_test && C->alpha_func != GL_ALWAYS;
-    GLenum afunc = C->alpha_func;
-    float aref = C->alpha_ref * 255.0f;
-    int FR = (int)(clamp01(C->fog_color[0]) * 255 + 0.5f), FG = (int)(clamp01(C->fog_color[1]) * 255 + 0.5f);
-    int FB = (int)(clamp01(C->fog_color[2]) * 255 + 0.5f);
+    GLenum mode1 = fs->mode1;
+    const int *E = fs->E;
+    int atest = fs->atest;
+    GLenum afunc = fs->afunc;
+    float aref = fs->aref;
+    int FR = fs->F[0], FG = fs->F[1], FB = fs->F[2];
     int64_t e[3] = { e_in[0], e_in[1], e_in[2] };
     uint64_t passed = 0;
     attrs a, b;
@@ -2238,27 +2283,38 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
         a = b;
         x += n;
     }
-    if (C->query && passed) __atomic_fetch_add(&C->query->samples, passed, __ATOMIC_RELAXED);
+    if (fs->query && passed) __atomic_fetch_add(&fs->query->samples, passed, __ATOMIC_RELAXED);
 }
 
 /* ---- the fast path on every processor ----
  *
- * Inside one primitive (a glEnd, a glDrawArrays or a glDrawElements) no
- * state changes, so its fast triangles are queued, and then drawn by all
- * the threads at once, each thread owning every n-th band of BAND rows.
- * Every pixel is still drawn by one thread, in the triangles' order, so
- * the picture is the same, bit for bit, as on one thread.  A primitive
- * that covers few pixels is drawn by the caller alone: waking the others
- * would cost more than it saves.  DITTO_GL_THREADS=n sets the number of
- * threads (1: none); the default is one per processor, at most 8. */
+ * Fast triangles are queued, each with its corners in window space and
+ * its primitive's state (fstate), and the queue is drawn by the other
+ * threads while the program goes on: like a GPU's command buffer, there
+ * are two queues, one filled while the other is drawn.  The threads take
+ * the drawn queue's work in pieces from one counter: first chunks of
+ * triangles to set up (box, edges, attribute planes), then, once all are
+ * set up, bands of BAND rows, each drawn with every triangle that reaches
+ * it in the queue's order.  So every pixel is still drawn by one thread,
+ * in the triangles' order, and the picture is the same, bit for bit, as on
+ * one thread.  A queue is handed over when full; it is waited for, the
+ * caller helping, before anything else reads or writes the buffers or the
+ * textures (rq_flush): the exact path, lines and points, clears, pixel
+ * calls, texture changes, buffer changes, swaps, queries.  A queue that
+ * covers few pixels, with nothing being drawn, is drawn by the caller
+ * alone.  DITTO_GL_THREADS=n sets the number of threads (1: none, nothing
+ * queued); the default is one per processor, at most 8.  DITTO_GL_STATS=1
+ * prints where the time goes, every 30 frames. */
 
-enum { BAND = 8, RQ_MAX = 1024, RQ_MAX_THREADS = 8, RQ_MIN_AREA = 6000 };
+enum { BAND = 8, RQ_MAX = 2048, RQ_MAX_ST = 512, RQ_MAX_THREADS = 8, RQ_MIN_AREA = 6000, RQ_CHUNK = 64 };
 
 typedef struct {
     tri_setup ts;                       /* its v and fc point into this job */
     vtx v[3];
     float fc[4];
-    int bx0, bx1, by0, by1;
+    int flat;
+    const fstate *fs;
+    int bx0, bx1, by0, by1;             /* by0 >= by1: nothing to draw */
     int64_t e0[3], ey[3];
     int bias[3];
 } rjob;
@@ -2267,11 +2323,29 @@ static struct {
     int n;                              /* threads, the caller included; 0: not decided */
     int started;                        /* workers running */
     int queuing;                        /* inside a primitive, with n > 1 */
-    rjob *q;
+    rjob *q[2];                         /* two queues: one filled while the other is drawn */
+    fstate *st[2];                      /* their primitives' states */
+    int fill;                           /* the queue being filled */
     int nq;
+    int nst, cur;                       /* cur: this primitive's, -1 not taken yet */
     long area;
+    int y0, y1;                         /* the rows the queue's boxes span */
+    int busy;                           /* the other queue is given to the workers */
+    /* the queue being drawn, as the threads see it: its bands b0..b1-1 */
     glctx *ctx;
-    int gen, done, sleepers, waiting;   /* futex words and their counts */
+    rjob *bq;
+    int bnq, nchunks, b0, b1;
+    /* each on its own cache line: the caller writes gen; everyone takes
+     * pieces of work from ticket (the queue's gen above, the piece below:
+     * first the chunks of RQ_CHUNK triangles to set up, then the bands)
+     * and counts them in sfin and fin */
+    _Alignas(64) int gen;
+    int sleepers;
+    _Alignas(64) uint64_t ticket;
+    _Alignas(64) int sfin;
+    _Alignas(64) int fin;
+    int waiting;
+    _Alignas(64) char end;
 } R;
 
 #define FUTEX_WAIT 0
@@ -2281,6 +2355,85 @@ static struct {
 static long rq_futex(int *addr, int op, int val)
 {
     return syscall(SYS_futex, addr, op | FUTEX_PRIVATE_FLAG, val, NULL, NULL, 0);
+}
+
+/* a queued triangle's setup, from its window-space corners: its box,
+ * edges and attribute planes; the same arithmetic as raster_tri's, so the
+ * same pixels on any thread */
+static void rq_setup(rjob *j)
+{
+    const fstate *fs = j->fs;
+    int64_t X[3], Y[3];
+    for (int i = 0; i < 3; i++) {
+        X[i] = (int64_t)llrintf(j->v[i].x * 256.0f);
+        Y[i] = (int64_t)llrintf(j->v[i].y * 256.0f);
+    }
+    j->by0 = j->by1 = 0;
+    int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+    if (area == 0) return;
+    if (area < 0) {
+        vtx t = j->v[1];
+        j->v[1] = j->v[2], j->v[2] = t;
+        int64_t tx = X[1], ty = Y[1];
+        X[1] = X[2], Y[1] = Y[2], X[2] = tx, Y[2] = ty;
+        area = -area;
+    }
+    const vtx *v[3] = { &j->v[0], &j->v[1], &j->v[2] };
+    int64_t mnx = X[0], mxx = X[0], mny = Y[0], mxy = Y[0];
+    for (int i = 1; i < 3; i++) {
+        if (X[i] < mnx) mnx = X[i];
+        if (X[i] > mxx) mxx = X[i];
+        if (Y[i] < mny) mny = Y[i];
+        if (Y[i] > mxy) mxy = Y[i];
+    }
+    int bx0 = (int)(mnx >> 8), bx1 = (int)((mxx + 255) >> 8), by0 = (int)(mny >> 8), by1 = (int)((mxy + 255) >> 8);
+    if (bx0 < fs->lx0) bx0 = fs->lx0;
+    if (by0 < fs->ly0) by0 = fs->ly0;
+    if (bx1 > fs->lx1) bx1 = fs->lx1;
+    if (by1 > fs->ly1) by1 = fs->ly1;
+    if (bx0 >= bx1 || by0 >= by1) return;
+    int64_t ex[3];
+    for (int i = 0; i < 3; i++) {
+        int k1 = (i + 1) % 3, k2 = (i + 2) % 3;
+        int64_t dx = X[k2] - X[k1], dy = Y[k2] - Y[k1];
+        ex[i] = -dy * 256, j->ey[i] = dx * 256;
+        int64_t px = (int64_t)bx0 * 256 + 128, py = (int64_t)by0 * 256 + 128;
+        j->e0[i] = dx * (py - Y[k1]) - dy * (px - X[k1]);
+        j->bias[i] = (dy < 0 || (dy == 0 && dx > 0)) ? 0 : -1;
+    }
+    float inv = 1.0f / (float)area;
+    const texture *t = fs->t, *t1 = fs->t1;
+    float iw[3] = { v[0]->iw, v[1]->iw, v[2]->iw };
+    float dldx[3], dldy[3];
+    for (int i = 0; i < 3; i++) dldx[i] = (float)ex[i] * inv, dldy[i] = (float)j->ey[i] * inv;
+    float W_x = 0, W_y = 0, S_x = 0, S_y = 0, T_x = 0, T_y = 0, S1_x = 0, S1_y = 0, T1_x = 0, T1_y = 0;
+    for (int i = 0; i < 3; i++) {
+        W_x += dldx[i] * iw[i], W_y += dldy[i] * iw[i];
+        S_x += dldx[i] * v[i]->s * iw[i], S_y += dldy[i] * v[i]->s * iw[i];
+        T_x += dldx[i] * v[i]->t * iw[i], T_y += dldy[i] * v[i]->t * iw[i];
+        S1_x += dldx[i] * v[i]->s1 * iw[i], S1_y += dldy[i] * v[i]->s1 * iw[i];
+        T1_x += dldx[i] * v[i]->t1 * iw[i], T1_y += dldy[i] * v[i]->t1 * iw[i];
+    }
+    float tw1 = 0, th1 = 0, td1 = 0;
+    if (t1) tex_dims(t1, &tw1, &th1, &td1);
+    float zoff = 0;
+    if (fs->offset) {
+        float zx = 0, zy = 0;
+        for (int i = 0; i < 3; i++) zx += dldx[i] * v[i]->z, zy += dldy[i] * v[i]->z;
+        float m = fabsf(zx) > fabsf(zy) ? fabsf(zx) : fabsf(zy);
+        zoff = fs->ofactor * m + fs->ounits * (1.0f / 16777216.0f);
+    }
+    float tw = 0, th = 0, td = 0;
+    if (t) tex_dims(t, &tw, &th, &td);
+    j->ts = (tri_setup){ { v[0], v[1], v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] },
+                         zoff, j->flat, j->fc,
+                         t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0,
+                         t1, tw1, th1, S1_x, S1_y, T1_x, T1_y, 0, fs };
+    if (t)
+        while (j->ts.top + 1 < MAX_LEVELS && t->lv[j->ts.top + 1].px) j->ts.top++;
+    if (t1)
+        while (j->ts.top1 + 1 < MAX_LEVELS && t1->lv[j->ts.top1 + 1].px) j->ts.top1++;
+    j->bx0 = bx0, j->bx1 = bx1, j->by0 = by0, j->by1 = by1;
 }
 
 /* one row of a queued triangle */
@@ -2313,29 +2466,60 @@ static void rq_row(const rjob *j, int y)
     fast_run(&j->ts, y, xs, xe, es);
 }
 
-/* the queued triangles' rows in thread k's bands, of n threads */
-static void rq_rows(int k, int n)
+/* the queued triangles set up and drawn, on this thread */
+static void rq_all(rjob *jobs, int nq)
 {
-    for (int q = 0; q < R.nq; q++) {
-        const rjob *j = &R.q[q];
-        if (n == 1) {
-            for (int y = j->by0; y < j->by1; y++) rq_row(j, y);
+    for (int q = 0; q < nq; q++) {
+        rq_setup(&jobs[q]);
+        for (int y = jobs[q].by0; y < jobs[q].by1; y++) rq_row(&jobs[q], y);
+    }
+}
+
+/* band b's rows of every queued triangle that reaches it, in order */
+static void rq_band(const rjob *jobs, int nq, int b)
+{
+    int y0 = b * BAND, y1 = y0 + BAND;
+    for (int q = 0; q < nq; q++) {
+        const rjob *j = &jobs[q];
+        if (j->by1 <= y0 || j->by0 >= y1) continue;
+        int a = j->by0 > y0 ? j->by0 : y0, e = j->by1 < y1 ? j->by1 : y1;
+        for (int y = a; y < e; y++) rq_row(j, y);
+    }
+}
+
+static void rq_wake_waiter(void);
+
+/* takes the given queue's pieces one by one until none is left: chunks
+ * of triangles to set up, then, once every chunk is done, bands to draw;
+ * the thread that draws the last band wakes the caller if it waits */
+static void rq_take(unsigned gen)
+{
+    for (;;) {
+        uint64_t w = __atomic_load_n(&R.ticket, __ATOMIC_ACQUIRE);
+        if ((unsigned)(w >> 32) != gen) return;             /* another queue already */
+        int i = (int)(uint32_t)w;
+        if (i >= R.nchunks + R.b1 - R.b0) return;
+        if (!__atomic_compare_exchange_n(&R.ticket, &w, w + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        /* piece i is ours: the queue cannot change before it is counted */
+        if (i < R.nchunks) {
+            int e = (i + 1) * RQ_CHUNK < R.bnq ? (i + 1) * RQ_CHUNK : R.bnq;
+            for (int q = i * RQ_CHUNK; q < e; q++) rq_setup(&R.bq[q]);
+            __atomic_add_fetch(&R.sfin, 1, __ATOMIC_ACQ_REL);
             continue;
         }
-        int b = j->by0 / BAND;
-        b += ((k - b) % n + n) % n;             /* the first band of k's at or after by0's */
-        for (; b * BAND < j->by1; b += n) {
-            int y0 = b * BAND, y1 = y0 + BAND;
-            if (y0 < j->by0) y0 = j->by0;
-            if (y1 > j->by1) y1 = j->by1;
-            for (int y = y0; y < y1; y++) rq_row(j, y);
+        for (int spin = 0; __atomic_load_n(&R.sfin, __ATOMIC_ACQUIRE) != R.nchunks; spin++) {
+            if (spin < 20000) __builtin_ia32_pause();
+            else sched_yield();
         }
+        rq_band(R.bq, R.bnq, i - R.nchunks + R.b0);
+        if (__atomic_add_fetch(&R.fin, 1, __ATOMIC_ACQ_REL) == R.b1 - R.b0) rq_wake_waiter();
     }
 }
 
 static void *rq_worker(void *p)
 {
-    int k = (int)(intptr_t)p, seen = 0;
+    (void)p;
+    int seen = 0;
     for (;;) {
         int g, spin = 0;
         while ((g = __atomic_load_n(&R.gen, __ATOMIC_ACQUIRE)) == seen) {
@@ -2349,16 +2533,44 @@ static void *rq_worker(void *p)
         }
         seen = g;
         C = R.ctx;
-        rq_rows(k, R.n);
-        if (__atomic_add_fetch(&R.done, 1, __ATOMIC_SEQ_CST) == R.n - 1 &&
-            __atomic_load_n(&R.waiting, __ATOMIC_SEQ_CST))
-            rq_futex(&R.done, FUTEX_WAKE, 1);
+        rq_take((unsigned)g);
     }
     return NULL;
 }
 
+/* DITTO_GL_STATS=1: where the drawing time goes, on stderr every 30 swaps
+ * (a program that ends with ExitProcess runs no atexit) */
+static struct {
+    int on;
+    long flushes, parallel, tris, area, frames;
+    double rows, wait, first, last;     /* seconds: the caller's own rows, waiting for the others */
+    double prims;                       /* in glEnd and the draw calls, the queue's drawing left out */
+    double swap, clear, exact;          /* showing frames, clearing, the exact (slow) path */
+    long exact_px;
+} RS;
+
+static double rq_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static void rq_report(void)
+{
+    double all = RS.last - RS.first;
+    fprintf(stderr, "gl: %ld frames, %d threads, %ld queues drawn (%ld on all threads), %ld triangles, %ld pixels of boxes\n"
+            "gl: %.2f s from the first queue to the last: %.2f s drawing on this thread, %.2f s waiting for the others, "
+            "%.2f s elsewhere, of it %.2f s making triangles of primitives\n"
+            "gl: %.2f s showing frames, %.2f s clearing, %.2f s on the exact path (%ld pixels of boxes)\n",
+            RS.frames, R.n, RS.flushes, RS.parallel, RS.tris, RS.area, all, RS.rows, RS.wait,
+            all - RS.rows - RS.wait, RS.prims, RS.swap, RS.clear, RS.exact, RS.exact_px);
+}
+
 static void rq_decide(void)
 {
+    const char *st = getenv("DITTO_GL_STATS");
+    if (st && *st == '1') RS.on = 1;
     const char *e = getenv("DITTO_GL_THREADS");
     int n = 0;
     if (e && *e) {
@@ -2369,46 +2581,100 @@ static void rq_decide(void)
     }
     if (n < 1) n = 1;
     if (n > RQ_MAX_THREADS) n = RQ_MAX_THREADS;
-    if (n > 1 && !(R.q = malloc(RQ_MAX * sizeof *R.q))) n = 1;
+    for (int i = 0; i < 2 && n > 1; i++)
+        if (!(R.q[i] = malloc(RQ_MAX * sizeof *R.q[i])) || !(R.st[i] = malloc(RQ_MAX_ST * sizeof *R.st[i]))) n = 1;
     R.n = n;
+    R.y0 = INT_MAX, R.y1 = 0;
 }
 
-/* draws the queue, on every thread when it is worth it */
-static void rq_flush(void)
+static void rq_wake_waiter(void)
+{
+    if (__atomic_load_n(&R.waiting, __ATOMIC_SEQ_CST)) rq_futex(&R.fin, FUTEX_WAKE, 1);
+}
+
+/* until the queue given to the workers is drawn, drawing bands of it here too */
+static void rq_wait(void)
+{
+    if (!R.busy) return;
+    double t0 = RS.on ? rq_now() : 0;
+    glctx *mine = C;
+    C = R.ctx;
+    rq_take((unsigned)R.gen);
+    C = mine;
+    double t1 = RS.on ? rq_now() : 0;
+    int all = R.b1 - R.b0, d, spin = 0;
+    while ((d = __atomic_load_n(&R.fin, __ATOMIC_SEQ_CST)) != all) {
+        if (spin++ < 20000) {
+            __builtin_ia32_pause();
+            continue;
+        }
+        __atomic_store_n(&R.waiting, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&R.fin, __ATOMIC_SEQ_CST) == d) rq_futex(&R.fin, FUTEX_WAIT, d);
+        __atomic_store_n(&R.waiting, 0, __ATOMIC_SEQ_CST);
+    }
+    R.busy = 0;
+    if (RS.on) {
+        double t2 = rq_now();
+        RS.rows += t1 - t0, RS.wait += t2 - t1, RS.last = t2;
+    }
+}
+
+/* gives the queue to the workers and goes on filling the other one; a
+ * queue that covers few pixels, with nothing being drawn, is quicker drawn
+ * here than handed over */
+static void rq_submit(void)
 {
     if (!R.nq) return;
-    if (R.area >= RQ_MIN_AREA && !R.started) {
-        R.started = 1;
-        for (int k = 1; k < R.n; k++) {
-            pthread_t t;
-            pthread_attr_t a;
-            pthread_attr_init(&a);
-            pthread_attr_setstacksize(&a, 256u << 10);
-            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-            if (pthread_create(&t, &a, rq_worker, (void *)(intptr_t)k)) R.n = k;    /* fewer, then */
-            pthread_attr_destroy(&a);
-        }
+    if (RS.on) {
+        double t = rq_now();
+        if (!RS.flushes) RS.first = t;
+        RS.flushes++, RS.tris += R.nq, RS.area += R.area;
     }
-    if (R.area >= RQ_MIN_AREA && R.n > 1) {
-        R.ctx = C;
-        __atomic_store_n(&R.done, 0, __ATOMIC_SEQ_CST);
-        __atomic_add_fetch(&R.gen, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&R.sleepers, __ATOMIC_SEQ_CST)) rq_futex(&R.gen, FUTEX_WAKE, INT32_MAX);
-        rq_rows(0, R.n);
-        int d, spin = 0;
-        while ((d = __atomic_load_n(&R.done, __ATOMIC_SEQ_CST)) != R.n - 1) {
-            if (spin++ < 20000) {
-                __builtin_ia32_pause();
-                continue;
+    if (R.area >= RQ_MIN_AREA || R.busy) {
+        if (!R.started) {
+            R.started = 1;
+            for (int k = 1; k < R.n; k++) {
+                pthread_t t;
+                pthread_attr_t a;
+                pthread_attr_init(&a);
+                pthread_attr_setstacksize(&a, 256u << 10);
+                pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+                if (pthread_create(&t, &a, rq_worker, (void *)(intptr_t)k)) R.n = k;    /* fewer, then */
+                pthread_attr_destroy(&a);
             }
-            __atomic_store_n(&R.waiting, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&R.done, __ATOMIC_SEQ_CST) == d) rq_futex(&R.done, FUTEX_WAIT, d);
-            __atomic_store_n(&R.waiting, 0, __ATOMIC_SEQ_CST);
         }
-    } else {
-        rq_rows(0, 1);
+        rq_wait();
     }
-    R.nq = 0, R.area = 0;
+    if ((R.area >= RQ_MIN_AREA || R.busy) && R.n > 1) {
+        if (RS.on) RS.parallel++;
+        unsigned g = (unsigned)R.gen + 1;
+        /* closed first: a thread still looking at the last queue's ticket
+         * must not take a piece of it by the new queue's sizes */
+        __atomic_store_n(&R.ticket, (uint64_t)g << 32 | INT32_MAX, __ATOMIC_SEQ_CST);
+        R.ctx = C, R.bq = R.q[R.fill], R.bnq = R.nq;
+        R.nchunks = (R.nq + RQ_CHUNK - 1) / RQ_CHUNK;
+        R.b0 = R.y0 / BAND, R.b1 = (R.y1 + BAND - 1) / BAND;
+        if (R.b1 <= R.b0) R.b1 = R.b0 + 1;
+        __atomic_store_n(&R.sfin, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&R.fin, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&R.ticket, (uint64_t)g << 32, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&R.gen, (int)g, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&R.sleepers, __ATOMIC_SEQ_CST)) rq_futex(&R.gen, FUTEX_WAKE, INT32_MAX);
+        R.busy = 1;
+        R.fill ^= 1;
+    } else {
+        double t0 = RS.on ? rq_now() : 0;
+        rq_all(R.q[R.fill], R.nq);
+        if (RS.on) RS.rows += rq_now() - t0, RS.last = rq_now();
+    }
+    R.nq = 0, R.area = 0, R.nst = 0, R.cur = -1, R.y0 = INT_MAX, R.y1 = 0;
+}
+
+/* everything queued drawn, before the buffers or textures are touched */
+static void rq_flush(void)
+{
+    rq_submit();
+    rq_wait();
 }
 
 /* around a primitive's triangles */
@@ -2416,16 +2682,64 @@ static void rq_begin(void)
 {
     if (!R.n) rq_decide();
     R.queuing = R.n > 1;
+    R.cur = -1;
 }
 
+/* the primitive's triangles stay queued: they are drawn with the next ones */
 static void rq_end(void)
 {
-    rq_flush();
     R.queuing = 0;
 }
 
 static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, const float *fc)
 {
+    const texture *t = active_texture(), *t1 = C->t1;
+    /* q other than 1 (projected textures, as shadow maps use) is divided
+     * out at each pixel; with q = 1 everywhere that is W, already known */
+    int proj = a->q != 1 || b->q != 1 || c->q != 1;
+    int proj1 = a->q1 != 1 || b->q1 != 1 || c->q1 != 1;
+    if (fast_ok(t) && !proj && !(t1 && proj1)) {
+        rjob local, *j = &local;
+        fstate here;
+        if (R.queuing) {
+            if (R.nq == RQ_MAX) rq_submit();
+            if (R.cur < 0) {
+                if (R.nst == RQ_MAX_ST) rq_submit();
+                fstate_take(&R.st[R.fill][R.nst], t, t1);
+                R.cur = R.nst++;
+            }
+            j = &R.q[R.fill][R.nq];
+            j->fs = &R.st[R.fill][R.cur];
+        } else {
+            fstate_take(&here, t, t1);
+            j->fs = &here;
+        }
+        j->v[0] = *a, j->v[1] = *b, j->v[2] = *c;
+        j->flat = flat_col;
+        if (flat_col) memcpy(j->fc, fc, sizeof j->fc);
+        if (j == &local) {
+            rq_setup(j);
+            for (int y = j->by0; y < j->by1; y++) rq_row(j, y);
+            return;
+        }
+        /* set up later, on whichever thread: for now the rows and pixels
+         * it may cover, from its corners */
+        float x0 = a->x, x1 = a->x, y0 = a->y, y1 = a->y;
+        if (b->x < x0) x0 = b->x;
+        if (b->x > x1) x1 = b->x;
+        if (c->x < x0) x0 = c->x;
+        if (c->x > x1) x1 = c->x;
+        if (b->y < y0) y0 = b->y;
+        if (b->y > y1) y1 = b->y;
+        if (c->y < y0) y0 = c->y;
+        if (c->y > y1) y1 = c->y;
+        int iy0 = y0 > 0 ? (int)y0 : 0, iy1 = y1 < (float)C->h ? (int)y1 + 1 : C->h;
+        if (iy0 < R.y0) R.y0 = iy0;
+        if (iy1 > R.y1) R.y1 = iy1;
+        R.nq++;
+        R.area += (long)((x1 - x0 + 1) * (y1 - y0 + 1));
+        return;
+    }
     const vtx *v[3] = { a, b, c };
     int64_t X[3], Y[3];
     for (int i = 0; i < 3; i++) {
@@ -2435,8 +2749,8 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
     int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (area == 0) return;
     if (area < 0) {
-        const vtx *t = v[1];
-        v[1] = v[2], v[2] = t;
+        const vtx *tv = v[1];
+        v[1] = v[2], v[2] = tv;
         int64_t tx = X[1], ty = Y[1];
         X[1] = X[2], Y[1] = Y[2], X[2] = tx, Y[2] = ty;
         area = -area;
@@ -2469,7 +2783,6 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
         bias[i] = (dy < 0 || (dy == 0 && dx > 0)) ? 0 : -1;
     }
     float inv = 1.0f / (float)area;
-    const texture *t = active_texture();
     /* attribute planes: value at the pixel = sum l_i * a_i, l_i = E_i / area */
     float iw[3] = { v[0]->iw, v[1]->iw, v[2]->iw };
     float dldx[3], dldy[3];
@@ -2487,11 +2800,6 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
         R1_x += dldx[i] * v[i]->r1 * iw[i], R1_y += dldy[i] * v[i]->r1 * iw[i];
         Q1_x += dldx[i] * v[i]->q1 * iw[i], Q1_y += dldy[i] * v[i]->q1 * iw[i];
     }
-    /* q other than 1 (projected textures, as shadow maps use) is divided
-     * out at each pixel; with q = 1 everywhere that is W, already known */
-    int proj = v[0]->q != 1 || v[1]->q != 1 || v[2]->q != 1;
-    int proj1 = v[0]->q1 != 1 || v[1]->q1 != 1 || v[2]->q1 != 1;
-    const texture *t1 = C->t1;
     float tw1 = 0, th1 = 0, td1 = 0;
     if (t1) tex_dims(t1, &tw1, &th1, &td1);
     int want_r = tex_uses_r(t), want_r1 = tex_uses_r(t1);
@@ -2505,33 +2813,9 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
     float tw = 0, th = 0, td = 0;
     if (t) tex_dims(t, &tw, &th, &td);
     int sum = color_sum();
-    if (fast_ok(t) && !proj && !(t1 && proj1)) {
-        rjob local, *j = &local;
-        if (R.queuing) {
-            if (R.nq == RQ_MAX) rq_flush();
-            j = &R.q[R.nq];
-        }
-        for (int i = 0; i < 3; i++) j->v[i] = *v[i];
-        if (flat_col) memcpy(j->fc, fc, sizeof j->fc);
-        j->ts = (tri_setup){ { &j->v[0], &j->v[1], &j->v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] },
-                             zoff, flat_col, j->fc,
-                             t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0,
-                             t1, tw1, th1, S1_x, S1_y, T1_x, T1_y, 0 };
-        if (t)
-            while (j->ts.top + 1 < MAX_LEVELS && t->lv[j->ts.top + 1].px) j->ts.top++;
-        if (t1)
-            while (j->ts.top1 + 1 < MAX_LEVELS && t1->lv[j->ts.top1 + 1].px) j->ts.top1++;
-        j->bx0 = bx0, j->bx1 = bx1, j->by0 = by0, j->by1 = by1;
-        for (int i = 0; i < 3; i++) j->e0[i] = e0[i], j->ey[i] = ey[i], j->bias[i] = bias[i];
-        if (j == &local) {
-            for (int y = by0; y < by1; y++) rq_row(j, y);
-        } else {
-            R.nq++;
-            R.area += (long)(bx1 - bx0) * (by1 - by0);
-        }
-        return;
-    }
     rq_flush();                         /* the exact path draws now: what was queued goes first */
+    double tx = RS.on ? rq_now() : 0;
+    if (RS.on) RS.exact_px += (long)(bx1 - bx0) * (by1 - by0);
     for (int y = by0; y < by1; y++) {
         int64_t e[3] = { e0[0], e0[1], e0[2] };
         for (int i = 0; i < 3; i++) e[i] += ey[i] * (y - by0);
@@ -2596,6 +2880,7 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
             fragment(x, y, z, c, t, u0, fog, t1 ? u1 : NULL, sum ? c + 4 : NULL);
         }
     }
+    if (RS.on) RS.exact += rq_now() - tx;
 }
 
 /* clip space to window space */
@@ -2911,6 +3196,7 @@ static void flush_prim(void)
     C->stipple_count = 0, C->line_reset = 1;
     C->use_edges = C->prim == GL_TRIANGLES || C->prim == GL_QUADS || C->prim == GL_POLYGON;
     rq_begin();
+    double t0 = RS.on ? rq_now() - RS.rows - RS.wait : 0;
     switch (C->prim) {
     case GL_POINTS:
         for (int i = 0; i < n; i++) point(&v[i]);
@@ -2969,6 +3255,7 @@ static void flush_prim(void)
         break;
     }
     rq_end();
+    if (RS.on) RS.prims += rq_now() - RS.rows - RS.wait - t0;
     C->nvb = 0;
 }
 
@@ -3883,6 +4170,7 @@ static int wrap_mode_ok(GLenum e)
 /* v: one value, four for the border colour */
 static void x_tex_param(GLenum target, GLenum pname, const float *v)
 {
+    rq_flush();
     if (!C) return;
     RECF(OP_TEXPARAM, target, pname, v, pname == 0x1004 ? 4 : 1);
     texture *t = target_tex(target);
@@ -3978,7 +4266,17 @@ static float *accum_buffer(void)
     return C->accum;
 }
 
+static void x_clear_now(GLbitfield mask);
+
 static void x_clear(GLbitfield mask)
+{
+    rq_flush();
+    double t0 = RS.on ? rq_now() : 0;
+    x_clear_now(mask);
+    if (RS.on) RS.clear += rq_now() - t0;
+}
+
+static void x_clear_now(GLbitfield mask)
 {
     if (!C) return;
     RECE(OP_CLEAR, mask, 0, 0);
@@ -4101,6 +4399,7 @@ static void x_point_param(GLenum p, const float *v)
  * significant bit first, the bottom row first */
 static void x_bitmap(int w, int h, float xo, float yo, float xm, float ym, const uint8_t *bits)
 {
+    rq_flush();
     if (!C) return;
     int bpr = (w + 7) / 8;
     if (C->compiling && !C->replaying) {
@@ -5155,6 +5454,7 @@ static void put_value(uint8_t *q, GLenum type, float c, int index)
 
 static void read_pixels(int x, int y, int w, int h, GLenum format, GLenum type, void *out)
 {
+    rq_flush();
     if (!C || !out || w <= 0 || h <= 0) return;
     int nc, ts;
     GLenum e = layout(format, type, &nc, &ts);
@@ -5236,6 +5536,7 @@ static void zoom_span(float r, float z, int i, int *a, int *b)
 
 static void draw_pixels(int w, int h, GLenum format, GLenum type, const void *pixels)
 {
+    rq_flush();
     if (!C || !C->raster_valid || w <= 0 || h <= 0) return;
     if (C->render_mode != GL_RENDER) {
         report_raster(GL_DRAW_PIXEL_TOKEN);
@@ -6279,6 +6580,7 @@ WINAPI void opengl32_glLogicOp(GLenum op)
 }
 static void x_draw_buffer(GLenum b)
 {
+    rq_flush();
     if (!C) return;
     RECE(OP_DRAWBUFFER, b, 0, 0);
     int ok = buffer_ok(b, 1);
@@ -6292,6 +6594,7 @@ static void x_draw_buffer(GLenum b)
 
 static void x_read_buffer(GLenum b)
 {
+    rq_flush();
     if (!C) return;
     RECE(OP_READBUFFER, b, 0, 0);
     int ok = buffer_ok(b, 0);
@@ -6446,6 +6749,7 @@ WINAPI void opengl32_glGetTexGeniv(GLenum c, GLenum p, GLint *v)
  * mask, MULT and ADD work on the buffer alone */
 WINAPI void opengl32_glAccum(GLenum op, GLfloat v)
 {
+    rq_flush();
     if (!C) return;
     if (op < GL_ACCUM || op > GL_ADD) {
         err(GL_INVALID_ENUM);
@@ -6620,6 +6924,7 @@ WINAPI void opengl32_glGetPixelMapusv(GLenum map, GLushort *v)
 /* drawing into the front buffer shows when it is flushed */
 static void show_front(void)
 {
+    rq_flush();
     if (!C || !C->color || !C->hwnd) return;
     if (C->draw_buffer == GL_FRONT_AND_BACK) {
         need_front();
@@ -6731,7 +7036,7 @@ WINAPI void opengl32_glFeedbackBuffer(GLsizei n, GLenum type, GLfloat *b)
 /* leaving a mode returns what it gathered: hit records in selection mode,
  * values in feedback mode, -1 when the buffer was too small */
 WINAPI GLint opengl32_glRenderMode(GLenum m)
-{
+{ rq_flush();
     if (!C) return 0;
     if (C->in_begin) {
         err(GL_INVALID_OPERATION);
@@ -7017,7 +7322,7 @@ WINAPI void opengl32_glGenTextures(GLsizei n, GLuint *names)
 }
 
 WINAPI void opengl32_glDeleteTextures(GLsizei n, const GLuint *names)
-{
+{ rq_flush();
     if (!C || !names) return;
     for (int i = 0; i < n; i++) {
         if (!names[i]) continue;
@@ -7049,13 +7354,13 @@ WINAPI void opengl32_glBindTexture(GLenum target, GLuint name) { x_bind_texture(
 
 WINAPI void opengl32_glTexImage2D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLsizei h, GLint border,
                                   GLenum format, GLenum type, const void *pixels)
-{
+{ rq_flush();
     tex_image(target, lvl, internal, w, h, border, format, type, pixels);
 }
 
 WINAPI void opengl32_glTexImage1D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLint border, GLenum format,
                                   GLenum type, const void *pixels)
-{
+{ rq_flush();
     if (target != 0xDE0 && target != 0x8063) {
         if (C) err(GL_INVALID_ENUM);
         return;
@@ -7065,7 +7370,7 @@ WINAPI void opengl32_glTexImage1D(GLenum target, GLint lvl, GLint internal, GLsi
 
 WINAPI void opengl32_glTexSubImage1D(GLenum target, GLint lvl, GLint x, GLsizei w, GLenum format, GLenum type,
                                      const void *pixels)
-{
+{ rq_flush();
     if (target != 0xDE0) {
         if (C) err(GL_INVALID_ENUM);
         return;
@@ -7075,7 +7380,7 @@ WINAPI void opengl32_glTexSubImage1D(GLenum target, GLint lvl, GLint x, GLsizei 
 
 WINAPI void opengl32_glTexSubImage2D(GLenum target, GLint lvl, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format,
                                      GLenum type, const void *pixels)
-{
+{ rq_flush();
     tex_sub_image(target, lvl, x, y, w, h, format, type, pixels);
 }
 
@@ -7157,7 +7462,7 @@ static void copy_tex_sub_image(GLenum target, int lvl, int xo, int yo, int x, in
 
 WINAPI void opengl32_glCopyTexImage2D(GLenum target, GLint lvl, GLenum internal, GLint x, GLint y, GLsizei w, GLsizei h,
                                       GLint border)
-{
+{ rq_flush();
     if (target != GL_TEXTURE_2D && !is_face(target)) {
         if (C) err(GL_INVALID_ENUM);
         return;
@@ -7167,7 +7472,7 @@ WINAPI void opengl32_glCopyTexImage2D(GLenum target, GLint lvl, GLenum internal,
 
 WINAPI void opengl32_glCopyTexImage1D(GLenum target, GLint lvl, GLenum internal, GLint x, GLint y, GLsizei w,
                                       GLint border)
-{
+{ rq_flush();
     if (target != 0xDE0) {
         if (C) err(GL_INVALID_ENUM);
         return;
@@ -7177,7 +7482,7 @@ WINAPI void opengl32_glCopyTexImage1D(GLenum target, GLint lvl, GLenum internal,
 
 WINAPI void opengl32_glCopyTexSubImage2D(GLenum target, GLint lvl, GLint xo, GLint yo, GLint x, GLint y, GLsizei w,
                                          GLsizei h)
-{
+{ rq_flush();
     if (target != GL_TEXTURE_2D && !is_face(target)) {
         if (C) err(GL_INVALID_ENUM);
         return;
@@ -7186,7 +7491,7 @@ WINAPI void opengl32_glCopyTexSubImage2D(GLenum target, GLint lvl, GLint xo, GLi
 }
 
 WINAPI void opengl32_glCopyTexSubImage1D(GLenum target, GLint lvl, GLint xo, GLint x, GLint y, GLsizei w)
-{
+{ rq_flush();
     if (target != 0xDE0) {
         if (C) err(GL_INVALID_ENUM);
         return;
@@ -7309,7 +7614,7 @@ WINAPI void opengl32_glGetTexLevelParameterfv(GLenum target, GLint lvl, GLenum p
 }
 
 WINAPI void opengl32_glGetTexImage(GLenum target, GLint lvl, GLenum format, GLenum type, void *out)
-{
+{ rq_flush();
     if (!C) return;
     const level *lv = read_levels(target);
     if (!lv) {
@@ -7442,13 +7747,14 @@ WINAPI void opengl32_glPixelStorei(GLenum p, GLint v) { pixel_store(p, v); }
 WINAPI void opengl32_glPixelStoref(GLenum p, GLfloat v) { pixel_store(p, (int)v); }
 
 WINAPI void opengl32_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *out)
-{
+{ rq_flush();
     read_pixels(x, y, w, h, format, type, out);
 }
 
 /* the image, unpacked when the list is made, as the pixel store says then */
 static void draw_pixels_bgra(int w, int h, const uint32_t *p, int transfer)
 {
+    rq_flush();
     int save[6] = { C->unpack_align, C->unpack_row, C->unpack_skip_rows, C->unpack_skip_pixels, C->unpack_swap,
                     C->unpack_lsb };
     C->unpack_align = 1, C->unpack_row = C->unpack_skip_rows = C->unpack_skip_pixels = 0;
@@ -7503,7 +7809,7 @@ static void draw_values(int w, int h, GLenum format, const float *v)
 }
 
 WINAPI void opengl32_glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels)
-{
+{ rq_flush();
     if (!C) return;
     if (C->compiling && !C->replaying) {
         /* the image as the pixel store says now; the transfer when it runs */
@@ -7523,6 +7829,7 @@ WINAPI void opengl32_glDrawPixels(GLsizei w, GLsizei h, GLenum format, GLenum ty
 
 WINAPI void opengl32_glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type)
 {
+    rq_flush();
     if (!C || w <= 0 || h <= 0) return;
     float f[4] = { (float)x, (float)y, (float)w, (float)h };
     RECF(OP_COPYPIXELS, type, 0, f, 4);
@@ -8105,7 +8412,7 @@ static int known(glctx *g)
 }
 
 WINAPI BOOL opengl32_wglMakeCurrent(HANDLE dc, HANDLE ctx)
-{
+{ rq_flush();
     if (!ctx) {
         C = NULL;
         cur_dc = NULL;
@@ -8122,7 +8429,7 @@ WINAPI BOOL opengl32_wglMakeCurrent(HANDLE dc, HANDLE ctx)
 }
 
 WINAPI BOOL opengl32_wglDeleteContext(HANDLE ctx)
-{
+{ rq_flush();
     glctx *g = ctx;
     pthread_mutex_lock(&ctx_lock);
     glctx **pp = &contexts;
@@ -8264,7 +8571,7 @@ static WINAPI void ext_glGetPointervEXT(GLenum p, void **v) { opengl32_glGetPoin
 /* GL_EXT_texture_object: texture objects before 1.1 */
 static WINAPI void ext_glBindTextureEXT(GLenum target, GLuint name) { opengl32_glBindTexture(target, name); }
 static WINAPI void ext_glGenTexturesEXT(GLsizei n, GLuint *names) { opengl32_glGenTextures(n, names); }
-static WINAPI void ext_glDeleteTexturesEXT(GLsizei n, const GLuint *names) { opengl32_glDeleteTextures(n, names); }
+static WINAPI void ext_glDeleteTexturesEXT(GLsizei n, const GLuint *names) { rq_flush(); opengl32_glDeleteTextures(n, names); }
 static WINAPI GLboolean ext_glIsTextureEXT(GLuint name) { return opengl32_glIsTexture(name); }
 static WINAPI GLboolean ext_glAreTexturesResidentEXT(GLsizei n, const GLuint *names, GLboolean *res)
 {
@@ -8368,37 +8675,37 @@ static WINAPI void ext_glMultTransposeMatrixd(const GLdouble *m)
 /* ARB_texture_compression with EXT_texture_compression_s3tc's formats */
 static WINAPI void ext_glCompressedTexImage2D(GLenum target, GLint lvl, GLenum fmt, GLsizei w, GLsizei h, GLint border,
                                               GLsizei size, const void *data)
-{
+{ rq_flush();
     compressed_image(target, lvl, fmt, w, h, border, size, data);
 }
 static WINAPI void ext_glCompressedTexSubImage2D(GLenum target, GLint lvl, GLint x, GLint y, GLsizei w, GLsizei h,
                                                  GLenum fmt, GLsizei size, const void *data)
-{
+{ rq_flush();
     compressed_sub_image(target, lvl, x, y, w, h, fmt, size, data);
 }
 /* S3TC has no 1D or 3D form */
 static WINAPI void ext_glCompressedTexImage1D(GLenum target, GLint lvl, GLenum fmt, GLsizei w, GLint border,
                                               GLsizei size, const void *data)
-{
+{ rq_flush();
     (void)target, (void)lvl, (void)fmt, (void)w, (void)border, (void)size, (void)data;
     err(GL_INVALID_ENUM);
 }
 static WINAPI void ext_glCompressedTexSubImage1D(GLenum target, GLint lvl, GLint x, GLsizei w, GLenum fmt,
                                                  GLsizei size, const void *data)
-{
+{ rq_flush();
     (void)target, (void)lvl, (void)x, (void)w, (void)fmt, (void)size, (void)data;
     err(GL_INVALID_ENUM);
 }
 /* S3TC is for 2D images (and cube map faces) only */
 static WINAPI void ext_glCompressedTexImage3D(GLenum target, GLint lvl, GLenum fmt, GLsizei w, GLsizei h, GLsizei d,
                                               GLint border, GLsizei size, const void *data)
-{
+{ rq_flush();
     (void)target, (void)lvl, (void)fmt, (void)w, (void)h, (void)d, (void)border, (void)size, (void)data;
     err(GL_INVALID_ENUM);
 }
 static WINAPI void ext_glCompressedTexSubImage3D(GLenum target, GLint lvl, GLint x, GLint y, GLint z, GLsizei w,
                                                  GLsizei h, GLsizei d, GLenum fmt, GLsizei size, const void *data)
-{
+{ rq_flush();
     (void)target, (void)lvl, (void)x, (void)y, (void)z, (void)w, (void)h, (void)d, (void)fmt, (void)size, (void)data;
     err(GL_INVALID_ENUM);
 }
@@ -8406,22 +8713,22 @@ static WINAPI void ext_glCompressedTexSubImage3D(GLenum target, GLint lvl, GLint
 /* EXT_texture3D (1.2) */
 static WINAPI void ext_glTexImage3D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLsizei h, GLsizei d,
                                     GLint border, GLenum format, GLenum type, const void *pixels)
-{
+{ rq_flush();
     tex_image_3d(target, lvl, internal, w, h, d, border, format, type, pixels);
 }
 static WINAPI void ext_glTexSubImage3D(GLenum target, GLint lvl, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
                                        GLsizei d, GLenum format, GLenum type, const void *pixels)
-{
+{ rq_flush();
     tex_sub_image_3d(target, lvl, x, y, z, w, h, d, format, type, pixels);
 }
 static WINAPI void ext_glCopyTexSubImage3D(GLenum target, GLint lvl, GLint xo, GLint yo, GLint zo, GLint x, GLint y,
                                            GLsizei w, GLsizei h)
-{
+{ rq_flush();
     copy_tex_sub_image_3d(target, lvl, xo, yo, zo, x, y, w, h);
 }
 
 static WINAPI void ext_glGetCompressedTexImage(GLenum target, GLint lvl, void *out)
-{
+{ rq_flush();
     if (!C) return;
     const level *lv = read_levels(target);
     if (!lv || lvl < 0 || lvl >= MAX_LEVELS) {
@@ -8759,7 +9066,7 @@ static WINAPI void ext_glGenQueries(GLsizei n, GLuint *names)
 }
 
 static WINAPI void ext_glDeleteQueries(GLsizei n, const GLuint *names)
-{
+{ rq_flush();
     if (!C) return;
     for (GLsizei i = 0; i < n; i++) {
         gquery *q = names[i] ? query_find(names[i]) : NULL;
@@ -8776,7 +9083,7 @@ static WINAPI GLboolean ext_glIsQuery(GLuint name)
 }
 
 static WINAPI void ext_glBeginQuery(GLenum target, GLuint name)
-{
+{ rq_flush();
     if (!C) return;
     if (target != 0x8914) {                             /* SAMPLES_PASSED */
         err(GL_INVALID_ENUM);
@@ -8807,7 +9114,7 @@ static WINAPI void ext_glBeginQuery(GLenum target, GLuint name)
 }
 
 static WINAPI void ext_glEndQuery(GLenum target)
-{
+{ rq_flush();
     if (!C) return;
     if (target != 0x8914) {
         err(GL_INVALID_ENUM);
@@ -8940,7 +9247,7 @@ WINAPI void *opengl32_wglGetProcAddress(const char *name)
 WINAPI void *opengl32_wglGetDefaultProcAddress(const char *name) { return NULL; }
 
 WINAPI BOOL opengl32_wglShareLists(HANDLE a, HANDLE b)
-{
+{ rq_flush();
     glctx *src = a, *dst = b;
     if (!known(src) || !known(dst) || src == dst) return FALSE;
     /* only a context with no objects of its own may share */
@@ -8954,6 +9261,8 @@ WINAPI BOOL opengl32_wglCopyContext(HANDLE a, HANDLE b, UINT mask) { return FALS
 /* gdi32's SwapBuffers comes here: the back buffer into the window */
 BOOL gl_swap(HANDLE dc)
 {
+    rq_flush();
+    if (RS.on && ++RS.frames % 30 == 0) rq_report();
     HANDLE w = gdi_dc_window(dc);
     glctx *g = NULL;
     if (C && (C->hwnd == w || cur_dc == dc)) g = C;
@@ -8966,9 +9275,11 @@ BOOL gl_swap(HANDLE dc)
     if (!g || !g->color) return FALSE;
     glctx *save = C;
     C = g;
+    double t0 = RS.on ? rq_now() : 0;
     uint32_t *back = back_buffer(), *front = front_buffer();
     present(g, dc, back);
     if (front) memcpy(front, back, (size_t)g->w * g->h * 4);   /* the window shows the back buffer now */
+    if (RS.on) RS.swap += rq_now() - t0;
     C = save;
     return TRUE;
 }

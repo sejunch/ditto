@@ -40,6 +40,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
 | **리눅스 호환** | 리눅스 시스템 호출, ELF 실행(동적 링크 포함), `/proc`, `chroot`. 우분투 24.04의 bash, coreutils, python3, perl, git, gcc, make, vim이 고치지 않고 돌아감 (`make check-linux`) |
 | **윈도우 호환** | 64비트 윈도우 프로그램(.exe)을 이름만 쳐서 실행. Wine 없이 kernel32·ntdll·C 런타임·user32·gdi32 등 함수 약 2,400개를 직접 짬. 창을 여는 프로그램은 Ditto 창 시스템 안에 자기 창으로 뜸. OpenGL 1.1(opengl32·glu32)의 함수 336개 전부와 1.2~1.5(멀티텍스처, 3D 텍스처, 큐브맵, 그림자 지도, 텍스처 결합과 DOT3, S3TC 압축 텍스처, 버퍼 객체, 가림 질의 등)를 CPU로 그려 줌. 프로그램이 가져온 DLL 불러오기, 구조적 예외, C++ 예외(FH3·FH4)와 RTTI, 윈도우 소켓(ws2_32)과 winmm 타이머·소리 버퍼. 윈도우용 ripgrep 등이 고치지 않고 돌아감 (`make check-pe`, [docs/windows.md](docs/windows.md)) |
+| **여러 CPU** | CPU를 여러 개 켜서 프로그램의 스레드를 나란히 돌림. 커널은 큰 잠금 하나로 지키고(녹화·재생의 "한 번에 하나" 가정을 그대로 둠), 다른 CPU의 TLB를 무효화 요청으로 맞추고, CPU마다 덱을 두고 노는 CPU가 훔쳐 옴. 녹화되는 프로그램은 CPU 0에서 돌아 CPU 수와 상관없이 같은 기록. OpenGL은 그리기를 나머지 CPU에 넘겨 Quake III가 CPU 넷에서 3.1배 빠름 (`make test CPUS=4`, `make check-q3 CPUS=4`, [docs/smp.md](docs/smp.md)) |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk ([docs/filesystems.md](docs/filesystems.md)) |
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
@@ -102,7 +103,8 @@ Ditto는 시험으로 지켜집니다. 모두 QEMU에서 진짜로 부팅해서 
 
 ```sh
 make check            # 커널 단위 시험 52개
-make test             # 사용자 공간 시험 21묶음 (make test T=net 처럼 하나만)
+make test             # 사용자 공간 시험 22묶음 (make test T=net 처럼 하나만)
+make test CPUS=4      # 같은 시험을 CPU 4개로 (어느 시험이든 CPUS=N)
 make check-boot       # 부팅해서 사람처럼 명령을 쳐 보기
 make check-boot-disk  # BIOS와 자체 부트로더로 부팅해서 같은 시험
 make check-net        # 네트워크 카드로 DHCP, ping, HTTP 양방향, nc, UDP
@@ -121,7 +123,7 @@ make check-fs check-disk check-das check-dld check-hanlang
 
 ```
 boot/          BIOS 부트로더 (MBR, 2단계)
-kernel/arch    x86-64: 부팅, GDT/IDT, 페이지 테이블, APIC, 시스템 호출 입구
+kernel/arch    x86-64: 부팅, GDT/IDT, 페이지 테이블, APIC, 여러 CPU, 시스템 호출 입구
 kernel/core    시작, 시간, 인터럽트, 부팅 정보, 커널 시험
 kernel/mm      물리·가상 메모리, 힙
 kernel/proc    프로세스, 스레드, 시그널, ELF, 덱 스케줄러
@@ -142,7 +144,7 @@ tools/         이미지 만들기와 시험 도구
 
 ## 아직 없는 것
 
-SMP(여러 CPU), UEFI 부트로더, IPv6, 커널 TLS, 사운드, NTFS·ISO 쓰기.
+UEFI 부트로더, IPv6, 커널 TLS, 사운드, NTFS·ISO 쓰기.
 윈도우의 DirectX·Vulkan과 OpenGL 2.0 이상(그래서 셰이더를 쓰는 요즘 3D 게임),
 GPU 가속은 아직 없습니다. OpenGL 1.1부터 1.5까지는 CPU로 그리지만 빠르지 않습니다(QEMU
 안에서 320x240 한 장에 약 0.1초). 3D는 CPU로만 그립니다([docs/graphics.md](docs/graphics.md),
@@ -174,7 +176,12 @@ demos and all (ports/ioq3). Its distinctive
 feature is deterministic record and replay built into the kernel: record
 any process tree once, replay it exactly (time, randomness, file contents,
 signals, thread interleaving, network input), and step backwards through it
-in a rewind debugger with watchpoints and reverse-continue.
+in a rewind debugger with watchpoints and reverse-continue. It runs
+threads on several CPUs at once (a big kernel lock keeps the kernel's
+one-thing-at-a-time model that recording relies on; recorded programs stay
+on CPU 0 so a recording does not depend on the CPU count); its OpenGL hands
+triangle setup and drawing to the other CPUs, so Quake III runs 3.1 times
+faster on four CPUs than on one.
 
 It mounts ext2/3/4, FAT and exFAT read-write and ISO 9660 and NTFS
 read-only. It also has a TCP/IP stack with the Linux socket API and a virtio-net

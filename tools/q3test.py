@@ -18,6 +18,8 @@ the three game DLLs.  Q3_GAME holds baseoa/ with OpenArena's data
      glReadPixels) shows the level: many colours, not a blank screen.
 2. Ditto, from its serial shell, with the files the timedemo opened on an
    ext4 disk: the same demo plays to the end with the same frame count.
+   With DITTO_CPUS=N (make check-q3 CPUS=N) above one, it plays again on
+   one CPU, and N CPUs must be clearly faster.
 3. Ditto's screen: ioquake3 started from a terminal of the window system
    opens its own window and draws the level in it; keys and the mouse
    sent through QEMU turn the view and walk.
@@ -179,9 +181,11 @@ def ext4_image(run_dir, demo, files, tmp):
     return img
 
 
-def serial_runs(kernel, initrd, img, want):
-    print("Ditto (직렬 콘솔):")
-    m = dittovm.Ditto(kernel, initrd, disks=[img], mem="2048M")
+def serial_runs(kernel, initrd, img, want, cpus=None, tag=""):
+    """the timedemo in Ditto; returns its fps"""
+    print("Ditto (직렬 콘솔%s):" % tag)
+    m = dittovm.Ditto(kernel, initrd, disks=[img], mem="2048M", cpus=cpus)
+    fps = None
     try:
         out, status = m.run("mount /dev/vda /mnt", 120)
         check("ditto_mounts_the_game_disk", status == 0, [out])
@@ -197,8 +201,10 @@ def serial_runs(kernel, initrd, img, want):
         check("ditto_demo_same_frame_count_as_host", r is not None and r[0] == want, [r, want])
         if r:
             print("      q3test: %d장, %.1f초, %.1f fps (320x240, 전체 %.0f초)" % (r[0], r[1], r[2], took))
+            fps = r[2]
     finally:
         m.close()
+    return fps
 
 
 def view(m, box):
@@ -326,7 +332,15 @@ def main():
         if not host_only:
             img = ext4_image(run_dir, demo, files, tmp)
             if not no_serial:
-                serial_runs(kernel, initrd, img, frames)
+                cpus = int(os.environ.get("DITTO_CPUS", "1"))
+                many = serial_runs(kernel, initrd, img, frames, tag=", CPU %d개" % cpus)
+                if cpus > 1:
+                    # The same demo on one CPU: winrun's OpenGL draws on as
+                    # many threads as there are CPUs, so more must be faster.
+                    one = serial_runs(kernel, initrd, img, frames, cpus=1, tag=", CPU 1개")
+                    check("ditto_more_cpus_draw_faster", many and one and many > one * 1.5, [many, one])
+                    if many and one:
+                        print("      CPU %d개가 1개보다 %.1f배 빠름" % (cpus, many / one))
             screen_runs(kernel, initrd, img, keep and os.path.join(os.path.abspath(keep), "ioquake3-ditto.ppm"))
     print("q3test: 통과 %d개, 실패 %d개" % (results.count(True), results.count(False)))
     sys.exit(0 if all(results) else 1)
