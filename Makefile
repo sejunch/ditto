@@ -283,7 +283,7 @@ $(BUILD)/user/3d/%.o: user/3d/%.c $(G3D_H) $(WIN_H)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(WIN_CFLAGS) -Iuser/win -c $< -o $@
 
-$(BUILD)/user/3d/dcave: $(addprefix $(BUILD)/user/3d/,dcave.o cave.o art.o r3d.o) \
+$(BUILD)/user/3d/dcave: $(addprefix $(BUILD)/user/3d/,dcave.o game.o cave.o art.o r3d.o) \
 	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/3d/r3dtest: $(BUILD)/user/3d/r3dtest.o $(BUILD)/user/3d/r3d.o
 
