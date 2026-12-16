@@ -43,11 +43,16 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk ([docs/filesystems.md](docs/filesystems.md)) |
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
+| **3D와 게임** | CPU로 그리는 3D 엔진 r3d(원근 보정 텍스처, 밉맵, 빛, 안개, 틈 없는 래스터화)와 1인칭 동굴 게임 "빛 동굴". 호스트와 Ditto에서 같은 그림이 비트 단위로 나오고, 한 판을 녹화해 그대로 재생 (`make check-3d`, [docs/graphics.md](docs/graphics.md)) |
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
 | **부팅** | 자체 BIOS 부트로더와 USB에 쓸 수 있는 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
 | **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 70여 개가 든 `ditto-cmd` |
+
+![Ditto의 창 시스템에서 도는 3D 게임 빛 동굴](docs/img/dcave-ditto.png)
+
+*Ditto의 창 시스템에서 도는 3D 게임 "빛 동굴". 모든 그림을 CPU가 그립니다.*
 
 ## 빠르게 해 보기
 
@@ -96,6 +101,7 @@ make check-ext4 check-fat check-exfat check-iso check-ntfs  # 다른 OS의 파�
 make check-linux      # 우분투의 진짜 프로그램들 (bash, python3, gcc, git...)
 make check-pe         # 윈도우 프로그램 (ripgrep, C++ 예외, DLL)
 make check-win        # 창 시스템을 키보드와 마우스로 써 보기
+make check-3d         # 3D 엔진과 게임: 호스트와 같은 그림인지, 녹화·재생, 화면에서 걷기
 make check-fs check-disk check-das check-dld check-hanlang
 ```
 
@@ -115,17 +121,19 @@ user/sh        셸 dsh            user/cmd   ditto-cmd 명령어들
 user/rr        ditto-rr          user/tc    das, dld, ditto-link, han
 user/fs        mkfs/fsck         user/tests 사용자 공간 시험
 user/win       창 시스템 dwin과 프로그램들
+user/3d        3D 엔진 r3d와 게임 빛 동굴(dcave)
 user/w64       윈도우 프로그램 실행기 winrun (PE 로더, kernel32, C 런타임, C++ 예외)
 tools/         이미지 만들기와 시험 도구
 ```
 
-커널 약 4만 9천 줄, 사용자 공간 약 5만 9천 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 2만 3천 줄).
+커널 약 4만 9천 줄, 사용자 공간 약 6만 2천 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 2만 4천 줄, 3D가 약 3천 2백 줄).
 
 ## 아직 없는 것
 
 SMP(여러 CPU), UEFI 부트로더, IPv6, 커널 TLS, 사운드, NTFS·ISO 쓰기.
-창이 있는 윈도우 프로그램과 DirectX(그래서 윈도우 게임), 3D 그래픽은 아직
-없습니다([docs/windows.md](docs/windows.md)의 "아직 안 되는 것").
+창이 있는 윈도우 프로그램과 DirectX, OpenGL·Vulkan(그래서 시중의 3D 게임),
+GPU 가속은 아직 없습니다. 3D는 CPU로만 그립니다([docs/graphics.md](docs/graphics.md),
+[docs/windows.md](docs/windows.md)의 "아직 안 되는 것").
 
 ---
 
@@ -140,7 +148,8 @@ python3, perl, git, gcc, vim, dynamically linked) through a
 Linux-compatible system call layer, runs unmodified 64-bit Windows console
 programs (ripgrep and others, with their own DLLs, SEH and C++ exceptions)
 through its own PE loader and Win32 layer written without Wine, and has its
-own window system. Its distinctive
+own window system and a software 3D engine with a first-person cave game
+that draws bit-identical frames on the host and in Ditto. Its distinctive
 feature is deterministic record and replay built into the kernel: record
 any process tree once, replay it exactly (time, randomness, file contents,
 signals, thread interleaving, network input), and step backwards through it

@@ -9,7 +9,7 @@
  *     dcave                       play, in a window of Ditto's window system
  *     dcave --seed 7              another cave
  *     dcave --bench 300           no window: walk the cave 300 frames, print speed
- *     dcave --bench 60 --shot f.ppm --size 640x480
+ *     dcave --bench 60 --shot f.ppm --size 640x480 [--pose]
  *     dcave --demo 20             walk the cave by itself in a window for 20 s
  *
  * Every picture comes from r3d (r3d.c): there is no graphics card driver
@@ -770,6 +770,67 @@ static int save_ppm(const char *path, const r3d *r)
     return fclose(f);
 }
 
+/* --pose: stand a few steps from a crystal, looking at it, with one shade
+ * just beyond it: a picture for the docs.  Returns 0 when no crystal has
+ * a good spot. */
+static int pose(game *g)
+{
+    const cave *cv = &g->cv;
+    float best = 1e9f, bx = 0, bz = 0, cx = 0, cz = 0;
+    for (int i = 0; i < cv->ncrystals; i++) {
+        const crystal *c = &cv->crystals[i];
+        for (int z = 0; z < CAVE_N; z++)
+            for (int x = 0; x < CAVE_N; x++) {
+                if (!cv->open[z][x]) continue;
+                float px = (x + 0.5f) * CELL, pz = (z + 0.5f) * CELL;
+                float d = hypotf(px - c->x, pz - c->z);
+                if (d < 3.5f || d > 7.0f) continue;
+                if (!cave_sees(cv, px, pz, c->x, c->z)) continue;
+                /* room beyond the crystal for the shade */
+                float ux = (c->x - px) / d, uz = (c->z - pz) / d;
+                float sx = c->x + ux * 2.5f, sz = c->z + uz * 2.5f;
+                if (!cave_free_at(cv, sx, sz, cave_floor_at(cv, sx, sz), 0.5f)) continue;
+                if (!cave_sees(cv, px, pz, sx, sz)) continue;
+                float score = fabsf(d - 5.0f) + fabsf(cave_floor_at(cv, px, pz) - c->y) * 0.5f;
+                if (score < best) {
+                    best = score;
+                    bx = px;
+                    bz = pz;
+                    cx = c->x;
+                    cz = c->z;
+                }
+            }
+    }
+    if (best > 1e8f) return 0;
+    g->x = bx;
+    g->z = bz;
+    g->y = cave_floor_at(cv, bx, bz);
+    g->yaw = atan2f(cx - bx, -(cz - bz)) + 0.18f;
+    g->pitch = -0.12f;
+    float d = hypotf(cx - bx, cz - bz);
+    for (int i = 0; i < MAX_SHADES; i++)
+        if (g->shades[i].alive) {
+            shade *sh = &g->shades[i];
+            float ux = (cx - bx) / d, uz = (cz - bz) / d;
+            sh->x = cx + ux * 2.5f;
+            sh->z = cz + uz * 2.5f;
+            /* a step to the right, where the crystal doesn't hide it */
+            float rx = sh->x - uz * 1.4f, rz = sh->z + ux * 1.4f;
+            if (cave_free_at(cv, rx, rz, cave_floor_at(cv, rx, rz), 0.5f) && cave_sees(cv, bx, bz, rx, rz)) {
+                sh->x = rx;
+                sh->z = rz;
+            }
+            sh->y = cave_floor_at(cv, sh->x, sh->z);
+            for (int j = i + 1; j < MAX_SHADES; j++) g->shades[j].alive = 0;
+            break;
+        }
+    g->bolts[0] = (bolt){ bx + 0.6f, g->y + EYE - 0.3f, bz, 0, 0, 0, 1.0f, 1 };
+    float a = g->yaw - 0.35f;
+    g->bolts[0].x = bx + sinf(a) * 2.0f;
+    g->bolts[0].z = bz - cosf(a) * 2.0f;
+    return 1;
+}
+
 static void make_art(void)
 {
     for (int i = 0; i < NART; i++)
@@ -779,7 +840,7 @@ static void make_art(void)
         }
 }
 
-static int bench(uint32_t seed, int frames, int w, int h, const char *shot)
+static int bench(uint32_t seed, int frames, int w, int h, const char *shot, int posed)
 {
     static game g;
     memset(&g, 0, sizeof g);
@@ -797,6 +858,10 @@ static int bench(uint32_t seed, int frames, int w, int h, const char *shot)
     for (int f = 0; f < frames; f++) {
         input in;
         script_input(&g, &sc, &in);
+        if (posed && f == frames - 1) {
+            memset(&in, 0, sizeof in);
+            if (!pose(&g)) fprintf(stderr, "dcave: 이 동굴에는 --pose로 찍을 자리가 없습니다\n");
+        }
         step(&g, &in);
         double t0 = now_ms();
         render(&g, &r);
@@ -891,7 +956,7 @@ static int handle(game *g, mouse_state *ms, const dw_event *ev)
 static void usage(FILE *f)
 {
     fprintf(f, "사용법: dcave [--seed 수] [--scale 1|2|3] [--size 가로x세로]\n"
-               "       dcave --bench 장수 [--seed 수] [--size 가로x세로] [--shot 파일.ppm]\n"
+               "       dcave --bench 장수 [--seed 수] [--size 가로x세로] [--shot 파일.ppm [--pose]]\n"
                "       dcave --demo 초 [--seed 수]\n"
                "\n"
                "빛 동굴: 등불을 들고 동굴을 걸으며 빛나는 수정을 모두 모으면 보라빛 문이 열려\n"
@@ -903,6 +968,7 @@ static void usage(FILE *f)
                "  --size WxH    창 크기 (기본 640x480)\n"
                "  --bench N     창 없이 출구까지 걷는 장면 N장을 그리고 속도를 알림\n"
                "  --shot 파일   --bench의 마지막 그림을 PPM 파일로 저장\n"
+               "  --pose        마지막 그림을 수정과 그림자가 보이는 자리에서 찍음\n"
                "  --demo 초     창에서 저절로 걸으며 보여 주고, 끝나면 속도를 알림\n"
                "\n"
                "조작: W A S D/화살표 걷기, ← → Q E 돌기, 마우스 끌기 둘러보기, Space/F 빛 쏘기,\n"
@@ -912,7 +978,7 @@ static void usage(FILE *f)
 int main(int argc, char **argv)
 {
     uint32_t seed = 1;
-    int bench_frames = 0, scale = 2, W = 640, H = 480, size_given = 0;
+    int bench_frames = 0, scale = 2, W = 640, H = 480, size_given = 0, posed = 0;
     float demo = 0;
     const char *shot = NULL;
     for (int i = 1; i < argc; i++) {
@@ -932,6 +998,8 @@ int main(int argc, char **argv)
         } else if (!strcmp(a, "--shot") && val) {
             shot = val;
             i++;
+        } else if (!strcmp(a, "--pose")) {
+            posed = 1;
         } else if (!strcmp(a, "--scale") && val) {
             scale = atoi(val);
             i++;
@@ -948,7 +1016,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "dcave: 크기나 배율이 맞지 않습니다\n");
         return 2;
     }
-    if (bench_frames > 0) return bench(seed, bench_frames, size_given ? W : 320, size_given ? H : 240, shot);
+    if (bench_frames > 0) return bench(seed, bench_frames, size_given ? W : 320, size_given ? H : 240, shot, posed);
 
     if (dw_connect() < 0) {
         fprintf(stderr, "dcave: 창 시스템이 없습니다 (dwin을 먼저 켜세요)\n");
