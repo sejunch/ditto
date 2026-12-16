@@ -868,6 +868,12 @@ static int mv_main(int argc, char **argv)
     int n = argc - o.ind;
     if (n < 2) usage();
     const char *target = argv[argc - 1];
+    /* "mv Photos photos" on FAT or exFAT: the target is the source itself
+     * under another case, and the name is what changes. */
+    struct stat ss, ts;
+    if (n == 2 && lstat(argv[o.ind], &ss) == 0 && stat(target, &ts) == 0 && ss.st_dev == ts.st_dev &&
+        ss.st_ino == ts.st_ino && strcmp(base_of(argv[o.ind]), base_of(target)) != 0)
+        no_target_dir = true;
     if (!no_target_dir && is_dir(target)) {
         int st = 0;
         for (int i = o.ind; i < argc - 1; i++) {

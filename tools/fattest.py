@@ -253,6 +253,8 @@ def writeback(tmp):
             "seq 1 30000 > '/mnt/Numbers From Ditto.txt'",
             "mv /mnt/keep.txt '/mnt/sub/Renamed Keep.txt'",
             "echo appended >> /mnt/sub/inner.txt",
+            "mv /mnt/old.txt /mnt/Old.TXT",
+            "cat /mnt/OLD.txt",
             "umount /mnt"]
     for c in cmds:
         out, st = vm.run(c)
@@ -265,7 +267,7 @@ def writeback(tmp):
         "Numbers From Ditto.txt": "".join(f"{i}\n" for i in range(1, 30001)).encode(),
         "sub/Renamed Keep.txt": b"keep\n",
         "sub/inner.txt": b"inner\nappended\n",
-        "old.txt": b"old\n",
+        "Old.TXT": b"old\n",
     }
     got = {}
     for r, _, files in os.walk(d):
@@ -275,7 +277,7 @@ def writeback(tmp):
                 got[os.path.relpath(p, d)] = f.read()
     if got == want:
         ok("vvfat write-back: QEMU's FAT driver reads what Ditto wrote "
-           "(Korean folder, 169 KB file, move, append)")
+           "(Korean folder, 169 KB file, move, append, case-only rename)")
     else:
         fail("vvfat write-back: the host directory differs",
              f"want {sorted(want)}\ngot  {sorted(got)}\n" +

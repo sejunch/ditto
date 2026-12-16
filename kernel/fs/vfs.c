@@ -661,10 +661,17 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
     if (odir->inode->sb != ndir->inode->sb) { r = -EXDEV; goto put_src; }
     if (S_ISDIR(src->inode->mode) && is_ancestor(src, ndir)) { r = -EINVAL; goto put_src; }
     if (d_lookup(ndir, nname, &dst) == 0) {
-        if (dst == src) { r = 0; goto put_dst; }     /* same file: no-op */
-        if (is_mountpoint_or_root(dst)) { r = -EBUSY; goto put_dst; }
-        if (S_ISDIR(src->inode->mode) && !S_ISDIR(dst->inode->mode)) { r = -ENOTDIR; goto put_dst; }
-        if (!S_ISDIR(src->inode->mode) && S_ISDIR(dst->inode->mode)) { r = -EISDIR; goto put_dst; }
+        if (dst == src) {
+            /* The same name, or (FAT, exFAT) another case of it: then
+             * the file system changes how the name is written. */
+            bool recase = src->inode->sb->fold_case && odir == ndir && strcmp(oname, nname) != 0;
+            if (!recase) { r = 0; goto put_dst; }   /* same file: no-op */
+            dput(dst);
+            dst = NULL;
+        }
+        if (dst && is_mountpoint_or_root(dst)) { r = -EBUSY; goto put_dst; }
+        if (dst && S_ISDIR(src->inode->mode) && !S_ISDIR(dst->inode->mode)) { r = -ENOTDIR; goto put_dst; }
+        if (dst && !S_ISDIR(src->inode->mode) && S_ISDIR(dst->inode->mode)) { r = -EISDIR; goto put_dst; }
     } else {
         dst = NULL;
     }
@@ -1031,6 +1038,8 @@ void vfs_init(void)
     fat_register();
     extern void iso9660_register(void);
     iso9660_register();
+    extern void exfat_register(void);
+    exfat_register();
     /* Named "ramfs", not Linux's "rootfs": tools such as BusyBox's df
      * skip a mount called rootfs, so `df /` would find no mount. */
     int r = vfs_mount("ramfs", "/", "ramfs", 0, NULL);
