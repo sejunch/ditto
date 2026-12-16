@@ -17,23 +17,33 @@
  * correction, the mipmap level chosen per pixel.  Everything is plain C,
  * so the same program draws the same pixels on every run.
  *
- * The common case (no alpha test, colour mask or trilinear filter, a
- * power-of-two texture, blending off, additive or by alpha) takes a
+ * The common case (no alpha test, colour mask, trilinear filter or
+ * colour sum, a power-of-two texture repeating or clamped, blending off,
+ * additive or by alpha) takes a
  * faster road: the attributes are exact every SPAN pixels of a row and
  * stepped in 16.16 fixed point between, texels mixed two channels at a
  * time.  It differs from the exact road by a step or two of 255; with
  * DITTO_GL_EXACT=1 every pixel takes the exact road.  Depth is kept as
  * 24-bit integers either way.
  *
- * What is not here: the
- * accumulation buffer, feedback and selection, evaluators, texture
- * coordinate generation, 1D and 3D textures, line stipple (accepted and
- * ignored), and the extensions beyond those below.
+ * All of OpenGL 1.1 is here, colour index mode aside (an RGBA window
+ * only): the accumulation buffer, feedback and selection, evaluators,
+ * texture coordinate generation, 1D textures, stipples, logic ops, pixel
+ * transfer and pixel maps.
  *
- * Extensions (glGetString(GL_EXTENSIONS), functions by wglGetProcAddress):
- * two texture units (GL_ARB_multitexture, and GL_SGIS_multitexture as
- * GLQuake asks for it), GL_EXT_texture_env_add, edge clamping, BGRA
- * pixels, and the 1.0-era names of texture objects and vertex arrays.
+ * Past 1.1, as a Windows driver gives them, by wglGetProcAddress (core
+ * names and the extensions' names both) and in glGetString(GL_EXTENSIONS);
+ * GL_VERSION stays 1.1 until a version is whole:
+ *   1.2  packed pixel types, BGRA, edge clamping, the base and max level
+ *        and LOD clamps, separate specular colour, rescaled normals,
+ *        glDrawRangeElements, the blend colour and equations of the
+ *        imaging subset (MIN, MAX, SUBTRACT, REVERSE_SUBTRACT)
+ *   1.3  two texture units (also GL_SGIS_multitexture, as GLQuake asks),
+ *        the border clamp, transposed matrices, sample coverage kept
+ *   1.4  mirrored repeat, the LOD bias, glBlendFuncSeparate, the
+ *        secondary colour, fog coordinates, glWindowPos, point size
+ *        attenuation, glMultiDrawArrays/Elements, automatic mipmaps
+ *   wgl  WGL_EXT_swap_control, WGL_ARB/EXT_extensions_string
  *
  * SPDX-License-Identifier: MIT
  */
@@ -151,7 +161,22 @@ typedef struct texture {
     int nlevels;                        /* levels given, from 0 */
     GLenum min, mag, wrap_s, wrap_t;
     int gen_mipmap;
+    int one_d;                          /* a 1D texture: t is not wrapped */
+    float border[4];                    /* GL_TEXTURE_BORDER_COLOR, for GL_CLAMP_TO_BORDER */
+    uint32_t border_px;
+    int base, max_level;                /* the levels used (GL_TEXTURE_BASE_LEVEL, _MAX_LEVEL) */
+    float min_lod, max_lod, lod_bias;   /* (GL_TEXTURE_MIN_LOD, _MAX_LOD, _LOD_BIAS) */
 } texture;
+
+static void tex_defaults(texture *t)
+{
+    t->min = GL_NEAREST_MIPMAP_LINEAR, t->mag = GL_LINEAR;
+    t->wrap_s = t->wrap_t = GL_REPEAT;
+    t->base = 0, t->max_level = 1000;
+    t->min_lod = -1000, t->max_lod = 1000, t->lod_bias = 0;
+    memset(t->border, 0, sizeof t->border);
+    t->border_px = 0;
+}
 
 typedef struct {
     float ambient[4], diffuse[4], specular[4], position[4], spot_dir[3];
@@ -188,11 +213,12 @@ typedef struct {
 /* a vertex on its way to the screen */
 typedef struct {
     float c[4];                         /* clip coordinates */
-    float col[4];                       /* colour, 0..1 */
+    float col[8];                       /* colour, 0..1: the primary, then the secondary (1.4 colour sum) */
     float s, t;                         /* texture coordinates */
     float s1, t1;                       /* unit 1's, when it is on */
     int edge;                           /* the edge flag: an edge starts here */
     float fog;                          /* fog factor: 1 none, 0 all fog */
+    float psize;                        /* a point's size after 1.4's attenuation; 0: glPointSize's */
     float x, y, z, iw;                  /* window coordinates after the divide */
 } vtx;
 
@@ -210,6 +236,7 @@ typedef struct {
     GLuint bound, bound1d;
     GLenum env_mode;
     float env_color[4];
+    float env_lod_bias;                 /* GL_TEXTURE_FILTER_CONTROL's GL_TEXTURE_LOD_BIAS */
     mat4 tx[STACK_OTHER];
 } texunit;
 
@@ -252,6 +279,8 @@ typedef struct glctx {
     /* what is on */
     int depth_test, depth_write, blend, cull, tex2d, alpha_test, fog, lighting, color_material, normalize,
         scissor_test, poly_offset_fill, two_side, local_viewer;
+    GLenum blend_src_a, blend_dst_a, blend_eq, blend_eq_a; /* 1.4 separate factors; 1.2 imaging equation */
+    float blend_color[4];
     GLenum depth_func, blend_src, blend_dst, cull_face, front_face, shade, alpha_func, fog_mode, cm_face, cm_mode;
     GLenum poly_mode[2];                /* front, back */
     float alpha_ref, fog_density, fog_start, fog_end, fog_color[4];
@@ -267,12 +296,21 @@ typedef struct glctx {
     float uplane[6][4];
     int nuplane;
     float point_size, line_width, offset_factor, offset_units;
+    float point_min, point_max, point_fade, point_att[3];   /* 1.4 point parameters */
+    int swap_interval;
+    float sample_cov;
+    int sample_inv;
     GLenum env_mode;
     float env_color[4];
+    float env_lod_bias;
     float light_ambient[4];
     light lights[MAX_LIGHTS];
     material mat[2];                    /* front, back */
     /* the current vertex attributes */
+    float cur_sec[4], cur_fogc;         /* EXT_secondary_color, EXT_fog_coord */
+    int color_sum_on, rescale_normal;
+    GLenum light_color_ctl, fog_src;    /* LIGHT_MODEL_COLOR_CONTROL, FOG_COORDINATE_SOURCE */
+    array sa, fa;                       /* the secondary colour and fog coordinate arrays */
     float cur_col[4], cur_nrm[3], cur_tex[4];
     /* glBegin/glEnd */
     GLenum prim;
@@ -350,7 +388,7 @@ typedef struct glctx {
     /* glPushAttrib, glPushClientAttrib */
     struct saved *attr;
     int nattr;
-    array client[4][7];                 /* vertex, normal, colour, unit 0's, unit 1's texture, edge, index */
+    array client[4][9];                 /* vertex, normal, colour, unit 0's, unit 1's texture, edge, index, secondary, fog */
     int client_saved_unit[4], client_store[4][12];
     GLbitfield client_mask[4];
     int nclient;
@@ -456,7 +494,10 @@ static void defaults(glctx *g)
     g->grid1[1] = g->grid2[1] = g->grid2[3] = 1;
     g->stencil_func = GL_ALWAYS, g->stencil_mask = g->stencil_write = 0xff;
     g->stencil_fail = g->stencil_zfail = g->stencil_zpass = GL_KEEP;
-    g->blend_src = GL_ONE, g->blend_dst = GL_ZERO;
+    g->blend_src = g->blend_src_a = GL_ONE, g->blend_dst = g->blend_dst_a = GL_ZERO;
+    g->blend_eq = g->blend_eq_a = 0x8006;  /* FUNC_ADD */
+    g->light_color_ctl = 0x81F9, g->fog_src = 0x8452;  /* SINGLE_COLOR, FRAGMENT_DEPTH */
+    g->cur_sec[3] = 1;
     g->cull_face = GL_BACK, g->front_face = GL_CCW, g->shade = GL_SMOOTH;
     g->alpha_func = GL_ALWAYS;
     g->fog_mode = GL_EXP, g->fog_density = 1, g->fog_start = 0, g->fog_end = 1;
@@ -465,6 +506,8 @@ static void defaults(glctx *g)
     g->clear_depth = 1;
     for (int i = 0; i < 4; i++) g->color_mask[i] = 1;
     g->point_size = g->line_width = 1;
+    g->sample_cov = 1;
+    g->point_min = 0, g->point_max = 64, g->point_fade = 1, g->point_att[0] = 1;
     g->env_mode = GL_MODULATE;
     g->other.env_mode = GL_MODULATE;
     for (int c = 0; c < 4; c++) {
@@ -502,10 +545,9 @@ static void defaults(glctx *g)
     g->cur_col[0] = g->cur_col[1] = g->cur_col[2] = g->cur_col[3] = 1;
     g->cur_nrm[2] = 1;
     g->cur_tex[3] = 1;
-    g->tex0.min = GL_NEAREST_MIPMAP_LINEAR, g->tex0.mag = GL_LINEAR;
-    g->tex0.wrap_s = g->tex0.wrap_t = GL_REPEAT;
-    g->tex0_1d.min = GL_NEAREST_MIPMAP_LINEAR, g->tex0_1d.mag = GL_LINEAR;
-    g->tex0_1d.wrap_s = g->tex0_1d.wrap_t = GL_REPEAT;
+    tex_defaults(&g->tex0);
+    tex_defaults(&g->tex0_1d);
+    g->tex0_1d.one_d = 1;
     g->unpack_align = g->pack_align = 4;
     g->zoom[0] = g->zoom[1] = 1;
 }
@@ -637,8 +679,7 @@ static texture *tex_find(GLuint name, int make)
     memset(t, 0, sizeof *t);
     t->used = 1;
     t->name = name;
-    t->min = GL_NEAREST_MIPMAP_LINEAR, t->mag = GL_LINEAR;
-    t->wrap_s = t->wrap_t = GL_REPEAT;
+    tex_defaults(t);
     return t;
 }
 
@@ -671,15 +712,25 @@ static int mipmapped(GLenum f) { return f >= GL_NEAREST_MIPMAP_NEAREST && f <= G
  * mipmaps, every level down to 1x1 */
 static int tex_ready(const texture *t)
 {
-    if (!t->lv[0].px) return 0;
+    if (t->base < 0 || t->base >= MAX_LEVELS || t->max_level < t->base || !t->lv[t->base].px) return 0;
     if (!mipmapped(t->min)) return 1;
-    int w = t->lv[0].w, h = t->lv[0].h, n = 1;
-    while (w > 1 || h > 1) {
+    int w = t->lv[t->base].w, h = t->lv[t->base].h, n = t->base + 1;
+    while ((w > 1 || h > 1) && n <= t->max_level) {
         w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
         if (n >= MAX_LEVELS || !t->lv[n].px || t->lv[n].w != w || t->lv[n].h != h) return 0;
         n++;
     }
     return 1;
+}
+
+/* the texture's levels and filtering are the plain ones, which the fast
+ * path assumes: from level 0 down, no bias or clamp of the LOD, wrapping
+ * by repeating or clamping to the edge */
+static int plain_sampling(const texture *t)
+{
+    return t->base == 0 && t->max_level >= MAX_LEVELS && t->min_lod <= -1000 && t->max_lod >= 1000 &&
+           t->lod_bias == 0 && (t->wrap_s == GL_REPEAT || t->wrap_s == GL_CLAMP || t->wrap_s == 0x812F) &&
+           (t->one_d || t->wrap_t == GL_REPEAT || t->wrap_t == GL_CLAMP || t->wrap_t == 0x812F);
 }
 
 /* ---- texture units ---- */
@@ -699,6 +750,7 @@ static void swap_units(void)
     SWAP_FIELD(C->bound, o->bound);
     SWAP_FIELD(C->env_mode, o->env_mode);
     for (int i = 0; i < 4; i++) SWAP_FIELD(C->env_color[i], o->env_color[i]);
+    SWAP_FIELD(C->env_lod_bias, o->env_lod_bias);
     for (int i = 0; i < STACK_OTHER; i++) SWAP_FIELD(C->tx[i], o->tx[i]);
 }
 
@@ -769,18 +821,33 @@ static void make_mipmaps(texture *t)
     }
 }
 
+/* a texel index wrapped into 0 .. n - 1; -1 for the border colour */
 static int wrap(int i, int n, GLenum mode)
 {
-    if (mode == GL_REPEAT) {
+    switch (mode) {
+    case GL_REPEAT:
         i %= n;
         return i < 0 ? i + n : i;
+    case 0x8370: {                              /* MIRRORED_REPEAT (1.4) */
+        int p = 2 * n;
+        i %= p;
+        if (i < 0) i += p;
+        return i < n ? i : p - 1 - i;
     }
+    case 0x812D:                                /* CLAMP_TO_BORDER (1.3) */
+        return i < 0 || i >= n ? -1 : i;
+    }
+    /* CLAMP and CLAMP_TO_EDGE: the edge texel. (GL_CLAMP proper would
+     * mix in the border colour at the edge; drivers of the time, and the
+     * games written for them, took it to mean the edge.) */
     return i < 0 ? 0 : i >= n ? n - 1 : i;
 }
 
 static uint32_t texel(const level *l, const texture *t, int x, int y)
 {
-    return l->px[wrap(y, l->h, t->wrap_t) * l->w + wrap(x, l->w, t->wrap_s)];
+    int wx = wrap(x, l->w, t->wrap_s), wy = t->one_d ? 0 : wrap(y, l->h, t->wrap_t);
+    if (wx < 0 || wy < 0) return t->border_px;
+    return l->px[wy * l->w + wx];
 }
 
 static void unpack4(uint32_t p, float o[4])
@@ -811,32 +878,37 @@ static void sample_level(const texture *t, const level *l, float s, float tt, in
         o[i] = (c00[i] * (1 - a) + c10[i] * a) * (1 - b) + (c01[i] * (1 - a) + c11[i] * a) * b;
 }
 
-/* rho: texels per pixel along the longer screen axis */
-static void sample(const texture *t, float s, float tt, float rho, float o[4])
+/* rho: texels of the base level per pixel along the longer screen axis;
+ * bias: the texture unit's LOD bias */
+static void sample(const texture *t, float s, float tt, float rho, float bias, float o[4])
 {
-    if (rho <= 1.0f || !mipmapped(t->min)) {
-        GLenum f = rho <= 1.0f ? t->mag : t->min;
-        sample_level(t, &t->lv[0], s, tt, f == GL_LINEAR || f == GL_LINEAR_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_LINEAR, o);
+    int base = t->base;
+    float lod = (rho > 0 ? log2f(rho) : -1000.0f) + t->lod_bias + bias;
+    if (lod < t->min_lod) lod = t->min_lod;
+    if (lod > t->max_lod) lod = t->max_lod;
+    if (lod <= 0 || !mipmapped(t->min)) {
+        GLenum f = lod <= 0 ? t->mag : t->min;
+        sample_level(t, &t->lv[base], s, tt, f == GL_LINEAR || f == GL_LINEAR_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_LINEAR, o);
         return;
     }
-    float lod = log2f(rho);
     int top = 0;
-    while (top + 1 < MAX_LEVELS && t->lv[top + 1].px) top++;
+    while (base + top + 1 < MAX_LEVELS && base + top + 1 <= t->max_level && t->lv[base + top + 1].px) top++;
+    const level *lv = &t->lv[base];     /* the levels below are counted from base */
     int lin = t->min == GL_LINEAR_MIPMAP_NEAREST || t->min == GL_LINEAR_MIPMAP_LINEAR;
     if (t->min == GL_NEAREST_MIPMAP_NEAREST || t->min == GL_LINEAR_MIPMAP_NEAREST) {
         int l = (int)(lod + 0.5f);
         if (l > top) l = top;
-        sample_level(t, &t->lv[l], s, tt, lin, o);
+        sample_level(t, &lv[l], s, tt, lin, o);
         return;
     }
     int l0 = (int)lod;
     if (l0 >= top) {
-        sample_level(t, &t->lv[top], s, tt, lin, o);
+        sample_level(t, &lv[top], s, tt, lin, o);
         return;
     }
     float f = lod - l0, a[4], b[4];
-    sample_level(t, &t->lv[l0], s, tt, lin, a);
-    sample_level(t, &t->lv[l0 + 1], s, tt, lin, b);
+    sample_level(t, &lv[l0], s, tt, lin, a);
+    sample_level(t, &lv[l0 + 1], s, tt, lin, b);
     for (int i = 0; i < 4; i++) o[i] = a[i] + (b[i] - a[i]) * f;
 }
 
@@ -844,15 +916,19 @@ static void sample(const texture *t, float s, float tt, float rho, float o[4])
 
 static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 
-static void lit(const float eye[4], const float nrm_in[3], const float col[4], float out[4])
+/* out: the primary colour, then the secondary: the specular part when
+ * LIGHT_MODEL_COLOR_CONTROL keeps it apart, else 0 */
+static void lit(const float eye[4], const float nrm_in[3], const float col[4], float out[8])
 {
+    int sep = C->light_color_ctl == 0x81FA;     /* SEPARATE_SPECULAR_COLOR */
+    float sr = 0, sg = 0, sb = 0;
     float n[3];
     normal_matrix();
     const float *N = C->nrm;
     n[0] = N[0] * nrm_in[0] + N[1] * nrm_in[1] + N[2] * nrm_in[2];
     n[1] = N[3] * nrm_in[0] + N[4] * nrm_in[1] + N[5] * nrm_in[2];
     n[2] = N[6] * nrm_in[0] + N[7] * nrm_in[1] + N[8] * nrm_in[2];
-    if (C->normalize) {
+    if (C->normalize || C->rescale_normal) {   /* rescaling: unit normals, as normalizing gives */
         float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
         if (l > 0) n[0] /= l, n[1] /= l, n[2] /= l;
     }
@@ -914,14 +990,19 @@ static void lit(const float eye[4], const float nrm_in[3], const float col[4], f
             float nh = hl > 0 ? (n[0] * h[0] + n[1] * h[1] + n[2] * h[2]) / hl : 0;
             if (nh > 0 && (m.specular[0] > 0 || m.specular[1] > 0 || m.specular[2] > 0)) {
                 float sp = k * powf(nh, m.shininess);
-                r += sp * m.specular[0] * L->specular[0];
-                g += sp * m.specular[1] * L->specular[1];
-                b += sp * m.specular[2] * L->specular[2];
+                float *R = sep ? &sr : &r, *G = sep ? &sg : &g, *B = sep ? &sb : &b;
+                *R += sp * m.specular[0] * L->specular[0];
+                *G += sp * m.specular[1] * L->specular[1];
+                *B += sp * m.specular[2] * L->specular[2];
             }
         }
     }
     out[0] = clamp01(r), out[1] = clamp01(g), out[2] = clamp01(b), out[3] = clamp01(m.diffuse[3]);
+    out[4] = clamp01(sr), out[5] = clamp01(sg), out[6] = clamp01(sb), out[7] = 0;
 }
+
+/* whether fragments get the secondary colour added */
+static int color_sum(void) { return C->lighting ? C->light_color_ctl == 0x81FA : C->color_sum_on; }
 
 static float fog_factor(float z)
 {
@@ -997,6 +1078,8 @@ static void emit(const float obj[4], const float col[4], const float nrm[3], con
         /* one matrix, and of the eye position only what fog needs */
         m_apply(&C->mvp, obj, v->c);
         for (int i = 0; i < 4; i++) v->col[i] = clamp01(col[i]);
+        for (int i = 0; i < 3; i++) v->col[4 + i] = clamp01(C->cur_sec[i]);
+        v->col[7] = 0;
         if (C->fog) {
             const float *m = C->mv[C->nmv - 1].m;
             eye[2] = m[2] * obj[0] + m[6] * obj[1] + m[10] * obj[2] + m[14] * obj[3];
@@ -1030,7 +1113,20 @@ static void emit(const float obj[4], const float col[4], const float nrm[3], con
     } else {
         v->s1 = v->t1 = 0;
     }
-    v->fog = C->fog ? fog_factor(eye[3] != 0 && eye[3] != 1 ? eye[2] / eye[3] : eye[2]) : 1;
+    v->psize = 0;
+    if (C->point_att[0] != 1 || C->point_att[1] != 0 || C->point_att[2] != 0) {
+        /* the size falls off with the distance to the eye */
+        float e[4];
+        m_apply(&C->mv[C->nmv - 1], obj, e);
+        float d = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+        float k = C->point_att[0] + C->point_att[1] * d + C->point_att[2] * d * d;
+        float sz = k > 0 ? C->point_size * sqrtf(1 / k) : C->point_max;
+        if (sz < C->point_min) sz = C->point_min;
+        if (sz > C->point_max) sz = C->point_max;
+        v->psize = sz > 0 ? sz : 1e-3f;
+    }
+    v->fog = !C->fog ? 1 : C->fog_src == 0x8451 ? fog_factor(C->cur_fogc)   /* FOG_COORDINATE */
+             : fog_factor(eye[3] != 0 && eye[3] != 1 ? eye[2] / eye[3] : eye[2]);
 }
 
 static int invert4(const double *m, double *inv);
@@ -1131,6 +1227,10 @@ static float blend_factor(GLenum f, const float s[4], const float d[4], int i)
         float a = s[3], b = 1 - d[3];
         return a < b ? a : b;
     }
+    case 0x8001: return C->blend_color[i];             /* CONSTANT_COLOR */
+    case 0x8002: return 1 - C->blend_color[i];         /* ONE_MINUS_CONSTANT_COLOR */
+    case 0x8003: return C->blend_color[3];             /* CONSTANT_ALPHA */
+    case 0x8004: return 1 - C->blend_color[3];         /* ONE_MINUS_CONSTANT_ALPHA */
     }
     return 1;
 }
@@ -1222,7 +1322,7 @@ static void tex_env(float c[4], const float k[4], GLenum mode, const float env[4
 /* the per-fragment operations, from the texture on; c is changed. u1 is
  * unit 1's s, t and rho, NULL when the primitive has none */
 static void fragment(int x, int y, float z, float c[4], const texture *t, float s, float tt, float rho, float fog,
-                     const float *u1)
+                     const float *u1, const float *spec)
 {
     size_t i = (size_t)y * C->w + x;
     uint32_t zi = zfix(z);
@@ -1230,14 +1330,16 @@ static void fragment(int x, int y, float z, float c[4], const texture *t, float 
     if (!zpass && !C->stencil_test) return;
     if (t) {
         float k[4];
-        sample(t, s, tt, rho, k);
+        sample(t, s, tt, rho, C->env_lod_bias, k);
         tex_env(c, k, C->env_mode, C->env_color);
     }
     if (u1 && C->t1) {
         float k[4];
-        sample(C->t1, u1[0], u1[1], u1[2], k);
+        sample(C->t1, u1[0], u1[1], u1[2], C->other.env_lod_bias, k);
         tex_env(c, k, C->other.env_mode, C->other.env_color);
     }
+    if (spec)                           /* colour sum, after texturing and before fog */
+        for (int j = 0; j < 3; j++) c[j] = clamp01(c[j] + spec[j]);
     if (C->fog)
         for (int j = 0; j < 3; j++) c[j] = c[j] * fog + C->fog_color[j] * (1 - fog);
     if (C->alpha_test && !compare(C->alpha_func, c[3], C->alpha_ref)) return;
@@ -1287,8 +1389,18 @@ static void fragment(int x, int y, float z, float c[4], const texture *t, float 
     if (C->blend) {
         float d[4], o[4];
         unpack4(old, d);
-        for (int j = 0; j < 4; j++)
-            o[j] = c[j] * blend_factor(C->blend_src, c, d, j) + d[j] * blend_factor(C->blend_dst, c, d, j);
+        for (int j = 0; j < 4; j++) {
+            GLenum eq = j < 3 ? C->blend_eq : C->blend_eq_a;
+            float a = c[j] * blend_factor(j < 3 ? C->blend_src : C->blend_src_a, c, d, j);
+            float b = d[j] * blend_factor(j < 3 ? C->blend_dst : C->blend_dst_a, c, d, j);
+            switch (eq) {
+            case 0x8007: o[j] = c[j] < d[j] ? c[j] : d[j]; break;   /* MIN: the factors are not used */
+            case 0x8008: o[j] = c[j] > d[j] ? c[j] : d[j]; break;   /* MAX */
+            case 0x800A: o[j] = a - b; break;                       /* FUNC_SUBTRACT */
+            case 0x800B: o[j] = b - a; break;                       /* FUNC_REVERSE_SUBTRACT */
+            default: o[j] = a + b; break;
+            }
+        }
         memcpy(c, o, sizeof o);
     }
     uint32_t p = pack4(c);
@@ -1345,14 +1457,19 @@ static int fast_ok(const texture *t)
         exact_only = e && *e == '1';
     }
     if (exact_only) return 0;
+    if (color_sum()) return 0;
     if (C->stencil_test || C->t1 || C->poly_stipple_on || C->logic_on) return 0;
     if (C->alpha_test || !(C->color_mask[0] & C->color_mask[1] & C->color_mask[2] & C->color_mask[3])) return 0;
     if (C->depth_test && C->depth_func != GL_LESS && C->depth_func != GL_LEQUAL && C->depth_func != GL_ALWAYS) return 0;
+    if (C->blend && (C->blend_eq != 0x8006 || C->blend_eq_a != 0x8006 || C->blend_src_a != C->blend_src ||
+                     C->blend_dst_a != C->blend_dst))
+        return 0;
     if (C->blend && !(C->blend_src == GL_ONE && C->blend_dst == GL_ONE) &&
         !(C->blend_src == GL_SRC_ALPHA && C->blend_dst == GL_ONE_MINUS_SRC_ALPHA))
         return 0;
     if (!t) return 1;
     if (C->env_mode != GL_MODULATE && C->env_mode != GL_REPLACE) return 0;
+    if (!plain_sampling(t) || C->env_lod_bias != 0) return 0;
     if (t->min == GL_LINEAR_MIPMAP_LINEAR || t->min == GL_NEAREST_MIPMAP_LINEAR) return 0;
     int w = t->lv[0].w, h = t->lv[0].h;
     if (w & (w - 1) || h & (h - 1)) return 0;
@@ -1611,7 +1728,7 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
         T1_x += dldx[i] * v[i]->t1 * iw[i], T1_y += dldy[i] * v[i]->t1 * iw[i];
     }
     const texture *t1 = C->t1;
-    float tw1 = t1 ? (float)t1->lv[0].w : 0, th1 = t1 ? (float)t1->lv[0].h : 0;
+    float tw1 = t1 ? (float)t1->lv[t1->base].w : 0, th1 = t1 ? (float)t1->lv[t1->base].h : 0;
     float zoff = 0;
     if (C->poly_offset_fill) {
         float zx = 0, zy = 0;
@@ -1619,7 +1736,8 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
         float m = fabsf(zx) > fabsf(zy) ? fabsf(zx) : fabsf(zy);
         zoff = C->offset_factor * m + C->offset_units * (1.0f / 16777216.0f);
     }
-    float tw = t ? (float)t->lv[0].w : 0, th = t ? (float)t->lv[0].h : 0;
+    float tw = t ? (float)t->lv[t->base].w : 0, th = t ? (float)t->lv[t->base].h : 0;
+    int sum = color_sum();
     if (fast_ok(t)) {
         tri_setup ts = { { v[0], v[1], v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] }, zoff, flat_col, fc,
                          t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0 };
@@ -1667,9 +1785,9 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
             float W = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
             float r = W != 0 ? 1.0f / W : 0;
             float q0 = l0 * iw[0] * r, q1 = l1 * iw[1] * r, q2 = l2 * iw[2] * r;
-            float c[4];
-            if (flat_col) memcpy(c, fc, sizeof c);
-            else for (int j = 0; j < 4; j++) c[j] = q0 * v[0]->col[j] + q1 * v[1]->col[j] + q2 * v[2]->col[j];
+            float c[8];
+            if (flat_col) memcpy(c, fc, sum ? 8 * sizeof *c : 4 * sizeof *c);
+            else for (int j = 0; j < (sum ? 7 : 4); j++) c[j] = q0 * v[0]->col[j] + q1 * v[1]->col[j] + q2 * v[2]->col[j];
             float s = 0, tt = 0, rho = 0;
             if (t) {
                 float S = l0 * v[0]->s * iw[0] + l1 * v[1]->s * iw[1] + l2 * v[2]->s * iw[2];
@@ -1692,7 +1810,7 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
                 float ax = dsx * dsx + dtx * dtx, ay = dsy * dsy + dty * dty;
                 u1[0] = S * r, u1[1] = T * r, u1[2] = sqrtf(ax > ay ? ax : ay);
             }
-            fragment(x, y, z, c, t, s, tt, rho, fog, t1 ? u1 : NULL);
+            fragment(x, y, z, c, t, s, tt, rho, fog, t1 ? u1 : NULL, sum ? c + 4 : NULL);
         }
     }
 }
@@ -1710,13 +1828,14 @@ static void to_window(vtx *v)
 static void lerp_vtx(vtx *o, const vtx *a, const vtx *b, float t)
 {
     for (int i = 0; i < 4; i++) o->c[i] = a->c[i] + (b->c[i] - a->c[i]) * t;
-    for (int i = 0; i < 4; i++) o->col[i] = a->col[i] + (b->col[i] - a->col[i]) * t;
+    for (int i = 0; i < 8; i++) o->col[i] = a->col[i] + (b->col[i] - a->col[i]) * t;
     o->s = a->s + (b->s - a->s) * t;
     o->t = a->t + (b->t - a->t) * t;
     o->s1 = a->s1 + (b->s1 - a->s1) * t;
     o->t1 = a->t1 + (b->t1 - a->t1) * t;
     o->edge = 1;
     o->fog = a->fog + (b->fog - a->fog) * t;
+    o->psize = a->psize;
 }
 
 /* distance to clip plane p (0..5: x>=-w, x<=w, y.., z..), inside >= 0 */
@@ -1854,7 +1973,7 @@ static void draw_tri(const vtx *a, const vtx *b, const vtx *c, const vtx *prov)
     if (C->cull && (C->cull_face == GL_FRONT_AND_BACK || (C->cull_face == GL_FRONT) == front)) return;
     GLenum pm = C->poly_mode[front ? 0 : 1];
     int flat = C->shade == GL_FLAT;
-    float fc[4];
+    float fc[8];
     if (flat) memcpy(fc, prov->col, sizeof fc);
     vtx q[16], tmp[16];
     q[0] = *a, q[1] = *b, q[2] = *c;
@@ -1930,6 +2049,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
     }
     C->line_reset = 0;
     const texture *t = active_texture();
+    int sum = color_sum();
     float dx = B.x - A.x, dy = B.y - A.y;
     int steps = (int)ceilf(fabsf(dx) > fabsf(dy) ? fabsf(dx) : fabsf(dy));
     if (steps < 1) steps = 1;
@@ -1941,8 +2061,8 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
     for (int i = 0; i < steps; i++) {
         float f = (i + 0.5f) / steps;
         float x = A.x + dx * f, y = A.y + dy * f;
-        float c[4];
-        for (int j = 0; j < 4; j++) c[j] = flat ? fc[j] : A.col[j] + (B.col[j] - A.col[j]) * f;
+        float c[8];
+        for (int j = 0; j < 7; j++) c[j] = flat ? fc[j] : A.col[j] + (B.col[j] - A.col[j]) * f;
         float z = A.z + (B.z - A.z) * f;
         float s = A.s + (B.s - A.s) * f, tt = A.t + (B.t - A.t) * f;
         float u1[3] = { A.s1 + (B.s1 - A.s1) * f, A.t1 + (B.t1 - A.t1) * f, 1 };
@@ -1957,7 +2077,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
             else px += k - (wide - 1) / 2;
             if (px < lx0 || py < ly0 || px >= lx1 || py >= ly1) continue;
             float cc[4] = { c[0], c[1], c[2], c[3] };
-            fragment(px, py, z, cc, t, s, tt, 1, fog, u1);
+            fragment(px, py, z, cc, t, s, tt, 1, fog, u1, sum ? c + 4 : NULL);
         }
     }
 }
@@ -1973,7 +2093,9 @@ static void point(const vtx *v0)
         return;
     }
     const texture *t = active_texture();
-    int size = (int)(C->point_size + 0.5f);
+    int sum = color_sum();
+    float fsize = v.psize > 0 ? v.psize : C->point_size;
+    int size = (int)(fsize + 0.5f);
     if (size < 1) size = 1;
     int lx0, ly0, lx1, ly1;
     limits(&lx0, &ly0, &lx1, &ly1);
@@ -1983,7 +2105,7 @@ static void point(const vtx *v0)
             if (x < lx0 || y < ly0 || x >= lx1 || y >= ly1) continue;
             float c[4] = { v.col[0], v.col[1], v.col[2], v.col[3] };
             float u1[3] = { v.s1, v.t1, 1 };
-            fragment(x, y, v.z, c, t, v.s, v.t, 1, v.fog, u1);
+            fragment(x, y, v.z, c, t, v.s, v.t, 1, v.fog, u1, sum ? v.col + 4 : NULL);
         }
 }
 
@@ -2026,7 +2148,7 @@ static void flush_prim(void)
         for (int i = 0; i + 3 < n; i += 4) {
             if (C->poly_mode[0] == GL_LINE || C->poly_mode[1] == GL_LINE) {
                 /* the outline, not the diagonal */
-                float fc[4];
+                float fc[8];
                 memcpy(fc, v[i + 3].col, sizeof fc);
                 C->stipple_count = 0, C->line_reset = 1;
                 for (int k = 0; k < 4; k++)
@@ -2068,6 +2190,7 @@ enum {
     OP_INITNAMES, OP_LOADNAME, OP_PUSHNAME, OP_POPNAME, OP_PASSTHROUGH, OP_DRAWPIXELS, OP_COPYPIXELS,
     OP_MAP1, OP_MAP2, OP_MAPGRID1, OP_MAPGRID2, OP_EVALCOORD1, OP_EVALCOORD2, OP_EVALPOINT1, OP_EVALPOINT2,
     OP_EVALMESH1, OP_EVALMESH2, OP_DRAWBUFFER, OP_READBUFFER, OP_PIXELTRANSFER, OP_PIXELMAP, OP_PIXELZOOM,
+    OP_BLENDSEP, OP_BLENDEQ, OP_BLENDCOLOR, OP_SECCOLOR, OP_FOGCOORD, OP_WINDOWPOS, OP_POINTPARAM,
 };
 
 static glctx *owner(void) { return C->share ? C->share : C; }
@@ -2734,7 +2857,9 @@ static int *cap_flag(GLenum cap)
     case GL_FOG: return &C->fog;
     case GL_LIGHTING: return &C->lighting;
     case GL_COLOR_MATERIAL: return &C->color_material;
-    case GL_NORMALIZE: case GL_RESCALE_NORMAL: return &C->normalize;
+    case GL_NORMALIZE: return &C->normalize;
+    case 0x803A: return &C->rescale_normal;    /* RESCALE_NORMAL */
+    case 0x8458: return &C->color_sum_on;      /* COLOR_SUM */
     case GL_SCISSOR_TEST: return &C->scissor_test;
     case GL_POLYGON_OFFSET_FILL: return &C->poly_offset_fill;
     }
@@ -2842,7 +2967,13 @@ static void x_light_model(GLenum pname, const float *v)
     case GL_LIGHT_MODEL_AMBIENT: memcpy(C->light_ambient, v, 16); break;
     case GL_LIGHT_MODEL_LOCAL_VIEWER: C->local_viewer = v[0] != 0; break;
     case GL_LIGHT_MODEL_TWO_SIDE: C->two_side = v[0] != 0; break;
-    case 0x81F8: break;                 /* LIGHT_MODEL_COLOR_CONTROL: one colour here */
+    case 0x81F8:                        /* LIGHT_MODEL_COLOR_CONTROL */
+        if (v[0] != 0x81F9 && v[0] != 0x81FA) {
+            err(GL_INVALID_ENUM);
+            return;
+        }
+        C->light_color_ctl = (GLenum)v[0];
+        break;
     default: err(GL_INVALID_ENUM);
     }
 }
@@ -2857,7 +2988,14 @@ static void x_fog(GLenum pname, const float *v)
     case GL_FOG_START: C->fog_start = v[0]; break;
     case GL_FOG_END: C->fog_end = v[0]; break;
     case GL_FOG_COLOR: memcpy(C->fog_color, v, 16); break;
-    case 0xB61: case 0x8450: break;     /* FOG_INDEX, FOG_COORDINATE_SOURCE */
+    case 0xB61: break;                  /* FOG_INDEX */
+    case 0x8450:                        /* FOG_COORDINATE_SOURCE */
+        if (v[0] != 0x8451 && v[0] != 0x8452) {
+            err(GL_INVALID_ENUM);
+            return;
+        }
+        C->fog_src = (GLenum)v[0];
+        break;
     default: err(GL_INVALID_ENUM);
     }
 }
@@ -2868,26 +3006,66 @@ static void x_tex_env(GLenum pname, const float *v)
     RECF(OP_TEXENV, pname, 0, v, 4);
     if (pname == GL_TEXTURE_ENV_MODE) C->env_mode = (GLenum)v[0];
     else if (pname == GL_TEXTURE_ENV_COLOR) memcpy(C->env_color, v, 16);
+    else if (pname == 0x8501) C->env_lod_bias = v[0];  /* TEXTURE_LOD_BIAS of TEXTURE_FILTER_CONTROL */
     else err(GL_INVALID_ENUM);
 }
 
-static void x_tex_param(GLenum target, GLenum pname, float v)
+static int wrap_mode_ok(GLenum e)
+{
+    return e == GL_REPEAT || e == GL_CLAMP || e == 0x812F /* CLAMP_TO_EDGE */ || e == 0x812D /* CLAMP_TO_BORDER */ ||
+           e == 0x8370 /* MIRRORED_REPEAT */;
+}
+
+/* v: one value, four for the border colour */
+static void x_tex_param(GLenum target, GLenum pname, const float *v)
 {
     if (!C) return;
-    RECF(OP_TEXPARAM, target, pname, &v, 1);
+    RECF(OP_TEXPARAM, target, pname, v, pname == 0x1004 ? 4 : 1);
     texture *t = target_tex(target);
     if (!t) {
         err(GL_INVALID_ENUM);
         return;
     }
-    GLenum e = (GLenum)v;
+    GLenum e = (GLenum)v[0];
     switch (pname) {
-    case GL_TEXTURE_MIN_FILTER: t->min = e; break;
-    case GL_TEXTURE_MAG_FILTER: t->mag = e; break;
-    case GL_TEXTURE_WRAP_S: t->wrap_s = e; break;
-    case GL_TEXTURE_WRAP_T: t->wrap_t = e; break;
-    case GL_GENERATE_MIPMAP: t->gen_mipmap = v != 0; break;
-    default: break;                     /* border colour, priority, LOD: not kept */
+    case GL_TEXTURE_MIN_FILTER:
+        if (e != GL_NEAREST && e != GL_LINEAR && !mipmapped(e)) goto bad_enum;
+        t->min = e;
+        break;
+    case GL_TEXTURE_MAG_FILTER:
+        if (e != GL_NEAREST && e != GL_LINEAR) goto bad_enum;
+        t->mag = e;
+        break;
+    case GL_TEXTURE_WRAP_S:
+        if (!wrap_mode_ok(e)) goto bad_enum;
+        t->wrap_s = e;
+        break;
+    case GL_TEXTURE_WRAP_T:
+        if (!wrap_mode_ok(e)) goto bad_enum;
+        t->wrap_t = e;
+        break;
+    case 0x8072: break;                 /* TEXTURE_WRAP_R: no 3D textures yet, kept nowhere */
+    case GL_GENERATE_MIPMAP: t->gen_mipmap = v[0] != 0; break;
+    case 0x1004:                        /* BORDER_COLOR */
+        for (int i = 0; i < 4; i++) t->border[i] = clamp01(v[i]);
+        t->border_px = pack4(t->border);
+        break;
+    case 0x813C:                        /* BASE_LEVEL */
+    case 0x813D:                        /* MAX_LEVEL */
+        if (v[0] < 0) {
+            err(GL_INVALID_VALUE);
+            return;
+        }
+        if (pname == 0x813C) t->base = (int)v[0];
+        else t->max_level = v[0] > 1000 ? 1000 : (int)v[0];
+        break;
+    case 0x813A: t->min_lod = v[0]; break;      /* MIN_LOD */
+    case 0x813B: t->max_lod = v[0]; break;      /* MAX_LOD */
+    case 0x8501: t->lod_bias = v[0]; break;     /* LOD_BIAS (1.4) */
+    case 0x8066: case 0x84FE: break;    /* PRIORITY; MAX_ANISOTROPY_EXT: one sample is all there is */
+    default:
+    bad_enum:
+        err(GL_INVALID_ENUM);
     }
 }
 
@@ -2983,8 +3161,60 @@ static void x_raster_pos(float x, float y, float z, float w)
     C->raster[1] = C->vy + (clip[1] * iw + 1) * 0.5f * C->vh;
     C->raster[2] = C->zn + (C->zf - C->zn) * (clip[2] * iw * 0.5f + 0.5f);
     C->raster[3] = clip[3];
-    if (C->lighting) lit(eye, C->cur_nrm, C->cur_col, C->raster_col);
+    if (C->lighting) {
+        float lc[8];
+        lit(eye, C->cur_nrm, C->cur_col, lc);
+        memcpy(C->raster_col, lc, sizeof C->raster_col);
+    }
     else memcpy(C->raster_col, C->cur_col, sizeof C->raster_col);
+}
+
+/* 1.4 (ARB_window_pos): the raster position straight in window
+ * coordinates, valid, with the current colour as it is */
+static void x_window_pos(float x, float y, float z)
+{
+    if (!C) return;
+    float f[3] = { x, y, z };
+    RECF(OP_WINDOWPOS, 0, 0, f, 3);
+    C->raster[0] = x, C->raster[1] = y;
+    C->raster[2] = C->zn + (C->zf - C->zn) * clamp01(z);
+    C->raster[3] = 1;
+    C->raster_valid = 1;
+    memcpy(C->raster_col, C->cur_col, sizeof C->raster_col);
+}
+
+static void x_secondary_color(float r, float g, float b)
+{
+    if (!C) return;
+    float f[3] = { r, g, b };
+    RECF(OP_SECCOLOR, 0, 0, f, 3);
+    C->cur_sec[0] = r, C->cur_sec[1] = g, C->cur_sec[2] = b;
+}
+
+static void x_fog_coord(float v)
+{
+    if (!C) return;
+    RECF(OP_FOGCOORD, 0, 0, &v, 1);
+    C->cur_fogc = v;
+}
+
+static void x_point_param(GLenum p, const float *v)
+{
+    if (!C) return;
+    RECF(OP_POINTPARAM, p, 0, v, p == 0x8129 ? 3 : 1);
+    switch (p) {
+    case 0x8126:                        /* POINT_SIZE_MIN */
+    case 0x8127:                        /* POINT_SIZE_MAX */
+    case 0x8128:                        /* POINT_FADE_THRESHOLD_SIZE */
+        if (v[0] < 0) {
+            err(GL_INVALID_VALUE);
+            return;
+        }
+        *(p == 0x8126 ? &C->point_min : p == 0x8127 ? &C->point_max : &C->point_fade) = v[0];
+        break;
+    case 0x8129: memcpy(C->point_att, v, sizeof C->point_att); break;  /* POINT_DISTANCE_ATTENUATION */
+    default: err(GL_INVALID_ENUM);
+    }
 }
 
 /* bits: rows from the bottom, each padded to unpack_align */
@@ -3013,7 +3243,7 @@ static void x_bitmap(int w, int h, float xo, float yo, float xm, float ym, const
                 if (px < lx0 || py < ly0 || px >= lx1 || py >= ly1) continue;
                 float c[4];
                 memcpy(c, C->raster_col, sizeof c);
-                fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL);
+                fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL, NULL);
             }
     }
     if (C->raster_valid) C->raster[0] += xm, C->raster[1] += ym;
@@ -3042,7 +3272,12 @@ static void run_op(const lop *o)
     case OP_LIGHT: x_light(o->e[0], o->e[1], f); break;
     case OP_LIGHTMODEL: x_light_model(o->e[0], f); break;
     case OP_SHADE: C->shade = o->e[0]; break;
-    case OP_BLENDFUNC: C->blend_src = o->e[0], C->blend_dst = o->e[1]; break;
+    case OP_BLENDFUNC: C->blend_src = C->blend_src_a = o->e[0], C->blend_dst = C->blend_dst_a = o->e[1]; break;
+    case OP_BLENDSEP:
+        C->blend_src = (GLenum)f[0], C->blend_dst = (GLenum)f[1], C->blend_src_a = (GLenum)f[2], C->blend_dst_a = (GLenum)f[3];
+        break;
+    case OP_BLENDEQ: C->blend_eq = o->e[0], C->blend_eq_a = o->e[1]; break;
+    case OP_BLENDCOLOR: memcpy(C->blend_color, f, sizeof C->blend_color); break;
     case OP_DEPTHFUNC: C->depth_func = o->e[0]; break;
     case OP_DEPTHMASK: C->depth_write = o->e[0] != 0; break;
     case OP_STENCILFUNC:
@@ -3088,6 +3323,10 @@ static void run_op(const lop *o)
     case OP_PIXELZOOM: opengl32_glPixelZoom(f[0], f[1]); break;
     case OP_COPYPIXELS: opengl32_glCopyPixels((GLint)f[0], (GLint)f[1], (GLsizei)f[2], (GLsizei)f[3], o->e[0]); break;
     case OP_MULTITEX: x_multi_texcoord(0x84C1, f[0], f[1], f[2], f[3]); break;
+    case OP_SECCOLOR: x_secondary_color(f[0], f[1], f[2]); break;
+    case OP_FOGCOORD: x_fog_coord(f[0]); break;
+    case OP_WINDOWPOS: x_window_pos(f[0], f[1], f[2]); break;
+    case OP_POINTPARAM: x_point_param(o->e[0], f); break;
     case OP_CALLLIST: run_list(o->e[0]); break;
     case OP_FOG: x_fog(o->e[0], f); break;
     case OP_TEXENV: x_tex_env(o->e[0], f); break;
@@ -3108,7 +3347,7 @@ static void run_op(const lop *o)
     case OP_CLEARCOLOR: memcpy(C->clear_color, f, 16); break;
     case OP_CLEARDEPTH: C->clear_depth = f[0]; break;
     case OP_COLORMASK: for (int i = 0; i < 4; i++) C->color_mask[i] = (o->e[0] >> i) & 1; break;
-    case OP_TEXPARAM: x_tex_param(o->e[0], o->e[1], f[0]); break;
+    case OP_TEXPARAM: x_tex_param(o->e[0], o->e[1], f); break;
     case OP_RASTERPOS: x_raster_pos(f[0], f[1], f[2], f[3]); break;
     case OP_BITMAP: x_bitmap((int)f[0], (int)f[1], f[2], f[3], f[4], f[5], o->data); break;
     case OP_DEPTHRANGE: C->zn = clamp01(f[0]), C->zf = clamp01(f[1]); break;
@@ -3310,6 +3549,94 @@ static float *unpack_values(int w, int h, GLenum format, GLenum type, const void
     return o;
 }
 
+/* OpenGL 1.2's packed pixel types: one element of 1, 2 or 4 bytes holds
+ * a whole pixel, its components in the format's order from the most
+ * significant bits down, or (the _REV types) from the least up */
+typedef struct {
+    GLenum type;
+    uint8_t bytes, n, rev, bits[4];
+} packed_type;
+
+static const packed_type packed_types[] = {
+    { 0x8032, 1, 3, 0, { 3, 3, 2 } },           /* UNSIGNED_BYTE_3_3_2 */
+    { 0x8362, 1, 3, 1, { 3, 3, 2 } },           /* UNSIGNED_BYTE_2_3_3_REV */
+    { 0x8363, 2, 3, 0, { 5, 6, 5 } },           /* UNSIGNED_SHORT_5_6_5 */
+    { 0x8364, 2, 3, 1, { 5, 6, 5 } },           /* UNSIGNED_SHORT_5_6_5_REV */
+    { 0x8033, 2, 4, 0, { 4, 4, 4, 4 } },        /* UNSIGNED_SHORT_4_4_4_4 */
+    { 0x8365, 2, 4, 1, { 4, 4, 4, 4 } },        /* UNSIGNED_SHORT_4_4_4_4_REV */
+    { 0x8034, 2, 4, 0, { 5, 5, 5, 1 } },        /* UNSIGNED_SHORT_5_5_5_1 */
+    { 0x8366, 2, 4, 1, { 5, 5, 5, 1 } },        /* UNSIGNED_SHORT_1_5_5_5_REV */
+    { 0x8035, 4, 4, 0, { 8, 8, 8, 8 } },        /* UNSIGNED_INT_8_8_8_8 */
+    { 0x8367, 4, 4, 1, { 8, 8, 8, 8 } },        /* UNSIGNED_INT_8_8_8_8_REV */
+    { 0x8036, 4, 4, 0, { 10, 10, 10, 2 } },     /* UNSIGNED_INT_10_10_10_2 */
+    { 0x8368, 4, 4, 1, { 10, 10, 10, 2 } },     /* UNSIGNED_INT_2_10_10_10_REV */
+};
+
+static const packed_type *packed(GLenum type)
+{
+    for (size_t i = 0; i < sizeof packed_types / sizeof *packed_types; i++)
+        if (packed_types[i].type == type) return &packed_types[i];
+    return NULL;
+}
+
+/* where component k of a packed element sits */
+static int packed_shift(const packed_type *pt, int k)
+{
+    int below = 0, total = 0;
+    for (int i = 0; i < pt->n; i++) total += pt->bits[i];
+    for (int i = 0; i < k; i++) below += pt->bits[i];
+    return pt->rev ? below : total - below - pt->bits[k];
+}
+
+static uint32_t packed_read(const uint8_t *p, int bytes)
+{
+    if (bytes == 1) return *p;
+    if (bytes == 2) return *(const uint16_t *)p;
+    return *(const uint32_t *)p;
+}
+
+/* the components of one packed element, 0..1, in the format's order */
+static void packed_decode(const packed_type *pt, const uint8_t *p, float v[4])
+{
+    uint32_t e = packed_read(p, pt->bytes);
+    for (int k = 0; k < pt->n; k++) {
+        uint32_t max = (1u << pt->bits[k]) - 1;
+        v[k] = (float)(e >> packed_shift(pt, k) & max) / (float)max;
+    }
+}
+
+static void packed_encode(const packed_type *pt, const float v[4], uint8_t *q)
+{
+    uint32_t e = 0;
+    for (int k = 0; k < pt->n; k++) {
+        uint32_t max = (1u << pt->bits[k]) - 1;
+        e |= (uint32_t)(clamp01(v[k]) * (float)max + 0.5f) << packed_shift(pt, k);
+    }
+    if (pt->bytes == 1) *q = (uint8_t)e;
+    else if (pt->bytes == 2) *(uint16_t *)q = (uint16_t)e;
+    else *(uint32_t *)q = e;
+}
+
+static int comps(GLenum format);
+static int type_size(GLenum type);
+
+/* how a pixel of format and type lies in memory: nc values of ts bytes
+ * (a packed type: one element of its size). 0 when they go together,
+ * else the error to raise */
+static GLenum layout(GLenum format, GLenum type, int *nc, int *ts)
+{
+    *nc = comps(format), *ts = type_size(type);
+    const packed_type *pt = packed(type);
+    if (pt) {
+        int ok = pt->n == 3 ? (format == GL_RGB || format == GL_BGR) : (format == GL_RGBA || format == GL_BGRA);
+        if (!ok) return GL_INVALID_OPERATION;
+        *nc = 1, *ts = pt->bytes;
+        return 0;
+    }
+    if (!*nc || !*ts) return GL_INVALID_ENUM;
+    return 0;
+}
+
 static int comps(GLenum format)
 {
     switch (format) {
@@ -3374,25 +3701,26 @@ static uint32_t to_argb(const uint8_t *p, GLenum format, GLenum type)
 /* the same as floats, before transfer */
 static void to_rgba(const uint8_t *p, GLenum format, GLenum type, float *c)
 {
-    int ts = type_size(type);
+    float v[4] = { 0, 0, 0, 0 };
+    const packed_type *pt = packed(type);
+    if (pt) {
+        packed_decode(pt, p, v);
+    } else {
+        int ts = type_size(type), n = comps(format);
+        for (int k = 0; k < n && k < 4; k++) v[k] = comp_value(p + k * ts, type);
+    }
     float r = 1, g = 1, b = 1, a = 1;
     switch (format) {
-    case GL_RGB: r = comp_value(p, type), g = comp_value(p + ts, type), b = comp_value(p + 2 * ts, type); break;
-    case GL_BGR: b = comp_value(p, type), g = comp_value(p + ts, type), r = comp_value(p + 2 * ts, type); break;
-    case GL_RGBA:
-        r = comp_value(p, type), g = comp_value(p + ts, type), b = comp_value(p + 2 * ts, type);
-        a = comp_value(p + 3 * ts, type);
-        break;
-    case GL_BGRA:
-        b = comp_value(p, type), g = comp_value(p + ts, type), r = comp_value(p + 2 * ts, type);
-        a = comp_value(p + 3 * ts, type);
-        break;
-    case GL_LUMINANCE: r = g = b = comp_value(p, type); break;
-    case GL_LUMINANCE_ALPHA: r = g = b = comp_value(p, type), a = comp_value(p + ts, type); break;
-    case GL_ALPHA: a = comp_value(p, type); break;
-    case 0x1903: r = comp_value(p, type), g = b = 0; break;
-    case 0x1904: g = comp_value(p, type), r = b = 0; break;
-    case 0x1905: b = comp_value(p, type), r = g = 0; break;
+    case GL_RGB: r = v[0], g = v[1], b = v[2]; break;
+    case GL_BGR: b = v[0], g = v[1], r = v[2]; break;
+    case GL_RGBA: r = v[0], g = v[1], b = v[2], a = v[3]; break;
+    case GL_BGRA: b = v[0], g = v[1], r = v[2], a = v[3]; break;
+    case GL_LUMINANCE: r = g = b = v[0]; break;
+    case GL_LUMINANCE_ALPHA: r = g = b = v[0], a = v[1]; break;
+    case GL_ALPHA: a = v[0]; break;
+    case 0x1903: r = v[0], g = b = 0; break;
+    case 0x1904: g = v[0], r = b = 0; break;
+    case 0x1905: b = v[0], r = g = 0; break;
     }
     c[0] = r, c[1] = g, c[2] = b, c[3] = a;
 }
@@ -3401,9 +3729,11 @@ static void to_rgba(const uint8_t *p, GLenum format, GLenum type, float *c)
  * pixels: zeros */
 static uint32_t *unpack_image(int w, int h, GLenum format, GLenum type, const void *pixels)
 {
-    int nc = comps(format), ts = type_size(type);
-    if (!nc || !ts || format == 0x1902 || format == 0x1901) {
-        err(GL_INVALID_ENUM);
+    int nc, ts;
+    GLenum e = layout(format, type, &nc, &ts);
+    if (!e && (format == 0x1902 || format == 0x1901)) e = GL_INVALID_ENUM;
+    if (e) {
+        err(e);
         return NULL;
     }
     uint32_t *out = calloc((size_t)(w > 0 ? w : 1) * (h > 0 ? h : 1), 4);
@@ -3466,6 +3796,7 @@ static void tex_image(GLenum target, int lvl, int w, int h, int border, GLenum f
             px = all;
     }
     texture *t = target_tex(target);
+    t->one_d = target == 0xDE0;
     free(t->lv[lvl].px);
     t->lv[lvl] = (level){ px ? iw : 0, px ? ih : 0, px };
     if (lvl == 0 && t->gen_mipmap && px) make_mipmaps(t);
@@ -3546,11 +3877,13 @@ static void put_value(uint8_t *q, GLenum type, float c, int index)
 static void read_pixels(int x, int y, int w, int h, GLenum format, GLenum type, void *out)
 {
     if (!C || !out || w <= 0 || h <= 0) return;
-    int nc = comps(format), ts = type_size(type);
-    if (!nc || !ts) {
-        err(GL_INVALID_ENUM);
+    int nc, ts;
+    GLenum e = layout(format, type, &nc, &ts);
+    if (e) {
+        err(e);
         return;
     }
+    const packed_type *pt = packed(type);
     if (format == 0x1900) {             /* COLOR_INDEX: there are no indices in RGBA mode */
         err(GL_INVALID_OPERATION);
         return;
@@ -3595,6 +3928,11 @@ static void read_pixels(int x, int y, int w, int h, GLenum format, GLenum type, 
                 }
             }
             uint8_t *q = pack_dst(out, w, nc, ts, i, j);
+            if (pt) {
+                packed_encode(pt, o, q);
+                swap_out(q, ts);
+                continue;
+            }
             for (int k = 0; k < nc; k++, q += ts) {
                 put_value(q, type, o[k], index);
                 swap_out(q, ts);
@@ -3673,7 +4011,7 @@ static void draw_pixels(int w, int h, GLenum format, GLenum type, const void *pi
                     }
                     float c[4];
                     unpack4(src[x], c);
-                    fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL);
+                    fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL, NULL);
                 }
         }
     }
@@ -3715,6 +4053,9 @@ static void array_element(int i)
     if (C->ca.on && C->ca.ptr)
         x_color(array_comp(&C->ca, i, 0, 1), array_comp(&C->ca, i, 1, 1), array_comp(&C->ca, i, 2, 1),
                 C->ca.size > 3 ? array_comp(&C->ca, i, 3, 1) : 1);
+    if (C->sa.on && C->sa.ptr)
+        x_secondary_color(array_comp(&C->sa, i, 0, 1), array_comp(&C->sa, i, 1, 1), array_comp(&C->sa, i, 2, 1));
+    if (C->fa.on && C->fa.ptr) x_fog_coord(array_comp(&C->fa, i, 0, 0));
     if (C->na.on && C->na.ptr) x_normal(array_comp(&C->na, i, 0, 1), array_comp(&C->na, i, 1, 1), array_comp(&C->na, i, 2, 1));
     if (C->ta.on && C->ta.ptr)
         x_texcoord(array_comp(&C->ta, i, 0, 0), C->ta.size > 1 ? array_comp(&C->ta, i, 1, 0) : 0,
@@ -3744,6 +4085,8 @@ static array *client_array(GLenum e)
     case GL_TEXTURE_COORD_ARRAY: return &C->ta;
     case GL_EDGE_FLAG_ARRAY: return &C->ea;
     case GL_INDEX_ARRAY: return &C->ia;
+    case 0x845E: return &C->sa;         /* SECONDARY_COLOR_ARRAY */
+    case 0x8457: return &C->fa;         /* FOG_COORDINATE_ARRAY */
     }
     return NULL;
 }
@@ -3793,7 +4136,7 @@ static void pop_attrib(void)
         texunit *o = &C->other;
         const texunit *so = &s->other;
         o->tex2d = so->tex2d, o->bound = so->bound, o->env_mode = so->env_mode;
-        o->tex1d = so->tex1d, o->bound1d = so->bound1d, o->gen = so->gen;
+        o->tex1d = so->tex1d, o->bound1d = so->bound1d, o->gen = so->gen, o->env_lod_bias = so->env_lod_bias;
         memcpy(o->env_color, so->env_color, sizeof o->env_color);
         turned = 0;
     }
@@ -3818,7 +4161,12 @@ static void pop_attrib(void)
     if (m & 0x10000) RESTORE(grid1_n), RESTORE(grid2_un), RESTORE(grid2_vn), RESTORE(grid1), RESTORE(grid2);
     if (m & 0x4000) RESTORE(logic_on), RESTORE(index_logic_on), RESTORE(logic_op), RESTORE(clear_index), RESTORE(index_mask);
     if (m & 0x1) RESTORE(cur_col), RESTORE(cur_nrm), RESTORE(cur_tex), RESTORE(raster), RESTORE(raster_col), RESTORE(raster_valid);
-    if (m & 0x2) RESTORE(point_size);
+    if (m & 0x2) RESTORE(point_size), RESTORE(point_min), RESTORE(point_max), RESTORE(point_fade), RESTORE(point_att);
+    if (m & 0x1) RESTORE(cur_sec), RESTORE(cur_fogc);
+    if (m & 0x40) RESTORE(light_color_ctl);
+    if (m & 0x80) RESTORE(fog_src), RESTORE(color_sum_on);
+    if (m & 0x2000) RESTORE(color_sum_on), RESTORE(rescale_normal);
+    if (m & 0x1000) RESTORE(rescale_normal);
     if (m & 0x4) RESTORE(line_width);
     if (m & 0x8) {
         RESTORE(cull), RESTORE(cull_face), RESTORE(front_face), RESTORE(poly_mode), RESTORE(poly_offset_fill);
@@ -3845,9 +4193,11 @@ static void pop_attrib(void)
     }
     if (m & 0x4000) {
         RESTORE(alpha_test), RESTORE(alpha_func), RESTORE(alpha_ref), RESTORE(blend), RESTORE(blend_src);
-        RESTORE(blend_dst), RESTORE(clear_color), RESTORE(color_mask);
+        RESTORE(blend_dst), RESTORE(clear_color), RESTORE(color_mask), RESTORE(blend_src_a), RESTORE(blend_dst_a);
+        RESTORE(blend_eq), RESTORE(blend_eq_a), RESTORE(blend_color);
     }
     if (m & 0x40000) RESTORE(tex2d), RESTORE(bound), RESTORE(env_mode), RESTORE(env_color), RESTORE(tex1d), RESTORE(bound1d), RESTORE(gen);
+    if (m & 0x40000) RESTORE(env_lod_bias);
     if (m & 0x80000) RESTORE(scissor_test), RESTORE(scissor);
     if (turned) swap_units(), C->active_unit ^= 1;
     C->mv_inv_ok = 0;
@@ -3921,6 +4271,13 @@ static int get_values(GLenum p, double *o)
     case GL_DEPTH_CLEAR_VALUE: o[0] = C->clear_depth; return 1;
     case GL_BLEND_SRC: o[0] = C->blend_src; return 1;
     case GL_BLEND_DST: o[0] = C->blend_dst; return 1;
+    case 0x80C8: o[0] = C->blend_dst; return 1;                /* BLEND_DST_RGB */
+    case 0x80C9: o[0] = C->blend_src; return 1;                /* BLEND_SRC_RGB */
+    case 0x80CA: o[0] = C->blend_dst_a; return 1;              /* BLEND_DST_ALPHA */
+    case 0x80CB: o[0] = C->blend_src_a; return 1;              /* BLEND_SRC_ALPHA */
+    case 0x8009: o[0] = C->blend_eq; return 1;                 /* BLEND_EQUATION(_RGB) */
+    case 0x883D: o[0] = C->blend_eq_a; return 1;               /* BLEND_EQUATION_ALPHA */
+    case 0x8005: for (int i = 0; i < 4; i++) o[i] = C->blend_color[i]; return 4;   /* BLEND_COLOR */
     case GL_CULL_FACE_MODE: o[0] = C->cull_face; return 1;
     case GL_FRONT_FACE: o[0] = C->front_face; return 1;
     case GL_SHADE_MODEL: o[0] = C->shade; return 1;
@@ -3931,6 +4288,27 @@ static int get_values(GLenum p, double *o)
     case GL_COLOR_WRITEMASK: for (int i = 0; i < 4; i++) o[i] = C->color_mask[i]; return 4;
     case GL_FOG_MODE: o[0] = C->fog_mode; return 1;
     case GL_FOG_DENSITY: o[0] = C->fog_density; return 1;
+    case 0x8450: o[0] = C->fog_src; return 1;                  /* FOG_COORDINATE_SOURCE */
+    case 0x8453: o[0] = C->cur_fogc; return 1;                 /* CURRENT_FOG_COORDINATE */
+    case 0x8459: for (int i = 0; i < 4; i++) o[i] = C->cur_sec[i]; return 4;   /* CURRENT_SECONDARY_COLOR */
+    case 0x81F8: o[0] = C->light_color_ctl; return 1;          /* LIGHT_MODEL_COLOR_CONTROL */
+    case 0x845E: o[0] = C->sa.on; return 1;                    /* SECONDARY_COLOR_ARRAY */
+    case 0x845A: o[0] = C->sa.size; return 1;
+    case 0x845B: o[0] = C->sa.type; return 1;
+    case 0x845C: o[0] = C->sa.stride; return 1;
+    case 0x8457: o[0] = C->fa.on; return 1;                    /* FOG_COORDINATE_ARRAY */
+    case 0x8454: o[0] = C->fa.type; return 1;
+    case 0x8455: o[0] = C->fa.stride; return 1;
+    case 0x8126: o[0] = C->point_min; return 1;                /* POINT_SIZE_MIN */
+    case 0x8127: o[0] = C->point_max; return 1;                /* POINT_SIZE_MAX */
+    case 0x8128: o[0] = C->point_fade; return 1;               /* POINT_FADE_THRESHOLD_SIZE */
+    case 0x8129: for (int i = 0; i < 3; i++) o[i] = C->point_att[i]; return 3;  /* POINT_DISTANCE_ATTENUATION */
+    case 0x80E8: o[0] = 1 << 20; return 1;                     /* MAX_ELEMENTS_VERTICES */
+    case 0x80E9: o[0] = 1 << 20; return 1;                     /* MAX_ELEMENTS_INDICES */
+    case 0x80A8: o[0] = 0; return 1;                           /* SAMPLE_BUFFERS */
+    case 0x80A9: o[0] = 0; return 1;                           /* SAMPLES */
+    case 0x80AA: o[0] = C->sample_cov; return 1;               /* SAMPLE_COVERAGE_VALUE */
+    case 0x80AB: o[0] = C->sample_inv; return 1;               /* SAMPLE_COVERAGE_INVERT */
     case GL_FOG_START: o[0] = C->fog_start; return 1;
     case GL_FOG_END: o[0] = C->fog_end; return 1;
     case GL_FOG_COLOR: for (int i = 0; i < 4; i++) o[i] = C->fog_color[i]; return 4;
@@ -4390,7 +4768,7 @@ WINAPI void opengl32_glBlendFunc(GLenum s, GLenum d)
 {
     if (!C) return;
     RECE(OP_BLENDFUNC, s, d, 0);
-    C->blend_src = s, C->blend_dst = d;
+    C->blend_src = C->blend_src_a = s, C->blend_dst = C->blend_dst_a = d;
 }
 
 WINAPI void opengl32_glAlphaFunc(GLenum f, GLclampf ref)
@@ -5445,10 +5823,23 @@ WINAPI void opengl32_glCopyTexSubImage1D(GLenum target, GLint lvl, GLint xo, GLi
     copy_tex_sub_image(target, lvl, xo, 0, x, y, w, 1);
 }
 
-WINAPI void opengl32_glTexParameterf(GLenum target, GLenum p, GLfloat v) { x_tex_param(target, p, v); }
-WINAPI void opengl32_glTexParameteri(GLenum target, GLenum p, GLint v) { x_tex_param(target, p, (float)v); }
-WINAPI void opengl32_glTexParameterfv(GLenum target, GLenum p, const GLfloat *v) { x_tex_param(target, p, v[0]); }
-WINAPI void opengl32_glTexParameteriv(GLenum target, GLenum p, const GLint *v) { x_tex_param(target, p, (float)v[0]); }
+WINAPI void opengl32_glTexParameterf(GLenum target, GLenum p, GLfloat v)
+{
+    if (p == 0x1004) {                  /* the border colour needs four values */
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    x_tex_param(target, p, &v);
+}
+WINAPI void opengl32_glTexParameteri(GLenum target, GLenum p, GLint v) { opengl32_glTexParameterf(target, p, (float)v); }
+WINAPI void opengl32_glTexParameterfv(GLenum target, GLenum p, const GLfloat *v) { x_tex_param(target, p, v); }
+WINAPI void opengl32_glTexParameteriv(GLenum target, GLenum p, const GLint *v)
+{
+    float f[4] = {(float)v[0], 0, 0, 0};
+    if (p == 0x1004)                    /* integer colours map to 0..1 */
+        for (int i = 0; i < 4; i++) f[i] = (float)((double)v[i] / 2147483647.0);
+    x_tex_param(target, p, f);
+}
 
 static int get_tex_param(GLenum target, GLenum p, float *v)
 {
@@ -5466,7 +5857,13 @@ static int get_tex_param(GLenum target, GLenum p, float *v)
     case GL_GENERATE_MIPMAP: *v = (float)t->gen_mipmap; return 1;
     case 0x8066: *v = 1; return 1;                      /* GL_TEXTURE_PRIORITY */
     case 0x8067: *v = 1; return 1;                      /* GL_TEXTURE_RESIDENT */
-    case 0x1004: v[0] = v[1] = v[2] = v[3] = 0; return 4;  /* GL_TEXTURE_BORDER_COLOR */
+    case 0x1004: memcpy(v, t->border, sizeof t->border); return 4;  /* GL_TEXTURE_BORDER_COLOR */
+    case 0x813C: *v = (float)t->base; return 1;         /* BASE_LEVEL */
+    case 0x813D: *v = (float)t->max_level; return 1;    /* MAX_LEVEL */
+    case 0x813A: *v = t->min_lod; return 1;
+    case 0x813B: *v = t->max_lod; return 1;
+    case 0x8501: *v = t->lod_bias; return 1;
+    case 0x84FE: *v = 1; return 1;                      /* MAX_ANISOTROPY_EXT */
     }
     err(GL_INVALID_ENUM);
     return 0;
@@ -5476,7 +5873,7 @@ WINAPI void opengl32_glGetTexParameteriv(GLenum target, GLenum p, GLint *v)
 {
     float f[4];
     int n = get_tex_param(target, p, f);
-    for (int i = 0; i < n; i++) v[i] = (GLint)f[i];
+    for (int i = 0; i < n; i++) v[i] = p == 0x1004 ? (GLint)(f[i] * 2147483647.0) : (GLint)f[i];
 }
 
 WINAPI void opengl32_glGetTexParameterfv(GLenum target, GLenum p, GLfloat *v)
@@ -5563,6 +5960,7 @@ static void get_tex_env(GLenum p, float *o)
     if (!C) return;
     if (p == GL_TEXTURE_ENV_MODE) o[0] = (float)C->env_mode;
     else if (p == GL_TEXTURE_ENV_COLOR) memcpy(o, C->env_color, 16);
+    else if (p == 0x8501) o[0] = C->env_lod_bias;
     else err(GL_INVALID_ENUM);
 }
 
@@ -5659,7 +6057,7 @@ static void draw_values(int w, int h, GLenum format, const float *v)
                     if (format == 0x1902) {
                         float c[4];
                         memcpy(c, C->raster_col, sizeof c);
-                        fragment(px, py, val, c, NULL, 0, 0, 0, 1, NULL);
+                        fragment(px, py, val, c, NULL, 0, 0, 0, 1, NULL, NULL);
                     } else if (format == GL_STENCIL_INDEX) {
                         uint8_t *sp = C->stencil + (size_t)py * C->w + px;
                         unsigned m = C->stencil_write & 0xff;
@@ -5667,7 +6065,7 @@ static void draw_values(int w, int h, GLenum format, const float *v)
                     } else {                    /* COLOR_INDEX, kept by a display list */
                         float c[4];
                         unpack4(index_to_argb(val), c);
-                        fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL);
+                        fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL, NULL);
                     }
                 }
         }
@@ -5756,7 +6154,8 @@ WINAPI void opengl32_glGetFloatv(GLenum p, GLfloat *v)
 /* colours read as integers are scaled to the whole range */
 static int colourish(GLenum p)
 {
-    return p == GL_CURRENT_COLOR || p == GL_COLOR_CLEAR_VALUE || p == GL_FOG_COLOR || p == GL_LIGHT_MODEL_AMBIENT;
+    return p == GL_CURRENT_COLOR || p == GL_COLOR_CLEAR_VALUE || p == GL_FOG_COLOR || p == GL_LIGHT_MODEL_AMBIENT ||
+           p == 0x8005 /* BLEND_COLOR */ || p == 0x8459 /* CURRENT_SECONDARY_COLOR */;
 }
 
 WINAPI void opengl32_glGetIntegerv(GLenum p, GLint *v)
@@ -5793,7 +6192,14 @@ static const char version[] = "1.1.0 Ditto";
 static const char extensions[] =
     "GL_ARB_multitexture GL_SGIS_multitexture GL_EXT_texture_object GL_EXT_vertex_array "
     "GL_EXT_compiled_vertex_array GL_EXT_texture_env_add GL_ARB_texture_env_add "
-    "GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp GL_EXT_bgra ";
+    "GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp GL_EXT_bgra GL_EXT_packed_pixels "
+    "GL_ARB_texture_border_clamp GL_ARB_texture_mirrored_repeat GL_IBM_texture_mirrored_repeat "
+    "GL_SGIS_texture_lod GL_EXT_texture_lod_bias GL_SGIS_generate_mipmap GL_EXT_rescale_normal "
+    "GL_EXT_blend_color GL_EXT_blend_minmax GL_EXT_blend_subtract GL_EXT_blend_func_separate "
+    "GL_EXT_blend_equation_separate GL_EXT_draw_range_elements GL_EXT_multi_draw_arrays "
+    "GL_ARB_transpose_matrix GL_EXT_secondary_color GL_EXT_separate_specular_color GL_EXT_fog_coord "
+    "GL_ARB_window_pos GL_ARB_point_parameters GL_EXT_point_parameters WGL_EXT_swap_control "
+    "WGL_ARB_extensions_string WGL_EXT_extensions_string ";
 
 WINAPI const GLubyte *opengl32_glGetString(GLenum name)
 {
@@ -5824,7 +6230,7 @@ WINAPI void opengl32_glPushClientAttrib(GLbitfield mask)
     array *s = C->client[k];
     s[0] = C->va, s[1] = C->na, s[2] = C->ca;
     s[3] = C->client_unit ? C->ta_other : C->ta, s[4] = C->client_unit ? C->ta : C->ta_other;
-    s[5] = C->ea, s[6] = C->ia;
+    s[5] = C->ea, s[6] = C->ia, s[7] = C->sa, s[8] = C->fa;
     int *st = C->client_store[k];
     st[0] = C->unpack_align, st[1] = C->unpack_row, st[2] = C->unpack_skip_rows, st[3] = C->unpack_skip_pixels;
     st[4] = C->unpack_swap, st[5] = C->unpack_lsb, st[6] = C->pack_align, st[7] = C->pack_row;
@@ -5841,7 +6247,7 @@ WINAPI void opengl32_glPopClientAttrib(void)
     int k = --C->nclient;
     array *s = C->client[k];
     if (C->client_mask[k] & 0x2) {      /* CLIENT_VERTEX_ARRAY_BIT */
-        C->va = s[0], C->na = s[1], C->ca = s[2], C->ea = s[5], C->ia = s[6];
+        C->va = s[0], C->na = s[1], C->ca = s[2], C->ea = s[5], C->ia = s[6], C->sa = s[7], C->fa = s[8];
         C->client_unit = C->client_saved_unit[k];
         C->ta = C->client_unit ? s[4] : s[3], C->ta_other = C->client_unit ? s[3] : s[4];
     }
@@ -6057,6 +6463,7 @@ static int index_at(GLenum type, const void *idx, int first, int i)
 static int draw_cached(GLenum mode, int count, GLenum type, const void *idx, int first)
 {
     if (C->compiling || C->in_begin || !C->va.on || !C->va.ptr || mode > GL_POLYGON) return 0;
+    if ((C->sa.on && C->sa.ptr) || (C->fa.on && C->fa.ptr)) return 0;     /* per vertex: the plain way */
     if (idx && type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) return 0;
     int lo = 0x7fffffff, hi = -1;
     for (int i = 0; i < count; i++) {
@@ -6392,7 +6799,200 @@ static WINAPI void ext_glPrioritizeTexturesEXT(GLsizei n, const GLuint *names, c
     opengl32_glPrioritizeTextures(n, names, pri);
 }
 
+/* ---- OpenGL 1.2 to 1.4, through wglGetProcAddress as on Windows,
+ * under their core names and their extensions' ---- */
+
+/* EXT_blend_color, EXT_blend_minmax, EXT_blend_subtract, EXT_blend_func_separate,
+ * EXT_blend_equation_separate */
+static int blend_eq_ok(GLenum e) { return e == 0x8006 || e == 0x8007 || e == 0x8008 || e == 0x800A || e == 0x800B; }
+static int blend_factor_ok(GLenum f)
+{
+    return f == GL_ZERO || f == GL_ONE || (f >= GL_SRC_COLOR && f <= GL_SRC_ALPHA_SATURATE) || (f >= 0x8001 && f <= 0x8004);
+}
+static WINAPI void ext_glBlendColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
+{
+    if (!C) return;
+    float f[4] = { clamp01(r), clamp01(g), clamp01(b), clamp01(a) };
+    RECF(OP_BLENDCOLOR, 0, 0, f, 4);
+    memcpy(C->blend_color, f, sizeof f);
+}
+static WINAPI void ext_glBlendEquationSeparate(GLenum rgb, GLenum a)
+{
+    if (!C) return;
+    if (!blend_eq_ok(rgb) || !blend_eq_ok(a)) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    RECE(OP_BLENDEQ, rgb, a, 0);
+    C->blend_eq = rgb, C->blend_eq_a = a;
+}
+static WINAPI void ext_glBlendEquation(GLenum e) { ext_glBlendEquationSeparate(e, e); }
+static WINAPI void ext_glBlendFuncSeparate(GLenum sr, GLenum dr, GLenum sa, GLenum da)
+{
+    if (!C) return;
+    if (!blend_factor_ok(sr) || !blend_factor_ok(dr) || !blend_factor_ok(sa) || !blend_factor_ok(da)) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    float f[4] = { (float)sr, (float)dr, (float)sa, (float)da };
+    RECF(OP_BLENDSEP, 0, 0, f, 4);
+    C->blend_src = sr, C->blend_dst = dr, C->blend_src_a = sa, C->blend_dst_a = da;
+}
+
+/* EXT_draw_range_elements: the range is a promise, checked and not needed */
+static WINAPI void ext_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *idx)
+{
+    if (!C) return;
+    if (end < start || count < 0) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    opengl32_glDrawElements(mode, count, type, idx);
+}
+
+/* EXT_multi_draw_arrays */
+static WINAPI void ext_glMultiDrawArrays(GLenum mode, const GLint *first, const GLsizei *count, GLsizei n)
+{
+    for (GLsizei i = 0; i < n; i++)
+        if (count[i] > 0) opengl32_glDrawArrays(mode, first[i], count[i]);
+}
+static WINAPI void ext_glMultiDrawElements(GLenum mode, const GLsizei *count, GLenum type, const void *const *idx, GLsizei n)
+{
+    for (GLsizei i = 0; i < n; i++)
+        if (count[i] > 0) opengl32_glDrawElements(mode, count[i], type, idx[i]);
+}
+
+/* ARB_transpose_matrix: rows first */
+static WINAPI void ext_glLoadTransposeMatrixf(const GLfloat *m)
+{
+    float t[16];
+    for (int i = 0; i < 16; i++) t[i] = m[(i & 3) * 4 + (i >> 2)];
+    x_load_matrix(t);
+}
+static WINAPI void ext_glMultTransposeMatrixf(const GLfloat *m)
+{
+    float t[16];
+    for (int i = 0; i < 16; i++) t[i] = m[(i & 3) * 4 + (i >> 2)];
+    x_mult_matrix(t);
+}
+static WINAPI void ext_glLoadTransposeMatrixd(const GLdouble *m)
+{
+    float t[16];
+    for (int i = 0; i < 16; i++) t[i] = (float)m[(i & 3) * 4 + (i >> 2)];
+    x_load_matrix(t);
+}
+static WINAPI void ext_glMultTransposeMatrixd(const GLdouble *m)
+{
+    float t[16];
+    for (int i = 0; i < 16; i++) t[i] = (float)m[(i & 3) * 4 + (i >> 2)];
+    x_mult_matrix(t);
+}
+
+/* ARB_multisample: one sample a pixel, so the coverage is only kept */
+static WINAPI void ext_glSampleCoverage(GLclampf v, GLboolean inv)
+{
+    if (!C) return;
+    C->sample_cov = clamp01(v), C->sample_inv = inv != 0;
+}
+
+/* EXT_secondary_color */
+#define SEC3(sfx, T, K)                                                                                       \
+    static WINAPI void ext_glSecondaryColor3##sfx(T r, T g, T b) { x_secondary_color(K(r), K(g), K(b)); }   \
+    static WINAPI void ext_glSecondaryColor3##sfx##v(const T *v) { x_secondary_color(K(v[0]), K(v[1]), K(v[2])); }
+#define K_F(x) ((float)(x))
+#define K_B(x) ((x) * (1 / 127.0f))
+#define K_UB(x) ((x) * (1 / 255.0f))
+#define K_S(x) ((x) * (1 / 32767.0f))
+#define K_US(x) ((x) * (1 / 65535.0f))
+#define K_I(x) ((float)((x) / 2147483647.0))
+#define K_UI(x) ((float)((x) / 4294967295.0))
+SEC3(f, GLfloat, K_F)
+SEC3(d, GLdouble, K_F)
+SEC3(b, GLbyte, K_B)
+SEC3(ub, GLubyte, K_UB)
+SEC3(s, GLshort, K_S)
+SEC3(us, GLushort, K_US)
+SEC3(i, GLint, K_I)
+SEC3(ui, GLuint, K_UI)
+#undef SEC3
+static WINAPI void ext_glSecondaryColorPointer(GLint size, GLenum type, GLsizei stride, const void *p)
+{
+    if (!C) return;
+    if (size != 3) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    set_array(&C->sa, size, type, stride, p);
+}
+
+/* EXT_fog_coord */
+static WINAPI void ext_glFogCoordf(GLfloat v) { x_fog_coord(v); }
+static WINAPI void ext_glFogCoordfv(const GLfloat *v) { x_fog_coord(v[0]); }
+static WINAPI void ext_glFogCoordd(GLdouble v) { x_fog_coord((float)v); }
+static WINAPI void ext_glFogCoorddv(const GLdouble *v) { x_fog_coord((float)v[0]); }
+static WINAPI void ext_glFogCoordPointer(GLenum type, GLsizei stride, const void *p)
+{
+    if (C) set_array(&C->fa, 1, type, stride, p);
+}
+
+/* ARB_window_pos */
+#define WPOS(sfx, T)                                                                                           \
+    static WINAPI void ext_glWindowPos2##sfx(T x, T y) { x_window_pos((float)x, (float)y, 0); }               \
+    static WINAPI void ext_glWindowPos2##sfx##v(const T *v) { x_window_pos((float)v[0], (float)v[1], 0); }    \
+    static WINAPI void ext_glWindowPos3##sfx(T x, T y, T z) { x_window_pos((float)x, (float)y, (float)z); }   \
+    static WINAPI void ext_glWindowPos3##sfx##v(const T *v) { x_window_pos((float)v[0], (float)v[1], (float)v[2]); }
+WPOS(f, GLfloat)
+WPOS(d, GLdouble)
+WPOS(i, GLint)
+WPOS(s, GLshort)
+#undef WPOS
+
+/* ARB_point_parameters, EXT_point_parameters */
+static WINAPI void ext_glPointParameterf(GLenum p, GLfloat v)
+{
+    float f[3] = { v, 0, 0 };
+    if (p == 0x8129) {                  /* the attenuation needs three values */
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    x_point_param(p, f);
+}
+static WINAPI void ext_glPointParameterfv(GLenum p, const GLfloat *v) { x_point_param(p, v); }
+static WINAPI void ext_glPointParameteri(GLenum p, GLint v) { ext_glPointParameterf(p, (float)v); }
+static WINAPI void ext_glPointParameteriv(GLenum p, const GLint *v)
+{
+    float f[3] = { (float)v[0], 0, 0 };
+    if (p == 0x8129) f[1] = (float)v[1], f[2] = (float)v[2];
+    x_point_param(p, f);
+}
+
+/* WGL_EXT_swap_control: the interval is kept; a frame goes to the window
+ * when it is swapped, as with an interval of 0 */
+static WINAPI BOOL ext_wglSwapIntervalEXT(int n)
+{
+    if (!C || n < 0) return FALSE;
+    C->swap_interval = n;
+    return TRUE;
+}
+static WINAPI int ext_wglGetSwapIntervalEXT(void) { return C ? C->swap_interval : 0; }
+
+/* WGL_ARB_extensions_string, WGL_EXT_extensions_string */
+static const char wgl_extensions[] = "WGL_ARB_extensions_string WGL_EXT_extensions_string WGL_EXT_swap_control";
+static WINAPI const char *ext_wglGetExtensionsStringARB(HANDLE dc) { return (void)dc, wgl_extensions; }
+static WINAPI const char *ext_wglGetExtensionsStringEXT(void) { return wgl_extensions; }
+
 #define EXT(name) { #name, (void *)ext_##name }
+#define AS(name, fn) { name, (void *)ext_##fn }
+#define CORE_EXT(name, sfx) AS(#name, name), AS(#name #sfx, name)
+#define MTC_CORE(sfx)                                                                                     \
+    AS("glMultiTexCoord1" #sfx, glMultiTexCoord1##sfx##ARB), AS("glMultiTexCoord2" #sfx, glMultiTexCoord2##sfx##ARB), \
+    AS("glMultiTexCoord3" #sfx, glMultiTexCoord3##sfx##ARB), AS("glMultiTexCoord4" #sfx, glMultiTexCoord4##sfx##ARB), \
+    AS("glMultiTexCoord1" #sfx "v", glMultiTexCoord1##sfx##vARB), AS("glMultiTexCoord2" #sfx "v", glMultiTexCoord2##sfx##vARB), \
+    AS("glMultiTexCoord3" #sfx "v", glMultiTexCoord3##sfx##vARB), AS("glMultiTexCoord4" #sfx "v", glMultiTexCoord4##sfx##vARB)
+#define SEC_ALL(sfx) CORE_EXT(glSecondaryColor3##sfx, EXT), CORE_EXT(glSecondaryColor3##sfx##v, EXT)
+#define WPOS_ALL(sfx)                                                                                     \
+    CORE_EXT(glWindowPos2##sfx, ARB), CORE_EXT(glWindowPos2##sfx##v, ARB), CORE_EXT(glWindowPos3##sfx, ARB), \
+    CORE_EXT(glWindowPos3##sfx##v, ARB)
 #define EXT_MTC(sfx)                                                                                      \
     EXT(glMultiTexCoord1##sfx##ARB), EXT(glMultiTexCoord2##sfx##ARB), EXT(glMultiTexCoord3##sfx##ARB),    \
     EXT(glMultiTexCoord4##sfx##ARB), EXT(glMultiTexCoord1##sfx##vARB), EXT(glMultiTexCoord2##sfx##vARB), \
@@ -6409,7 +7009,29 @@ static const struct {
     EXT(glGetPointervEXT),
     EXT(glBindTextureEXT), EXT(glGenTexturesEXT), EXT(glDeleteTexturesEXT), EXT(glIsTextureEXT),
     EXT(glAreTexturesResidentEXT), EXT(glPrioritizeTexturesEXT),
+    /* the multitexture calls under their 1.3 names */
+    AS("glActiveTexture", glActiveTextureARB), AS("glClientActiveTexture", glClientActiveTextureARB),
+    MTC_CORE(f), MTC_CORE(d), MTC_CORE(i), MTC_CORE(s),
+    CORE_EXT(glBlendColor, EXT), CORE_EXT(glBlendEquation, EXT), CORE_EXT(glBlendFuncSeparate, EXT),
+    AS("glBlendFuncSeparateINGR", glBlendFuncSeparate), CORE_EXT(glBlendEquationSeparate, EXT), CORE_EXT(glDrawRangeElements, EXT),
+    CORE_EXT(glMultiDrawArrays, EXT), CORE_EXT(glMultiDrawElements, EXT),
+    CORE_EXT(glLoadTransposeMatrixf, ARB), CORE_EXT(glLoadTransposeMatrixd, ARB),
+    CORE_EXT(glMultTransposeMatrixf, ARB), CORE_EXT(glMultTransposeMatrixd, ARB), CORE_EXT(glSampleCoverage, ARB),
+    SEC_ALL(f), SEC_ALL(d), SEC_ALL(b), SEC_ALL(ub), SEC_ALL(s), SEC_ALL(us), SEC_ALL(i), SEC_ALL(ui),
+    CORE_EXT(glSecondaryColorPointer, EXT),
+    CORE_EXT(glFogCoordf, EXT), CORE_EXT(glFogCoordfv, EXT), CORE_EXT(glFogCoordd, EXT), CORE_EXT(glFogCoorddv, EXT),
+    CORE_EXT(glFogCoordPointer, EXT),
+    WPOS_ALL(f), WPOS_ALL(d), WPOS_ALL(i), WPOS_ALL(s),
+    CORE_EXT(glPointParameterf, ARB), CORE_EXT(glPointParameterfv, ARB), AS("glPointParameterfEXT", glPointParameterf),
+    AS("glPointParameterfvEXT", glPointParameterfv), AS("glPointParameteri", glPointParameteri),
+    AS("glPointParameteriv", glPointParameteriv),
+    EXT(wglSwapIntervalEXT), EXT(wglGetSwapIntervalEXT), EXT(wglGetExtensionsStringARB), EXT(wglGetExtensionsStringEXT),
 };
+#undef WPOS_ALL
+#undef SEC_ALL
+#undef MTC_CORE
+#undef CORE_EXT
+#undef AS
 #undef EXT_MTC
 #undef EXT
 

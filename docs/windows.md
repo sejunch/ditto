@@ -152,10 +152,25 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
   `glGetPixelMap*`, `glPushAttrib`·`glPushClientAttrib`의 모든 비트
 - glu의 2차 곡면(구, 원기둥, 원판)
 
-확장도 있습니다. `wglGetProcAddress`로 `GL_ARB_multitexture`(텍스처 유닛 2개),
-GLQuake가 쓰는 `GL_SGIS_multitexture`, `GL_EXT_compiled_vertex_array`
-(`glLockArraysEXT`), `GL_EXT_texture_env_add`, `GL_EXT_bgra`, `GL_EXT_texture_object`의
-함수를 줍니다. 1990년대 후반 OpenGL 게임이 흔히 찾는 것들입니다.
+1.1 다음 판의 기능은 실제 윈도우 드라이버처럼 `wglGetProcAddress`로 줍니다. 같은
+함수를 1.x 정식 이름(`glBlendEquation`)과 확장 이름(`glBlendEquationEXT`) 둘 다로
+찾을 수 있고, `glGetString(GL_EXTENSIONS)`에도 적혀 있습니다. 한 판이 통째로 다
+들어가기 전까지 `GL_VERSION`은 1.1로 둡니다.
+
+- **1.2**: 묶음 픽셀 형식(`5_6_5`, `4_4_4_4_REV`, `8_8_8_8`, `2_10_10_10_REV` 등
+  12가지, 올리기와 읽기 모두), BGRA, 가장자리 고정, 기본·최대 밉맵 단계와 LOD 범위,
+  반사광 따로 더하기(`GL_SEPARATE_SPECULAR_COLOR`), 법선 크기 맞추기,
+  `glDrawRangeElements`, 블렌드 상수 색과 식(최소, 최대, 빼기, 거꾸로 빼기)
+- **1.3**: 텍스처 유닛 2개(`GL_ARB_multitexture`, GLQuake가 쓰는
+  `GL_SGIS_multitexture`도), 테두리 고정과 테두리 색, 전치 행렬
+  (`glLoadTransposeMatrixf`), 샘플 커버리지 값
+- **1.4**: 거울 반복(`GL_MIRRORED_REPEAT`), LOD 치우침(텍스처별, 유닛별),
+  `glBlendFuncSeparate`, 보조 색(`glSecondaryColor3f`, 배열도), 안개 좌표
+  (`glFogCoordf`, 배열도), `glWindowPos`, 거리에 따라 작아지는 점
+  (`glPointParameterfv`), `glMultiDrawArrays`·`glMultiDrawElements`, 밉맵 자동 생성
+- **wgl**: `wglSwapIntervalEXT`, `wglGetExtensionsStringARB`
+- 그 밖에 `GL_EXT_compiled_vertex_array`(`glLockArraysEXT`), `GL_EXT_texture_env_add`,
+  `GL_EXT_texture_object`, `GL_EXT_vertex_array`처럼 1990년대 후반 게임이 찾던 것들
 
 색 번호 모드(팔레트 창)는 없습니다. 윈도우의 픽셀 형식이 모두 RGBA이기 때문이고,
 색 번호 그림은 `glDrawPixels`에서 픽셀 지도를 거쳐 RGBA로 바뀝니다.
@@ -167,11 +182,12 @@ GLQuake가 쓰는 `GL_SGIS_multitexture`, `GL_EXT_compiled_vertex_array`
 24비트 정수입니다. 정확한 길과의 차이는 255단계 중 한두 단계이고,
 `DITTO_GL_EXACT=1`을 주면 모든 화소가 정확한 길을 탑니다.
 
-`glcheck.exe`(`user/w64/test/glcheck.c`)가 94가지를 그려서 `glReadPixels`로
+`glcheck.exe`(`user/w64/test/glcheck.c`)가 112가지를 그려서 `glReadPixels`로
 읽어 맞춰 봅니다. 공유 변에 빈틈이나 두 번 칠한 화소가 없는지, 깊이 값,
 밉맵 단계 선택, 빛의 세기, 안개, 리스트, 배열, 스텐실 그림자 볼륨, 클리핑 평면,
 멀티텍스처, 누적 버퍼, 선택 모드의 맞은 기록, 피드백 값, 이밸류에이터 곡면,
-픽셀 전송, 앞 버퍼 같은 것들입니다. 빠른 길과 정확한 길(`DITTO_GL_EXACT=1`) 모두,
+픽셀 전송, 앞 버퍼, 묶음 픽셀, 거울 반복과 테두리 색, LOD 치우침, 블렌드 식,
+보조 색과 반사광, 안개 좌표, 점 감쇠 같은 것들입니다. 빠른 길과 정확한 길(`DITTO_GL_EXACT=1`) 모두,
 호스트에서도 Ditto 안에서도 통과합니다(`make check-pe`).
 
 ### OpenGL판 "빛 동굴"
@@ -204,7 +220,7 @@ QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터
 ```sh
 $ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (OpenGL 판)"
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
-$ glcheck.exe                          # OpenGL 검사 94가지
+$ glcheck.exe                          # OpenGL 검사 112가지
 ```
 
 ## DLL
@@ -290,9 +306,9 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 
 솔직하게 적습니다.
 
-- **DirectX, Vulkan, OpenGL 1.2 이상**: 없습니다. OpenGL은 1.1 전체와 1990년대
-  후반 게임이 쓰던 확장 몇 가지까지를 CPU로 그립니다(위). 3D 텍스처, 색 번호
-  모드, 셰이더는 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
+- **DirectX, Vulkan, OpenGL 1.5 이상 전체**: 없습니다. OpenGL은 1.1 전체와
+  1.2~1.4의 대부분을 CPU로 그립니다(위). 3D 텍스처, 큐브맵, 압축 텍스처, 텍스처
+  combine, 버텍스 버퍼, 색 번호 모드, 셰이더는 아직 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
   가속도 없어서 빠르지 않습니다.
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,

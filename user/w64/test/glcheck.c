@@ -520,6 +520,399 @@ static void gl11_rest(void)
     check(align == 4 && cdepth == 1 && glGetError() == GL_NO_ERROR, "glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT)");
 }
 
+/* ---- OpenGL 1.2 to 1.4, through wglGetProcAddress ---- */
+#define X_UNSIGNED_SHORT_5_6_5 0x8363
+#define X_UNSIGNED_SHORT_4_4_4_4_REV 0x8365
+#define X_UNSIGNED_INT_8_8_8_8 0x8035
+#define X_MIRRORED_REPEAT 0x8370
+#define X_CLAMP_TO_BORDER 0x812D
+#define X_TEXTURE_BASE_LEVEL 0x813C
+#define X_TEXTURE_MAX_LEVEL 0x813D
+#define X_TEXTURE_MIN_LOD 0x813A
+#define X_TEXTURE_LOD_BIAS 0x8501
+#define X_TEXTURE_FILTER_CONTROL 0x8500
+#define X_CONSTANT_COLOR 0x8001
+#define X_FUNC_ADD 0x8006
+#define X_MIN 0x8007
+#define X_MAX 0x8008
+#define X_BLEND_EQUATION 0x8009
+#define X_FUNC_SUBTRACT 0x800A
+#define X_FUNC_REVERSE_SUBTRACT 0x800B
+#define X_BLEND_COLOR 0x8005
+#define X_COLOR_SUM 0x8458
+#define X_CURRENT_SECONDARY_COLOR 0x8459
+#define X_LIGHT_MODEL_COLOR_CONTROL 0x81F8
+#define X_SINGLE_COLOR 0x81F9
+#define X_SEPARATE_SPECULAR_COLOR 0x81FA
+#define X_FOG_COORDINATE_SOURCE 0x8450
+#define X_FOG_COORDINATE 0x8451
+#define X_FRAGMENT_DEPTH 0x8452
+#define X_FOG_COORDINATE_ARRAY 0x8457
+#define X_SECONDARY_COLOR_ARRAY 0x845E
+#define X_POINT_SIZE_MAX 0x8127
+#define X_POINT_DISTANCE_ATTENUATION 0x8129
+
+typedef void(WINAPI *PF4F)(GLfloat, GLfloat, GLfloat, GLfloat);
+typedef void(WINAPI *PF3F)(GLfloat, GLfloat, GLfloat);
+typedef void(WINAPI *PF1F)(GLfloat);
+typedef void(WINAPI *PF1E)(GLenum);
+typedef void(WINAPI *PF4E)(GLenum, GLenum, GLenum, GLenum);
+typedef void(WINAPI *PF2I)(GLint, GLint);
+typedef void(WINAPI *PFEFV)(GLenum, const GLfloat *);
+typedef void(WINAPI *PFEF)(GLenum, GLfloat);
+typedef void(WINAPI *PFMAT)(const GLfloat *);
+typedef void(WINAPI *PFPTR3)(GLint, GLenum, GLsizei, const void *);
+typedef void(WINAPI *PFPTR2)(GLenum, GLsizei, const void *);
+typedef void(WINAPI *PFRANGE)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *);
+typedef void(WINAPI *PFMULTI)(GLenum, const GLint *, const GLsizei *, GLsizei);
+typedef int(WINAPI *PFSWAP)(int);
+typedef int(WINAPI *PFGETSWAP)(void);
+typedef const char *(WINAPI *PFEXTS)(void *);
+
+static void *gp(const char *n) { return wglGetProcAddress(n); }
+
+/* a 2D texture from pixels as given, nearest filtering, bound and on */
+static GLuint tex2(int w, int h, GLenum format, GLenum type, const void *p)
+{
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, format, type, p);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+    return t;
+}
+
+/* a quad from (x0, y0) to (x1, y1) with s from s0 to s1 */
+static void squad(float x0, float y0, float x1, float y1, float s0, float s1)
+{
+    glBegin(GL_QUADS);
+    glTexCoord2f(s0, 0), glVertex2f(x0, y0);
+    glTexCoord2f(s1, 0), glVertex2f(x1, y0);
+    glTexCoord2f(s1, 1), glVertex2f(x1, y1);
+    glTexCoord2f(s0, 1), glVertex2f(x0, y1);
+    glEnd();
+}
+
+static void gl12_14(void)
+{
+    /* packed pixels (1.2): 5_6_5, 4_4_4_4_REV in BGRA order, 8_8_8_8 */
+    reset();
+    static const unsigned short p565[2] = { 0xF800, 0x001F };   /* red, blue */
+    GLuint t = tex2(2, 1, GL_RGB, X_UNSIGNED_SHORT_5_6_5, p565);
+    squad(0, 0, 40, 10, 0, 1);
+    static const unsigned short p4444[2] = { 0xF0F0, 0xFF00 }; /* B0 G15 R0 A15: green; R15 A15: red */
+    tex2(2, 1, GL_BGRA, X_UNSIGNED_SHORT_4_4_4_4_REV, p4444);
+    squad(0, 10, 40, 20, 0, 1);
+    static const unsigned p8888[2] = { 0xFF0000FFu, 0x00FF00FFu };  /* R in the top byte: red, green */
+    tex2(2, 1, GL_RGBA, X_UNSIGNED_INT_8_8_8_8, p8888);
+    squad(0, 20, 40, 30, 0, 1);
+    unsigned short back = 0;
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(5, 5, 1, 1, GL_RGB, X_UNSIGNED_SHORT_5_6_5, &back);
+    check(px(5, 5) == 0xFF0000 && px(35, 5) == 0x0000FF && px(5, 15) == 0x00FF00 && px(35, 15) == 0xFF0000 &&
+              px(5, 25) == 0xFF0000 && px(35, 25) == 0x00FF00 && back == 0xF800,
+          "묶음 픽셀 형식 (5_6_5, 4_4_4_4_REV, 8_8_8_8, 읽기)");
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+
+    /* mirrored repeat and the border colour (1.4, 1.3) */
+    reset();
+    static const unsigned char rb[8] = { 255, 0, 0, 255, 0, 0, 255, 255 };
+    tex2(2, 1, GL_RGBA, GL_UNSIGNED_BYTE, rb);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, X_MIRRORED_REPEAT);
+    squad(0, 0, 80, 10, 0, 2);
+    check(px(10, 5) == 0xFF0000 && px(30, 5) == 0x0000FF && px(50, 5) == 0x0000FF && px(70, 5) == 0xFF0000,
+          "GL_MIRRORED_REPEAT: 텍스처가 거울처럼 되풀이됨");
+    static const float green[4] = { 0, 1, 0, 1 };
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, X_CLAMP_TO_BORDER);
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, green);
+    squad(0, 10, 80, 20, 0, 2);
+    float bc[4] = { 0, 0, 0, 0 };
+    glGetTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, bc);
+    check(px(10, 15) == 0xFF0000 && px(30, 15) == 0x0000FF && px(50, 15) == 0x00FF00 && px(70, 15) == 0x00FF00 &&
+              bc[1] == 1 && bc[0] == 0,
+          "GL_CLAMP_TO_BORDER와 테두리 색");
+
+    /* levels: the base level, the LOD bias and the smallest LOD (1.2, 1.4) */
+    reset();
+    static unsigned char l0[4 * 4 * 4], l1[2 * 2 * 4], l2[4];
+    for (int i = 0; i < 16; i++) l0[i * 4] = 255, l0[i * 4 + 3] = 255;
+    for (int i = 0; i < 4; i++) l1[i * 4 + 1] = 255, l1[i * 4 + 3] = 255;
+    l2[2] = 255, l2[3] = 255;
+    GLuint lt = tex2(4, 4, GL_RGBA, GL_UNSIGNED_BYTE, l0);
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, l1);
+    glTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, l2);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    squad(0, 0, 4, 4, 0, 1);                            /* one texel a pixel: level 0 */
+    unsigned lod0 = px(1, 1);
+    glTexParameterf(GL_TEXTURE_2D, X_TEXTURE_LOD_BIAS, 1);
+    squad(10, 0, 14, 4, 0, 1);                          /* biased by one: level 1 */
+    unsigned lod1 = px(11, 1);
+    glTexEnvf(X_TEXTURE_FILTER_CONTROL, X_TEXTURE_LOD_BIAS, 1);
+    squad(20, 0, 24, 4, 0, 1);                          /* and the unit's bias too: level 2 */
+    unsigned lod2 = px(21, 1);
+    glTexEnvf(X_TEXTURE_FILTER_CONTROL, X_TEXTURE_LOD_BIAS, 0);
+    glTexParameterf(GL_TEXTURE_2D, X_TEXTURE_LOD_BIAS, 0);
+    glTexParameterf(GL_TEXTURE_2D, X_TEXTURE_MIN_LOD, 2);
+    squad(30, 0, 34, 4, 0, 1);                          /* never finer than level 2 */
+    unsigned minlod = px(31, 1);
+    glTexParameterf(GL_TEXTURE_2D, X_TEXTURE_MIN_LOD, -1000);
+    glTexParameteri(GL_TEXTURE_2D, X_TEXTURE_BASE_LEVEL, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    squad(40, 0, 44, 4, 0, 1);                          /* level 1 is the texture now */
+    unsigned base = px(41, 1);
+    GLint bl = 0;
+    glGetTexParameteriv(GL_TEXTURE_2D, X_TEXTURE_BASE_LEVEL, &bl);
+    check(lod0 == 0xFF0000 && lod1 == 0x00FF00 && lod2 == 0x0000FF && minlod == 0x0000FF && base == 0x00FF00 && bl == 1,
+          "밉맵 단계: LOD 치우침, 최소 LOD, 기본 단계");
+    if (lod0 != 0xFF0000 || lod1 != 0x00FF00 || lod2 != 0x0000FF || minlod != 0x0000FF || base != 0x00FF00)
+        printf("    (%06X %06X %06X %06X %06X)\n", lod0, lod1, lod2, minlod, base);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &lt);
+    glDeleteTextures(1, &t);
+
+    /* blending (1.2's imaging subset, 1.4): equations, a constant colour,
+     * separate factors for alpha */
+    PF1E eq = (PF1E)gp("glBlendEquation");
+    PF4F bcol = (PF4F)gp("glBlendColor");
+    PF4E bsep = (PF4E)gp("glBlendFuncSeparate");
+    check(eq && bcol && bsep && gp("glBlendEquationEXT") && gp("glBlendFuncSeparateEXT"),
+          "glBlendEquation, glBlendColor, glBlendFuncSeparate를 찾음");
+    if (eq && bcol && bsep) {
+        reset();
+        glClearColor(0.5f, 0.5f, 0.5f, 0.25f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        glColor3f(0.25f, 0.75f, 0);
+        static const GLenum eqs[4] = { X_FUNC_SUBTRACT, X_FUNC_REVERSE_SUBTRACT, X_MIN, X_MAX };
+        for (int i = 0; i < 4; i++) {
+            eq(eqs[i]);
+            squad(i * 10.0f, 0, i * 10.0f + 10, 10, 0, 1);
+        }
+        GLint e = 0;
+        glGetIntegerv(X_BLEND_EQUATION, &e);
+        eq(X_FUNC_ADD);
+        unsigned a = px(5, 5), b = px(15, 5), c = px(25, 5), d = px(35, 5);
+        check(near(a, 0x003F00, 2) && near(b, 0x400080, 2) && near(c, 0x408000, 2) && near(d, 0x80BF80, 2) &&
+                  e == X_MAX,
+              "블렌드 식: 빼기, 거꾸로 빼기, 최소, 최대");
+        if (!near(a, 0x003F00, 2) || !near(b, 0x400080, 2) || !near(c, 0x408000, 2) || !near(d, 0x80BF80, 2))
+            printf("    (%06X %06X %06X %06X)\n", a, b, c, d);
+
+        bcol(1, 0.5f, 0, 1);
+        glBlendFunc(X_CONSTANT_COLOR, GL_ZERO);
+        glColor3f(1, 1, 1);
+        squad(50, 0, 60, 10, 0, 1);
+        float bc2[4] = { 0, 0, 0, 0 };
+        glGetFloatv(X_BLEND_COLOR, bc2);
+        check(near(px(55, 5), 0xFF8000, 1) && bc2[1] == 0.5f, "상수 블렌드 색 (GL_CONSTANT_COLOR)");
+
+        /* the colour replaced, the alpha kept */
+        bsep(GL_ONE, GL_ZERO, GL_ZERO, GL_ONE);
+        glColor4f(1, 0, 0, 1);
+        squad(70, 0, 80, 10, 0, 1);
+        unsigned char rgba[4] = { 0, 0, 0, 0 };
+        glReadPixels(75, 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        check(rgba[0] == 255 && rgba[1] == 0 && rgba[3] >= 63 && rgba[3] <= 65, "색과 알파를 따로 섞기 (glBlendFuncSeparate)");
+        glBlendFunc(GL_ONE, GL_ZERO);
+        glDisable(GL_BLEND);
+    }
+
+    /* the secondary colour, added after texturing (1.4) */
+    PF3F sec = (PF3F)gp("glSecondaryColor3f");
+    PF1F fogc = (PF1F)gp("glFogCoordf");
+    PFPTR3 secp = (PFPTR3)gp("glSecondaryColorPointer");
+    PFPTR2 fogp = (PFPTR2)gp("glFogCoordPointer");
+    check(sec && fogc && secp && fogp && gp("glSecondaryColor3ubEXT") && gp("glFogCoordfEXT"),
+          "보조 색과 안개 좌표 함수를 찾음");
+    if (sec && fogc && secp && fogp) {
+        reset();
+        glColor3f(0.5f, 0, 0);
+        sec(0, 0.5f, 0);
+        squad(0, 0, 10, 10, 0, 1);
+        glEnable(X_COLOR_SUM);
+        squad(10, 0, 20, 10, 0, 1);
+        float cs[4] = { 0, 0, 0, 0 };
+        glGetFloatv(X_CURRENT_SECONDARY_COLOR, cs);
+        check(near(px(5, 5), 0x800000, 1) && near(px(15, 5), 0x808000, 1) && glIsEnabled(X_COLOR_SUM) && cs[1] == 0.5f,
+              "보조 색을 더하기 (GL_COLOR_SUM)");
+        glDisable(X_COLOR_SUM);
+
+        /* lit, with a black texture: the specular light only shows when
+         * it is kept apart and added after the texture */
+        static const unsigned char black[4] = { 0, 0, 0, 255 };
+        GLuint bt = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, black);
+        static const float dir[4] = { 0, 0, 1, 0 }, one[4] = { 1, 1, 1, 1 }, none[4] = { 0, 0, 0, 1 };
+        glEnable(GL_LIGHTING);
+        glEnable(GL_LIGHT0);
+        glLightfv(GL_LIGHT0, GL_POSITION, dir);
+        glLightfv(GL_LIGHT0, GL_SPECULAR, one);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, one);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, none);
+        glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0);
+        glNormal3f(0, 0, 1);
+        squad(30, 0, 40, 10, 0, 1);
+        glLightModeli(X_LIGHT_MODEL_COLOR_CONTROL, X_SEPARATE_SPECULAR_COLOR);
+        squad(40, 0, 50, 10, 0, 1);
+        GLint ctl = 0;
+        glGetIntegerv(X_LIGHT_MODEL_COLOR_CONTROL, &ctl);
+        check(px(35, 5) == 0x000000 && near(px(45, 5), 0xFFFFFF, 1) && ctl == X_SEPARATE_SPECULAR_COLOR,
+              "반사광을 텍스처 뒤에 더하기 (GL_SEPARATE_SPECULAR_COLOR)");
+        glLightModeli(X_LIGHT_MODEL_COLOR_CONTROL, X_SINGLE_COLOR);
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, none);
+        glDisable(GL_LIGHT0);
+        glDisable(GL_LIGHTING);
+        glDisable(GL_TEXTURE_2D);
+        glDeleteTextures(1, &bt);
+
+        /* fog by a coordinate given with the vertex */
+        reset();
+        static const float blue[4] = { 0, 0, 1, 1 };
+        glEnable(GL_FOG);
+        glFogi(GL_FOG_MODE, GL_LINEAR);
+        glFogf(GL_FOG_START, 0);
+        glFogf(GL_FOG_END, 10);
+        glFogfv(GL_FOG_COLOR, blue);
+        squad(0, 0, 10, 10, 0, 1);                      /* by depth: at the eye, no fog */
+        glFogi(X_FOG_COORDINATE_SOURCE, X_FOG_COORDINATE);
+        fogc(5);
+        squad(10, 0, 20, 10, 0, 1);                     /* half way */
+        GLint src = 0;
+        glGetIntegerv(X_FOG_COORDINATE_SOURCE, &src);
+        check(px(5, 5) == 0xFFFFFF && near(px(15, 5), 0x8080FF, 1) && src == X_FOG_COORDINATE,
+              "안개 좌표 (GL_FOG_COORDINATE)");
+
+        /* both from arrays */
+        static const float vx[8] = { 30, 0, 40, 0, 40, 10, 30, 10 };
+        static const float fc[4] = { 10, 10, 10, 10 };              /* all fog */
+        static const unsigned char sc[12] = { 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0 };
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 0, vx);
+        glEnableClientState(X_FOG_COORDINATE_ARRAY);
+        fogp(GL_FLOAT, 0, fc);
+        glDrawArrays(GL_QUADS, 0, 4);
+        glDisableClientState(X_FOG_COORDINATE_ARRAY);
+        glDisable(GL_FOG);
+        glFogi(X_FOG_COORDINATE_SOURCE, X_FRAGMENT_DEPTH);
+        glTranslatef(20, 0, 0);
+        glColor3f(1, 0, 0);
+        glEnable(X_COLOR_SUM);
+        glEnableClientState(X_SECONDARY_COLOR_ARRAY);
+        secp(3, GL_UNSIGNED_BYTE, 0, sc);
+        glDrawArrays(GL_QUADS, 0, 4);
+        glDisableClientState(X_SECONDARY_COLOR_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glDisable(X_COLOR_SUM);
+        glLoadIdentity();
+        check(px(35, 5) == 0x0000FF && px(55, 5) == 0xFFFF00, "안개 좌표와 보조 색을 배열로");
+
+        /* in a display list */
+        GLuint dl = glGenLists(1);
+        glNewList(dl, GL_COMPILE);
+        sec(0.25f, 0.5f, 1);
+        glEndList();
+        sec(0, 0, 0);
+        glCallList(dl);
+        glGetFloatv(X_CURRENT_SECONDARY_COLOR, cs);
+        glDeleteLists(dl, 1);
+        sec(0, 0, 0);
+        check(cs[0] == 0.25f && cs[2] == 1, "디스플레이 리스트 안의 glSecondaryColor");
+    }
+
+    /* the raster position in window coordinates (1.4) */
+    PF2I wpos = (PF2I)gp("glWindowPos2i");
+    if (wpos) {
+        reset();
+        static const unsigned char red4[16] = { 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 };
+        glMatrixMode(GL_MODELVIEW);
+        glTranslatef(1000, 1000, 0);                    /* the matrices don't matter */
+        wpos(20, 30);
+        glDrawPixels(2, 2, GL_RGBA, GL_UNSIGNED_BYTE, red4);
+        float rp[4] = { 0, 0, 0, 0 };
+        glGetFloatv(GL_CURRENT_RASTER_POSITION, rp);
+        glLoadIdentity();
+        check(px(20, 30) == 0xFF0000 && px(21, 31) == 0xFF0000 && rp[0] == 20 && rp[1] == 30, "glWindowPos2i");
+    } else
+        check(0, "glWindowPos2i");
+
+    /* points that shrink with distance (1.4) */
+    PFEFV pparam = (PFEFV)gp("glPointParameterfv");
+    PFEF pparamf = (PFEF)gp("glPointParameterf");
+    if (pparam && pparamf) {
+        reset();
+        glMatrixMode(GL_PROJECTION);
+        glLoadIdentity();
+        glOrtho(-80, 80, -60, 60, -10, 10);
+        glMatrixMode(GL_MODELVIEW);
+        glPointSize(8);
+        glBegin(GL_POINTS);
+        glVertex3f(0, 0, -2);
+        glEnd();
+        int big = px(83, 60) == 0xFFFFFF;
+        glClear(GL_COLOR_BUFFER_BIT);
+        static const float att[3] = { 0, 0, 1 };        /* 1 / d^2: two away, half the size */
+        pparam(X_POINT_DISTANCE_ATTENUATION, att);
+        glBegin(GL_POINTS);
+        glVertex3f(0, 0, -2);
+        glEnd();
+        int half = px(81, 60) == 0xFFFFFF && px(83, 60) == 0;
+        glClear(GL_COLOR_BUFFER_BIT);
+        pparamf(X_POINT_SIZE_MAX, 2);
+        glBegin(GL_POINTS);
+        glVertex3f(0, 0, -2);
+        glEnd();
+        int capped = px(80, 60) == 0xFFFFFF && px(81, 60) == 0;
+        static const float att1[3] = { 1, 0, 0 };
+        pparam(X_POINT_DISTANCE_ATTENUATION, att1);
+        pparamf(X_POINT_SIZE_MAX, 64);
+        glPointSize(1);
+        check(big && half && capped, "점 크기 감쇠와 최대 크기 (glPointParameterfv)");
+    } else
+        check(0, "glPointParameterfv");
+
+    /* rows first, and several draws in one call */
+    PFMAT ltm = (PFMAT)gp("glLoadTransposeMatrixf");
+    PFRANGE range = (PFRANGE)gp("glDrawRangeElements");
+    PFMULTI multi = (PFMULTI)gp("glMultiDrawArrays");
+    if (ltm && range && multi) {
+        reset();
+        static const float tm[16] = { 1, 0, 0, 10, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };   /* x + 10 */
+        ltm(tm);
+        float mv[16];
+        glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+        static const float v2[16] = { 0, 0, 10, 0, 10, 10, 0, 10, 30, 0, 40, 0, 40, 10, 30, 10 };
+        static const unsigned short idx[4] = { 4, 5, 6, 7 };
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 0, v2);
+        static const GLint first[2] = { 0, 4 };
+        static const GLsizei count[2] = { 4, 4 };
+        multi(GL_QUADS, first, count, 2);
+        int both = px(15, 5) == 0xFFFFFF && px(45, 5) == 0xFFFFFF && px(30, 5) == 0;
+        glClear(GL_COLOR_BUFFER_BIT);
+        range(GL_QUADS, 4, 7, 4, GL_UNSIGNED_SHORT, idx);
+        int ranged = px(45, 5) == 0xFFFFFF && px(15, 5) == 0;
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glLoadIdentity();
+        check(mv[12] == 10 && both && ranged, "glLoadTransposeMatrixf, glMultiDrawArrays, glDrawRangeElements");
+    } else
+        check(0, "glLoadTransposeMatrixf, glMultiDrawArrays, glDrawRangeElements");
+
+    /* the names a game looks up, and wgl's */
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    PFEXTS wext = (PFEXTS)gp("wglGetExtensionsStringARB");
+    PFSWAP swap = (PFSWAP)gp("wglSwapIntervalEXT");
+    PFGETSWAP getswap = (PFGETSWAP)gp("wglGetSwapIntervalEXT");
+    int sw = swap && getswap && swap(1) && getswap() == 1;
+    if (swap) swap(0);
+    check(ext && strstr(ext, "GL_EXT_blend_minmax") && strstr(ext, "GL_ARB_texture_mirrored_repeat") && wext &&
+              strstr(wext(wglGetCurrentDC()), "WGL_EXT_swap_control") && sw && gp("glActiveTexture") &&
+              gp("glMultiTexCoord2fv") && !gp("glNoSuchFunction"),
+          "확장 문자열, wglGetExtensionsStringARB, wglSwapIntervalEXT, 1.3 이름");
+}
+
 static LRESULT WINAPI proc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
 
 static int run(void)
@@ -1256,6 +1649,7 @@ static int run(void)
     }
 
     gl11_rest();
+    gl12_14();
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();

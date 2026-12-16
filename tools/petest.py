@@ -270,7 +270,7 @@ def main():
                 out, st = vm.run("/mnt/glcheck.exe", 300)
                 m = re.search(r"glcheck: (\d+)개 통과, (\d+)개 실패", out)
                 passed = int(m.group(1)) if m else 0
-                if st == 0 and m and m.group(2) == "0" and passed >= 94:
+                if st == 0 and m and m.group(2) == "0" and passed >= 112:
                     ok(f"glcheck.exe (OpenGL 1.1 through opengl32 and glu32, read back with glReadPixels): {passed} checks passed")
                 else:
                     fail(f"glcheck.exe (status {st})", out)
