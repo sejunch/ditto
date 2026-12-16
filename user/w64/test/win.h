@@ -223,5 +223,16 @@ IMP UINT WINAPI GetACP(void);
 IMP void WINAPI RtlCaptureContext(void *);
 IMP NTSTATUS WINAPI RtlGetVersion(void *);
 IMP WORD WINAPI RtlCaptureStackBackTrace(DWORD, DWORD, void **, DWORD *);
+IMP DWORD WINAPI GetCurrentProcessId(void);
+/* advapi32, shell32 and psapi: the user, the registry, random numbers,
+   known folders and the process list */
+IMP BOOL WINAPI GetUserNameA(char *, DWORD *);
+IMP long WINAPI RegOpenKeyExA(HANDLE, const char *, DWORD, DWORD, HANDLE *);
+IMP long WINAPI RegCloseKey(HANDLE);
+IMP BOOL WINAPI CryptAcquireContextA(ULONG_PTR *, const char *, const char *, DWORD, DWORD);
+IMP BOOL WINAPI CryptGenRandom(ULONG_PTR, DWORD, BYTE *);
+IMP BOOL WINAPI CryptReleaseContext(ULONG_PTR, DWORD);
+IMP long WINAPI SHGetFolderPathA(HANDLE, int, HANDLE, DWORD, char *);
+IMP BOOL WINAPI EnumProcesses(DWORD *, DWORD, DWORD *);
 
 #endif

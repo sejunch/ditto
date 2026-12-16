@@ -22,6 +22,7 @@
 #include <strings.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1346,6 +1347,115 @@ WINAPI BOOL advapi32_GetUserNameW(WCHAR *buf, DWORD *size)
     return r;
 }
 
+WINAPI BOOL advapi32_GetUserNameA(char *buf, DWORD *size)
+{
+    const char *u = getenv("USER");
+    if (!u) u = "user";
+    size_t len = strlen(u);
+    if (!buf || *size < len + 1) {
+        *size = len + 1;
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, u, len + 1);
+    *size = len + 1;
+    return TRUE;
+}
+
+/* The registry: Ditto keeps none, so every key reads as absent and
+   programs take their defaults, as on a freshly installed Windows. */
+WINAPI LONG advapi32_RegOpenKeyExA(HANDLE key, const char *sub, DWORD opt, DWORD sam, HANDLE *out)
+{
+    if (out) *out = NULL;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+WINAPI LONG advapi32_RegOpenKeyExW(HANDLE key, const WCHAR *sub, DWORD opt, DWORD sam, HANDLE *out)
+{
+    if (out) *out = NULL;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+WINAPI LONG advapi32_RegQueryValueExA(HANDLE key, const char *name, DWORD *res, DWORD *type, BYTE *data, DWORD *len)
+{
+    return ERROR_FILE_NOT_FOUND;
+}
+
+WINAPI LONG advapi32_RegQueryValueExW(HANDLE key, const WCHAR *name, DWORD *res, DWORD *type, BYTE *data, DWORD *len)
+{
+    return ERROR_FILE_NOT_FOUND;
+}
+
+WINAPI LONG advapi32_RegCloseKey(HANDLE key)
+{
+    return 0;
+}
+
+/* shell32: the folders programs keep their files in, from the
+   environment winrun sets up (APPDATA and the rest) */
+WINAPI LONG shell32_SHGetFolderPathA(HANDLE hwnd, int csidl, HANDLE token, DWORD flags, char *out)
+{
+    const char *v = NULL;
+    switch (csidl & 0xff) {
+    case 0x1a: v = env_get("APPDATA"); break;           /* CSIDL_APPDATA */
+    case 0x1c: v = env_get("LOCALAPPDATA"); break;      /* CSIDL_LOCAL_APPDATA */
+    case 0x05: case 0x28: v = env_get("USERPROFILE"); break;    /* Documents, profile */
+    case 0x26: case 0x2a: v = "C:\\Program Files"; break;
+    case 0x24: v = "C:\\Windows"; break;
+    }
+    if (!v) return (LONG)0x80070057;                    /* E_INVALIDARG */
+    snprintf(out, 260, "%s", v);
+    if (csidl & 0x8000) {                               /* CSIDL_FLAG_CREATE */
+        char *u = win_to_unix(out);
+        for (char *c = u + 1; *c; c++)
+            if (*c == '/') { *c = 0; mkdir(u, 0755); *c = '/'; }
+        mkdir(u, 0755);
+        free(u);
+    }
+    return 0;
+}
+
+/* ShellExecute opens a document or web page with its program; Ditto has
+   no file associations, so it says the file has no program (SE_ERR_NOASSOC) */
+WINAPI HANDLE shell32_ShellExecuteA(HANDLE hwnd, const char *op, const char *file, const char *params, const char *dir, int show)
+{
+    return (HANDLE)(intptr_t)31;
+}
+
+WINAPI HANDLE shell32_ShellExecuteW(HANDLE hwnd, const WCHAR *op, const WCHAR *file, const WCHAR *params, const WCHAR *dir, int show)
+{
+    return (HANDLE)(intptr_t)31;
+}
+
+/* EnumProcesses: the process ids in /proc */
+WINAPI BOOL k32_K32EnumProcesses(DWORD *ids, DWORD cb, DWORD *needed)
+{
+    DIR *d = opendir("/proc");
+    DWORD n = 0, max = cb / sizeof(DWORD);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            char *end;
+            long pid = strtol(e->d_name, &end, 10);
+            if (*end || pid <= 0) continue;
+            if (n < max) ids[n] = (DWORD)pid;
+            n++;
+        }
+        closedir(d);
+    } else if (max) {
+        ids[0] = getpid();
+        n = 1;
+    }
+    if (n > max) n = max;
+    if (needed) *needed = n * sizeof(DWORD);
+    return TRUE;
+}
+
+WINAPI BOOL psapi_EnumProcesses(DWORD *ids, DWORD cb, DWORD *needed)
+{
+    return k32_K32EnumProcesses(ids, cb, needed);
+}
+
 WINAPI BOOL advapi32_OpenProcessToken(HANDLE p, DWORD access, HANDLE *out)
 {
     *out = (HANDLE)(intptr_t)-4;    /* the current process's token, as a pseudo handle */
@@ -1522,6 +1632,30 @@ WINAPI BOOL bcp_ProcessPrng(void *buf, SIZE_T n)
 WINAPI BOOL advapi32_SystemFunction036(void *buf, ULONG n)
 {
     fill_random(buf, n);
+    return TRUE;
+}
+
+/* CryptoAPI, as far as programs use it to seed random numbers */
+WINAPI BOOL advapi32_CryptAcquireContextA(ULONG_PTR *prov, const char *cont, const char *name, DWORD type, DWORD flags)
+{
+    *prov = 1;
+    return TRUE;
+}
+
+WINAPI BOOL advapi32_CryptAcquireContextW(ULONG_PTR *prov, const WCHAR *cont, const WCHAR *name, DWORD type, DWORD flags)
+{
+    *prov = 1;
+    return TRUE;
+}
+
+WINAPI BOOL advapi32_CryptGenRandom(ULONG_PTR prov, DWORD n, BYTE *buf)
+{
+    fill_random(buf, n);
+    return TRUE;
+}
+
+WINAPI BOOL advapi32_CryptReleaseContext(ULONG_PTR prov, DWORD flags)
+{
     return TRUE;
 }
 

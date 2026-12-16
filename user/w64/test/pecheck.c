@@ -474,6 +474,57 @@ static void check_seh(void)
     check(nf >= 2, "RtlCaptureStackBackTrace");
 }
 
+/* ---- the user, the registry, random numbers, folders, processes ---- */
+
+#define ERROR_INSUFFICIENT_BUFFER 122
+
+static int cstrlen(const char *s)
+{
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void check_system(void)
+{
+    char name[64];
+    DWORD size = 1;
+    check(!GetUserNameA(name, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size > 1,
+          "GetUserNameA는 버퍼가 작으면 필요한 크기를 알려 줌");
+    size = sizeof name;
+    check(GetUserNameA(name, &size) && name[0] && size == (DWORD)cstrlen(name) + 1, "GetUserNameA");
+
+    HANDLE key = (HANDLE)1;
+    long r = RegOpenKeyExA((HANDLE)(ULONG_PTR)0x80000002u, "SOFTWARE\\Ditto\\없는 키", 0, 0x20019, &key);
+    check(r == 2, "없는 레지스트리 키는 ERROR_FILE_NOT_FOUND");
+    check(RegCloseKey(key) == 0, "RegCloseKey");
+
+    ULONG_PTR prov = 0;
+    check(CryptAcquireContextA(&prov, NULL, NULL, 1, 0xF0000000u) && prov, "CryptAcquireContextA");
+    BYTE a[32] = {0}, b[32] = {0};
+    check(CryptGenRandom(prov, sizeof a, a) && CryptGenRandom(prov, sizeof b, b), "CryptGenRandom");
+    int same = 0, zero = 0;
+    for (unsigned i = 0; i < sizeof a; i++) same += a[i] == b[i], zero += a[i] == 0;
+    check(same < 8 && zero < 8, "CryptGenRandom이 매번 다른 바이트를 줌");
+    check(CryptReleaseContext(prov, 0), "CryptReleaseContext");
+
+    char dir[260];
+    WCHAR wenv[260];
+    char env[260];
+    check(SHGetFolderPathA(NULL, 0x1a, NULL, 0, dir) == 0, "SHGetFolderPathA(CSIDL_APPDATA)");
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", wenv, 260);
+    env[0] = 0;
+    if (n) WideCharToMultiByte(65001, 0, wenv, -1, env, sizeof env, NULL, NULL);
+    check(n && ceq(dir, env), "CSIDL_APPDATA는 APPDATA 환경 변수와 같음");
+    check(SHGetFolderPathA(NULL, 0x7f, NULL, 0, dir) != 0, "모르는 폴더 번호는 오류");
+
+    DWORD ids[1024], needed = 0, me = GetCurrentProcessId();
+    BOOL ok = EnumProcesses(ids, sizeof ids, &needed);
+    int found = 0;
+    for (DWORD i = 0; ok && i < needed / sizeof(DWORD); i++) found |= ids[i] == me;
+    check(ok && needed >= sizeof(DWORD) && found, "EnumProcesses가 자기 프로세스를 찾음");
+}
+
 /* ---- processes and pipes ---- */
 
 static void check_process(const WCHAR *self)
@@ -558,6 +609,7 @@ void start(void)
     check_memory();
     check_threads();
     check_seh();
+    check_system();
     check_process(argv[0]);
     put("검사 ");
     putn(checks);

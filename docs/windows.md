@@ -46,7 +46,7 @@ ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Py
    없으면 다른 곳에 올려 재배치합니다. 가져오는 함수를 이름이나 서수로 묶고,
    지연 로드(delay-load) 가져오기도 처음에 한꺼번에 묶습니다.
 2. **시스템 DLL** (`exports.c`): kernel32, kernelbase, ntdll, advapi32,
-   bcrypt, userenv, shell32, user32, shlwapi, ws2_32, ole32, 그리고 C 런타임
+   bcrypt, userenv, shell32, psapi, user32, shlwapi, ws2_32, ole32, 그리고 C 런타임
    (ucrtbase와 `api-ms-win-crt-*`, msvcrt, vcruntime140)을 Ditto가 제공합니다.
    `api-ms-win-*` 같은 이름은 실제로 함수가 있는 DLL로 이어 줍니다.
 3. **프로그램이 가져온 DLL**: 시스템 DLL이 아닌 것은 진짜 PE 파일로 찾아서
@@ -278,6 +278,13 @@ GEQUAL 깊이 비교로 그려지는데, 처음에는 이것 때문에 모든 �
 갔습니다. 빠른 길이 이것들을 받게 되면서 호스트 값이 61·102·51 fps에서 위처럼,
 Ditto 안의 값이 2.2 fps에서 3.4 fps로 올랐습니다.
 빌드, 데이터, 실행 방법은 [ports/quake](../ports/quake/README.md)에 있습니다.
+
+### Quake III Arena 엔진 (진행 중)
+
+ioquake3 엔진과 OpenArena 게임 코드를 윈도우 .exe와 DLL 세 개로 빌드하는
+데까지 왔습니다. SDL2는 Ditto가 윈도우 API 위에 새로 쓴 작은 층
+(`ports/ioq3/sdl_ditto.c`)으로 바꿨습니다. 아직 실행해 보지 않았습니다.
+상태와 빌드 방법은 [ports/ioq3](../ports/ioq3/README.md)에 있습니다.
 
 ## DLL
 

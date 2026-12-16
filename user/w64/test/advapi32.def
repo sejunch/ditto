@@ -1,0 +1,8 @@
+LIBRARY advapi32.dll
+EXPORTS
+GetUserNameA
+RegOpenKeyExA
+RegCloseKey
+CryptAcquireContextA
+CryptGenRandom
+CryptReleaseContext

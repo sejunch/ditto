@@ -32,6 +32,20 @@ int vprintf(const char *, va_list), vfprintf(FILE *, const char *, va_list), vsp
 int _snprintf(char *, size_t, const char *, ...), _vsnprintf(char *, size_t, const char *, va_list);
 int scanf(const char *, ...), fscanf(FILE *, const char *, ...), sscanf(const char *, const char *, ...);
 void perror(const char *);
+int snprintf(char *, size_t, const char *, ...), vsnprintf(char *, size_t, const char *, va_list);
+int vsscanf(const char *, const char *, va_list);
+FILE *tmpfile(void), *_popen(const char *, const char *);
+char *tmpnam(char *);
+int _pclose(FILE *);
+int fgetpos(FILE *, fpos_t *), fsetpos(FILE *, const fpos_t *);
+int _fseeki64(FILE *, long long, int);
+long long _ftelli64(FILE *);
+#define _IOFBF 0x0000
+#define _IOLBF 0x0040
+#define _IONBF 0x0004
+#define L_tmpnam 14
+#define popen _popen
+#define pclose _pclose
 #define fileno _fileno
 #define unlink _unlink
 #endif

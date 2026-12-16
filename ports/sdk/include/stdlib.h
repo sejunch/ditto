@@ -11,6 +11,8 @@ void free(void *);
 __declspec(noreturn) void exit(int), abort(void), _exit(int);
 int atexit(void (*)(void));
 char *getenv(const char *);
+int _putenv(const char *);
+#define putenv _putenv
 int system(const char *);
 int abs(int), atoi(const char *), rand(void);
 long labs(long), atol(const char *), strtol(const char *, char **, int);

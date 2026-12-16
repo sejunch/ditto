@@ -18,9 +18,11 @@ import subprocess
 import sys
 
 # when winrun exports a name from more than one DLL, the first DLL here wins
-ORDER = ("opengl32", "ws2_32", "winmm", "comctl32", "user32", "gdi32", "kernel32", "mscrt", "crt")
+ORDER = ("opengl32", "ws2_32", "winmm", "comctl32", "user32", "gdi32", "kernel32", "advapi32", "shell32",
+         "psapi", "mscrt", "crt")
 DLL = {"opengl32": "opengl32", "ws2_32": "wsock32", "winmm": "winmm", "comctl32": "comctl32",
-       "crt": "msvcrt", "mscrt": "msvcrt", "kernel32": "kernel32", "user32": "user32", "gdi32": "gdi32"}
+       "crt": "msvcrt", "mscrt": "msvcrt", "kernel32": "kernel32", "user32": "user32", "gdi32": "gdi32",
+       "advapi32": "advapi32", "shell32": "shell32", "psapi": "psapi"}
 
 
 def main():
@@ -35,7 +37,7 @@ def main():
             p = line.split()
             if len(p) == 2 and p[0] == "U":
                 undefined.add(p[1])
-            elif len(p) == 3:
+            elif len(p) == 3 and p[1].isupper():    # a file's static functions do not count
                 defined.add(p[2])
     need = {n[6:] if n.startswith("__imp_") else n for n in undefined - defined}
     per_dll, missing = {}, []

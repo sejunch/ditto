@@ -1,0 +1,52 @@
+diff --git a/code/qcommon/q_platform.h b/code/qcommon/q_platform.h
+index f3956ab..710daca 100644
+--- a/code/qcommon/q_platform.h
++++ b/code/qcommon/q_platform.h
+@@ -67,6 +67,21 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ 
+ //================================================================= WIN32 ===
+ 
++// 64-bit Windows (Ditto's winrun builds the modules with clang for x86_64-pc-windows-msvc)
++#if defined(_WIN64) && !defined(__MINGW32__)
++
++#undef QDECL
++#define QDECL __cdecl
++
++#define OS_STRING "win_msvc64"
++#define ID_INLINE __inline
++#define PATH_SEP '\\'
++#define ARCH_STRING "x86_64"
++#define Q3_LITTLE_ENDIAN
++#define DLL_EXT ".dll"
++
++#endif
++
+ #ifdef __MINGW32__
+ 
+ #undef QDECL
+diff --git a/code/qcommon/q_shared.h b/code/qcommon/q_shared.h
+index 9046ed4..c966417 100644
+--- a/code/qcommon/q_shared.h
++++ b/code/qcommon/q_shared.h
+@@ -138,7 +138,7 @@ typedef int intptr_t;
+   #define Q_snprintf snprintf
+ #endif
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) && !defined(__clang__)
+   #include <io.h>
+ 
+   typedef __int64 int64_t;
+diff --git a/code/ui/ui_syscalls.c b/code/ui/ui_syscalls.c
+index bd02848..c64157e 100644
+--- a/code/ui/ui_syscalls.c
++++ b/code/ui/ui_syscalls.c
+@@ -30,7 +30,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ 
+ static intptr_t (QDECL *syscall)( intptr_t arg, ... ) = (intptr_t (QDECL *)( intptr_t, ...))-1;
+ 
+-Q_EXPORT void dllEntry( long (QDECL *syscallptr)( long arg,... ) ) {
++Q_EXPORT void dllEntry( intptr_t (QDECL *syscallptr)( intptr_t arg,... ) ) {
+ 	syscall = syscallptr;
+ }
+ 

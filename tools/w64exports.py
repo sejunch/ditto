@@ -28,6 +28,7 @@ PREFIX = {
     "comctl32": "comctl32",
     "ole32": "ole32",
     "shlwapi": "shlwapi",
+    "psapi": "psapi",
     "vcr": "vcruntime140",
     "crt": "crt",           # the C runtime: msvcrt, ucrtbase, api-ms-win-crt-*, vcruntime140
     "mscrt": "mscrt",       # where old msvcrt.dll differs from ucrt (searched first for msvcrt)

@@ -107,3 +107,4 @@ ReadConsoleInputW
 PeekConsoleInputW
 GetNumberOfConsoleInputEvents
 FlushConsoleInputBuffer
+GetCurrentProcessId
