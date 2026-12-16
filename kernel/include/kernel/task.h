@@ -52,6 +52,7 @@ struct task {
     volatile int state;
     volatile bool on_cpu;           /* still executing on some CPU */
     int cpu;                        /* run queue it belongs to */
+    uint64_t affinity;              /* CPUs it may run on (sched_setaffinity); 0: any */
     int slice;                      /* ticks left in the current slice */
     uint32_t flags;
     uint64_t runtime_ticks;

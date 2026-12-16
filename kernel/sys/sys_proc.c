@@ -754,13 +754,28 @@ int64_t sys_sched_yield(void)
 int64_t sys_sched_getaffinity(int pid, uint64_t len, uint64_t *umask)
 {
     if (len < 8 || (len & 7)) return -EINVAL;
-    uint64_t mask = cpu_count >= 64 ? ~0ULL : (1ULL << cpu_count) - 1;
+    struct task *t = pid ? get_task_by_tid(pid) : get_task(current);
+    if (!t) return -ESRCH;
+    uint64_t mask = sched_get_affinity(t);
+    put_task(t);
     if (put_user(mask, umask)) return -EFAULT;
-    (void)pid;
     return 8;
 }
 
-int64_t sys_sched_setaffinity(int pid, uint64_t len, const uint64_t *umask) { return 0; }
+/* A recorded program keeps its mask but stays on CPU 0 (sched.c). */
+int64_t sys_sched_setaffinity(int pid, uint64_t len, const uint64_t *umask)
+{
+    if (!len) return -EINVAL;
+    uint64_t mask = 0;
+    if (copy_from_user(&mask, umask, len < 8 ? len : 8)) return -EFAULT;
+    uint64_t all = cpu_count >= 64 ? ~0ULL : (1ULL << cpu_count) - 1;
+    if (!(mask & all)) return -EINVAL;
+    struct task *t = pid ? get_task_by_tid(pid) : get_task(current);
+    if (!t) return -ESRCH;
+    sched_set_affinity(t, mask);
+    put_task(t);
+    return 0;
+}
 int64_t sys_sched_getscheduler(int pid) { return 0; }                /* SCHED_OTHER */
 int64_t sys_sched_getparam(int pid, int *p) { return put_user(0, p) ? -EFAULT : 0; }
 int64_t sys_sched_setscheduler(int pid, int pol, const int *p) { return pol == 0 ? 0 : -EPERM; }

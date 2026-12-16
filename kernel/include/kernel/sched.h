@@ -39,6 +39,10 @@ uint64_t schedule_timeout(uint64_t ticks);
 void msleep(uint64_t ms);
 
 struct task *task_by_tid(int tid);
+/* sched_setaffinity's mask (bit n: CPU n); setting it moves the task if
+ * it may no longer run where it is */
+void sched_set_affinity(struct task *t, uint64_t mask);
+uint64_t sched_get_affinity(const struct task *t);
 /* Find a task and take a reference (put_task it), or NULL. */
 struct task *get_task_by_tid(int tid);
 struct task *get_task(struct task *t);

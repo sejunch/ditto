@@ -210,6 +210,7 @@ struct task *task_alloc(const char *name)
     t->alloc_lock = (spinlock_t)SPINLOCK_INIT("task");
     t->slice = SLICE_TICKS;
     t->cpu = (int)this_cpu()->id;   /* start near the parent */
+    if (this_cpu()->curr) t->affinity = this_cpu()->curr->affinity;     /* and where it may run */
     deck_node_init(&t->rq_node);
     deck_node_init(&t->pid_node);
     deck_node_init(&t->sibling);
@@ -290,6 +291,14 @@ static void kick_cpu(int cpu)
  * only CPU 0 turns. */
 static bool pinned_to_0(const struct task *t) { return t->rr != NULL || (t->flags & (TF_KTHREAD | TF_IDLE)) == TF_KTHREAD; }
 
+/* Whether a task may run on a CPU: CPU 0 alone for the pinned ones, else
+ * the CPUs sched_setaffinity left it (all when it never asked). */
+static bool allowed(const struct task *t, int cpu)
+{
+    if (pinned_to_0(t)) return cpu == 0;
+    return !t->affinity || (cpu < 64 && (t->affinity >> cpu & 1));
+}
+
 static bool cpu_is_idle(int cpu)
 {
     return cpus[cpu].curr == runqs[cpu].idle && deck_empty(&runqs[cpu].queue);
@@ -310,18 +319,38 @@ static int select_cpu(struct task *t)
 {
     if (pinned_to_0(t)) return 0;
     int home = t->cpu < cpu_count ? t->cpu : 0;
+    if (!allowed(t, home))
+        for (int i = 0; i < cpu_count; i++)
+            if (allowed(t, i)) { home = i; break; }
     if (cpu_count == 1 || cpu_is_idle(home)) return home;
     for (int k = 1; k < cpu_count; k++) {
         int i = (home + k) % cpu_count;
-        if (cpu_is_idle(i)) return i;
+        if (allowed(t, i) && cpu_is_idle(i)) return i;
     }
     int best = home, least = cpu_load(home);
     for (int k = 1; k < cpu_count; k++) {
         int i = (home + k) % cpu_count;
+        if (!allowed(t, i)) continue;
         int l = cpu_load(i);
         if (l < least) { best = i; least = l; }
     }
     return best;
+}
+
+/* sched_setaffinity: mask holds online CPUs only and is not empty.  A
+ * running task that may no longer stay where it is moves at its next
+ * switch, which is asked for now. */
+void sched_set_affinity(struct task *t, uint64_t mask)
+{
+    uint64_t all = cpu_count >= 64 ? ~0ULL : (1ULL << cpu_count) - 1;
+    t->affinity = (mask & all) == all ? 0 : mask & all;
+    if (t == current && !allowed(t, (int)this_cpu()->id)) this_cpu()->need_resched = true;
+}
+
+uint64_t sched_get_affinity(const struct task *t)
+{
+    uint64_t all = cpu_count >= 64 ? ~0ULL : (1ULL << cpu_count) - 1;
+    return t->affinity ? t->affinity & all : all;
 }
 
 bool wake_up_task(struct task *t)
@@ -411,15 +440,17 @@ void schedule(void)
     struct task *prev = c->curr;
     c->need_resched = false;
     if (prev->state == TASK_RUNNING) {
-        if (c->id != 0 && pinned_to_0(prev)) {
-            /* Recording started while it ran here: send it to CPU 0.  It
-             * stays on_cpu until the switch below is over, and CPU 0 cannot
-             * look before this CPU lets the kernel lock go. */
-            spin_lock(&runqs[0].lock);
-            prev->cpu = 0;
-            enqueue(&runqs[0], prev, false);
-            kick_cpu(0);
-            spin_unlock(&runqs[0].lock);
+        if (!allowed(prev, (int)c->id)) {
+            /* Recording started while it ran here, or its affinity changed:
+             * send it where it may run.  It stays on_cpu until the switch
+             * below is over, and that CPU cannot look before this one lets
+             * the kernel lock go. */
+            int to = select_cpu(prev);
+            spin_lock(&runqs[to].lock);
+            prev->cpu = to;
+            enqueue(&runqs[to], prev, false);
+            kick_cpu(to);
+            spin_unlock(&runqs[to].lock);
         } else {
             enqueue(rq, prev, false);
         }
@@ -662,7 +693,7 @@ static bool steal_from(int me, int from)
     spin_lock(&rq->lock);
     for (struct deck_node *n = deck_back(&rq->queue); n && n != &rq->queue.head; n = n->prev) {
         struct task *t = deck_entry(n, struct task, rq_node);
-        if (!pinned_to_0(t) && !t->on_cpu) {
+        if (allowed(t, me) && !t->on_cpu) {
             deck_remove(&rq->queue, n);
             rq->nr--;
             got = t;

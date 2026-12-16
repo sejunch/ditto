@@ -238,6 +238,86 @@ T(fork_freezes_child_copy_while_threads_write)
     munmap(p, 4096);
 }
 
+/* ---- sched_setaffinity ---- */
+
+struct pinned {
+    int cpu;                        /* where it was put */
+    atomic_int wrong;               /* times it was seen elsewhere */
+    int looks;
+};
+
+static void *stay_put(void *a)
+{
+    struct pinned *p = a;
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET(p->cpu, &s);
+    if (sched_setaffinity(0, sizeof s, &s) < 0) {
+        atomic_fetch_add(&p->wrong, 1);
+        return NULL;
+    }
+    double end = now() + 0.5;
+    while (now() < end) {
+        unsigned cpu = 0;
+        syscall(SYS_getcpu, &cpu, NULL, NULL);
+        if ((int)cpu != p->cpu) atomic_fetch_add(&p->wrong, 1);
+        p->looks++;
+        if (p->looks % 64 == 0) sched_yield();         /* chances to be moved */
+    }
+    return NULL;
+}
+
+/* Each thread asks for one CPU of its own (the busiest arrangement for the
+ * balancer, which would like to move them) and must never be seen on any
+ * other; the mask reads back; a mask of no CPU that is there is refused. */
+T(affinity_keeps_each_thread_on_its_cpu)
+{
+    int n = ncpus();
+    if (one_cpu()) return;
+    enum { MAX = 16 };
+    if (n > MAX) n = MAX;
+    struct pinned p[MAX];
+    pthread_t t[MAX * 2];
+    for (int i = 0; i < n; i++) {
+        p[i].cpu = n - 1 - i;
+        atomic_store(&p[i].wrong, 0);
+        p[i].looks = 0;
+    }
+    /* two threads per CPU: the balancer sees uneven queues if it ignores masks */
+    for (int i = 0; i < n; i++) pthread_create(&t[i], NULL, stay_put, &p[i]);
+    struct pinned q[MAX];
+    for (int i = 0; i < n; i++) {
+        q[i].cpu = p[i].cpu;
+        atomic_store(&q[i].wrong, 0);
+        q[i].looks = 0;
+        pthread_create(&t[n + i], NULL, stay_put, &q[i]);
+    }
+    for (int i = 0; i < 2 * n; i++) pthread_join(t[i], NULL);
+    for (int i = 0; i < n; i++) {
+        CHECK_EQ(atomic_load(&p[i].wrong), 0);
+        CHECK_EQ(atomic_load(&q[i].wrong), 0);
+        CHECK(p[i].looks > 0);
+    }
+
+    cpu_set_t s, back;
+    CPU_ZERO(&s);
+    CPU_SET(n - 1, &s);
+    CHECK_EQ(sched_setaffinity(0, sizeof s, &s), 0);
+    CHECK_EQ(sched_getaffinity(0, sizeof back, &back), 0);
+    CHECK_EQ(CPU_COUNT(&back), 1);
+    CHECK(CPU_ISSET(n - 1, &back));
+    unsigned cpu = 99;
+    syscall(SYS_getcpu, &cpu, NULL, NULL);
+    CHECK_EQ((int)cpu, n - 1);                          /* moved at once */
+    CPU_ZERO(&s);
+    CPU_SET(63, &s);                                    /* no such CPU */
+    CHECK_EQ(sched_setaffinity(0, sizeof s, &s), -1);
+    CPU_ZERO(&s);
+    for (int i = 0; i < n; i++) CPU_SET(i, &s);
+    CHECK_EQ(sched_setaffinity(0, sizeof s, &s), 0);
+    CHECK_EQ(ncpus(), n);
+}
+
 /* ---- /proc/ditto/smp ---- */
 
 /* Runs last: by now every CPU ran threads of this test and the memory
@@ -277,4 +357,5 @@ T_MAIN("smp",
        TCASE(replaced_mapping_seen_by_other_cpu),
        TCASE(mprotect_stops_writer_on_other_cpu),
        TCASE(fork_freezes_child_copy_while_threads_write),
+       TCASE(affinity_keeps_each_thread_on_its_cpu),
        TCASE(proc_shows_the_work_of_each_cpu))
