@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ditto를 QEMU로 켭니다 (리눅스, macOS).   ./run.sh
+# Ditto를 QEMU로 켭니다 (리눅스, macOS).   sh run.sh
 #
 #   CPUS=4      CPU 수 (기본 4)
 #   MEM=2048M   메모리 (기본 2048M, 게임을 하려면 2048M 넘게)
