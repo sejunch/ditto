@@ -20,6 +20,7 @@
 #include <kernel/version.h>
 #include <arch/cpu.h>
 #include <arch/percpu.h>
+#include <arch/smp.h>
 #include <lib/format.h>
 #include <lib/string.h>
 
@@ -338,6 +339,20 @@ static int show_boot_id(struct pctx *c, struct sbuf *s)
 
 /* ---- /proc/ditto ---- */
 
+/* /proc/ditto/smp: how the CPUs share the work and the kernel lock. */
+static int show_smp(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "cpus %d\n", cpu_count);
+    sb_printf(s, "lock_waits %lu\nlock_spins %lu\n", smp_stats.bkl_waits, smp_stats.bkl_spins);
+    sb_printf(s, "tlb_shootdowns %lu\nresched_ipis %lu\nsteals %lu\n",
+              smp_stats.shootdowns, smp_stats.resched_ipis, smp_stats.steals);
+    for (int i = 0; i < cpu_count; i++)
+        sb_printf(s, "cpu%d user %lu system %lu idle %lu\n", i, cpus[i].user_ticks,
+                  cpus[i].system_ticks, cpus[i].idle_ticks);
+    return 0;
+}
+
 static int show_ditto_version(struct pctx *c, struct sbuf *s)
 {
     (void)c;
@@ -390,7 +405,7 @@ enum {
     E_STAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
-    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS,
+    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP,
     D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
     N_FIXED
 };
@@ -426,6 +441,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_PARTITIONS] = { "partitions", D_ROOT, FK_FILE, 0444, show_partitions, NULL, NULL },
     [E_DITTO_PCI] = { "pci", D_DITTO, FK_FILE, 0444, show_pci, NULL, NULL },
     [E_DITTO_DFS] = { "dittofs", D_DITTO, FK_FILE, 0444, show_dittofs, NULL, NULL },
+    [E_DITTO_SMP] = { "smp", D_DITTO, FK_FILE, 0444, show_smp, NULL, NULL },
     [D_NET] = { "net", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },
     [E_NET_DEV] = { "dev", D_NET, FK_FILE, 0444, show_net_dev, NULL, NULL },
     [E_NET_ROUTE] = { "route", D_NET, FK_FILE, 0444, show_net_route, NULL, NULL },

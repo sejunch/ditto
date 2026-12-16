@@ -13,6 +13,7 @@
 #include <kernel/vfs.h>
 #include <kernel/vmm.h>
 #include <arch/cpu.h>
+#include <arch/smp.h>
 #include <arch/layout.h>
 #include <arch/paging.h>
 #include <lib/format.h>
@@ -44,7 +45,19 @@ static bool mm_is_live(struct mm *mm)
     return (read_cr3() & PTE_ADDR_MASK) == mm->root;
 }
 
+/* A mapping went away or lost a permission: every CPU on this mm must
+ * forget it (smp.c).  The other CPUs can only be in user mode or waiting
+ * for the kernel lock, so they cannot be walking these tables. */
 static void flush_page(struct mm *mm, uint64_t va)
+{
+    if (mm_is_live(mm)) invlpg(va);
+    tlb_shootdown(mm->root, va, va + PG);
+}
+
+/* A mapping appeared or gained a permission: only this CPU, and only to be
+ * safe (a missing page is never cached; a stale read-only entry faults
+ * once and the fault handler sees there is nothing to do). */
+static void flush_page_local(struct mm *mm, uint64_t va)
 {
     if (mm_is_live(mm)) invlpg(va);
 }
@@ -59,8 +72,20 @@ static pte_t *pte_of(struct mm *mm, uint64_t va, bool create)
 }
 
 /* Free a range of leaf pages: drop page references, clear entries. */
+static void put_batch(struct page **pages, int *n)
+{
+    for (int i = 0; i < *n; i++) page_put(pages[i]);
+    *n = 0;
+}
+
+/* Pages are handed back only after the other CPUs have forgotten them:
+ * until then a thread elsewhere could still write into a page that is
+ * already someone else's.  One request covers a batch of pages. */
 static void zap_range(struct mm *mm, uint64_t start, uint64_t end)
 {
+    struct page *batch[64];
+    int nb = 0;
+    uint64_t from = start;
     for (uint64_t va = start; va < end; va += PG) {
         pte_t *e = pte_of(mm, va, false);
         if (!e || !pte_has_page(*e)) {
@@ -73,10 +98,18 @@ static void zap_range(struct mm *mm, uint64_t start, uint64_t end)
         }
         pte_t old = *e;
         *e = 0;
-        flush_page(mm, va);
-        if (!(old & PTE_NOREF)) page_put(phys_to_page(PTE_ADDR(old)));
+        flush_page_local(mm, va);
         mm->rss_pages--;
+        if (old & PTE_NOREF) continue;
+        batch[nb++] = phys_to_page(PTE_ADDR(old));
+        if (nb == (int)(sizeof batch / sizeof batch[0])) {
+            tlb_shootdown(mm->root, from, va + PG);
+            put_batch(batch, &nb);
+            from = va + PG;
+        }
     }
+    tlb_shootdown(mm->root, from, end);
+    put_batch(batch, &nb);
 }
 
 /* Free the page tables of the user half (leaves must be gone). */
@@ -130,6 +163,7 @@ void mm_clear(struct mm *mm)
         zap_range(mm, v->start, v->end);
         vma_free(v);
     }
+    tlb_shootdown(mm->root, 0, USER_TOP);  /* nobody may walk the tables now */
     free_tables(mm->root, 4);
     if (mm_is_live(mm)) write_cr3(mm->root);    /* flush the whole user TLB */
     mm->brk_start = mm->brk = 0;
@@ -139,7 +173,7 @@ void mm_clear(struct mm *mm)
 void mm_put(struct mm *mm)
 {
     if (__atomic_sub_fetch(&mm->users, 1, __ATOMIC_ACQ_REL) > 0) return;
-    if (mm_is_live(mm)) write_cr3(kernel_root);
+    if (mm_is_live(mm)) { write_cr3(kernel_root); smp_set_root(kernel_root); }
     mm_clear(mm);
     if (mm->exe_file) file_put(mm->exe_file);
     free_page_phys(mm->root);
@@ -150,6 +184,7 @@ void mm_activate(struct mm *mm)
 {
     paddr_t root = mm ? mm->root : kernel_root;
     if ((read_cr3() & PTE_ADDR_MASK) != root) write_cr3(root);
+    smp_set_root(root);
 }
 
 void arch_switch_mm(struct task *prev, struct task *next)
@@ -364,8 +399,9 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
                 if (*e & PTE_COW) nf &= ~PTE_W;
                 *e = keep | nf;
             }
-            flush_page(mm, va);
+            flush_page_local(mm, va);
         }
+        tlb_shootdown(mm->root, v->start, v->end);
     }
     return 0;
 }
@@ -414,13 +450,14 @@ static int copy_tables(struct mm *dst, struct mm *src, struct vma *v)
         if (pte_has_page(*se) && !(v->flags & VM_SHARED)) {
             bool was_writable = *se & PTE_W;
             *se = (*se & ~PTE_W) | PTE_COW;
-            if (was_writable) flush_page(src, va);
+            if (was_writable) flush_page_local(src, va);
         }
         *de = *se;
         if (!(*se & PTE_NOREF)) page_get(phys_to_page(PTE_ADDR(*se)));
         dst->rss_pages++;
         if (dst->rss_pages > dst->hiwater_rss) dst->hiwater_rss = dst->rss_pages;
     }
+    tlb_shootdown(src->root, v->start, v->end);     /* the parent's pages are read-only now */
     return 0;
 }
 
@@ -512,7 +549,7 @@ int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec)
         if (mf.page) *e = page_to_phys(mf.page) | want;
         else *e = (mf.phys & PTE_ADDR_MASK) | want | mf.cache | PTE_NOREF;
         if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
-        flush_page(mm, va);
+        flush_page_local(mm, va);
         return 0;
     }
     struct page *np = alloc_pages(0, GFP_ZERO);
@@ -522,7 +559,7 @@ int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec)
     np->flags |= PG_USER;
     *e = page_to_phys(np) | want;
     if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
-    flush_page(mm, va);
+    flush_page_local(mm, va);
     return 0;
 }
 
@@ -607,7 +644,7 @@ static struct page *own_page(struct mm *mm, struct vma *v, uint64_t va)
         np->flags |= PG_USER;
         *e = page_to_phys(np) | want;
         if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
-        flush_page(mm, va);
+        flush_page_local(mm, va);
         return np;
     }
     struct page *pg = phys_to_page(PTE_ADDR(*e));
@@ -623,7 +660,7 @@ static struct page *own_page(struct mm *mm, struct vma *v, uint64_t va)
     }
     if (*e & PTE_COW) {
         *e = PTE_ADDR(*e) | want;
-        flush_page(mm, va);
+        flush_page_local(mm, va);
     }
     return pg;
 }

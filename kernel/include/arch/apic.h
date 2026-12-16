@@ -35,6 +35,7 @@ uint32_t lapic_id(void);
 bool lapic_x2apic(void);
 void lapic_send_ipi(uint32_t apic_id, uint8_t vector);
 void lapic_send_ipi_all_but_self(uint8_t vector);
+void lapic_send_nmi_all_but_self(void);
 void lapic_send_init_sipi(uint32_t apic_id, uint8_t page);
 /* Start the per-CPU periodic timer at `hz`, using the BSP calibration. */
 void lapic_timer_start(unsigned hz);

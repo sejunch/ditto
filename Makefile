@@ -538,7 +538,11 @@ $(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS
 
 image: $(DITTO_CPIO)
 
-QEMU_FLAGS ?= -m 512M -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
+# CPUs the virtual machine gets: `make test CPUS=4`.  The tools that start
+# their own machine (tools/dittovm.py) read the same number from DITTO_CPUS.
+CPUS ?= $(or $(DITTO_CPUS),1)
+export DITTO_CPUS := $(CPUS)
+QEMU_FLAGS ?= -m 512M -smp $(CPUS) -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 
 # Boot Ditto with the screen and the serial line both showing the console.
 # A virtio-net card on QEMU's user network; the host's 127.0.0.1:8080 is

@@ -33,6 +33,7 @@
 #include <kernel/net.h>
 #include <kernel/power.h>
 #include <kernel/syscall.h>
+#include <arch/smp.h>
 #include <arch/fpu.h>
 
 void vmm_enable_buddy(void);
@@ -161,6 +162,7 @@ void kmain(uint32_t magic, paddr_t mbi)
     sti();
 
     sched_init();
+    smp_init();
     if (!kthread_run(kernel_init, NULL, "init"))
         panic("cannot start the init thread");
     cpu_idle();

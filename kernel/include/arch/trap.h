@@ -36,6 +36,10 @@ typedef void (*irq_handler_t)(struct trap_frame *f, void *ctx);
 
 void idt_init(void);
 void idt_load(void);
+/* A handler that runs before the kernel lock is taken (smp.h); it returns
+ * true if the interrupt needs nothing more. */
+typedef bool (*trap_early_t)(struct trap_frame *f);
+void trap_set_early(int vector, trap_early_t fn);
 /* Register a handler for a vector >= 32. */
 void trap_set_handler(int vector, irq_handler_t fn, void *ctx);
 

@@ -127,6 +127,11 @@ void lapic_send_ipi_all_but_self(uint8_t vector)
     send_icr(0, vector | (1u << 14) | (3u << 18));
 }
 
+void lapic_send_nmi_all_but_self(void)
+{
+    send_icr(0, (4u << 8) | (1u << 14) | (3u << 18));   /* NMI, assert, all but self */
+}
+
 void lapic_send_init_sipi(uint32_t apic_id, uint8_t page)
 {
     send_icr(apic_id, 0x4500);                  /* INIT, assert, level */

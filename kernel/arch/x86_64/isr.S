@@ -63,6 +63,14 @@ isr_common:
 
     .global trap_return
 trap_return:
+    /* On the way to user mode this CPU gives up the kernel lock (smp.c).
+     * The frame's CS is 18 words up; caller-saved registers are about to
+     * be reloaded from the frame anyway. */
+    testb   $3, 18*8(%rsp)
+    jz      1f
+    cli
+    call    bkl_leave_user
+1:
     popq    %r15
     popq    %r14
     popq    %r13

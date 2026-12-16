@@ -10,6 +10,7 @@
 
 void sched_init(void);              /* turn the boot context into CPU 0's idle task */
 __noreturn void cpu_idle(void);
+struct task *sched_make_idle(int cpu, void *stack, uint64_t stack_top);
 
 /* Create a kernel thread; it starts running `fn(arg)` once woken. */
 struct task *kthread_create(void (*fn)(void *), void *arg, const char *name);

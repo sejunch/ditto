@@ -96,15 +96,22 @@ static void run_wheel(void)
     spin_unlock_irqrestore(&wheel_lock, f);
 }
 
-static void tick(struct trap_frame *frame, void *ctx)
+/* Before the kernel lock: the clock must keep going while some CPU holds
+ * the lock and waits for time to pass. */
+static bool tick_early(struct trap_frame *frame)
 {
+    (void)frame;
     struct cpu *c = this_cpu();
     c->ticks++;
     lapic_eoi();
-    if (c->id == 0) {
-        jiffies++;
-        run_wheel();
-    }
+    if (c->id == 0) __atomic_add_fetch(&jiffies, 1, __ATOMIC_RELEASE);
+    return false;
+}
+
+static void tick(struct trap_frame *frame, void *ctx)
+{
+    (void)ctx;
+    if (this_cpu()->id == 0) run_wheel();
     scheduler_tick(trap_from_user(frame));
 }
 
@@ -112,6 +119,7 @@ void timer_init(void)
 {
     for (int i = 0; i < WHEEL_SIZE; i++) deck_init(&wheel[i]);
     trap_set_handler(VEC_APIC_TIMER, tick, NULL);
+    trap_set_early(VEC_APIC_TIMER, tick_early);
     lapic_timer_start(HZ);
     printk("timer: %d Hz tick on the local APIC timer\n", HZ);
 }

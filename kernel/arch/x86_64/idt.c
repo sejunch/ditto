@@ -11,6 +11,7 @@
 #include <arch/trap.h>
 #include <arch/percpu.h>
 #include <arch/cpu.h>
+#include <arch/smp.h>
 #include <kernel/printk.h>
 #include <lib/string.h>
 
@@ -31,6 +32,8 @@ static struct {
     irq_handler_t fn;
     void *ctx;
 } handlers[256];
+
+static trap_early_t early[256];
 
 static void set_gate(int v, uint64_t addr, int ist, int dpl)
 {
@@ -120,15 +123,28 @@ static __noreturn void kernel_exception(struct trap_frame *f)
     panic("unrecoverable exception: %s", exception_names[f->vector]);
 }
 
+extern volatile bool smp_halting;
+
 void trap_dispatch(struct trap_frame *f)
 {
     uint64_t v = f->vector;
 
+    /* An NMI can arrive anywhere, even inside the kernel lock's own code;
+     * it takes no lock.  After a panic on another CPU it stops this one. */
+    if (v == VEC_NMI) {
+        if (smp_halting) for (;;) __asm__ volatile("cli; hlt");
+        printk("NMI received on CPU %u (rip %#lx)\n", this_cpu()->id, f->rip);
+        return;
+    }
+    if (v >= 32) {
+        trap_early_t e = __atomic_load_n(&early[v], __ATOMIC_ACQUIRE);
+        if (e && e(f)) return;
+    }
+    bool took = bkl_enter();
+
     if (v < 32) {
         if (v == VEC_PF && page_fault_handle(f, read_cr2())) {
             /* handled (demand paging, copy-on-write, user fault) */
-        } else if (v == VEC_NMI) {
-            printk("NMI received (rip %#lx)\n", f->rip);
         } else if (trap_from_user(f)) {
             user_exception(f);
         } else {
@@ -141,7 +157,16 @@ void trap_dispatch(struct trap_frame *f)
         irq_exit(f);
     }
 
+    /* To user mode: trap_return lets the lock go.  Back into the kernel:
+     * only if this interrupt took it (it came in on an idle CPU). */
     if (trap_from_user(f)) trap_exit_to_user(f);
+    else if (took) bkl_exit();
+}
+
+void trap_set_early(int vector, trap_early_t fn)
+{
+    BUG_ON(vector < 32 || vector > 255);
+    __atomic_store_n(&early[vector], fn, __ATOMIC_RELEASE);
 }
 
 const char *exception_name(int v)

@@ -11,6 +11,7 @@
 #include "sys.h"
 #include <kernel/printk.h>
 #include <kernel/rr.h>
+#include <arch/smp.h>
 #include <arch/cpu.h>
 #include <lib/string.h>
 
@@ -86,6 +87,7 @@ void syscall_dispatch(struct trap_frame *f)
     struct task *t = current;
     uint64_t nr = f->vector;
     t->uregs = f;
+    bkl_enter();                    /* trap_return lets it go */
     sti();
     int64_t r;
     bool tr = traced(t);
