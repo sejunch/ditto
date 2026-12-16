@@ -169,6 +169,10 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
   `glBlendFuncSeparate`, 보조 색(`glSecondaryColor3f`, 배열도), 안개 좌표
   (`glFogCoordf`, 배열도), `glWindowPos`, 거리에 따라 작아지는 점
   (`glPointParameterfv`), `glMultiDrawArrays`·`glMultiDrawElements`, 밉맵 자동 생성
+- **1.5**: 버퍼 객체(`GL_ARB_vertex_buffer_object`: `glGenBuffers`, `glBufferData`,
+  `glBufferSubData`, `glMapBuffer` 등 11개, 정점·법선·색·텍스처 좌표 배열과
+  `glDrawElements`의 번호를 버퍼 안의 위치로 읽음), 가림 질의
+  (`GL_ARB_occlusion_query`: 깊이 검사를 통과한 화소 수를 셈)
 - **텍스처 결합(1.3)**: `GL_COMBINE` 환경의 여덟 가지 식(바꾸기, 곱하기, 더하기,
   부호 있게 더하기, 보간, 빼기, `DOT3_RGB`·`DOT3_RGBA`로 하는 범프 매핑), 색과 알파를
   따로, 소스 셋과 피연산자, 배율 1·2·4, 다른 유닛의 텍스처를 쓰는 crossbar
@@ -227,7 +231,7 @@ QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터
 ```sh
 $ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (OpenGL 판)"
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
-$ glcheck.exe                          # OpenGL 검사 122가지
+$ glcheck.exe                          # OpenGL 검사 130가지
 ```
 
 ### GLQuake
@@ -359,8 +363,8 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 
 솔직하게 적습니다.
 
-- **DirectX, Vulkan, OpenGL 1.5 이상 전체**: 없습니다. OpenGL은 1.1 전체와
-  1.2~1.4의 대부분을 CPU로 그립니다(위). 3D 텍스처, 큐브맵, 깊이 텍스처, 버텍스 버퍼, 색 번호 모드, 셰이더는 아직 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
+- **DirectX, Vulkan, OpenGL 2.0 이상**: 없습니다. OpenGL은 1.1 전체와
+  1.2~1.5의 대부분을 CPU로 그립니다(위). 3D 텍스처, 큐브맵, 깊이 텍스처, 색 번호 모드, 셰이더는 아직 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
   가속도 없어서 빠르지 않습니다.
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,

@@ -1064,6 +1064,188 @@ static unsigned texel_at(int w, int x, int y)
     return (unsigned)p[3] << 24 | (unsigned)p[0] << 16 | (unsigned)p[1] << 8 | p[2];
 }
 
+
+/* ---- OpenGL 1.5: buffer objects and occlusion queries ---- */
+
+#define X_ARRAY_BUFFER 0x8892
+#define X_ELEMENT_ARRAY_BUFFER 0x8893
+#define X_ARRAY_BUFFER_BINDING 0x8894
+#define X_VERTEX_ARRAY_BUFFER_BINDING 0x8896
+#define X_STATIC_DRAW 0x88E4
+#define X_DYNAMIC_DRAW 0x88E8
+#define X_WRITE_ONLY 0x88B9
+#define X_BUFFER_SIZE 0x8764
+#define X_BUFFER_USAGE 0x8765
+#define X_BUFFER_MAPPED 0x88BC
+#define X_SAMPLES_PASSED 0x8914
+#define X_CURRENT_QUERY 0x8865
+#define X_QUERY_COUNTER_BITS 0x8864
+#define X_QUERY_RESULT 0x8866
+#define X_QUERY_RESULT_AVAILABLE 0x8867
+
+typedef void(WINAPI *PFGEN)(GLsizei, GLuint *);
+typedef void(WINAPI *PFDEL)(GLsizei, const GLuint *);
+typedef void(WINAPI *PFBIND)(GLenum, GLuint);
+typedef void(WINAPI *PFBDATA)(GLenum, ptrdiff_t, const void *, GLenum);
+typedef void(WINAPI *PFBSUB)(GLenum, ptrdiff_t, ptrdiff_t, const void *);
+typedef void *(WINAPI *PFMAP)(GLenum, GLenum);
+typedef GLboolean(WINAPI *PFUNMAP)(GLenum);
+typedef void(WINAPI *PFBPARAM)(GLenum, GLenum, GLint *);
+typedef GLboolean(WINAPI *PFIS)(GLuint);
+typedef void(WINAPI *PFENDQ)(GLenum);
+typedef void(WINAPI *PFQOBJ)(GLuint, GLenum, GLuint *);
+typedef void(WINAPI *PFQIV)(GLenum, GLenum, GLint *);
+
+static void gl15_checks(void)
+{
+    PFGEN genb = gp("glGenBuffers"), genq = gp("glGenQueriesARB");
+    PFDEL delb = gp("glDeleteBuffersARB"), delq = gp("glDeleteQueries");
+    PFBIND bindb = gp("glBindBuffer"), beginq = gp("glBeginQuery");
+    PFBDATA bdata = gp("glBufferData");
+    PFBSUB bsub = gp("glBufferSubData"), bget = gp("glGetBufferSubData");
+    PFMAP map = gp("glMapBuffer");
+    PFUNMAP unmap = gp("glUnmapBuffer");
+    PFBPARAM bparam = gp("glGetBufferParameteriv");
+    PFIS isb = gp("glIsBuffer"), isq = gp("glIsQuery");
+    PFENDQ endq = gp("glEndQuery");
+    PFQOBJ qobj = gp("glGetQueryObjectuiv");
+    PFQIV qiv = gp("glGetQueryiv");
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    check(genb && genq && delb && delq && bindb && beginq && bdata && bsub && bget && map && unmap && bparam && isb &&
+              isq && endq && qobj && qiv && strstr(ext, "GL_ARB_vertex_buffer_object ") &&
+              strstr(ext, "GL_ARB_occlusion_query "),
+          "1.5 함수와 확장 이름 (GL_ARB_vertex_buffer_object, GL_ARB_occlusion_query)");
+    if (!genb || !genq || !delb || !delq || !bindb || !beginq || !bdata || !bsub || !bget || !map || !unmap || !bparam ||
+        !isb || !isq || !endq || !qobj || !qiv)
+        return;
+
+    /* a vertex buffer: positions then colours, read by offset */
+    reset();
+    static const float verts[] = { 10, 10, 50, 10, 50, 40, 10, 40,                  /* positions */
+                                   1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0 };         /* red */
+    GLuint b[2] = { 0, 0 };
+    genb(2, b);
+    bindb(X_ARRAY_BUFFER, b[0]);
+    bdata(X_ARRAY_BUFFER, sizeof verts, verts, X_STATIC_DRAW);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 0, (const void *)0);
+    glColorPointer(3, GL_FLOAT, 0, (const void *)(8 * sizeof(float)));
+    bindb(X_ARRAY_BUFFER, 0);           /* the arrays keep the buffer they were given in */
+    glDrawArrays(GL_QUADS, 0, 4);
+    GLint vab = -1, ab = -1, size = 0, usage = 0;
+    void *vp = (void *)1;
+    glGetIntegerv(X_VERTEX_ARRAY_BUFFER_BINDING, &vab);
+    glGetIntegerv(X_ARRAY_BUFFER_BINDING, &ab);
+    glGetPointerv(GL_VERTEX_ARRAY_POINTER, &vp);
+    bindb(X_ARRAY_BUFFER, b[0]);
+    bparam(X_ARRAY_BUFFER, X_BUFFER_SIZE, &size);
+    bparam(X_ARRAY_BUFFER, X_BUFFER_USAGE, &usage);
+    check(px(30, 25) == 0xFF0000 && px(5, 5) == 0 && vab == (GLint)b[0] && ab == 0 && vp == NULL &&
+              size == (GLint)sizeof verts && usage == X_STATIC_DRAW && isb(b[0]) && !isb(12345),
+          "버퍼 객체에서 꼭짓점과 색 읽기 (오프셋, 묶음 조회, 크기·용도)");
+
+    /* a part replaced, then read back; the whole replaced (the bytes move) */
+    static const float green[12] = { 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0 };
+    bsub(X_ARRAY_BUFFER, 8 * sizeof(float), sizeof green, green);
+    float back[12] = { 0 };
+    bget(X_ARRAY_BUFFER, 8 * sizeof(float), sizeof back, back);
+    glDrawArrays(GL_QUADS, 0, 4);
+    unsigned c1 = px(30, 25);
+    float moved[20];
+    memcpy(moved, verts, sizeof moved);
+    for (int i = 0; i < 8; i += 2) moved[i] += 60;             /* the quad 60 to the right, blue */
+    for (int i = 8; i < 20; i++) moved[i] = (i - 8) % 3 == 2;
+    bdata(X_ARRAY_BUFFER, sizeof moved, moved, X_DYNAMIC_DRAW);
+    glDrawArrays(GL_QUADS, 0, 4);
+    check(c1 == 0x00FF00 && back[1] == 1 && back[3] == 0 && px(90, 25) == 0x0000FF && px(30, 25) == 0x00FF00,
+          "glBufferSubData, glGetBufferSubData, glBufferData로 다시 채우기");
+
+    /* written through glMapBuffer */
+    float *m = map(X_ARRAY_BUFFER, X_WRITE_ONLY);
+    GLint mapped = 0;
+    bparam(X_ARRAY_BUFFER, X_BUFFER_MAPPED, &mapped);
+    int unmapped = 0;
+    if (m) {
+        for (int i = 0; i < 8; i += 2) m[i] -= 60, m[i + 1] += 40;   /* up 40: (10, 50) .. (50, 80), white */
+        for (int i = 8; i < 20; i++) m[i] = 1;
+        unmapped = unmap(X_ARRAY_BUFFER);
+    }
+    glDrawArrays(GL_QUADS, 0, 4);
+    check(m && mapped && unmapped && px(30, 65) == 0xFFFFFF, "glMapBuffer로 쓰고 glUnmapBuffer");
+
+    /* indices in an element buffer; glDrawElements and glDrawRangeElements */
+    reset();
+    static const float tri[] = { 0, 0, 80, 0, 80, 60, 0, 60, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0 };
+    bdata(X_ARRAY_BUFFER, sizeof tri, tri, X_STATIC_DRAW);
+    glVertexPointer(2, GL_FLOAT, 0, (const void *)0);
+    glColorPointer(3, GL_FLOAT, 0, (const void *)(8 * sizeof(float)));
+    static const unsigned short idx[] = { 7, 7, 0, 1, 2, 0, 2, 3 };     /* two to skip at the front */
+    bindb(X_ELEMENT_ARRAY_BUFFER, b[1]);
+    bdata(X_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, X_STATIC_DRAW);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, (const void *)(2 * sizeof(short)));
+    unsigned half = px(70, 10), other = px(10, 50);
+    PFRANGE range = gp("glDrawRangeElements");
+    if (range) range(GL_TRIANGLES, 0, 3, 3, GL_UNSIGNED_SHORT, (const void *)(5 * sizeof(short)));
+    check(half == 0xFFFF00 && other == 0 && px(10, 50) == 0xFFFF00, "인덱스 버퍼로 glDrawElements, glDrawRangeElements");
+
+    /* deleted: the bindings go back to 0 */
+    delb(2, b);
+    ab = vab = -1;
+    glGetIntegerv(X_ARRAY_BUFFER_BINDING, &ab);
+    glGetIntegerv(X_VERTEX_ARRAY_BUFFER_BINDING, &vab);
+    GLint eb = -1;
+    glGetIntegerv(0x8895, &eb);
+    check(ab == 0 && vab == 0 && eb == 0 && !isb(b[0]) && glGetError() == GL_NO_ERROR, "glDeleteBuffers: 묶음이 0으로");
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+
+    /* occlusion queries: a wall at z = -0.5, then squares behind it and in front */
+    reset();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glColor3f(0.5f, 0.5f, 0.5f);
+    quad(0, 0, 80, 60, 0.5f);           /* glOrtho(.., -1, 1): z 0.5 is depth 0.25 */
+    GLuint q[3] = { 0, 0, 0 };
+    genq(3, q);
+    int before = isq(q[0]);
+    beginq(X_SAMPLES_PASSED, q[0]);
+    GLint cur = 0, bits = 0;
+    qiv(X_SAMPLES_PASSED, X_CURRENT_QUERY, &cur);
+    qiv(X_SAMPLES_PASSED, X_QUERY_COUNTER_BITS, &bits);
+    beginq(X_SAMPLES_PASSED, q[1]);     /* one at a time */
+    GLenum nested = glGetError();
+    glColor3f(1, 0, 0);
+    quad(10, 10, 20, 20, 0);            /* behind the wall: hidden */
+    endq(X_SAMPLES_PASSED);
+    beginq(X_SAMPLES_PASSED, q[1]);
+    quad(10, 10, 20, 20, 0.9f);         /* in front: 100 pixels */
+    quad(100, 10, 110, 30, 0);          /* beside the wall: 200 more */
+    endq(X_SAMPLES_PASSED);
+    /* the same through the exact path (the stencil test on) */
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 0, 0xff);
+    beginq(X_SAMPLES_PASSED, q[2]);
+    quad(30, 10, 34, 15, 0.95f);        /* 20 pixels */
+    glDisable(GL_DEPTH_TEST);
+    glRasterPos2i(120, 40);
+    static const unsigned char pix[3 * 6] = { 0 };
+    glDrawPixels(3, 2, GL_RGB, GL_UNSIGNED_BYTE, pix);      /* 6 more */
+    endq(X_SAMPLES_PASSED);
+    glDisable(GL_STENCIL_TEST);
+    GLuint r0 = 99, r1 = 0, r2 = 0, avail = 0;
+    qobj(q[0], X_QUERY_RESULT, &r0);
+    qobj(q[1], X_QUERY_RESULT, &r1);
+    qobj(q[2], X_QUERY_RESULT, &r2);
+    qobj(q[1], X_QUERY_RESULT_AVAILABLE, &avail);
+    check(!before && isq(q[0]) && cur == (GLint)q[0] && bits >= 24 && nested == GL_INVALID_OPERATION && r0 == 0 &&
+              r1 == 300 && r2 == 26 && avail == 1,
+          "가림 질의: 가려진 것 0, 보이는 화소 수 (빠른 길, 정확한 길, glDrawPixels)");
+    delq(3, q);
+    check(!isq(q[0]) && glGetError() == GL_NO_ERROR, "glDeleteQueries");
+    glDisable(GL_DEPTH_TEST);
+}
+
 static void s3tc_checks(void)
 {
     PFCTI cti = (PFCTI)gp("glCompressedTexImage2D");
@@ -1873,6 +2055,7 @@ static int run(void)
     gl12_14();
     combine_checks();
     s3tc_checks();
+    gl15_checks();
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();

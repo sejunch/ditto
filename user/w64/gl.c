@@ -213,12 +213,33 @@ typedef struct {
     int used;
 } dlist;
 
+/* a buffer object (ARB_vertex_buffer_object, OpenGL 1.5): bytes kept
+ * here that vertex arrays and glDrawElements read by offset.  Each is
+ * allocated on its own so arrays can point at it; a deleted one stays
+ * (empty, dead) for arrays in other contexts that still name it. */
+typedef struct gbuf {
+    GLuint name;
+    uint8_t *data;
+    size_t size;
+    GLenum usage, access;
+    int mapped, dead;
+} gbuf;
+
 typedef struct {
     int on, size;
     GLenum type;
     GLsizei stride;
-    const void *ptr;
+    const void *ptr;                    /* where the data is now */
+    const void *uptr;                   /* as given: an offset when buf is set */
+    gbuf *buf;                          /* the buffer it was given in, NULL none */
 } array;
+
+/* an occlusion query (ARB_occlusion_query): samples that passed */
+typedef struct {
+    GLuint name;
+    int used, begun;
+    uint64_t samples;
+} gquery;
 
 /* a vertex on its way to the screen */
 typedef struct {
@@ -434,6 +455,18 @@ typedef struct glctx {
     const texture *t1;                  /* unit 1's texture while drawing, NULL off */
     int tex1_ident;
     int begin_did;                      /* what glBegin swapped, for glEnd */
+    /* buffer objects: kept in the sharing context, as textures are */
+    gbuf **bufs;
+    int nbufs;
+    GLuint next_buf;
+    unsigned buf_gen;                   /* bumped when a buffer's bytes move */
+    unsigned arrays_gen;                /* the generation the arrays were fixed at */
+    gbuf *array_buf, *elem_buf;         /* GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER */
+    /* occlusion queries, this context's */
+    gquery *queries;
+    int nqueries;
+    GLuint next_query;
+    gquery *query;                      /* counting now, NULL none */
     struct glctx *next;                 /* every context, for SwapBuffers */
 } glctx;
 
@@ -1457,6 +1490,7 @@ static void fragment(int x, int y, float z, float c[4], const texture *t, float 
         }
         stencil_apply(sp, C->stencil_zpass);
     }
+    if (C->query) C->query->samples++;
     if (C->depth_test && C->depth_write) C->depth[i] = zi;
     uint32_t old = C->color[i];
     if (C->logic_on) {
@@ -1668,6 +1702,7 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
     int FB = (int)(clamp01(C->fog_color[2]) * 255 + 0.5f);
     int rep_s = t && t->wrap_s == GL_REPEAT, rep_t = t && t->wrap_t == GL_REPEAT;
     int64_t e[3] = { e_in[0], e_in[1], e_in[2] };
+    uint64_t passed = 0;
     attrs a, b;
     attrs_at(ts, e, &a, 1);
     for (int x = x0; x < x1;) {
@@ -1706,6 +1741,7 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
             int64_t zr = (z + 128) >> 8;
             uint32_t zz = zr < 0 ? 0 : zr > DEPTH_MAX ? DEPTH_MAX : (uint32_t)zr;
             if (ztest && (zless ? zz >= drow[px] : zz > drow[px])) continue;
+            passed++;
             int R, G, B, A;
             if (t) {
                 uint32_t tx;
@@ -1769,6 +1805,7 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
         a = b;
         x += n;
     }
+    if (C->query) C->query->samples += passed;
 }
 
 static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, const float *fc)
@@ -4293,7 +4330,7 @@ static void draw_pixels(int w, int h, GLenum format, GLenum type, const void *pi
     limits(&lx0, &ly0, &lx1, &ly1);
     float zx = C->zoom[0], zy = C->zoom[1];
     /* nothing per fragment but the write: copy */
-    int plain = !C->depth_test && !C->blend && !C->alpha_test && !C->fog &&
+    int plain = !C->depth_test && !C->blend && !C->alpha_test && !C->fog && !C->query &&
                 (C->color_mask[0] & C->color_mask[1] & C->color_mask[2] & C->color_mask[3]);
     int *xa = malloc((size_t)w * 2 * sizeof(int));
     if (!xa) {
@@ -4339,6 +4376,26 @@ static void draw_pixels(int w, int h, GLenum format, GLenum type, const void *pi
 
 /* ---- vertex arrays ---- */
 
+/* where an array's data is: in its buffer object at its offset, or
+ * where the program said */
+static void array_fix(array *a)
+{
+    if (!a->buf) a->ptr = a->uptr;
+    else if (a->buf->dead || !a->buf->data) a->ptr = NULL;
+    else a->ptr = a->buf->data + (uintptr_t)a->uptr;
+}
+
+/* after a buffer's bytes moved (glBufferData) or it went away: the
+ * current context's arrays, before they are read */
+static void arrays_fresh(void)
+{
+    glctx *g = C->share ? C->share : C;
+    if (C->arrays_gen == g->buf_gen) return;
+    array *all[] = { &C->va, &C->na, &C->ca, &C->ta, &C->ta_other, &C->ea, &C->ia, &C->sa, &C->fa };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) array_fix(all[i]);
+    C->arrays_gen = g->buf_gen;
+}
+
 static float array_comp(const array *a, int i, int k, int norm)
 {
     int ts = a->type == GL_DOUBLE ? 8 : type_size(a->type);
@@ -4360,6 +4417,7 @@ static float array_comp(const array *a, int i, int k, int norm)
 static void array_element(int i)
 {
     if (i < 0) return;
+    arrays_fresh();
     int did = units_in();
     if (C->ea.on && C->ea.ptr) x_edge_flag(array_comp(&C->ea, i, 0, 0) != 0);
     if (C->ia.on && C->ia.ptr) x_index(array_comp(&C->ia, i, 0, 0));
@@ -4391,7 +4449,9 @@ static void set_array(array *a, int size, GLenum type, GLsizei stride, const voi
         err(GL_INVALID_VALUE);
         return;
     }
-    a->size = size, a->type = type, a->stride = stride, a->ptr = ptr;
+    a->size = size, a->type = type, a->stride = stride, a->uptr = ptr;
+    a->buf = C->array_buf;
+    array_fix(a);
 }
 
 static array *client_array(GLenum e)
@@ -4583,6 +4643,17 @@ static int get_values(GLenum p, double *o)
     case 0x84E2: o[0] = 2; return 1;                           /* GL_MAX_TEXTURE_UNITS_ARB */
     case 0x835C: o[0] = 0x835E + C->active_unit; return 1;     /* GL_SELECTED_TEXTURE_SGIS */
     case 0x835D: o[0] = 2; return 1;                           /* GL_MAX_TEXTURES_SGIS */
+    /* 1.5 buffer object bindings: the target's, then each array's */
+    case 0x8894: o[0] = C->array_buf ? C->array_buf->name : 0; return 1;   /* ARRAY_BUFFER_BINDING */
+    case 0x8895: o[0] = C->elem_buf ? C->elem_buf->name : 0; return 1;     /* ELEMENT_ARRAY_BUFFER_BINDING */
+    case 0x8896: o[0] = C->va.buf ? C->va.buf->name : 0; return 1;
+    case 0x8897: o[0] = C->na.buf ? C->na.buf->name : 0; return 1;
+    case 0x8898: o[0] = C->ca.buf ? C->ca.buf->name : 0; return 1;
+    case 0x8899: o[0] = C->ia.buf ? C->ia.buf->name : 0; return 1;
+    case 0x889A: o[0] = C->ta.buf ? C->ta.buf->name : 0; return 1;
+    case 0x889B: o[0] = C->ea.buf ? C->ea.buf->name : 0; return 1;
+    case 0x889C: o[0] = C->sa.buf ? C->sa.buf->name : 0; return 1;
+    case 0x889D: o[0] = C->fa.buf ? C->fa.buf->name : 0; return 1;
     case 0xB07: for (int i = 0; i < 4; i++) o[i] = C->raster[i]; return 4;   /* CURRENT_RASTER_POSITION */
     case 0xB08: o[0] = C->raster_valid; return 1;
     case GL_DEPTH_FUNC: o[0] = C->depth_func; return 1;
@@ -6515,10 +6586,10 @@ WINAPI void opengl32_glGetPointerv(GLenum p, void **v)
 {
     if (!C) return;
     switch (p) {
-    case 0x808E: *v = (void *)C->va.ptr; break;
-    case 0x808F: *v = (void *)C->na.ptr; break;
-    case 0x8090: *v = (void *)C->ca.ptr; break;
-    case 0x8092: *v = (void *)C->ta.ptr; break;
+    case 0x808E: *v = (void *)C->va.uptr; break;
+    case 0x808F: *v = (void *)C->na.uptr; break;
+    case 0x8090: *v = (void *)C->ca.uptr; break;
+    case 0x8092: *v = (void *)C->ta.uptr; break;
     default: *v = NULL;
     }
 }
@@ -6539,7 +6610,7 @@ static const char extensions[] =
     "GL_ARB_window_pos GL_ARB_point_parameters GL_EXT_point_parameters WGL_EXT_swap_control "
     "GL_ARB_texture_env_combine GL_EXT_texture_env_combine GL_ARB_texture_env_crossbar "
     "GL_ARB_texture_env_dot3 GL_EXT_texture_env_dot3 GL_ARB_texture_compression "
-    "GL_EXT_texture_compression_s3tc GL_S3_s3tc "
+    "GL_EXT_texture_compression_s3tc GL_S3_s3tc GL_ARB_vertex_buffer_object GL_ARB_occlusion_query "
     "WGL_ARB_extensions_string WGL_EXT_extensions_string ";
 
 WINAPI const GLubyte *opengl32_glGetString(GLenum name)
@@ -6591,6 +6662,8 @@ WINAPI void opengl32_glPopClientAttrib(void)
         C->va = s[0], C->na = s[1], C->ca = s[2], C->ea = s[5], C->ia = s[6], C->sa = s[7], C->fa = s[8];
         C->client_unit = C->client_saved_unit[k];
         C->ta = C->client_unit ? s[4] : s[3], C->ta_other = C->client_unit ? s[3] : s[4];
+        C->arrays_gen = ~0u;            /* a buffer's bytes may have moved since */
+        arrays_fresh();
     }
     if (C->client_mask[k] & 0x1) {      /* CLIENT_PIXEL_STORE_BIT */
         const int *st = C->client_store[k];
@@ -6879,6 +6952,7 @@ static int draw_cached(GLenum mode, int count, GLenum type, const void *idx, int
 WINAPI void opengl32_glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
     if (!C || count < 0) return;
+    arrays_fresh();
     int did = units_in();
     if (!draw_cached(mode, count, 0, NULL, first)) {
         x_begin(mode);
@@ -6891,7 +6965,16 @@ WINAPI void opengl32_glDrawArrays(GLenum mode, GLint first, GLsizei count)
 
 WINAPI void opengl32_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *idx)
 {
-    if (!C || count < 0 || !idx) return;
+    if (!C || count < 0) return;
+    if (C->elem_buf) {                  /* the indices are in a buffer object, at this offset */
+        if (C->elem_buf->dead || !C->elem_buf->data || (uintptr_t)idx > C->elem_buf->size) {
+            err(GL_INVALID_OPERATION);
+            return;
+        }
+        idx = C->elem_buf->data + (uintptr_t)idx;
+    }
+    if (!idx) return;
+    arrays_fresh();
     int did = units_in();
     if (!draw_cached(mode, count, type, idx, 0)) {
         x_begin(mode);
@@ -7362,6 +7445,340 @@ static const char wgl_extensions[] = "WGL_ARB_extensions_string WGL_EXT_extensio
 static WINAPI const char *ext_wglGetExtensionsStringARB(HANDLE dc) { return (void)dc, wgl_extensions; }
 static WINAPI const char *ext_wglGetExtensionsStringEXT(void) { return wgl_extensions; }
 
+/* ---- buffer objects (ARB_vertex_buffer_object, OpenGL 1.5) ---- */
+
+static gbuf *buf_find(GLuint name)
+{
+    glctx *g = owner();
+    for (int i = 0; i < g->nbufs; i++)
+        if (g->bufs[i] && !g->bufs[i]->dead && g->bufs[i]->name == name) return g->bufs[i];
+    return NULL;
+}
+
+/* the buffer bound to a target, as a pointer to the binding */
+static gbuf **buf_target(GLenum target)
+{
+    if (target == 0x8892) return &C->array_buf;         /* ARRAY_BUFFER */
+    if (target == 0x8893) return &C->elem_buf;          /* ELEMENT_ARRAY_BUFFER */
+    err(GL_INVALID_ENUM);
+    return NULL;
+}
+
+static WINAPI void ext_glGenBuffers(GLsizei n, GLuint *names)
+{
+    if (!C) return;
+    if (n < 0) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    glctx *g = owner();
+    for (GLsizei i = 0; i < n; i++) {
+        do
+            g->next_buf++;
+        while (!g->next_buf || buf_find(g->next_buf));
+        names[i] = g->next_buf;
+    }
+}
+
+static WINAPI void ext_glBindBuffer(GLenum target, GLuint name)
+{
+    if (!C) return;
+    gbuf **slot = buf_target(target);
+    if (!slot) return;
+    if (!name) {
+        *slot = NULL;
+        return;
+    }
+    gbuf *b = buf_find(name);
+    if (!b) {                           /* a name never seen: made on first bind */
+        glctx *g = owner();
+        gbuf **all = realloc(g->bufs, (size_t)(g->nbufs + 1) * sizeof *all);
+        b = calloc(1, sizeof *b);
+        if (!all || !b) {
+            if (all) g->bufs = all;
+            free(b);
+            err(GL_OUT_OF_MEMORY);
+            return;
+        }
+        b->name = name, b->usage = 0x88E4, b->access = 0x88BA;     /* STATIC_DRAW, READ_WRITE */
+        all[g->nbufs++] = b;
+        g->bufs = all;
+    }
+    *slot = b;
+}
+
+static WINAPI void ext_glDeleteBuffers(GLsizei n, const GLuint *names)
+{
+    if (!C) return;
+    if (n < 0) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    glctx *g = owner();
+    for (GLsizei i = 0; i < n; i++) {
+        gbuf *b = names[i] ? buf_find(names[i]) : NULL;
+        if (!b) continue;
+        /* bindings to it in this context go back to 0, arrays included */
+        if (C->array_buf == b) C->array_buf = NULL;
+        if (C->elem_buf == b) C->elem_buf = NULL;
+        array *all[] = { &C->va, &C->na, &C->ca, &C->ta, &C->ta_other, &C->ea, &C->ia, &C->sa, &C->fa };
+        for (size_t k = 0; k < sizeof all / sizeof *all; k++)
+            if (all[k]->buf == b) all[k]->buf = NULL, all[k]->uptr = NULL, all[k]->ptr = NULL;
+        free(b->data);
+        b->data = NULL, b->size = 0, b->dead = 1, b->name = 0;
+        g->buf_gen++;
+    }
+}
+
+static WINAPI GLboolean ext_glIsBuffer(GLuint name) { return C && name && buf_find(name) ? 1 : 0; }
+
+static gbuf *bound_buf(GLenum target)
+{
+    gbuf **slot = buf_target(target);
+    if (!slot) return NULL;
+    if (!*slot) err(GL_INVALID_OPERATION);
+    return *slot;
+}
+
+static WINAPI void ext_glBufferData(GLenum target, ptrdiff_t size, const void *data, GLenum usage)
+{
+    if (!C) return;
+    if (size < 0) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    if (usage < 0x88E0 || usage > 0x88EA || (usage & 3) == 3) {     /* STREAM/STATIC/DYNAMIC x DRAW/READ/COPY */
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    gbuf *b = bound_buf(target);
+    if (!b) return;
+    uint8_t *d = size ? malloc((size_t)size) : NULL;
+    if (size && !d) {
+        err(GL_OUT_OF_MEMORY);
+        return;
+    }
+    if (d) {
+        if (data) memcpy(d, data, (size_t)size);
+        else memset(d, 0, (size_t)size);
+    }
+    free(b->data);
+    b->data = d, b->size = (size_t)size, b->usage = usage, b->mapped = 0;
+    owner()->buf_gen++;
+}
+
+/* 1 when offset .. offset + size lies in b */
+static int buf_range(const gbuf *b, ptrdiff_t offset, ptrdiff_t size)
+{
+    if (offset < 0 || size < 0 || (size_t)offset + (size_t)size > b->size) {
+        err(GL_INVALID_VALUE);
+        return 0;
+    }
+    if (b->mapped) {
+        err(GL_INVALID_OPERATION);
+        return 0;
+    }
+    return 1;
+}
+
+static WINAPI void ext_glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void *data)
+{
+    if (!C) return;
+    gbuf *b = bound_buf(target);
+    if (b && buf_range(b, offset, size) && size) memcpy(b->data + offset, data, (size_t)size);
+}
+
+static WINAPI void ext_glGetBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, void *data)
+{
+    if (!C) return;
+    gbuf *b = bound_buf(target);
+    if (b && buf_range(b, offset, size) && size) memcpy(data, b->data + offset, (size_t)size);
+}
+
+static WINAPI void *ext_glMapBuffer(GLenum target, GLenum access)
+{
+    if (!C) return NULL;
+    if (access < 0x88B8 || access > 0x88BA) {          /* READ_ONLY, WRITE_ONLY, READ_WRITE */
+        err(GL_INVALID_ENUM);
+        return NULL;
+    }
+    gbuf *b = bound_buf(target);
+    if (!b) return NULL;
+    if (b->mapped) {
+        err(GL_INVALID_OPERATION);
+        return NULL;
+    }
+    b->mapped = 1, b->access = access;
+    return b->data;
+}
+
+static WINAPI GLboolean ext_glUnmapBuffer(GLenum target)
+{
+    if (!C) return 0;
+    gbuf *b = bound_buf(target);
+    if (!b) return 0;
+    if (!b->mapped) {
+        err(GL_INVALID_OPERATION);
+        return 0;
+    }
+    b->mapped = 0;
+    return 1;                           /* the bytes never leave memory, so they are never lost */
+}
+
+static WINAPI void ext_glGetBufferParameteriv(GLenum target, GLenum p, GLint *v)
+{
+    if (!C) return;
+    gbuf *b = bound_buf(target);
+    if (!b) return;
+    switch (p) {
+    case 0x8764: *v = (GLint)b->size; break;           /* BUFFER_SIZE */
+    case 0x8765: *v = (GLint)b->usage; break;          /* BUFFER_USAGE */
+    case 0x88BB: *v = (GLint)b->access; break;         /* BUFFER_ACCESS */
+    case 0x88BC: *v = b->mapped; break;                /* BUFFER_MAPPED */
+    default: err(GL_INVALID_ENUM);
+    }
+}
+
+static WINAPI void ext_glGetBufferPointerv(GLenum target, GLenum p, void **v)
+{
+    if (!C) return;
+    gbuf *b = bound_buf(target);
+    if (!b) return;
+    if (p != 0x88BD) {                                  /* BUFFER_MAP_POINTER */
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    *v = b->mapped ? b->data : NULL;
+}
+
+/* ---- occlusion queries (ARB_occlusion_query, OpenGL 1.5) ---- */
+
+static gquery *query_find(GLuint name)
+{
+    for (int i = 0; i < C->nqueries; i++)
+        if (C->queries[i].used && C->queries[i].name == name) return &C->queries[i];
+    return NULL;
+}
+
+static WINAPI void ext_glGenQueries(GLsizei n, GLuint *names)
+{
+    if (!C) return;
+    if (n < 0) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    for (GLsizei i = 0; i < n; i++) {
+        do
+            C->next_query++;
+        while (!C->next_query || query_find(C->next_query));
+        names[i] = C->next_query;
+    }
+}
+
+static WINAPI void ext_glDeleteQueries(GLsizei n, const GLuint *names)
+{
+    if (!C) return;
+    for (GLsizei i = 0; i < n; i++) {
+        gquery *q = names[i] ? query_find(names[i]) : NULL;
+        if (!q) continue;
+        if (C->query == q) C->query = NULL;
+        q->used = 0;
+    }
+}
+
+static WINAPI GLboolean ext_glIsQuery(GLuint name)
+{
+    gquery *q = C && name ? query_find(name) : NULL;
+    return q && q->begun;               /* a name is a query once it has been begun */
+}
+
+static WINAPI void ext_glBeginQuery(GLenum target, GLuint name)
+{
+    if (!C) return;
+    if (target != 0x8914) {                             /* SAMPLES_PASSED */
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (!name || C->query) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    gquery *q = query_find(name);
+    if (!q) {
+        int k = 0;
+        while (k < C->nqueries && C->queries[k].used) k++;
+        if (k == C->nqueries) {
+            gquery *all = realloc(C->queries, (size_t)(C->nqueries + 16) * sizeof *all);
+            if (!all) {
+                err(GL_OUT_OF_MEMORY);
+                return;
+            }
+            memset(all + C->nqueries, 0, 16 * sizeof *all);
+            C->queries = all, C->nqueries += 16;
+        }
+        q = &C->queries[k];
+        q->used = 1, q->name = name;
+    }
+    q->begun = 1, q->samples = 0;
+    C->query = q;
+}
+
+static WINAPI void ext_glEndQuery(GLenum target)
+{
+    if (!C) return;
+    if (target != 0x8914) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (!C->query) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    C->query = NULL;
+}
+
+static WINAPI void ext_glGetQueryiv(GLenum target, GLenum p, GLint *v)
+{
+    if (!C) return;
+    if (target != 0x8914) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (p == 0x8864) *v = 32;                           /* QUERY_COUNTER_BITS */
+    else if (p == 0x8865) *v = C->query ? (GLint)C->query->name : 0;     /* CURRENT_QUERY */
+    else err(GL_INVALID_ENUM);
+}
+
+/* every fragment is drawn when the call returns, so a result is
+ * always there at once */
+static int query_result(GLuint name, GLenum p, uint64_t *out)
+{
+    gquery *q = C ? query_find(name) : NULL;
+    if (!q || !q->begun || q == C->query) {
+        if (C) err(GL_INVALID_OPERATION);
+        return 0;
+    }
+    if (p == 0x8866) *out = q->samples;                 /* QUERY_RESULT */
+    else if (p == 0x8867) *out = 1;                     /* QUERY_RESULT_AVAILABLE */
+    else {
+        err(GL_INVALID_ENUM);
+        return 0;
+    }
+    return 1;
+}
+
+static WINAPI void ext_glGetQueryObjectiv(GLuint name, GLenum p, GLint *v)
+{
+    uint64_t r;
+    if (query_result(name, p, &r)) *v = r > 0x7fffffff ? 0x7fffffff : (GLint)r;
+}
+
+static WINAPI void ext_glGetQueryObjectuiv(GLuint name, GLenum p, GLuint *v)
+{
+    uint64_t r;
+    if (query_result(name, p, &r)) *v = r > 0xffffffffu ? 0xffffffffu : (GLuint)r;
+}
+
 #define EXT(name) { #name, (void *)ext_##name }
 #define AS(name, fn) { name, (void *)ext_##fn }
 #define CORE_EXT(name, sfx) AS(#name, name), AS(#name #sfx, name)
@@ -7390,6 +7807,14 @@ static const struct {
     EXT(glGetPointervEXT),
     EXT(glBindTextureEXT), EXT(glGenTexturesEXT), EXT(glDeleteTexturesEXT), EXT(glIsTextureEXT),
     EXT(glAreTexturesResidentEXT), EXT(glPrioritizeTexturesEXT),
+    /* 1.5: buffer objects and occlusion queries, also under their ARB names */
+    CORE_EXT(glGenBuffers, ARB), CORE_EXT(glBindBuffer, ARB), CORE_EXT(glDeleteBuffers, ARB),
+    CORE_EXT(glIsBuffer, ARB), CORE_EXT(glBufferData, ARB), CORE_EXT(glBufferSubData, ARB),
+    CORE_EXT(glGetBufferSubData, ARB), CORE_EXT(glMapBuffer, ARB), CORE_EXT(glUnmapBuffer, ARB),
+    CORE_EXT(glGetBufferParameteriv, ARB), CORE_EXT(glGetBufferPointerv, ARB),
+    CORE_EXT(glGenQueries, ARB), CORE_EXT(glDeleteQueries, ARB), CORE_EXT(glIsQuery, ARB),
+    CORE_EXT(glBeginQuery, ARB), CORE_EXT(glEndQuery, ARB), CORE_EXT(glGetQueryiv, ARB),
+    CORE_EXT(glGetQueryObjectiv, ARB), CORE_EXT(glGetQueryObjectuiv, ARB),
     /* the multitexture calls under their 1.3 names */
     AS("glActiveTexture", glActiveTextureARB), AS("glClientActiveTexture", glClientActiveTextureARB),
     MTC_CORE(f), MTC_CORE(d), MTC_CORE(i), MTC_CORE(s),
