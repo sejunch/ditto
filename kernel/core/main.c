@@ -75,6 +75,7 @@ static void kernel_init(void *arg)
     mount_initial_filesystems();
     pci_init();                     /* finds the disks, which appear in /dev */
     virtio_blk_init();
+    ahci_init();
     net_init();                     /* loopback and the stack's own thread */
     virtio_net_init();              /* network cards, if any */
     e1000_init();

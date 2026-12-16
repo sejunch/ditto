@@ -203,7 +203,7 @@ static void fat_put_super(struct super *sb)
     if (fs->flusher) {
         fs->stopping = true;
         wake_up(&fs->flush_wq);
-        while (!fs->flusher_done) schedule_timeout(1);
+        while (!fs->flusher_done) msleep(1);    /* sleeping: the flusher may run on another CPU */
     }
     fat_lock(fs);
     if (!fs->readonly && fs->was_clean) fat_set_clean(fs, true);

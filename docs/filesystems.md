@@ -4,6 +4,30 @@ Ditto는 자기 파일 시스템 DittoFS 말고도 다른 운영 체제가 쓰�
 꽂아서 읽습니다. `mount /dev/vdb /mnt`처럼 종류를 적지 않으면 Ditto가 디스크
 첫머리를 보고 알아냅니다(`mount -t ext4 ...`처럼 적어도 됩니다).
 
+## 디스크
+
+| 장치 | 이름 | 드라이버 |
+|---|---|---|
+| 가상 기계의 virtio 디스크 | `/dev/vda`, `/dev/vdb` ... | `drivers/virtio_blk.c` |
+| PC의 SATA 디스크·SSD | `/dev/sda`, `/dev/sdb` ... | `drivers/ahci.c` |
+| SATA CD·DVD 드라이브 (읽기 전용) | `/dev/sr0` ... | `drivers/ahci.c` |
+
+파티션은 뒤에 번호가 붙습니다(`/dev/sda1`). MBR과 GPT를 읽습니다.
+
+AHCI 드라이버는 회사에 상관없이 PCI 분류(01:06:01)로 컨트롤러를 찾습니다.
+2008년쯤 이후의 PC, QEMU의 q35 기계, VirtualBox와 VMware의 SATA 컨트롤러가
+모두 이것입니다. 펌웨어가 컨트롤러를 붙잡고 있으면 놓아 달라고 하고(BIOS/OS
+handoff), 포트마다 멈췄다가 자기 메모리를 주고 다시 켭니다. 디스크는 48비트
+LBA의 DMA 명령으로, CD는 ATAPI 패킷의 SCSI READ(10)으로 읽고 2048바이트 블록을
+512바이트 섹터로 나눠 줍니다. 명령이 실패하거나 10초 넘게 걸리면 포트를 다시
+켜고 EIO를 돌려줍니다. 인터럽트가 사라져도 100ms마다 살피므로 멈추지 않습니다.
+
+아직 없는 것: NVMe SSD, RAID("Intel RST") 모드, 4K 논리 섹터 디스크, 핫플러그,
+명령 여러 개를 한꺼번에(NCQ), USB 저장 장치. `make check-ahci`가 QEMU의 ICH9
+AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만들기와 쓰기(호스트의
+`fsck.dittofs`와 `dfs.py`로 확인), 다시 부팅해서 읽기, q35 기계와 빈 CD
+드라이브를 시험합니다. 실제 PC로는 아직 확인하지 못했습니다.
+
 | 파일 시스템 | 읽기 | 쓰기 | 주로 쓰는 곳 | 시험 상대 |
 |---|---|---|---|---|
 | DittoFS | ✓ | ✓ (저널링) | Ditto 자신의 디스크 | `fsck.dittofs` (Ditto 것) |
@@ -94,3 +118,9 @@ host's real e2fsprogs. exFAT, ISO 9660 and NTFS are tested against Python
 tools written for these tests from the published format descriptions,
 independently of the kernel drivers; no volume made by Windows or by Linux's
 own tools has been tried yet.
+
+Disks: virtio-blk (`/dev/vda`...) and SATA through any AHCI controller
+(`/dev/sda`... for disks and SSDs, `/dev/sr0`... for read-only CD/DVD
+drives). `make check-ahci` tests reads, partitions, a CD, DittoFS writes
+checked on the host, and a q35 machine. Not yet: NVMe, RAID mode, 4Kn
+disks, NCQ, USB storage.

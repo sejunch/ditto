@@ -228,7 +228,7 @@ static void ex_put_super(struct super *sb)
     if (fs->flusher) {
         fs->stopping = true;
         wake_up(&fs->flush_wq);
-        while (!fs->flusher_done) schedule_timeout(1);
+        while (!fs->flusher_done) msleep(1);    /* sleeping: the flusher may run on another CPU */
     }
     ex_lock(fs);
     if (!fs->readonly && fs->was_clean) set_vol_state(fs, false);

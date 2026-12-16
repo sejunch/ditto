@@ -1432,6 +1432,58 @@ static int more_main(int argc, char **argv)
     return rc;
 }
 
+/* ---- cksum: POSIX CRC (polynomial 0x04C11DB7) and the byte count ---- */
+
+static uint32_t crc_table[256];
+
+static void crc_init(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i << 24;
+        for (int k = 0; k < 8; k++) c = (c & 0x80000000u) ? (c << 1) ^ 0x04C11DB7u : c << 1;
+        crc_table[i] = c;
+    }
+}
+
+static int cksum_main(int argc, char **argv)
+{
+    struct opts o;
+    opts_init(&o, argc, argv, "");
+    while (next_opt(&o) != -1) usage();
+    crc_init();
+    int n = argc - o.ind;
+    char **files = n ? argv + o.ind : dash;
+    if (!n) n = 1;
+    int rc = 0;
+    static unsigned char buf[1 << 16];
+    for (int i = 0; i < n; i++) {
+        FILE *f = open_input(files[i]);
+        if (!f) {
+            rc = 1;
+            continue;
+        }
+        uint32_t crc = 0;
+        unsigned long long len = 0;
+        size_t r;
+        while ((r = fread(buf, 1, sizeof buf, f)) > 0) {
+            for (size_t k = 0; k < r; k++) crc = (crc << 8) ^ crc_table[(crc >> 24) ^ buf[k]];
+            len += r;
+        }
+        bool bad = ferror(f);
+        if (bad) {
+            warne("%s", files[i]);
+            rc = 1;
+        }
+        if (f != stdin) fclose(f);
+        if (bad) continue;
+        for (unsigned long long l = len; l; l >>= 8) crc = (crc << 8) ^ crc_table[(crc >> 24) ^ (l & 0xFF)];
+        crc = ~crc;
+        if (argc - o.ind) printf("%u %llu %s\n", crc, len, files[i]);
+        else printf("%u %llu\n", crc, len);
+    }
+    return rc;
+}
+
 /* ---- the table ---- */
 
 const struct command text_commands[] = {
@@ -1471,6 +1523,9 @@ const struct command text_commands[] = {
       "숫자를 차례로 출력합니다.\n  seq 5  →  1부터 5까지    seq 2 2 10  →  2 4 6 8 10    -w  자릿수 맞추기    -s  구분자",
       "Print a sequence of numbers.\n  -w equal width  -s separator  -f printf format" },
     { "yes", yes_main, "[글]", "글(기본 y)을 멈출 때까지 계속 출력합니다.", "Repeat a line (y by default) forever." },
+    { "cksum", cksum_main, "[파일...]",
+      "파일의 CRC 검사합과 바이트 수를 보여 줍니다 (POSIX cksum과 같은 값). 디스크 전체(/dev/sda)도 됩니다.",
+      "Print the POSIX CRC checksum and byte count of files (disks too, e.g. /dev/sda)." },
     { "rev", rev_main, "[파일...]", "각 줄을 글자 단위로 뒤집습니다. 한글도 깨지지 않습니다.", "Reverse each line, character by character." },
     { "sed", sed_main, "[-nEs] [-i[접미사]] {스크립트 | -e 스크립트 | -f 파일} [파일...]",
       "줄 단위로 글을 고칩니다 (스트림 편집기).\n  sed 's/옛/새/g' 파일    sed -n '3,5p'    sed '/^#/d'    sed -i.bak 's/a/b/' 파일\n"

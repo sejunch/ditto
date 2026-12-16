@@ -151,8 +151,14 @@ void pci_init(void)
 
 static void try_probe(struct pci_driver *drv, struct pci_dev *d)
 {
-    if (d->driver || d->vendor != drv->vendor) return;
-    if (drv->device != 0xFFFF && d->device != drv->device) return;
+    if (d->driver) return;
+    if (drv->by_class) {
+        if (d->class_code != drv->class_code || d->subclass != drv->subclass) return;
+        if (drv->prog_if != 0xFF && d->prog_if != drv->prog_if) return;
+    } else {
+        if (d->vendor != drv->vendor) return;
+        if (drv->device != 0xFFFF && d->device != drv->device) return;
+    }
     d->driver = drv;
     int r = drv->probe(d);
     if (r) {

@@ -299,7 +299,7 @@ static void ext4_put_super(struct super *sb)
     if (fs->flusher) {
         fs->stopping = true;
         wake_up(&fs->flush_wq);
-        while (!fs->flusher_done) schedule_timeout(1);
+        while (!fs->flusher_done) msleep(1);    /* sleeping: the flusher may run on another CPU */
     }
     ext4_lock(fs);
     bool was_rw = !sb->readonly;

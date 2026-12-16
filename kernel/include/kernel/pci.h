@@ -30,6 +30,10 @@ struct pci_dev {
 struct pci_driver {
     const char *name;
     uint16_t vendor, device;        /* device 0xFFFF: any device of the vendor */
+    /* by_class: match on class, subclass and programming interface
+     * instead (prog_if 0xFF: any), for standard controllers such as AHCI */
+    bool by_class;
+    uint8_t class_code, subclass, prog_if;
     int (*probe)(struct pci_dev *dev);
     struct deck_node node;
 };

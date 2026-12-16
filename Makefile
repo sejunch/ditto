@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -452,6 +452,11 @@ host-tools: $(DFS_HOST)
 # mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.py).
 check-fs: $(DFS_HOST)
 	@python3 tools/dfstest.py $(BUILD)/host
+
+# SATA disks and a CD drive on QEMU's ICH9 AHCI controller, in a pc and a
+# q35 machine (tools/ahcitest.py).
+check-ahci: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
+	@QEMU="$(QEMU)" timeout 900 python3 tools/ahcitest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
 # DittoFS on a virtio disk: two boots, then crashes (tools/disktest.py).
 check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
