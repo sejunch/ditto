@@ -113,7 +113,7 @@ def screen_text(ppm, glyphs):
 KEYNAMES = {
     " ": "spc", "-": "minus", "=": "equal", ".": "dot", ",": "comma", "/": "slash",
     ";": "semicolon", "'": "apostrophe", "\n": "ret", "_": "shift-minus", "~": "shift-grave_accent",
-    "*": "shift-8", ">": "shift-dot", "<": "shift-comma", "|": "shift-backslash", "\b": "backspace",
+    "*": "shift-8", "+": "shift-equal", "&": "shift-7", ">": "shift-dot", "<": "shift-comma", "|": "shift-backslash", "\b": "backspace",
 }
 
 
@@ -132,15 +132,16 @@ def keys_for(text):
 
 
 class Machine:
-    def __init__(self, kernel, initrd, tmp):
+    def __init__(self, kernel, initrd, tmp, mem="512M", disks=()):
         self.tmp = tmp
         self.sock_path = os.path.join(tmp, "mon.sock")
         self.dump = os.path.join(tmp, "screen.ppm")
-        self.q = subprocess.Popen(
-            ["qemu-system-x86_64", "-m", "512M", "-no-reboot", "-kernel", kernel, "-initrd", initrd,
-             "-vga", "std", "-display", "none", "-serial", "file:" + os.path.join(tmp, "serial.log"),
-             "-monitor", "unix:%s,server,nowait" % self.sock_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd = ["qemu-system-x86_64", "-m", mem, "-no-reboot", "-kernel", kernel, "-initrd", initrd,
+               "-vga", "std", "-display", "none", "-serial", "file:" + os.path.join(tmp, "serial.log"),
+               "-monitor", "unix:%s,server,nowait" % self.sock_path]
+        for d in disks:     # raw disk images, read-only to the guest's writes (snapshot)
+            cmd += ["-drive", "file=%s,if=virtio,format=raw,snapshot=on" % d]
+        self.q = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
                 self.mon = socket.socket(socket.AF_UNIX)

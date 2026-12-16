@@ -35,6 +35,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
 | `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox 71가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 시작 메뉴에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
+| GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 
 ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
 도구에 딸려 온 것을 찾아서 씁니다. Ditto 저장소에는 들어 있지 않습니다.
@@ -228,6 +229,26 @@ $ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴�
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
 $ glcheck.exe                          # OpenGL 검사 122가지
 ```
+
+### GLQuake
+
+![GLQuake가 Ditto의 창 시스템 안에서 도는 모습](img/glquake-ditto.png)
+
+id Software의 GLQuake(1997)를 고치지 않은 윈도우 API 그대로 64비트로 빌드해
+winrun 위에서 돌립니다. 엔진 소스는 GPL이고 원래 게임 데이터는 자유롭지 않아서,
+자유 데이터인 LibreQuake를 소스에서 빌드해 씁니다. 엔진에 댄 패치는 64비트
+옮기기, 요즘 맵을 위한 한도 넓히기, FitzQuake·RMQ 프로토콜, 안개입니다.
+opengl32에서 함수 53개를 가져오고, 멀티텍스처(`GL_SGIS_multitexture`)는
+`wglGetProcAddress`로 받아 벽 텍스처와 빛 지도를 한 번에 그립니다.
+
+| 데모 (LibreQuake) | 프레임 | 호스트 320x240 | QEMU 안의 Ditto 320x240 |
+|---|---|---|---|
+| demo1 (lq_e1m4) | 2,917 | 61 fps | |
+| demo2 (lq_e2m5) | 2,278 | 102 fps | |
+| demo3 (lqdm3) | 1,232 | 51 fps | 2.2 fps |
+
+Ditto에서의 값은 가속 없는 QEMU(TCG) 안이라 호스트보다 약 23배 느립니다.
+빌드, 데이터, 실행 방법은 [ports/quake](../ports/quake/README.md)에 있습니다.
 
 ## DLL
 

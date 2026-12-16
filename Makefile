@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: winrun check-pe check-3d disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: winrun check-pe check-3d check-quake disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -316,6 +316,22 @@ win: $(WIN_BINS)
 check-3d: kernel $(DITTO_CPIO)
 	@timeout 1500 python3 tools/g3dtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave \
 	    $(if $(HAVE_PE),$(BUILD)/pe/dcave.exe $(WINRUN) $(BUILD)/pe/dcave_gl.exe)
+
+# GLQuake (id Software's GPL source with ports/quake's patch) built as a
+# Windows .exe and played on winrun and on Ditto: demos to the end on this
+# machine and in Ditto, and its window on Ditto's screen.  The game data
+# is not in the tree: QUAKE_GAME=DIR names a directory with id1/ in it
+# (ports/quake/data.sh builds LibreQuake's).  See ports/quake/README.md.
+QUAKE_OUT ?= $(BUILD)/quake
+check-quake: kernel $(DITTO_CPIO) $(WINRUN)
+	@if [ -z "$(QUAKE_GAME)" ]; then echo "check-quake: skipped (set QUAKE_GAME=DIR with id1/ in it, see ports/quake/README.md)"; \
+	elif ! command -v $(PE_CC) >/dev/null || ! command -v $(PE_LINK) >/dev/null || ! command -v $(PE_DLLTOOL) >/dev/null; then \
+	    echo "check-quake: skipped (needs clang, lld-link and llvm-dlltool)"; \
+	else \
+	    { [ $(QUAKE_OUT)/glquake.exe -nt ports/quake/glquake-ditto.patch ] || sh ports/quake/build.sh $(QUAKE_OUT); } && \
+	    timeout 3600 python3 tools/quaketest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) \
+	        $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME) $(if $(QUAKE_ALL_MAPS),--all-maps); \
+	fi
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)

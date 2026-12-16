@@ -1,0 +1,2425 @@
+diff --git a/bspfile.h b/bspfile.h
+index 3089026..5fd4a40 100644
+--- a/bspfile.h
++++ b/bspfile.h
+@@ -31,7 +31,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #define	MAX_MAP_PLANES		32767
+ #define	MAX_MAP_NODES		32767		// because negative shorts are contents
+ #define	MAX_MAP_CLIPNODES	32767		//
+-#define	MAX_MAP_LEAFS		8192
++#define	MAX_MAP_LEAFS		65536	// Ditto port: was 8192
+ #define	MAX_MAP_VERTS		65535
+ #define	MAX_MAP_FACES		65535
+ #define	MAX_MAP_MARKSURFACES 65535
+diff --git a/cd_win.c b/cd_win.c
+index 8672556..450fb9a 100644
+--- a/cd_win.c
++++ b/cd_win.c
+@@ -45,7 +45,7 @@ static void CDAudio_Eject(void)
+ {
+ 	DWORD	dwReturn;
+ 
+-    if (dwReturn = mciSendCommand(wDeviceID, MCI_SET, MCI_SET_DOOR_OPEN, (DWORD)NULL))
++    if (dwReturn = mciSendCommand(wDeviceID, MCI_SET, MCI_SET_DOOR_OPEN, (DWORD_PTR)NULL))
+ 		Con_DPrintf("MCI_SET_DOOR_OPEN failed (%i)\n", dwReturn);
+ }
+ 
+@@ -54,7 +54,7 @@ static void CDAudio_CloseDoor(void)
+ {
+ 	DWORD	dwReturn;
+ 
+-    if (dwReturn = mciSendCommand(wDeviceID, MCI_SET, MCI_SET_DOOR_CLOSED, (DWORD)NULL))
++    if (dwReturn = mciSendCommand(wDeviceID, MCI_SET, MCI_SET_DOOR_CLOSED, (DWORD_PTR)NULL))
+ 		Con_DPrintf("MCI_SET_DOOR_CLOSED failed (%i)\n", dwReturn);
+ }
+ 
+@@ -68,7 +68,7 @@ static int CDAudio_GetAudioDiskInfo(void)
+ 	cdValid = false;
+ 
+ 	mciStatusParms.dwItem = MCI_STATUS_READY;
+-    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_WAIT, (DWORD) (LPVOID) &mciStatusParms);
++    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_WAIT, (DWORD_PTR)(LPVOID) &mciStatusParms);
+ 	if (dwReturn)
+ 	{
+ 		Con_DPrintf("CDAudio: drive ready test - get status failed\n");
+@@ -81,7 +81,7 @@ static int CDAudio_GetAudioDiskInfo(void)
+ 	}
+ 
+ 	mciStatusParms.dwItem = MCI_STATUS_NUMBER_OF_TRACKS;
+-    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_WAIT, (DWORD) (LPVOID) &mciStatusParms);
++    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_WAIT, (DWORD_PTR)(LPVOID) &mciStatusParms);
+ 	if (dwReturn)
+ 	{
+ 		Con_DPrintf("CDAudio: get tracks - status failed\n");
+@@ -127,7 +127,7 @@ void CDAudio_Play(byte track, qboolean looping)
+ 	// don't try to play a non-audio track
+ 	mciStatusParms.dwItem = MCI_CDA_STATUS_TYPE_TRACK;
+ 	mciStatusParms.dwTrack = track;
+-    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_TRACK | MCI_WAIT, (DWORD) (LPVOID) &mciStatusParms);
++    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_TRACK | MCI_WAIT, (DWORD_PTR)(LPVOID) &mciStatusParms);
+ 	if (dwReturn)
+ 	{
+ 		Con_DPrintf("MCI_STATUS failed (%i)\n", dwReturn);
+@@ -142,7 +142,7 @@ void CDAudio_Play(byte track, qboolean looping)
+ 	// get the length of the track to be played
+ 	mciStatusParms.dwItem = MCI_STATUS_LENGTH;
+ 	mciStatusParms.dwTrack = track;
+-    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_TRACK | MCI_WAIT, (DWORD) (LPVOID) &mciStatusParms);
++    dwReturn = mciSendCommand(wDeviceID, MCI_STATUS, MCI_STATUS_ITEM | MCI_TRACK | MCI_WAIT, (DWORD_PTR)(LPVOID) &mciStatusParms);
+ 	if (dwReturn)
+ 	{
+ 		Con_DPrintf("MCI_STATUS failed (%i)\n", dwReturn);
+@@ -158,8 +158,8 @@ void CDAudio_Play(byte track, qboolean looping)
+ 
+     mciPlayParms.dwFrom = MCI_MAKE_TMSF(track, 0, 0, 0);
+ 	mciPlayParms.dwTo = (mciStatusParms.dwReturn << 8) | track;
+-    mciPlayParms.dwCallback = (DWORD)mainwindow;
+-    dwReturn = mciSendCommand(wDeviceID, MCI_PLAY, MCI_NOTIFY | MCI_FROM | MCI_TO, (DWORD)(LPVOID) &mciPlayParms);
++    mciPlayParms.dwCallback = (DWORD_PTR)mainwindow;
++    dwReturn = mciSendCommand(wDeviceID, MCI_PLAY, MCI_NOTIFY | MCI_FROM | MCI_TO, (DWORD_PTR)(LPVOID) &mciPlayParms);
+ 	if (dwReturn)
+ 	{
+ 		Con_DPrintf("CDAudio: MCI_PLAY failed (%i)\n", dwReturn);
+@@ -185,7 +185,7 @@ void CDAudio_Stop(void)
+ 	if (!playing)
+ 		return;
+ 
+-    if (dwReturn = mciSendCommand(wDeviceID, MCI_STOP, 0, (DWORD)NULL))
++    if (dwReturn = mciSendCommand(wDeviceID, MCI_STOP, 0, (DWORD_PTR)NULL))
+ 		Con_DPrintf("MCI_STOP failed (%i)", dwReturn);
+ 
+ 	wasPlaying = false;
+@@ -204,8 +204,8 @@ void CDAudio_Pause(void)
+ 	if (!playing)
+ 		return;
+ 
+-	mciGenericParms.dwCallback = (DWORD)mainwindow;
+-    if (dwReturn = mciSendCommand(wDeviceID, MCI_PAUSE, 0, (DWORD)(LPVOID) &mciGenericParms))
++	mciGenericParms.dwCallback = (DWORD_PTR)mainwindow;
++    if (dwReturn = mciSendCommand(wDeviceID, MCI_PAUSE, 0, (DWORD_PTR)(LPVOID) &mciGenericParms))
+ 		Con_DPrintf("MCI_PAUSE failed (%i)", dwReturn);
+ 
+ 	wasPlaying = playing;
+@@ -229,8 +229,8 @@ void CDAudio_Resume(void)
+ 	
+     mciPlayParms.dwFrom = MCI_MAKE_TMSF(playTrack, 0, 0, 0);
+     mciPlayParms.dwTo = MCI_MAKE_TMSF(playTrack + 1, 0, 0, 0);
+-    mciPlayParms.dwCallback = (DWORD)mainwindow;
+-    dwReturn = mciSendCommand(wDeviceID, MCI_PLAY, MCI_TO | MCI_NOTIFY, (DWORD)(LPVOID) &mciPlayParms);
++    mciPlayParms.dwCallback = (DWORD_PTR)mainwindow;
++    dwReturn = mciSendCommand(wDeviceID, MCI_PLAY, MCI_TO | MCI_NOTIFY, (DWORD_PTR)(LPVOID) &mciPlayParms);
+ 	if (dwReturn)
+ 	{
+ 		Con_DPrintf("CDAudio: MCI_PLAY failed (%i)\n", dwReturn);
+@@ -432,7 +432,7 @@ int CDAudio_Init(void)
+ 		return -1;
+ 
+ 	mciOpenParms.lpstrDeviceType = "cdaudio";
+-	if (dwReturn = mciSendCommand(0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_SHAREABLE, (DWORD) (LPVOID) &mciOpenParms))
++	if (dwReturn = mciSendCommand(0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_SHAREABLE, (DWORD_PTR)(LPVOID) &mciOpenParms))
+ 	{
+ 		Con_Printf("CDAudio_Init: MCI_OPEN failed (%i)\n", dwReturn);
+ 		return -1;
+@@ -441,10 +441,10 @@ int CDAudio_Init(void)
+ 
+     // Set the time format to track/minute/second/frame (TMSF).
+     mciSetParms.dwTimeFormat = MCI_FORMAT_TMSF;
+-    if (dwReturn = mciSendCommand(wDeviceID, MCI_SET, MCI_SET_TIME_FORMAT, (DWORD)(LPVOID) &mciSetParms))
++    if (dwReturn = mciSendCommand(wDeviceID, MCI_SET, MCI_SET_TIME_FORMAT, (DWORD_PTR)(LPVOID) &mciSetParms))
+     {
+ 		Con_Printf("MCI_SET_TIME_FORMAT failed (%i)\n", dwReturn);
+-        mciSendCommand(wDeviceID, MCI_CLOSE, 0, (DWORD)NULL);
++        mciSendCommand(wDeviceID, MCI_CLOSE, 0, (DWORD_PTR)NULL);
+ 		return -1;
+     }
+ 
+@@ -472,6 +472,6 @@ void CDAudio_Shutdown(void)
+ 	if (!initialized)
+ 		return;
+ 	CDAudio_Stop();
+-	if (mciSendCommand(wDeviceID, MCI_CLOSE, MCI_WAIT, (DWORD)NULL))
++	if (mciSendCommand(wDeviceID, MCI_CLOSE, MCI_WAIT, (DWORD_PTR)NULL))
+ 		Con_DPrintf("CDAudio_Shutdown: MCI_CLOSE failed\n");
+ }
+diff --git a/cl_demo.c b/cl_demo.c
+index 550368e..07750be 100644
+--- a/cl_demo.c
++++ b/cl_demo.c
+@@ -335,6 +335,15 @@ void CL_FinishTimeDemo (void)
+ 	if (!time)
+ 		time = 1;
+ 	Con_Printf ("%i frames %5.1f seconds %5.1f fps\n", frames, time, frames/time);
++
++	// Ditto port: "-benchmark" quits once a timedemo is over, so that a
++	// script can run one and read the result from qconsole.log (-condebug)
++	if (COM_CheckParm ("-benchmark"))
++	{
++		CL_Disconnect ();
++		Host_ShutdownServer (false);
++		Sys_Quit ();
++	}
+ }
+ 
+ /*
+diff --git a/cl_parse.c b/cl_parse.c
+index c79ca47..e985731 100644
+--- a/cl_parse.c
++++ b/cl_parse.c
+@@ -64,7 +64,27 @@ char *svc_strings[] =
+ 	"svc_finale",			// [string] music [string] text
+ 	"svc_cdtrack",			// [byte] track [byte] looptrack
+ 	"svc_sellscreen",
+-	"svc_cutscene"
++	"svc_cutscene",
++// Ditto port: FitzQuake protocol 666 additions
++	"",	// 35
++	"",	// 36
++	"svc_skybox",		// 37 [string]
++	"",	// 38
++	"",	// 39
++	"svc_bf",			// 40
++	"svc_fog",			// 41 [byte] density [byte] r g b [short] time
++	"svc_spawnbaseline2",	// 42
++	"svc_spawnstatic2",		// 43
++	"svc_spawnstaticsound2",	// 44
++	"", "", "", "", "",	// 45-49
++	"", "", "", "", "", "", "", "", "", "",	// 50-59
++	"", "", "", "", "", "", "", "", "", "",	// 60-69
++	"", "", "", "", "", "", "", "", "", "",	// 70-79
++	"", "", "", "", "", "", "", "", "", "",	// 80-89
++	"", "", "", "", "", "", "", "", "", "",	// 90-99
++	"", "", "", "", "", "", "", "", "", "",	// 100-109
++	"", "", "", "", "", "", "", "", "", "",	// 110-119
++	"", "", "", "", "", "", "", ""	// 120-127
+ };
+ 
+ //=============================================================================
+@@ -120,11 +140,26 @@ void CL_ParseStartSoundPacket(void)
+ 	else
+ 		attenuation = DEFAULT_SOUND_PACKET_ATTENUATION;
+ 	
+-	channel = MSG_ReadShort ();
+-	sound_num = MSG_ReadByte ();
++	// Ditto port: protocol 666 may send a large entity or sound number
++	if (field_mask & SND_LARGEENTITY)
++	{
++		ent = (unsigned short) MSG_ReadShort ();
++		channel = MSG_ReadByte ();
++	}
++	else
++	{
++		channel = (unsigned short) MSG_ReadShort ();
++		ent = channel >> 3;
++		channel &= 7;
++	}
++
++	if (field_mask & SND_LARGESOUND)
++		sound_num = (unsigned short) MSG_ReadShort ();
++	else
++		sound_num = MSG_ReadByte ();
+ 
+-	ent = channel >> 3;
+-	channel &= 7;
++	if (sound_num >= MAX_SOUNDS)
++		Host_Error ("CL_ParseStartSoundPacket: sound_num = %i", sound_num);
+ 
+ 	if (ent > MAX_EDICTS)
+ 		Host_Error ("CL_ParseStartSoundPacket: ent = %i", ent);
+@@ -217,11 +252,13 @@ void CL_ParseServerInfo (void)
+ 
+ // parse protocol version number
+ 	i = MSG_ReadLong ();
+-	if (i != PROTOCOL_VERSION)
++	if (i != PROTOCOL_VERSION && i != PROTOCOL_FITZQUAKE && i != PROTOCOL_RMQ)
+ 	{
+-		Con_Printf ("Server returned version %i, not %i", i, PROTOCOL_VERSION);
++		Con_Printf ("Server returned version %i, not %i, %i or %i", i, PROTOCOL_VERSION, PROTOCOL_FITZQUAKE, PROTOCOL_RMQ);
+ 		return;
+ 	}
++	cl.protocol = i;
++	msg_protocolflags = (i == PROTOCOL_RMQ) ? MSG_ReadLong () : 0;
+ 
+ // parse maxclients
+ 	cl.maxclients = MSG_ReadByte ();
+@@ -349,6 +386,15 @@ void CL_ParseUpdate (int bits)
+ 		bits |= (i<<8);
+ 	}
+ 
++	// Ditto port: protocol 666 extension bytes
++	if (cl.protocol != PROTOCOL_VERSION)
++	{
++		if (bits & U_EXTEND1)
++			bits |= MSG_ReadByte() << 16;
++		if (bits & U_EXTEND2)
++			bits |= MSG_ReadByte() << 24;
++	}
++
+ 	if (bits & U_LONGENTITY)	
+ 		num = MSG_ReadShort ();
+ 	else
+@@ -368,35 +414,10 @@ if (bits&(1<<i))
+ 	ent->msgtime = cl.mtime[0];
+ 	
+ 	if (bits & U_MODEL)
+-	{
+ 		modnum = MSG_ReadByte ();
+-		if (modnum >= MAX_MODELS)
+-			Host_Error ("CL_ParseModel: bad modnum");
+-	}
+ 	else
+ 		modnum = ent->baseline.modelindex;
+-		
+-	model = cl.model_precache[modnum];
+-	if (model != ent->model)
+-	{
+-		ent->model = model;
+-	// automatic animation (torches, etc) can be either all together
+-	// or randomized
+-		if (model)
+-		{
+-			if (model->synctype == ST_RAND)
+-				ent->syncbase = (float)(rand()&0x7fff) / 0x7fff;
+-			else
+-				ent->syncbase = 0.0;
+-		}
+-		else
+-			forcelink = true;	// hack to make null model players work
+-#ifdef GLQUAKE
+-		if (num > 0 && num <= cl.maxclients)
+-			R_TranslatePlayerSkin (num - 1);
+-#endif
+-	}
+-	
++
+ 	if (bits & U_FRAME)
+ 		ent->frame = MSG_ReadByte ();
+ 	else
+@@ -470,6 +491,46 @@ if (bits&(1<<i))
+ 	else
+ 		ent->msg_angles[0][2] = ent->baseline.angles[2];
+ 
++	// Ditto port: protocol 666 extension fields
++	if (cl.protocol != PROTOCOL_VERSION)
++	{
++		if (bits & U_ALPHA)
++			MSG_ReadByte ();	// alpha: not drawn yet
++		if (bits & U_SCALE)
++			MSG_ReadByte ();	// scale: not drawn yet
++		if (bits & U_FRAME2)
++			ent->frame = (ent->frame & 0xff) | (MSG_ReadByte() << 8);
++		if (bits & U_MODEL2)
++			modnum = (modnum & 0xff) | (MSG_ReadByte() << 8);
++		if (bits & U_LERPFINISH)
++			MSG_ReadByte ();
++	}
++
++	if (modnum < 0 || modnum >= MAX_MODELS)
++		Host_Error ("CL_ParseModel: bad modnum %i", modnum);
++
++	model = cl.model_precache[modnum];
++	if (model != ent->model)
++	{
++		ent->model = model;
++	// automatic animation (torches, etc) can be either all together
++	// or randomized
++		if (model)
++		{
++			if (model->synctype == ST_RAND)
++				ent->syncbase = (float)(rand()&0x7fff) / 0x7fff;
++			else
++				ent->syncbase = 0.0;
++		}
++		else
++			forcelink = true;	// hack to make null model players work
++#ifdef GLQUAKE
++		if (num > 0 && num <= cl.maxclients)
++			R_TranslatePlayerSkin (num - 1);
++#endif
++	}
++	
++
+ 	if ( bits & U_NOLERP )
+ 		ent->forcelink = true;
+ 
+@@ -488,12 +549,15 @@ if (bits&(1<<i))
+ CL_ParseBaseline
+ ==================
+ */
+-void CL_ParseBaseline (entity_t *ent)
++void CL_ParseBaseline (entity_t *ent, int version)
+ {
+ 	int			i;
+-	
+-	ent->baseline.modelindex = MSG_ReadByte ();
+-	ent->baseline.frame = MSG_ReadByte ();
++	int			bits;
++
++	// Ditto port: version 2 (protocol 666) has a bits byte
++	bits = (version == 2) ? MSG_ReadByte () : 0;
++	ent->baseline.modelindex = (bits & B_LARGEMODEL) ? (unsigned short) MSG_ReadShort () : MSG_ReadByte ();
++	ent->baseline.frame = (bits & B_LARGEFRAME) ? (unsigned short) MSG_ReadShort () : MSG_ReadByte ();
+ 	ent->baseline.colormap = MSG_ReadByte();
+ 	ent->baseline.skin = MSG_ReadByte();
+ 	for (i=0 ; i<3 ; i++)
+@@ -501,6 +565,10 @@ void CL_ParseBaseline (entity_t *ent)
+ 		ent->baseline.origin[i] = MSG_ReadCoord ();
+ 		ent->baseline.angles[i] = MSG_ReadAngle ();
+ 	}
++	if (bits & B_ALPHA)
++		MSG_ReadByte ();	// alpha: not drawn yet
++	if (ent->baseline.modelindex >= MAX_MODELS)
++		Host_Error ("CL_ParseBaseline: bad modelindex %i", ent->baseline.modelindex);
+ }
+ 
+ 
+@@ -553,56 +621,67 @@ void CL_ParseClientdata (int bits)
+ 	cl.onground = (bits & SU_ONGROUND) != 0;
+ 	cl.inwater = (bits & SU_INWATER) != 0;
+ 
+-	if (bits & SU_WEAPONFRAME)
+-		cl.stats[STAT_WEAPONFRAME] = MSG_ReadByte ();
+-	else
+-		cl.stats[STAT_WEAPONFRAME] = 0;
+-
+-	if (bits & SU_ARMOR)
+-		i = MSG_ReadByte ();
+-	else
+-		i = 0;
+-	if (cl.stats[STAT_ARMOR] != i)
+-	{
+-		cl.stats[STAT_ARMOR] = i;
+-		Sbar_Changed ();
+-	}
+-
+-	if (bits & SU_WEAPON)
+-		i = MSG_ReadByte ();
+-	else
+-		i = 0;
+-	if (cl.stats[STAT_WEAPON] != i)
+-	{
+-		cl.stats[STAT_WEAPON] = i;
+-		Sbar_Changed ();
+-	}
+-	
+-	i = MSG_ReadShort ();
+-	if (cl.stats[STAT_HEALTH] != i)
+-	{
+-		cl.stats[STAT_HEALTH] = i;
+-		Sbar_Changed ();
+-	}
+-
+-	i = MSG_ReadByte ();
+-	if (cl.stats[STAT_AMMO] != i)
+ 	{
+-		cl.stats[STAT_AMMO] = i;
+-		Sbar_Changed ();
+-	}
++		// Ditto port: read the low bytes first, then the protocol 666
++		// high bytes that follow the active weapon byte
++		int	wframe, armor, weapon, health, ammo, ammos[4], active;
++
++		wframe = (bits & SU_WEAPONFRAME) ? MSG_ReadByte () : 0;
++		armor = (bits & SU_ARMOR) ? MSG_ReadByte () : 0;
++		weapon = (bits & SU_WEAPON) ? MSG_ReadByte () : 0;
++		health = MSG_ReadShort ();
++		ammo = MSG_ReadByte ();
++		for (j=0 ; j<4 ; j++)
++			ammos[j] = MSG_ReadByte ();
++		active = MSG_ReadByte ();
++
++		if (cl.protocol != PROTOCOL_VERSION)
++		{
++			if (bits & SU_WEAPON2)
++				weapon |= MSG_ReadByte () << 8;
++			if (bits & SU_ARMOR2)
++				armor |= MSG_ReadByte () << 8;
++			if (bits & SU_AMMO2)
++				ammo |= MSG_ReadByte () << 8;
++			for (j=0 ; j<4 ; j++)
++				if (bits & (SU_SHELLS2<<j))
++					ammos[j] |= MSG_ReadByte () << 8;
++			if (bits & SU_WEAPONFRAME2)
++				wframe |= MSG_ReadByte () << 8;
++			if (bits & SU_WEAPONALPHA)
++				MSG_ReadByte ();	// weapon alpha: not drawn yet
++		}
+ 
+-	for (i=0 ; i<4 ; i++)
+-	{
+-		j = MSG_ReadByte ();
+-		if (cl.stats[STAT_SHELLS+i] != j)
++		cl.stats[STAT_WEAPONFRAME] = wframe;
++		if (cl.stats[STAT_ARMOR] != armor)
++		{
++			cl.stats[STAT_ARMOR] = armor;
++			Sbar_Changed ();
++		}
++		if (cl.stats[STAT_WEAPON] != weapon)
++		{
++			cl.stats[STAT_WEAPON] = weapon;
++			Sbar_Changed ();
++		}
++		if (cl.stats[STAT_HEALTH] != health)
++		{
++			cl.stats[STAT_HEALTH] = health;
++			Sbar_Changed ();
++		}
++		if (cl.stats[STAT_AMMO] != ammo)
+ 		{
+-			cl.stats[STAT_SHELLS+i] = j;
++			cl.stats[STAT_AMMO] = ammo;
+ 			Sbar_Changed ();
+ 		}
++		for (j=0 ; j<4 ; j++)
++			if (cl.stats[STAT_SHELLS+j] != ammos[j])
++			{
++				cl.stats[STAT_SHELLS+j] = ammos[j];
++				Sbar_Changed ();
++			}
++		i = active;
+ 	}
+ 
+-	i = MSG_ReadByte ();
+ 
+ 	if (standard_quake)
+ 	{
+@@ -665,7 +744,7 @@ void CL_NewTranslation (int slot)
+ CL_ParseStatic
+ =====================
+ */
+-void CL_ParseStatic (void)
++void CL_ParseStatic (int version)
+ {
+ 	entity_t *ent;
+ 	int		i;
+@@ -675,7 +754,7 @@ void CL_ParseStatic (void)
+ 		Host_Error ("Too many static entities");
+ 	ent = &cl_static_entities[i];
+ 	cl.num_statics++;
+-	CL_ParseBaseline (ent);
++	CL_ParseBaseline (ent, version);
+ 
+ // copy it to the current state
+ 	ent->model = cl.model_precache[ent->baseline.modelindex];
+@@ -694,7 +773,7 @@ void CL_ParseStatic (void)
+ CL_ParseStaticSound
+ ===================
+ */
+-void CL_ParseStaticSound (void)
++void CL_ParseStaticSound (int version)
+ {
+ 	vec3_t		org;
+ 	int			sound_num, vol, atten;
+@@ -702,9 +781,11 @@ void CL_ParseStaticSound (void)
+ 	
+ 	for (i=0 ; i<3 ; i++)
+ 		org[i] = MSG_ReadCoord ();
+-	sound_num = MSG_ReadByte ();
++	sound_num = (version == 2) ? (unsigned short) MSG_ReadShort () : MSG_ReadByte ();
+ 	vol = MSG_ReadByte ();
+ 	atten = MSG_ReadByte ();
++	if (sound_num >= MAX_SOUNDS)
++		Host_Error ("CL_ParseStaticSound: bad sound %i", sound_num);
+ 	
+ 	S_StaticSound (cl.sound_precache[sound_num], org, vol, atten);
+ }
+@@ -776,14 +857,23 @@ void CL_ParseServerMessage (void)
+ 			break;
+ 			
+ 		case svc_clientdata:
+-			i = MSG_ReadShort ();
++			i = (unsigned short) MSG_ReadShort ();
++			// Ditto port: protocol 666 extension bytes
++			if (cl.protocol != PROTOCOL_VERSION)
++			{
++				if (i & SU_EXTEND1)
++					i |= MSG_ReadByte () << 16;
++				if (i & SU_EXTEND2)
++					i |= MSG_ReadByte () << 24;
++			}
+ 			CL_ParseClientdata (i);
+ 			break;
+ 		
+ 		case svc_version:
+ 			i = MSG_ReadLong ();
+-			if (i != PROTOCOL_VERSION)
+-				Host_Error ("CL_ParseServerMessage: Server is protocol %i instead of %i\n", i, PROTOCOL_VERSION);
++			if (i != PROTOCOL_VERSION && i != PROTOCOL_FITZQUAKE && i != PROTOCOL_RMQ)
++				Host_Error ("CL_ParseServerMessage: Server is protocol %i instead of %i, %i or %i\n", i, PROTOCOL_VERSION, PROTOCOL_FITZQUAKE, PROTOCOL_RMQ);
++			cl.protocol = i;
+ 			break;
+ 			
+ 		case svc_disconnect:
+@@ -868,10 +958,36 @@ void CL_ParseServerMessage (void)
+ 		case svc_spawnbaseline:
+ 			i = MSG_ReadShort ();
+ 			// must use CL_EntityNum() to force cl.num_entities up
+-			CL_ParseBaseline (CL_EntityNum(i));
++			CL_ParseBaseline (CL_EntityNum(i), 1);
++			break;
++		case svc_spawnbaseline2:	// Ditto port: protocol 666
++			i = MSG_ReadShort ();
++			CL_ParseBaseline (CL_EntityNum(i), 2);
+ 			break;
+ 		case svc_spawnstatic:
+-			CL_ParseStatic ();
++			CL_ParseStatic (1);
++			break;
++		case svc_spawnstatic2:
++			CL_ParseStatic (2);
++			break;
++		case svc_skybox:
++			MSG_ReadString ();	// skybox name: not drawn yet
++			break;
++		case svc_bf:
++			Cmd_ExecuteString ("bf", src_command);
++			break;
++		case svc_fog:
++			{
++				float	d, r, g, b;
++				d = MSG_ReadByte () / 255.0;
++				r = MSG_ReadByte () / 255.0;
++				g = MSG_ReadByte () / 255.0;
++				b = MSG_ReadByte () / 255.0;
++				MSG_ReadShort ();	// fade time: the change is immediate
++#ifdef GLQUAKE
++				Fog_Set (d, r, g, b);
++#endif
++			}
+ 			break;			
+ 		case svc_temp_entity:
+ 			CL_ParseTEnt ();
+@@ -922,7 +1038,10 @@ void CL_ParseServerMessage (void)
+ 			break;
+ 			
+ 		case svc_spawnstaticsound:
+-			CL_ParseStaticSound ();
++			CL_ParseStaticSound (1);
++			break;
++		case svc_spawnstaticsound2:
++			CL_ParseStaticSound (2);
+ 			break;
+ 
+ 		case svc_cdtrack:
+diff --git a/client.h b/client.h
+index 7c59ee9..a4eef42 100644
+--- a/client.h
++++ b/client.h
+@@ -92,7 +92,7 @@ typedef struct
+ 	vec3_t	start, end;
+ } beam_t;
+ 
+-#define	MAX_EFRAGS		640
++#define	MAX_EFRAGS		4096		// Ditto port: was 640
+ 
+ #define	MAX_MAPSTRING	2048
+ #define	MAX_DEMOS		8
+@@ -213,6 +213,7 @@ typedef struct
+ 	int			viewentity;		// cl_entitites[cl.viewentity] = player
+ 	int			maxclients;
+ 	int			gametype;
++	int			protocol;	// Ditto port: 15 (id) or 666 (FitzQuake)
+ 
+ // refresh related state
+ 	struct model_s	*worldmodel;	// cl_entitites[0].model
+@@ -270,7 +271,7 @@ extern	cvar_t	m_side;
+ 
+ 
+ #define	MAX_TEMP_ENTITIES	64			// lightning bolts, etc
+-#define	MAX_STATIC_ENTITIES	128			// torches, etc
++#define	MAX_STATIC_ENTITIES	4096		// torches, etc (Ditto port: was 128)
+ 
+ extern	client_state_t	cl;
+ 
+@@ -303,7 +304,7 @@ void CL_Disconnect (void);
+ void CL_Disconnect_f (void);
+ void CL_NextDemo (void);
+ 
+-#define			MAX_VISEDICTS	256
++#define			MAX_VISEDICTS	1024	// Ditto port: was 256
+ extern	int				cl_numvisedicts;
+ extern	entity_t		*cl_visedicts[MAX_VISEDICTS];
+ 
+diff --git a/common.c b/common.c
+index e07e6ce..dc46b1f 100644
+--- a/common.c
++++ b/common.c
+@@ -139,7 +139,7 @@ void Q_memset (void *dest, int fill, int count)
+ {
+ 	int             i;
+ 	
+-	if ( (((long)dest | count) & 3) == 0)
++	if ( (((intptr_t)dest | count) & 3) == 0)
+ 	{
+ 		count >>= 2;
+ 		fill = fill | (fill<<8) | (fill<<16) | (fill<<24);
+@@ -155,7 +155,7 @@ void Q_memcpy (void *dest, void *src, int count)
+ {
+ 	int             i;
+ 	
+-	if (( ( (long)dest | (long)src | count) & 3) == 0 )
++	if (( ( (intptr_t)dest | (intptr_t)src | count) & 3) == 0 )
+ 	{
+ 		count>>=2;
+ 		for (i=0 ; i<count ; i++)
+@@ -714,13 +714,30 @@ char *MSG_ReadString (void)
+ 	return string;
+ }
+ 
++// Ditto port: RMQ protocol 999 flags, set by the client from svc_serverinfo
++// and zero for protocols 15 and 666 (and for everything the server reads)
++int	msg_protocolflags;
++
+ float MSG_ReadCoord (void)
+ {
++	if (msg_protocolflags & PRFL_FLOATCOORD)
++		return MSG_ReadFloat ();
++	if (msg_protocolflags & PRFL_INT32COORD)
++		return MSG_ReadLong () * (1.0/16);
++	if (msg_protocolflags & PRFL_24BITCOORD)
++	{
++		float	f = MSG_ReadShort ();
++		return f + MSG_ReadByte () * (1.0/255);
++	}
+ 	return MSG_ReadShort() * (1.0/8);
+ }
+ 
+ float MSG_ReadAngle (void)
+ {
++	if (msg_protocolflags & PRFL_FLOATANGLE)
++		return MSG_ReadFloat ();
++	if (msg_protocolflags & PRFL_SHORTANGLE)
++		return MSG_ReadShort () * (360.0/65536);
+ 	return MSG_ReadChar() * (360.0/256);
+ }
+ 
+diff --git a/common.h b/common.h
+index 87d4a55..18e4caf 100644
+--- a/common.h
++++ b/common.h
+@@ -63,7 +63,7 @@ void InsertLinkAfter (link_t *l, link_t *after);
+ // (type *)STRUCT_FROM_LINK(link_t *link, type, member)
+ // ent = STRUCT_FROM_LINK(link,entity_t,order)
+ // FIXME: remove this mess!
+-#define	STRUCT_FROM_LINK(l,t,m) ((t *)((byte *)l - (int)&(((t *)0)->m)))
++#define	STRUCT_FROM_LINK(l,t,m) ((t *)((byte *)l - (intptr_t)&(((t *)0)->m)))
+ 
+ //============================================================================
+ 
+@@ -116,6 +116,7 @@ int MSG_ReadLong (void);
+ float MSG_ReadFloat (void);
+ char *MSG_ReadString (void);
+ 
++extern int msg_protocolflags;	// Ditto port: RMQ protocol 999 coordinate and angle sizes
+ float MSG_ReadCoord (void);
+ float MSG_ReadAngle (void);
+ 
+diff --git a/conproc.c b/conproc.c
+index 43c20ca..2dc7c16 100644
+--- a/conproc.c
++++ b/conproc.c
+@@ -20,6 +20,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ // conproc.c
+ 
+ #include <windows.h>
++#include <ctype.h>
+ #include "conproc.h"
+ #include "quakedef.h"
+ 
+diff --git a/ditto_port.h b/ditto_port.h
+new file mode 100644
+index 0000000..d4ceab6
+--- /dev/null
++++ b/ditto_port.h
+@@ -0,0 +1,47 @@
++/*
++ * ditto_port.h: what GLQuake needs to build as a 64-bit Windows program
++ * with clang, for Ditto's winrun (see ports/quake in the Ditto tree).
++ *
++ * The original was built with Visual C++ 4/5, which let a call to a
++ * function it had not seen yet go through; C99 compilers don't, so the
++ * functions called before their definition are declared here.  None of
++ * them returns a pointer, so the 32-bit build was not hiding a bug.
++ *
++ * Copyright (C) 1996-1997 Id Software, Inc.; changes for Ditto, 2026.
++ * GNU General Public License version 2 or later (gnu.txt).
++ */
++#ifndef DITTO_PORT_H
++#define DITTO_PORT_H
++#include <io.h>
++#include <direct.h>
++
++void EmitBothSkyLayers(msurface_t *fa);
++void EmitSkyPolys(msurface_t *fa);
++void EmitWaterPolys(msurface_t *fa);
++void GL_BuildLightmaps(void);
++int GL_LoadPicTexture(qpic_t *pic);
++void GL_MakeAliasModelDisplayLists(model_t *m, aliashdr_t *hdr);
++void GL_Set2D(void);
++void GL_SubdivideSurface(msurface_t *fa);
++void GL_Upload8_EXT(byte *data, int width, int height, qboolean mipmap, qboolean alpha);
++void IN_Accumulate(void);
++void R_AnimateLight(void);
++void R_ClearParticles(void);
++qboolean R_CullBox(vec3_t mins, vec3_t maxs);
++void R_DrawBrushModel(entity_t *e);
++void R_DrawParticles(void);
++void R_DrawSkyChain(msurface_t *s);
++void R_DrawWaterSurfaces(void);
++void R_DrawWorld(void);
++void R_InitParticles(void);
++int R_LightPoint(vec3_t p);
++void R_MarkLights(dlight_t *light, int bit, mnode_t *node);
++void R_RenderBrushPoly(msurface_t *fa);
++void R_RenderDlights(void);
++void R_RotateForEntity(entity_t *e);
++void R_StoreEfrags(efrag_t **ppefrag);
++void RotatePointAroundVector(vec3_t dst, const vec3_t dir, const vec3_t point, float degrees);
++qboolean SV_RecursiveHullCheck(hull_t *hull, int num, float p1f, float p2f, vec3_t p1, vec3_t p2, trace_t *trace);
++qboolean VID_Is8bit(void);
++void V_CalcBlend(void);
++#endif
+diff --git a/gl_draw.c b/gl_draw.c
+index 25a8007..11366f8 100644
+--- a/gl_draw.c
++++ b/gl_draw.c
+@@ -65,7 +65,7 @@ typedef struct
+ 	qboolean	mipmap;
+ } gltexture_t;
+ 
+-#define	MAX_GLTEXTURES	1024
++#define	MAX_GLTEXTURES	2048	// Ditto port: was 1024
+ gltexture_t	gltextures[MAX_GLTEXTURES];
+ int			numgltextures;
+ 
+@@ -1004,7 +1004,9 @@ GL_Upload32
+ void GL_Upload32 (unsigned *data, int width, int height,  qboolean mipmap, qboolean alpha)
+ {
+ 	int			samples;
+-static	unsigned	scaled[1024*512];	// [512*256];
++	// Ditto port: grown to fit, so textures up to gl_max_size square load
++	static	unsigned	*scaled;
++	static	int			scaled_size;
+ 	int			scaled_width, scaled_height;
+ 
+ 	for (scaled_width = 1 ; scaled_width < width ; scaled_width<<=1)
+@@ -1020,8 +1022,14 @@ static	unsigned	scaled[1024*512];	// [512*256];
+ 	if (scaled_height > gl_max_size.value)
+ 		scaled_height = gl_max_size.value;
+ 
+-	if (scaled_width * scaled_height > sizeof(scaled)/4)
+-		Sys_Error ("GL_LoadTexture: too big");
++	if (scaled_width * scaled_height > scaled_size)
++	{
++		free (scaled);
++		scaled = malloc (scaled_width * scaled_height * sizeof(*scaled));
++		if (!scaled)
++			Sys_Error ("GL_LoadTexture: too big");
++		scaled_size = scaled_width * scaled_height;
++	}
+ 
+ 	samples = alpha ? gl_alpha_format : gl_solid_format;
+ 
+@@ -1184,12 +1192,22 @@ GL_Upload8
+ */
+ void GL_Upload8 (byte *data, int width, int height,  qboolean mipmap, qboolean alpha)
+ {
+-static	unsigned	trans[640*480];		// FIXME, temporary
++	// Ditto port: grown to fit, as skins bigger than 640x480 overran it
++	static	unsigned	*trans;
++	static	int			trans_size;
+ 	int			i, s;
+ 	qboolean	noalpha;
+ 	int			p;
+ 
+ 	s = width*height;
++	if (s > trans_size)
++	{
++		free (trans);
++		trans = malloc (s * sizeof(*trans));
++		if (!trans)
++			Sys_Error ("GL_Upload8: out of memory for %dx%d", width, height);
++		trans_size = s;
++	}
+ 	// if there are no transparent pixels, make it a 3 component
+ 	// texture even if it was specified as otherwise
+ 	if (alpha)
+diff --git a/gl_model.c b/gl_model.c
+index 21ef130..fe934fd 100644
+--- a/gl_model.c
++++ b/gl_model.c
+@@ -69,7 +69,7 @@ void *Mod_Extradata (model_t *mod)
+ 	Mod_LoadModel (mod, true);
+ 	
+ 	if (!mod->cache.data)
+-		Sys_Error ("Mod_Extradata: caching failed");
++		Sys_Error ("Mod_Extradata: caching failed for %s (type %d)", mod->name, (int)mod->type);	// Ditto port: name the model
+ 	return mod->cache.data;
+ }
+ 
+@@ -776,14 +776,14 @@ void Mod_LoadFaces (lump_t *l)
+ 		out->numedges = LittleShort(in->numedges);		
+ 		out->flags = 0;
+ 
+-		planenum = LittleShort(in->planenum);
++		planenum = (unsigned short)LittleShort(in->planenum);
+ 		side = LittleShort(in->side);
+ 		if (side)
+ 			out->flags |= SURF_PLANEBACK;			
+ 
+ 		out->plane = loadmodel->planes + planenum;
+ 
+-		out->texinfo = loadmodel->texinfo + LittleShort (in->texinfo);
++		out->texinfo = loadmodel->texinfo + (unsigned short)LittleShort (in->texinfo);
+ 
+ 		CalcSurfaceExtents (out);
+ 				
+@@ -874,11 +874,12 @@ void Mod_LoadNodes (lump_t *l)
+ 		
+ 		for (j=0 ; j<2 ; j++)
+ 		{
+-			p = LittleShort (in->children[j]);
+-			if (p >= 0)
++			// unsigned, so maps with more than 32767 nodes and leafs load
++			p = (unsigned short)LittleShort (in->children[j]);
++			if (p < count)
+ 				out->children[j] = loadmodel->nodes + p;
+ 			else
+-				out->children[j] = (mnode_t *)(loadmodel->leafs + (-1 - p));
++				out->children[j] = (mnode_t *)(loadmodel->leafs + (65535 - p));
+ 		}
+ 	}
+ 	
+@@ -917,8 +918,8 @@ void Mod_LoadLeafs (lump_t *l)
+ 		out->contents = p;
+ 
+ 		out->firstmarksurface = loadmodel->marksurfaces +
+-			LittleShort(in->firstmarksurface);
+-		out->nummarksurfaces = LittleShort(in->nummarksurfaces);
++			(unsigned short)LittleShort(in->firstmarksurface);
++		out->nummarksurfaces = (unsigned short)LittleShort(in->nummarksurfaces);
+ 		
+ 		p = LittleLong(in->visofs);
+ 		if (p == -1)
+@@ -946,7 +947,8 @@ Mod_LoadClipnodes
+ */
+ void Mod_LoadClipnodes (lump_t *l)
+ {
+-	dclipnode_t *in, *out;
++	dclipnode_t *in;
++	mclipnode_t *out;
+ 	int			i, count;
+ 	hull_t		*hull;
+ 
+@@ -986,8 +988,11 @@ void Mod_LoadClipnodes (lump_t *l)
+ 	for (i=0 ; i<count ; i++, out++, in++)
+ 	{
+ 		out->planenum = LittleLong(in->planenum);
+-		out->children[0] = LittleShort(in->children[0]);
+-		out->children[1] = LittleShort(in->children[1]);
++		// unsigned: past the last clip node they are contents (-1 to -15)
++		out->children[0] = (unsigned short)LittleShort(in->children[0]);
++		out->children[1] = (unsigned short)LittleShort(in->children[1]);
++		if (out->children[0] >= count) out->children[0] -= 65536;
++		if (out->children[1] >= count) out->children[1] -= 65536;
+ 	}
+ }
+ 
+@@ -1001,7 +1006,7 @@ Deplicate the drawing hull structure as a clipping hull
+ void Mod_MakeHull0 (void)
+ {
+ 	mnode_t		*in, *child;
+-	dclipnode_t *out;
++	mclipnode_t *out;
+ 	int			i, j, count;
+ 	hull_t		*hull;
+ 	
+@@ -1052,7 +1057,7 @@ void Mod_LoadMarksurfaces (lump_t *l)
+ 
+ 	for ( i=0 ; i<count ; i++)
+ 	{
+-		j = LittleShort(in[i]);
++		j = (unsigned short)LittleShort(in[i]);
+ 		if (j >= loadmodel->numsurfaces)
+ 			Sys_Error ("Mod_ParseMarksurfaces: bad surface number");
+ 		out[i] = loadmodel->surfaces + j;
+diff --git a/gl_model.h b/gl_model.h
+index ae576b8..3ced0b0 100644
+--- a/gl_model.h
++++ b/gl_model.h
+@@ -192,10 +192,18 @@ typedef struct mleaf_s
+ 	byte		ambient_sound_level[NUM_AMBIENTS];
+ } mleaf_t;
+ 
++// clip nodes with int children: BSP29 stores them as shorts, read as
++// unsigned so maps with more than 32767 clip nodes load (Ditto port)
++typedef struct
++{
++	int			planenum;
++	int			children[2];
++} mclipnode_t;
++
+ // !!! if this is changed, it must be changed in asm_i386.h too !!!
+ typedef struct
+ {
+-	dclipnode_t	*clipnodes;
++	mclipnode_t	*clipnodes;
+ 	mplane_t	*planes;
+ 	int			firstclipnode;
+ 	int			lastclipnode;
+@@ -395,7 +403,7 @@ typedef struct model_s
+ 	int			*surfedges;
+ 
+ 	int			numclipnodes;
+-	dclipnode_t	*clipnodes;
++	mclipnode_t	*clipnodes;
+ 
+ 	int			nummarksurfaces;
+ 	msurface_t	**marksurfaces;
+diff --git a/gl_rmain.c b/gl_rmain.c
+index d9bf41e..8216821 100644
+--- a/gl_rmain.c
++++ b/gl_rmain.c
+@@ -675,6 +675,10 @@ void R_DrawViewModel (void)
+ 	currententity = &cl.viewent;
+ 	if (!currententity->model)
+ 		return;
++	// Ditto port: a demo recorded with protocol 15 on a map with more than
++	// 256 models can name a brush model here; only alias models are guns
++	if (currententity->model->type != mod_alias)
++		return;
+ 
+ 	j = R_LightPoint (currententity->origin);
+ 
+@@ -964,7 +968,9 @@ void R_RenderScene (void)
+ 
+ 	GL_DisableMultitexture();
+ 
++	Fog_StartAdditive ();	// Ditto port
+ 	R_RenderDlights ();
++	Fog_StopAdditive ();
+ 
+ 	R_DrawParticles ();
+ 
+@@ -1094,6 +1100,89 @@ void R_Mirror (void)
+ 	glColor4f (1,1,1,1);
+ }
+ 
++/*
++================
++Fog (Ditto port)
++
++FitzQuake-style exponential fog. A map sets it with the worldspawn key
++"fog" "density red green blue", and a server can change it with svc_fog.
++================
++*/
++float	r_fog_density;
++float	r_fog_color[4] = {0.3, 0.3, 0.3, 1};
++static float	r_fog_black[4] = {0, 0, 0, 1};
++
++void Fog_Set (float density, float red, float green, float blue)
++{
++	r_fog_density = density < 0 ? 0 : density;
++	r_fog_color[0] = red;
++	r_fog_color[1] = green;
++	r_fog_color[2] = blue;
++}
++
++void Fog_ParseWorldspawn (void)
++{
++	char	key[128], value[1024];
++	char	*data;
++	float	d, r, g, b;
++
++	Fog_Set (0, 0.3, 0.3, 0.3);
++	data = cl.worldmodel ? cl.worldmodel->entities : NULL;
++	if (!data)
++		return;
++	data = COM_Parse (data);
++	if (!data || com_token[0] != '{')
++		return;
++	while (1)
++	{
++		data = COM_Parse (data);
++		if (!data || com_token[0] == '}')
++			break;
++		Q_strncpy (key, com_token, sizeof(key)-1);
++		key[sizeof(key)-1] = 0;
++		data = COM_Parse (data);
++		if (!data)
++			break;
++		Q_strncpy (value, com_token, sizeof(value)-1);
++		value[sizeof(value)-1] = 0;
++		if (!Q_strcmp (key, "fog"))
++		{
++			d = 0; r = g = b = 0.3;
++			if (sscanf (value, "%f %f %f %f", &d, &r, &g, &b) >= 1)
++				Fog_Set (d, r, g, b);
++		}
++	}
++}
++
++void Fog_Enable (void)
++{
++	if (r_fog_density <= 0)
++		return;
++	glFogi (GL_FOG_MODE, GL_EXP2);
++	glFogf (GL_FOG_DENSITY, r_fog_density / 64.0);
++	glFogfv (GL_FOG_COLOR, r_fog_color);
++	glEnable (GL_FOG);
++}
++
++void Fog_Disable (void)
++{
++	glDisable (GL_FOG);
++}
++
++// the lightmap and dynamic light passes fade toward black, which leaves
++// what is under them alone where the fog is thick
++void Fog_StartAdditive (void)
++{
++	if (r_fog_density > 0)
++		glFogfv (GL_FOG_COLOR, r_fog_black);
++}
++
++void Fog_StopAdditive (void)
++{
++	if (r_fog_density > 0)
++		glFogfv (GL_FOG_COLOR, r_fog_color);
++}
++
+ /*
+ ================
+ R_RenderView
+@@ -1137,9 +1226,11 @@ void R_RenderView (void)
+ 	glEnable(GL_FOG);
+ ********************************************/
+ 
++	Fog_Enable ();	// Ditto port
+ 	R_RenderScene ();
+ 	R_DrawViewModel ();
+ 	R_DrawWaterSurfaces ();
++	Fog_Disable ();
+ 
+ //  More fog right here :)
+ //	glDisable(GL_FOG);
+diff --git a/gl_rmisc.c b/gl_rmisc.c
+index c9719b5..c61f33b 100644
+--- a/gl_rmisc.c
++++ b/gl_rmisc.c
+@@ -385,6 +385,7 @@ void R_NewMap (void)
+ 
+ 	memset (&r_worldentity, 0, sizeof(r_worldentity));
+ 	r_worldentity.model = cl.worldmodel;
++	Fog_ParseWorldspawn ();	// Ditto port
+ 
+ // clear out efrags in case the level hasn't been reloaded
+ // FIXME: is this one short?
+diff --git a/gl_rsurf.c b/gl_rsurf.c
+index 11b5a01..9a78844 100644
+--- a/gl_rsurf.c
++++ b/gl_rsurf.c
+@@ -37,7 +37,7 @@ unsigned		blocklights[18*18];
+ #define	BLOCK_WIDTH		128
+ #define	BLOCK_HEIGHT	128
+ 
+-#define	MAX_LIGHTMAPS	64
++#define	MAX_LIGHTMAPS	256	// Ditto port: was 64
+ int			active_lightmaps;
+ 
+ typedef struct glRect_s {
+@@ -1166,7 +1166,9 @@ e->angles[0] = -e->angles[0];	// stupid quake bug
+ 		}
+ 	}
+ 
++	Fog_StartAdditive ();	// Ditto port
+ 	R_BlendLightmaps ();
++	Fog_StopAdditive ();
+ 
+ 	glPopMatrix ();
+ }
+@@ -1333,7 +1335,9 @@ void R_DrawWorld (void)
+ 
+ 	DrawTextureChains ();
+ 
++	Fog_StartAdditive ();	// Ditto port
+ 	R_BlendLightmaps ();
++	Fog_StopAdditive ();
+ 
+ #ifdef QUAKE2
+ 	R_DrawSkyBox ();
+diff --git a/glquake.h b/glquake.h
+index f3c253c..ecb3ce4 100644
+--- a/glquake.h
++++ b/glquake.h
+@@ -232,6 +232,13 @@ extern	const char *gl_extensions;
+ void R_TranslatePlayerSkin (int playernum);
+ void GL_Bind (int texnum);
+ 
++// Ditto port: fog
++extern float	r_fog_density;
++void Fog_Set (float density, float red, float green, float blue);
++void Fog_ParseWorldspawn (void);
++void Fog_StartAdditive (void);
++void Fog_StopAdditive (void);
++
+ // Multitexture
+ #define    TEXTURE0_SGIS				0x835E
+ #define    TEXTURE1_SGIS				0x835F
+diff --git a/host_cmd.c b/host_cmd.c
+index e658cd4..690dc45 100644
+--- a/host_cmd.c
++++ b/host_cmd.c
+@@ -936,7 +936,7 @@ void Host_Name_f (void)
+ 		if (Q_strcmp(host_client->name, newName) != 0)
+ 			Con_Printf ("%s renamed to %s\n", host_client->name, newName);
+ 	Q_strcpy (host_client->name, newName);
+-	host_client->edict->v.netname = host_client->name - pr_strings;
++	host_client->edict->v.netname = PR_SetEngineString(host_client->name);
+ 	
+ // send notification to all clients
+ 	
+@@ -1230,11 +1230,11 @@ void Host_Pause_f (void)
+ 
+ 		if (sv.paused)
+ 		{
+-			SV_BroadcastPrintf ("%s paused the game\n", pr_strings + sv_player->v.netname);
++			SV_BroadcastPrintf ("%s paused the game\n", PR_GetString(sv_player->v.netname));
+ 		}
+ 		else
+ 		{
+-			SV_BroadcastPrintf ("%s unpaused the game\n",pr_strings + sv_player->v.netname);
++			SV_BroadcastPrintf ("%s unpaused the game\n",PR_GetString(sv_player->v.netname));
+ 		}
+ 
+ 	// send notification to all clients
+@@ -1308,7 +1308,7 @@ void Host_Spawn_f (void)
+ 		memset (&ent->v, 0, progs->entityfields * 4);
+ 		ent->v.colormap = NUM_FOR_EDICT(ent);
+ 		ent->v.team = (host_client->colors & 15) + 1;
+-		ent->v.netname = host_client->name - pr_strings;
++		ent->v.netname = PR_SetEngineString(host_client->name);
+ 
+ 		// copy spawn parms out of the client_t
+ 
+@@ -1675,7 +1675,7 @@ edict_t	*FindViewthing (void)
+ 	for (i=0 ; i<sv.num_edicts ; i++)
+ 	{
+ 		e = EDICT_NUM(i);
+-		if ( !strcmp (pr_strings + e->v.classname, "viewthing") )
++		if ( !strcmp (PR_GetString(e->v.classname), "viewthing") )
+ 			return e;
+ 	}
+ 	Con_Printf ("No viewthing on map\n");
+diff --git a/net.h b/net.h
+index af46125..0a21d89 100644
+--- a/net.h
++++ b/net.h
+@@ -28,9 +28,9 @@ struct qsockaddr
+ 
+ #define	NET_NAMELEN			64
+ 
+-#define NET_MAXMESSAGE		8192
++#define NET_MAXMESSAGE		65536	// Ditto port: was 8192
+ #define NET_HEADERSIZE		(2 * sizeof(unsigned int))
+-#define NET_DATAGRAMSIZE	(MAX_DATAGRAM + NET_HEADERSIZE)
++#define NET_DATAGRAMSIZE	(DATAGRAM_MTU + NET_HEADERSIZE)
+ 
+ // NetHeader flags
+ #define NETFLAG_LENGTH_MASK	0x0000ffff
+diff --git a/net_dgrm.c b/net_dgrm.c
+index a293b77..2feba22 100644
+--- a/net_dgrm.c
++++ b/net_dgrm.c
+@@ -75,7 +75,7 @@ struct
+ {
+ 	unsigned int	length;
+ 	unsigned int	sequence;
+-	byte			data[MAX_DATAGRAM];
++	byte			data[DATAGRAM_MTU];
+ } packetBuffer;
+ 
+ extern int m_return_state;
+@@ -178,14 +178,14 @@ int Datagram_SendMessage (qsocket_t *sock, sizebuf_t *data)
+ 	Q_memcpy(sock->sendMessage, data->data, data->cursize);
+ 	sock->sendMessageLength = data->cursize;
+ 
+-	if (data->cursize <= MAX_DATAGRAM)
++	if (data->cursize <= DATAGRAM_MTU)
+ 	{
+ 		dataLen = data->cursize;
+ 		eom = NETFLAG_EOM;
+ 	}
+ 	else
+ 	{
+-		dataLen = MAX_DATAGRAM;
++		dataLen = DATAGRAM_MTU;
+ 		eom = 0;
+ 	}
+ 	packetLen = NET_HEADERSIZE + dataLen;
+@@ -211,14 +211,14 @@ int SendMessageNext (qsocket_t *sock)
+ 	unsigned int	dataLen;
+ 	unsigned int	eom;
+ 
+-	if (sock->sendMessageLength <= MAX_DATAGRAM)
++	if (sock->sendMessageLength <= DATAGRAM_MTU)
+ 	{
+ 		dataLen = sock->sendMessageLength;
+ 		eom = NETFLAG_EOM;
+ 	}
+ 	else
+ 	{
+-		dataLen = MAX_DATAGRAM;
++		dataLen = DATAGRAM_MTU;
+ 		eom = 0;
+ 	}
+ 	packetLen = NET_HEADERSIZE + dataLen;
+@@ -244,14 +244,14 @@ int ReSendMessage (qsocket_t *sock)
+ 	unsigned int	dataLen;
+ 	unsigned int	eom;
+ 
+-	if (sock->sendMessageLength <= MAX_DATAGRAM)
++	if (sock->sendMessageLength <= DATAGRAM_MTU)
+ 	{
+ 		dataLen = sock->sendMessageLength;
+ 		eom = NETFLAG_EOM;
+ 	}
+ 	else
+ 	{
+-		dataLen = MAX_DATAGRAM;
++		dataLen = DATAGRAM_MTU;
+ 		eom = 0;
+ 	}
+ 	packetLen = NET_HEADERSIZE + dataLen;
+@@ -294,7 +294,7 @@ int Datagram_SendUnreliableMessage (qsocket_t *sock, sizebuf_t *data)
+ 	if (data->cursize == 0)
+ 		Sys_Error("Datagram_SendUnreliableMessage: zero length message\n");
+ 
+-	if (data->cursize > MAX_DATAGRAM)
++	if (data->cursize > DATAGRAM_MTU)
+ 		Sys_Error("Datagram_SendUnreliableMessage: message too big %u\n", data->cursize);
+ #endif
+ 
+@@ -410,10 +410,10 @@ int	Datagram_GetMessage (qsocket_t *sock)
+ 				Con_DPrintf("Duplicate ACK received\n");
+ 				continue;
+ 			}
+-			sock->sendMessageLength -= MAX_DATAGRAM;
++			sock->sendMessageLength -= DATAGRAM_MTU;
+ 			if (sock->sendMessageLength > 0)
+ 			{
+-				Q_memcpy(sock->sendMessage, sock->sendMessage+MAX_DATAGRAM, sock->sendMessageLength);
++				Q_memcpy(sock->sendMessage, sock->sendMessage+DATAGRAM_MTU, sock->sendMessageLength);
+ 				sock->sendNext = true;
+ 			}
+ 			else
+diff --git a/net_main.c b/net_main.c
+index 5f5d2cf..e50f842 100644
+--- a/net_main.c
++++ b/net_main.c
+@@ -451,7 +451,7 @@ struct
+ {
+ 	double	time;
+ 	int		op;
+-	long	session;
++	intptr_t	session;
+ } vcrConnect;
+ 
+ qsocket_t *NET_CheckNewConnections (void)
+@@ -473,7 +473,7 @@ qsocket_t *NET_CheckNewConnections (void)
+ 			{
+ 				vcrConnect.time = host_time;
+ 				vcrConnect.op = VCR_OP_CONNECT;
+-				vcrConnect.session = (long)ret;
++				vcrConnect.session = (intptr_t)ret;
+ 				Sys_FileWrite (vcrFile, &vcrConnect, sizeof(vcrConnect));
+ 				Sys_FileWrite (vcrFile, ret->address, NET_NAMELEN);
+ 			}
+@@ -530,7 +530,7 @@ struct
+ {
+ 	double	time;
+ 	int		op;
+-	long	session;
++	intptr_t	session;
+ 	int		ret;
+ 	int		len;
+ } vcrGetMessage;
+@@ -580,7 +580,7 @@ int	NET_GetMessage (qsocket_t *sock)
+ 		{
+ 			vcrGetMessage.time = host_time;
+ 			vcrGetMessage.op = VCR_OP_GETMESSAGE;
+-			vcrGetMessage.session = (long)sock;
++			vcrGetMessage.session = (intptr_t)sock;
+ 			vcrGetMessage.ret = ret;
+ 			vcrGetMessage.len = net_message.cursize;
+ 			Sys_FileWrite (vcrFile, &vcrGetMessage, 24);
+@@ -593,7 +593,7 @@ int	NET_GetMessage (qsocket_t *sock)
+ 		{
+ 			vcrGetMessage.time = host_time;
+ 			vcrGetMessage.op = VCR_OP_GETMESSAGE;
+-			vcrGetMessage.session = (long)sock;
++			vcrGetMessage.session = (intptr_t)sock;
+ 			vcrGetMessage.ret = ret;
+ 			Sys_FileWrite (vcrFile, &vcrGetMessage, 20);
+ 		}
+@@ -618,7 +618,7 @@ struct
+ {
+ 	double	time;
+ 	int		op;
+-	long	session;
++	intptr_t	session;
+ 	int		r;
+ } vcrSendMessage;
+ 
+@@ -644,7 +644,7 @@ int NET_SendMessage (qsocket_t *sock, sizebuf_t *data)
+ 	{
+ 		vcrSendMessage.time = host_time;
+ 		vcrSendMessage.op = VCR_OP_SENDMESSAGE;
+-		vcrSendMessage.session = (long)sock;
++		vcrSendMessage.session = (intptr_t)sock;
+ 		vcrSendMessage.r = r;
+ 		Sys_FileWrite (vcrFile, &vcrSendMessage, 20);
+ 	}
+@@ -675,7 +675,7 @@ int NET_SendUnreliableMessage (qsocket_t *sock, sizebuf_t *data)
+ 	{
+ 		vcrSendMessage.time = host_time;
+ 		vcrSendMessage.op = VCR_OP_SENDMESSAGE;
+-		vcrSendMessage.session = (long)sock;
++		vcrSendMessage.session = (intptr_t)sock;
+ 		vcrSendMessage.r = r;
+ 		Sys_FileWrite (vcrFile, &vcrSendMessage, 20);
+ 	}
+@@ -710,7 +710,7 @@ qboolean NET_CanSendMessage (qsocket_t *sock)
+ 	{
+ 		vcrSendMessage.time = host_time;
+ 		vcrSendMessage.op = VCR_OP_CANSENDMESSAGE;
+-		vcrSendMessage.session = (long)sock;
++		vcrSendMessage.session = (intptr_t)sock;
+ 		vcrSendMessage.r = r;
+ 		Sys_FileWrite (vcrFile, &vcrSendMessage, 20);
+ 	}
+diff --git a/net_vcr.c b/net_vcr.c
+index ba8f40d..367b333 100644
+--- a/net_vcr.c
++++ b/net_vcr.c
+@@ -33,7 +33,7 @@ static struct
+ {
+ 	double	time;
+ 	int		op;
+-	long	session;
++	intptr_t	session;
+ }	next;
+ 
+ int VCR_Init (void)
+@@ -79,7 +79,7 @@ int VCR_GetMessage (qsocket_t *sock)
+ {
+ 	int	ret;
+ 	
+-	if (host_time != next.time || next.op != VCR_OP_GETMESSAGE || next.session != *(long *)(&sock->driverdata))
++	if (host_time != next.time || next.op != VCR_OP_GETMESSAGE || next.session != *(intptr_t *)(&sock->driverdata))
+ 		Sys_Error ("VCR missmatch");
+ 
+ 	Sys_FileRead(vcrFile, &ret, sizeof(int));
+@@ -102,7 +102,7 @@ int VCR_SendMessage (qsocket_t *sock, sizebuf_t *data)
+ {
+ 	int	ret;
+ 
+-	if (host_time != next.time || next.op != VCR_OP_SENDMESSAGE || next.session != *(long *)(&sock->driverdata))
++	if (host_time != next.time || next.op != VCR_OP_SENDMESSAGE || next.session != *(intptr_t *)(&sock->driverdata))
+ 		Sys_Error ("VCR missmatch");
+ 
+ 	Sys_FileRead(vcrFile, &ret, sizeof(int));
+@@ -117,7 +117,7 @@ qboolean VCR_CanSendMessage (qsocket_t *sock)
+ {
+ 	qboolean	ret;
+ 
+-	if (host_time != next.time || next.op != VCR_OP_CANSENDMESSAGE || next.session != *(long *)(&sock->driverdata))
++	if (host_time != next.time || next.op != VCR_OP_CANSENDMESSAGE || next.session != *(intptr_t *)(&sock->driverdata))
+ 		Sys_Error ("VCR missmatch");
+ 
+ 	Sys_FileRead(vcrFile, &ret, sizeof(int));
+@@ -158,7 +158,7 @@ qsocket_t *VCR_CheckNewConnections (void)
+ 	}
+ 
+ 	sock = NET_NewQSocket ();
+-	*(long *)(&sock->driverdata) = next.session;
++	*(intptr_t *)(&sock->driverdata) = next.session;
+ 
+ 	Sys_FileRead (vcrFile, sock->address, NET_NAMELEN);
+ 	VCR_ReadNext ();
+diff --git a/net_wins.c b/net_wins.c
+index 3d188ed..6c38f61 100644
+--- a/net_wins.c
++++ b/net_wins.c
+@@ -101,7 +101,7 @@ void WINS_GetLocalAddress()
+ 		return;
+ 
+ 	blocktime = Sys_FloatTime();
+-	WSASetBlockingHook(BlockingHook);
++	WSASetBlockingHook((FARPROC)BlockingHook);
+ 	local = pgethostbyname(buff);
+ 	WSAUnhookBlockingHook();
+ 	if (local == NULL)
+diff --git a/pr_cmds.c b/pr_cmds.c
+index 3593bb9..f656e57 100644
+--- a/pr_cmds.c
++++ b/pr_cmds.c
+@@ -61,7 +61,7 @@ void PF_error (void)
+ 	
+ 	s = PF_VarString(0);
+ 	Con_Printf ("======SERVER ERROR in %s:\n%s\n"
+-	,pr_strings + pr_xfunction->s_name,s);
++	,PR_GetString(pr_xfunction->s_name),s);
+ 	ed = PROG_TO_EDICT(pr_global_struct->self);
+ 	ED_Print (ed);
+ 
+@@ -85,7 +85,7 @@ void PF_objerror (void)
+ 	
+ 	s = PF_VarString(0);
+ 	Con_Printf ("======OBJECT ERROR in %s:\n%s\n"
+-	,pr_strings + pr_xfunction->s_name,s);
++	,PR_GetString(pr_xfunction->s_name),s);
+ 	ed = PROG_TO_EDICT(pr_global_struct->self);
+ 	ED_Print (ed);
+ 	ED_Free (ed);
+@@ -250,7 +250,7 @@ void PF_setmodel (void)
+ 		PR_RunError ("no precache: %s\n", m);
+ 		
+ 
+-	e->v.model = m - pr_strings;
++	e->v.model = PR_SetEngineString(m);
+ 	e->v.modelindex = i; //SV_ModelIndex (m);
+ 
+ 	mod = sv.models[ (int)e->v.modelindex];  // Mod_ForName (m, true);
+@@ -529,11 +529,15 @@ void PF_ambientsound (void)
+ 
+ // add an svc_spawnambient command to the level signon packet
+ 
+-	MSG_WriteByte (&sv.signon,svc_spawnstaticsound);
++	// protocol 666: svc_spawnstaticsound2 carries a short sound number
++	MSG_WriteByte (&sv.signon, soundnum > 255 ? svc_spawnstaticsound2 : svc_spawnstaticsound);
+ 	for (i=0 ; i<3 ; i++)
+ 		MSG_WriteCoord(&sv.signon, pos[i]);
+ 
+-	MSG_WriteByte (&sv.signon, soundnum);
++	if (soundnum > 255)
++		MSG_WriteShort (&sv.signon, soundnum);
++	else
++		MSG_WriteByte (&sv.signon, soundnum);
+ 
+ 	MSG_WriteByte (&sv.signon, vol*255);
+ 	MSG_WriteByte (&sv.signon, attenuation*64);
+@@ -931,7 +935,7 @@ void PF_ftos (void)
+ 		sprintf (pr_string_temp, "%d",(int)v);
+ 	else
+ 		sprintf (pr_string_temp, "%5.1f",v);
+-	G_INT(OFS_RETURN) = pr_string_temp - pr_strings;
++	G_INT(OFS_RETURN) = PR_SetEngineString(pr_string_temp);
+ }
+ 
+ void PF_fabs (void)
+@@ -944,14 +948,14 @@ void PF_fabs (void)
+ void PF_vtos (void)
+ {
+ 	sprintf (pr_string_temp, "'%5.1f %5.1f %5.1f'", G_VECTOR(OFS_PARM0)[0], G_VECTOR(OFS_PARM0)[1], G_VECTOR(OFS_PARM0)[2]);
+-	G_INT(OFS_RETURN) = pr_string_temp - pr_strings;
++	G_INT(OFS_RETURN) = PR_SetEngineString(pr_string_temp);
+ }
+ 
+ #ifdef QUAKE2
+ void PF_etos (void)
+ {
+ 	sprintf (pr_string_temp, "entity %i", G_EDICTNUM(OFS_PARM0));
+-	G_INT(OFS_RETURN) = pr_string_temp - pr_strings;
++	G_INT(OFS_RETURN) = PR_SetEngineString(pr_string_temp);
+ }
+ #endif
+ 
+@@ -1584,15 +1588,36 @@ int SV_ModelIndex (char *name);
+ void PF_makestatic (void)
+ {
+ 	edict_t	*ent;
+-	int		i;
++	int		i, bits, model, frame;
+ 	
+ 	ent = G_EDICT(OFS_PARM0);
+ 
+-	MSG_WriteByte (&sv.signon,svc_spawnstatic);
++	// protocol 666: svc_spawnstatic2 when the model or frame is past 255
++	model = SV_ModelIndex(PR_GetString(ent->v.model));
++	frame = (int)ent->v.frame;
++	bits = 0;
++	if (model & 0xff00)
++		bits |= B_LARGEMODEL;
++	if (frame & 0xff00)
++		bits |= B_LARGEFRAME;
++
++	if (bits)
++	{
++		MSG_WriteByte (&sv.signon, svc_spawnstatic2);
++		MSG_WriteByte (&sv.signon, bits);
++	}
++	else
++		MSG_WriteByte (&sv.signon, svc_spawnstatic);
+ 
+-	MSG_WriteByte (&sv.signon, SV_ModelIndex(pr_strings + ent->v.model));
++	if (bits & B_LARGEMODEL)
++		MSG_WriteShort (&sv.signon, model);
++	else
++		MSG_WriteByte (&sv.signon, model);
+ 
+-	MSG_WriteByte (&sv.signon, ent->v.frame);
++	if (bits & B_LARGEFRAME)
++		MSG_WriteShort (&sv.signon, frame);
++	else
++		MSG_WriteByte (&sv.signon, frame);
+ 	MSG_WriteByte (&sv.signon, ent->v.colormap);
+ 	MSG_WriteByte (&sv.signon, ent->v.skin);
+ 	for (i=0 ; i<3 ; i++)
+diff --git a/pr_edict.c b/pr_edict.c
+index 544e01a..01278e8 100644
+--- a/pr_edict.c
++++ b/pr_edict.c
+@@ -24,6 +24,42 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ dprograms_t		*progs;
+ dfunction_t		*pr_functions;
+ char			*pr_strings;
++
++/* 64-bit port: string_t is an int offset from pr_strings.  Strings that
++   live outside the progs string block (engine buffers, the hunk) are kept
++   in a table and referenced by negative numbers. */
++#define	PR_MAX_KNOWN	4096
++static const char	*pr_knownstrings[PR_MAX_KNOWN];
++static int		pr_numknownstrings;
++
++char *PR_GetString (int num)
++{
++	if (num >= 0)
++		return pr_strings + num;
++	num = -1 - num;
++	if (num < pr_numknownstrings && pr_knownstrings[num])
++		return (char *)pr_knownstrings[num];
++	return "";
++}
++
++int PR_SetEngineString (const char *s)
++{
++	int		i;
++	ptrdiff_t	off;
++
++	if (!s)
++		return 0;
++	off = s - pr_strings;
++	if (off >= 0 && off <= 0x7fffffff)	// progs strings and the hunk above them
++		return (int)off;
++	for (i = 0 ; i < pr_numknownstrings ; i++)
++		if (pr_knownstrings[i] == s)
++			return -1 - i;
++	if (pr_numknownstrings == PR_MAX_KNOWN)
++		Sys_Error ("PR_SetEngineString: too many strings");
++	pr_knownstrings[pr_numknownstrings] = s;
++	return -1 - pr_numknownstrings++;
++}
+ ddef_t			*pr_fielddefs;
+ ddef_t			*pr_globaldefs;
+ dstatement_t	*pr_statements;
+@@ -191,7 +227,7 @@ ddef_t *ED_FindField (char *name)
+ 	for (i=0 ; i<progs->numfielddefs ; i++)
+ 	{
+ 		def = &pr_fielddefs[i];
+-		if (!strcmp(pr_strings + def->s_name,name) )
++		if (!strcmp(PR_GetString(def->s_name),name) )
+ 			return def;
+ 	}
+ 	return NULL;
+@@ -211,7 +247,7 @@ ddef_t *ED_FindGlobal (char *name)
+ 	for (i=0 ; i<progs->numglobaldefs ; i++)
+ 	{
+ 		def = &pr_globaldefs[i];
+-		if (!strcmp(pr_strings + def->s_name,name) )
++		if (!strcmp(PR_GetString(def->s_name),name) )
+ 			return def;
+ 	}
+ 	return NULL;
+@@ -231,7 +267,7 @@ dfunction_t *ED_FindFunction (char *name)
+ 	for (i=0 ; i<progs->numfunctions ; i++)
+ 	{
+ 		func = &pr_functions[i];
+-		if (!strcmp(pr_strings + func->s_name,name) )
++		if (!strcmp(PR_GetString(func->s_name),name) )
+ 			return func;
+ 	}
+ 	return NULL;
+@@ -288,18 +324,18 @@ char *PR_ValueString (etype_t type, eval_t *val)
+ 	switch (type)
+ 	{
+ 	case ev_string:
+-		sprintf (line, "%s", pr_strings + val->string);
++		sprintf (line, "%s", PR_GetString(val->string));
+ 		break;
+ 	case ev_entity:	
+ 		sprintf (line, "entity %i", NUM_FOR_EDICT(PROG_TO_EDICT(val->edict)) );
+ 		break;
+ 	case ev_function:
+ 		f = pr_functions + val->function;
+-		sprintf (line, "%s()", pr_strings + f->s_name);
++		sprintf (line, "%s()", PR_GetString(f->s_name));
+ 		break;
+ 	case ev_field:
+ 		def = ED_FieldAtOfs ( val->_int );
+-		sprintf (line, ".%s", pr_strings + def->s_name);
++		sprintf (line, ".%s", PR_GetString(def->s_name));
+ 		break;
+ 	case ev_void:
+ 		sprintf (line, "void");
+@@ -340,18 +376,18 @@ char *PR_UglyValueString (etype_t type, eval_t *val)
+ 	switch (type)
+ 	{
+ 	case ev_string:
+-		sprintf (line, "%s", pr_strings + val->string);
++		sprintf (line, "%s", PR_GetString(val->string));
+ 		break;
+ 	case ev_entity:	
+ 		sprintf (line, "%i", NUM_FOR_EDICT(PROG_TO_EDICT(val->edict)));
+ 		break;
+ 	case ev_function:
+ 		f = pr_functions + val->function;
+-		sprintf (line, "%s", pr_strings + f->s_name);
++		sprintf (line, "%s", PR_GetString(f->s_name));
+ 		break;
+ 	case ev_field:
+ 		def = ED_FieldAtOfs ( val->_int );
+-		sprintf (line, "%s", pr_strings + def->s_name);
++		sprintf (line, "%s", PR_GetString(def->s_name));
+ 		break;
+ 	case ev_void:
+ 		sprintf (line, "void");
+@@ -393,7 +429,7 @@ char *PR_GlobalString (int ofs)
+ 	else
+ 	{
+ 		s = PR_ValueString (def->type, val);
+-		sprintf (line,"%i(%s)%s", ofs, pr_strings + def->s_name, s);
++		sprintf (line,"%i(%s)%s", ofs, PR_GetString(def->s_name), s);
+ 	}
+ 	
+ 	i = strlen(line);
+@@ -414,7 +450,7 @@ char *PR_GlobalStringNoContents (int ofs)
+ 	if (!def)
+ 		sprintf (line,"%i(???)", ofs);
+ 	else
+-		sprintf (line,"%i(%s)", ofs, pr_strings + def->s_name);
++		sprintf (line,"%i(%s)", ofs, PR_GetString(def->s_name));
+ 	
+ 	i = strlen(line);
+ 	for ( ; i<20 ; i++)
+@@ -451,7 +487,7 @@ void ED_Print (edict_t *ed)
+ 	for (i=1 ; i<progs->numfielddefs ; i++)
+ 	{
+ 		d = &pr_fielddefs[i];
+-		name = pr_strings + d->s_name;
++		name = PR_GetString(d->s_name);
+ 		if (name[strlen(name)-2] == '_')
+ 			continue;	// skip _x, _y, _z vars
+ 			
+@@ -501,7 +537,7 @@ void ED_Write (FILE *f, edict_t *ed)
+ 	for (i=1 ; i<progs->numfielddefs ; i++)
+ 	{
+ 		d = &pr_fielddefs[i];
+-		name = pr_strings + d->s_name;
++		name = PR_GetString(d->s_name);
+ 		if (name[strlen(name)-2] == '_')
+ 			continue;	// skip _x, _y, _z vars
+ 			
+@@ -634,7 +670,7 @@ void ED_WriteGlobals (FILE *f)
+ 		&& type != ev_entity)
+ 			continue;
+ 
+-		name = pr_strings + def->s_name;		
++		name = PR_GetString(def->s_name);		
+ 		fprintf (f,"\"%s\" ", name);
+ 		fprintf (f,"\"%s\"\n", PR_UglyValueString(type, (eval_t *)&pr_globals[def->ofs]));		
+ 	}
+@@ -739,7 +775,7 @@ qboolean	ED_ParseEpair (void *base, ddef_t *key, char *s)
+ 	switch (key->type & ~DEF_SAVEGLOBAL)
+ 	{
+ 	case ev_string:
+-		*(string_t *)d = ED_NewString (s) - pr_strings;
++		*(string_t *)d = PR_SetEngineString(ED_NewString (s));
+ 		break;
+ 		
+ 	case ev_float:
+@@ -865,7 +901,7 @@ if (!strcmp(com_token, "light"))
+ 		key = ED_FindField (keyname);
+ 		if (!key)
+ 		{
+-			Con_Printf ("'%s' is not a field\n", keyname);
++			Con_DPrintf ("'%s' is not a field\n", keyname);	// Ditto port: was Con_Printf; maps carry engine extension keys such as alpha
+ 			continue;
+ 		}
+ 
+@@ -959,7 +995,7 @@ void ED_LoadFromFile (char *data)
+ 		}
+ 
+ 	// look for the spawn function
+-		func = ED_FindFunction ( pr_strings + ent->v.classname );
++		func = ED_FindFunction ( PR_GetString(ent->v.classname) );
+ 
+ 		if (!func)
+ 		{
+@@ -1011,6 +1047,7 @@ void PR_LoadProgs (void)
+ 
+ 	pr_functions = (dfunction_t *)((byte *)progs + progs->ofs_functions);
+ 	pr_strings = (char *)progs + progs->ofs_strings;
++	pr_numknownstrings = 0;
+ 	pr_globaldefs = (ddef_t *)((byte *)progs + progs->ofs_globaldefs);
+ 	pr_fielddefs = (ddef_t *)((byte *)progs + progs->ofs_fielddefs);
+ 	pr_statements = (dstatement_t *)((byte *)progs + progs->ofs_statements);
+diff --git a/pr_exec.c b/pr_exec.c
+index 4f2aa36..1adc232 100644
+--- a/pr_exec.c
++++ b/pr_exec.c
+@@ -208,7 +208,7 @@ void PR_StackTrace (void)
+ 			Con_Printf ("<NO FUNCTION>\n");
+ 		}
+ 		else
+-			Con_Printf ("%12s : %s\n", pr_strings + f->s_file, pr_strings + f->s_name);		
++			Con_Printf ("%12s : %s\n", PR_GetString(f->s_file), PR_GetString(f->s_name));		
+ 	}
+ }
+ 
+@@ -243,7 +243,7 @@ void PR_Profile_f (void)
+ 		if (best)
+ 		{
+ 			if (num < 10)
+-				Con_Printf ("%7i %s\n", best->profile, pr_strings+best->s_name);
++				Con_Printf ("%7i %s\n", best->profile, PR_GetString(best->s_name));
+ 			num++;
+ 			best->profile = 0;
+ 		}
+@@ -483,7 +483,7 @@ while (1)
+ 		c->_float = !a->vector[0] && !a->vector[1] && !a->vector[2];
+ 		break;
+ 	case OP_NOT_S:
+-		c->_float = !a->string || !pr_strings[a->string];
++		c->_float = !a->string || !PR_GetString(a->string)[0];
+ 		break;
+ 	case OP_NOT_FNC:
+ 		c->_float = !a->function;
+@@ -501,7 +501,7 @@ while (1)
+ 					(a->vector[2] == b->vector[2]);
+ 		break;
+ 	case OP_EQ_S:
+-		c->_float = !strcmp(pr_strings+a->string,pr_strings+b->string);
++		c->_float = !strcmp(PR_GetString(a->string),PR_GetString(b->string));
+ 		break;
+ 	case OP_EQ_E:
+ 		c->_float = a->_int == b->_int;
+@@ -520,7 +520,7 @@ while (1)
+ 					(a->vector[2] != b->vector[2]);
+ 		break;
+ 	case OP_NE_S:
+-		c->_float = strcmp(pr_strings+a->string,pr_strings+b->string);
++		c->_float = strcmp(PR_GetString(a->string),PR_GetString(b->string));
+ 		break;
+ 	case OP_NE_E:
+ 		c->_float = a->_int != b->_int;
+diff --git a/progs.h b/progs.h
+index 6d3aa8a..7161f43 100644
+--- a/progs.h
++++ b/progs.h
+@@ -53,6 +53,8 @@ typedef struct edict_s
+ extern	dprograms_t		*progs;
+ extern	dfunction_t		*pr_functions;
+ extern	char			*pr_strings;
++char *PR_GetString (int num);
++int PR_SetEngineString (const char *s);
+ extern	ddef_t			*pr_globaldefs;
+ extern	ddef_t			*pr_fielddefs;
+ extern	dstatement_t	*pr_statements;
+@@ -103,13 +105,13 @@ int NUM_FOR_EDICT(edict_t *e);
+ #define	G_EDICT(o) ((edict_t *)((byte *)sv.edicts+ *(int *)&pr_globals[o]))
+ #define G_EDICTNUM(o) NUM_FOR_EDICT(G_EDICT(o))
+ #define	G_VECTOR(o) (&pr_globals[o])
+-#define	G_STRING(o) (pr_strings + *(string_t *)&pr_globals[o])
++#define	G_STRING(o) (PR_GetString(*(string_t *)&pr_globals[o]))
+ #define	G_FUNCTION(o) (*(func_t *)&pr_globals[o])
+ 
+ #define	E_FLOAT(e,o) (((float*)&e->v)[o])
+ #define	E_INT(e,o) (*(int *)&((float*)&e->v)[o])
+ #define	E_VECTOR(e,o) (&((float*)&e->v)[o])
+-#define	E_STRING(e,o) (pr_strings + *(string_t *)&((float*)&e->v)[o])
++#define	E_STRING(e,o) (PR_GetString(*(string_t *)&((float*)&e->v)[o]))
+ 
+ extern	int		type_size[8];
+ 
+diff --git a/protocol.h b/protocol.h
+index 01780f8..70939fd 100644
+--- a/protocol.h
++++ b/protocol.h
+@@ -20,6 +20,22 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ // protocol.h -- communications protocols
+ 
+ #define	PROTOCOL_VERSION	15
++// Ditto port: FitzQuake's protocol 666, which carries model, frame and
++// sound numbers past 255 (LibreQuake's big maps and its demos need it).
++// The server always speaks it; the client takes either.
++// Ditto port: RMQ protocol 999, which some demos use; it is 666 with
++// configurable coordinate and angle sizes
++#define	PROTOCOL_RMQ		999
++#define	PRFL_SHORTANGLE		(1<<1)
++#define	PRFL_FLOATANGLE		(1<<2)
++#define	PRFL_24BITCOORD		(1<<3)
++#define	PRFL_FLOATCOORD		(1<<4)
++#define	PRFL_EDICTSCALE		(1<<5)
++#define	PRFL_ALPHASANITY	(1<<6)
++#define	PRFL_INT32COORD		(1<<7)
++#define	PRFL_MOREFLAGS		(1<<31)
++
++#define	PROTOCOL_FITZQUAKE	666
+ 
+ // if the high bit of the servercmd is set, the low bits are fast update flags:
+ #define	U_MOREBITS	(1<<0)
+@@ -39,6 +55,14 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #define	U_SKIN		(1<<12)
+ #define	U_EFFECTS	(1<<13)
+ #define	U_LONGENTITY	(1<<14)
++// protocol 666
++#define	U_EXTEND1		(1<<15)
++#define	U_ALPHA			(1<<16)		// 1 byte, 0 = default, 1 = invisible, 255 = opaque
++#define	U_FRAME2		(1<<17)		// 1 byte, the frame's high byte
++#define	U_MODEL2		(1<<18)		// 1 byte, the model number's high byte
++#define	U_LERPFINISH	(1<<19)		// 1 byte, 0.0-1.0 seconds as 0-255
++#define	U_SCALE			(1<<20)		// 1 byte (later protocols)
++#define	U_EXTEND2		(1<<23)
+ 
+ 
+ #define	SU_VIEWHEIGHT	(1<<0)
+@@ -56,11 +80,30 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #define	SU_WEAPONFRAME	(1<<12)
+ #define	SU_ARMOR		(1<<13)
+ #define	SU_WEAPON		(1<<14)
++// protocol 666: the high bytes, sent after everything else
++#define	SU_EXTEND1		(1<<15)
++#define	SU_WEAPON2		(1<<16)
++#define	SU_ARMOR2		(1<<17)
++#define	SU_AMMO2		(1<<18)
++#define	SU_SHELLS2		(1<<19)
++#define	SU_NAILS2		(1<<20)
++#define	SU_ROCKETS2		(1<<21)
++#define	SU_CELLS2		(1<<22)
++#define	SU_EXTEND2		(1<<23)
++#define	SU_WEAPONFRAME2	(1<<24)
++#define	SU_WEAPONALPHA	(1<<25)
+ 
+ // a sound with no channel is a local only sound
+ #define	SND_VOLUME		(1<<0)		// a byte
+ #define	SND_ATTENUATION	(1<<1)		// a byte
+ #define	SND_LOOPING		(1<<2)		// a long
++#define	SND_LARGEENTITY	(1<<3)		// protocol 666: a short entity and a byte channel
++#define	SND_LARGESOUND	(1<<4)		// protocol 666: a short sound number
++
++// protocol 666 baselines and static entities
++#define	B_LARGEMODEL	(1<<0)		// the model number is a short
++#define	B_LARGEFRAME	(1<<1)		// the frame is a short
++#define	B_ALPHA			(1<<2)		// an alpha byte follows
+ 
+ 
+ // defaults for clientinfo messages
+@@ -129,6 +172,13 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #define svc_sellscreen		33
+ 
+ #define svc_cutscene		34
++// protocol 666
++#define	svc_skybox			37	// [string] name
++#define	svc_bf				40	// no data: the bonus flash
++#define	svc_fog				41	// [byte] density [byte] red [byte] green [byte] blue [short] time
++#define	svc_spawnbaseline2	42	// like svc_spawnbaseline, with a bits byte first
++#define	svc_spawnstatic2	43	// like svc_spawnstatic, with a bits byte first
++#define	svc_spawnstaticsound2	44	// [coord3] [short] samp [byte] vol [byte] aten
+ 
+ //
+ // client to server
+diff --git a/quakedef.h b/quakedef.h
+index e451827..dafb433 100644
+--- a/quakedef.h
++++ b/quakedef.h
+@@ -38,6 +38,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #define	GAMENAME	"id1"
+ #endif
+ 
++#include <stdint.h>
+ #include <math.h>
+ #include <string.h>
+ #include <stdarg.h>
+@@ -98,16 +99,17 @@ void	VID_UnlockBuffer (void);
+ 
+ #define	ON_EPSILON		0.1			// point on plane side epsilon
+ 
+-#define	MAX_MSGLEN		8000		// max length of a reliable message
+-#define	MAX_DATAGRAM	1024		// max length of unreliable message
++#define	MAX_MSGLEN		64000		// max length of a reliable message (Ditto port: was 8000)
++#define	MAX_DATAGRAM	32000		// max length of unreliable message (Ditto port: was 1024)
++#define	DATAGRAM_MTU	1024		// ... and over a real network, where it stays 1024
+ 
+ //
+ // per-level limits
+ //
+-#define	MAX_EDICTS		600			// FIXME: ouch! ouch! ouch!
++#define	MAX_EDICTS		8192		// Ditto port: was 600
+ #define	MAX_LIGHTSTYLES	64
+-#define	MAX_MODELS		256			// these are sent over the net as bytes
+-#define	MAX_SOUNDS		256			// so they cannot be blindly increased
++#define	MAX_MODELS		2048		// Ditto port: was 256 (protocol 666 sends a high byte)
++#define	MAX_SOUNDS		2048		// Ditto port: was 256
+ 
+ #define	SAVEGAME_COMMENT_LENGTH	39
+ 
+@@ -333,3 +335,5 @@ extern	cvar_t	chase_active;
+ void Chase_Init (void);
+ void Chase_Reset (void);
+ void Chase_Update (void);
++
++#include "ditto_port.h"
+diff --git a/server.h b/server.h
+index 2d4dfeb..f32718c 100644
+--- a/server.h
++++ b/server.h
+@@ -68,7 +68,7 @@ typedef struct
+ 	byte		reliable_datagram_buf[MAX_DATAGRAM];
+ 
+ 	sizebuf_t	signon;
+-	byte		signon_buf[8192];
++	byte		signon_buf[MAX_MSGLEN];	// Ditto port: was 8192
+ } server_t;
+ 
+ 
+diff --git a/snd_mem.c b/snd_mem.c
+index 71e32aa..baa177f 100644
+--- a/snd_mem.c
++++ b/snd_mem.c
+@@ -235,7 +235,7 @@ void DumpChunks(void)
+ 		memcpy (str, data_p, 4);
+ 		data_p += 4;
+ 		iff_chunk_len = GetLittleLong();
+-		Con_Printf ("0x%x : %s (%d)\n", (int)(data_p - 4), str, iff_chunk_len);
++		Con_Printf ("0x%x : %s (%d)\n", (int)(intptr_t)(data_p - 4), str, iff_chunk_len);
+ 		data_p += (iff_chunk_len + 1) & ~1;
+ 	} while (data_p < iff_end);
+ }
+diff --git a/snd_win.c b/snd_win.c
+index 11028c4..42df148 100644
+--- a/snd_win.c
++++ b/snd_win.c
+@@ -66,7 +66,7 @@ LPDIRECTSOUNDBUFFER pDSBuf, pDSPBuf;
+ 
+ HINSTANCE hInstDS;
+ 
+-qboolean SNDDMA_InitDirect (void);
++sndinitstat SNDDMA_InitDirect (void);
+ qboolean SNDDMA_InitWav (void);
+ 
+ 
+diff --git a/sound.h b/sound.h
+index 1ba08d3..3c5ea69 100644
+--- a/sound.h
++++ b/sound.h
+@@ -127,7 +127,7 @@ void SNDDMA_Shutdown(void);
+ // User-setable variables
+ // ====================================================================
+ 
+-#define	MAX_CHANNELS			128
++#define	MAX_CHANNELS			512	// Ditto port: today's maps have more ambient sounds
+ #define	MAX_DYNAMIC_CHANNELS	8
+ 
+ 
+diff --git a/sv_main.c b/sv_main.c
+index deda690..a7b92c0 100644
+--- a/sv_main.c
++++ b/sv_main.c
+@@ -24,7 +24,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ server_t		sv;
+ server_static_t	svs;
+ 
+-char	localmodels[MAX_MODELS][5];			// inline model names for precache
++char	localmodels[MAX_MODELS][8];			// inline model names for precache
+ 
+ //============================================================================
+ 
+@@ -149,13 +149,16 @@ void SV_StartSound (edict_t *entity, int channel, char *sample, int volume,
+     
+ 	ent = NUM_FOR_EDICT(entity);
+ 
+-	channel = (ent<<3) | channel;
+-
+ 	field_mask = 0;
+ 	if (volume != DEFAULT_SOUND_PACKET_VOLUME)
+ 		field_mask |= SND_VOLUME;
+ 	if (attenuation != DEFAULT_SOUND_PACKET_ATTENUATION)
+ 		field_mask |= SND_ATTENUATION;
++	// protocol 666: entities past 8191 and sounds past 255
++	if (ent >= 8192)
++		field_mask |= SND_LARGEENTITY;
++	if (sound_num >= 256)
++		field_mask |= SND_LARGESOUND;
+ 
+ // directed messages go only to the entity the are targeted on
+ 	MSG_WriteByte (&sv.datagram, svc_sound);
+@@ -164,8 +167,17 @@ void SV_StartSound (edict_t *entity, int channel, char *sample, int volume,
+ 		MSG_WriteByte (&sv.datagram, volume);
+ 	if (field_mask & SND_ATTENUATION)
+ 		MSG_WriteByte (&sv.datagram, attenuation*64);
+-	MSG_WriteShort (&sv.datagram, channel);
+-	MSG_WriteByte (&sv.datagram, sound_num);
++	if (field_mask & SND_LARGEENTITY)
++	{
++		MSG_WriteShort (&sv.datagram, ent);
++		MSG_WriteByte (&sv.datagram, channel);
++	}
++	else
++		MSG_WriteShort (&sv.datagram, (ent<<3) | channel);
++	if (field_mask & SND_LARGESOUND)
++		MSG_WriteShort (&sv.datagram, sound_num);
++	else
++		MSG_WriteByte (&sv.datagram, sound_num);
+ 	for (i=0 ; i<3 ; i++)
+ 		MSG_WriteCoord (&sv.datagram, entity->v.origin[i]+0.5*(entity->v.mins[i]+entity->v.maxs[i]));
+ }           
+@@ -196,7 +208,7 @@ void SV_SendServerinfo (client_t *client)
+ 	MSG_WriteString (&client->message,message);
+ 
+ 	MSG_WriteByte (&client->message, svc_serverinfo);
+-	MSG_WriteLong (&client->message, PROTOCOL_VERSION);
++	MSG_WriteLong (&client->message, PROTOCOL_FITZQUAKE);
+ 	MSG_WriteByte (&client->message, svs.maxclients);
+ 
+ 	if (!coop.value && deathmatch.value)
+@@ -204,7 +216,7 @@ void SV_SendServerinfo (client_t *client)
+ 	else
+ 		MSG_WriteByte (&client->message, GAME_COOP);
+ 
+-	sprintf (message, pr_strings+sv.edicts->v.message);
++	sprintf (message, PR_GetString(sv.edicts->v.message));
+ 
+ 	MSG_WriteString (&client->message,message);
+ 
+@@ -451,7 +463,7 @@ void SV_WriteEntitiesToClient (edict_t	*clent, sizebuf_t *msg)
+ 		if (ent != clent)	// clent is ALLWAYS sent
+ 		{
+ // ignore ents without visible models
+-			if (!ent->v.modelindex || !pr_strings[ent->v.model])
++			if (!ent->v.modelindex || !PR_GetString(ent->v.model)[0])
+ 				continue;
+ 
+ 			for (i=0 ; i < ent->num_leafs ; i++)
+@@ -505,9 +517,17 @@ void SV_WriteEntitiesToClient (edict_t	*clent, sizebuf_t *msg)
+ 		if (ent->baseline.modelindex != ent->v.modelindex)
+ 			bits |= U_MODEL;
+ 
++		// protocol 666: the high bytes of a model number or frame past 255
++		if ((bits & U_FRAME) && ((int)ent->v.frame & 0xff00))
++			bits |= U_FRAME2;
++		if ((bits & U_MODEL) && ((int)ent->v.modelindex & 0xff00))
++			bits |= U_MODEL2;
++
+ 		if (e >= 256)
+ 			bits |= U_LONGENTITY;
+-			
++
++		if (bits >= 65536)
++			bits |= U_EXTEND1;
+ 		if (bits >= 256)
+ 			bits |= U_MOREBITS;
+ 
+@@ -518,6 +538,8 @@ void SV_WriteEntitiesToClient (edict_t	*clent, sizebuf_t *msg)
+ 		
+ 		if (bits & U_MOREBITS)
+ 			MSG_WriteByte (msg, bits>>8);
++		if (bits & U_EXTEND1)
++			MSG_WriteByte (msg, bits>>16);
+ 		if (bits & U_LONGENTITY)
+ 			MSG_WriteShort (msg,e);
+ 		else
+@@ -545,6 +567,10 @@ void SV_WriteEntitiesToClient (edict_t	*clent, sizebuf_t *msg)
+ 			MSG_WriteCoord (msg, ent->v.origin[2]);
+ 		if (bits & U_ANGLE3)
+ 			MSG_WriteAngle(msg, ent->v.angles[2]);
++		if (bits & U_FRAME2)
++			MSG_WriteByte (msg, (int)ent->v.frame >> 8);
++		if (bits & U_MODEL2)
++			MSG_WriteByte (msg, (int)ent->v.modelindex >> 8);
+ 	}
+ }
+ 
+@@ -576,6 +602,7 @@ SV_WriteClientdataToMessage
+ void SV_WriteClientdataToMessage (edict_t *ent, sizebuf_t *msg)
+ {
+ 	int		bits;
++	int		weaponmodel;
+ 	int		i;
+ 	edict_t	*other;
+ 	int		items;
+@@ -659,10 +686,27 @@ void SV_WriteClientdataToMessage (edict_t *ent, sizebuf_t *msg)
+ //	if (ent->v.weapon)
+ 		bits |= SU_WEAPON;
+ 
++	// protocol 666: the high bytes of numbers past 255
++	weaponmodel = SV_ModelIndex(PR_GetString(ent->v.weaponmodel));
++	if (weaponmodel & 0xff00) bits |= SU_WEAPON2;
++	if ((int)ent->v.armorvalue & 0xff00) bits |= SU_ARMOR2;
++	if ((int)ent->v.currentammo & 0xff00) bits |= SU_AMMO2;
++	if ((int)ent->v.ammo_shells & 0xff00) bits |= SU_SHELLS2;
++	if ((int)ent->v.ammo_nails & 0xff00) bits |= SU_NAILS2;
++	if ((int)ent->v.ammo_rockets & 0xff00) bits |= SU_ROCKETS2;
++	if ((int)ent->v.ammo_cells & 0xff00) bits |= SU_CELLS2;
++	if ((bits & SU_WEAPONFRAME) && ((int)ent->v.weaponframe & 0xff00)) bits |= SU_WEAPONFRAME2;
++	if (bits >= (1<<24)) bits |= SU_EXTEND2;
++	if (bits >= 65536) bits |= SU_EXTEND1;
++
+ // send the data
+ 
+ 	MSG_WriteByte (msg, svc_clientdata);
+ 	MSG_WriteShort (msg, bits);
++	if (bits & SU_EXTEND1)
++		MSG_WriteByte (msg, bits>>16);
++	if (bits & SU_EXTEND2)
++		MSG_WriteByte (msg, bits>>24);
+ 
+ 	if (bits & SU_VIEWHEIGHT)
+ 		MSG_WriteChar (msg, ent->v.view_ofs[2]);
+@@ -686,7 +730,7 @@ void SV_WriteClientdataToMessage (edict_t *ent, sizebuf_t *msg)
+ 	if (bits & SU_ARMOR)
+ 		MSG_WriteByte (msg, ent->v.armorvalue);
+ 	if (bits & SU_WEAPON)
+-		MSG_WriteByte (msg, SV_ModelIndex(pr_strings+ent->v.weaponmodel));
++		MSG_WriteByte (msg, weaponmodel);
+ 	
+ 	MSG_WriteShort (msg, ent->v.health);
+ 	MSG_WriteByte (msg, ent->v.currentammo);
+@@ -710,6 +754,15 @@ void SV_WriteClientdataToMessage (edict_t *ent, sizebuf_t *msg)
+ 			}
+ 		}
+ 	}
++
++	if (bits & SU_WEAPON2) MSG_WriteByte (msg, weaponmodel >> 8);
++	if (bits & SU_ARMOR2) MSG_WriteByte (msg, (int)ent->v.armorvalue >> 8);
++	if (bits & SU_AMMO2) MSG_WriteByte (msg, (int)ent->v.currentammo >> 8);
++	if (bits & SU_SHELLS2) MSG_WriteByte (msg, (int)ent->v.ammo_shells >> 8);
++	if (bits & SU_NAILS2) MSG_WriteByte (msg, (int)ent->v.ammo_nails >> 8);
++	if (bits & SU_ROCKETS2) MSG_WriteByte (msg, (int)ent->v.ammo_rockets >> 8);
++	if (bits & SU_CELLS2) MSG_WriteByte (msg, (int)ent->v.ammo_cells >> 8);
++	if (bits & SU_WEAPONFRAME2) MSG_WriteByte (msg, (int)ent->v.weaponframe >> 8);
+ }
+ 
+ /*
+@@ -724,6 +777,8 @@ qboolean SV_SendClientDatagram (client_t *client)
+ 	
+ 	msg.data = buf;
+ 	msg.maxsize = sizeof(buf);
++	if (client->netconnection->driver != 0)	// not the loopback: keep to one packet
++		msg.maxsize = DATAGRAM_MTU;
+ 	msg.cursize = 0;
+ 
+ 	MSG_WriteByte (&msg, svc_time);
+@@ -924,7 +979,7 @@ SV_CreateBaseline
+ */
+ void SV_CreateBaseline (void)
+ {
+-	int			i;
++	int			i, bits;
+ 	edict_t			*svent;
+ 	int				entnum;	
+ 		
+@@ -953,17 +1008,31 @@ void SV_CreateBaseline (void)
+ 		{
+ 			svent->baseline.colormap = 0;
+ 			svent->baseline.modelindex =
+-				SV_ModelIndex(pr_strings + svent->v.model);
++				SV_ModelIndex(PR_GetString(svent->v.model));
+ 		}
+ 		
+ 	//
+ 	// add to the message
+ 	//
+-		MSG_WriteByte (&sv.signon,svc_spawnbaseline);		
++		// protocol 666: svc_spawnbaseline2 when a number is past 255
++		bits = 0;
++		if (svent->baseline.modelindex & 0xff00)
++			bits |= B_LARGEMODEL;
++		if (svent->baseline.frame & 0xff00)
++			bits |= B_LARGEFRAME;
++		MSG_WriteByte (&sv.signon, bits ? svc_spawnbaseline2 : svc_spawnbaseline);
+ 		MSG_WriteShort (&sv.signon,entnum);
++		if (bits)
++			MSG_WriteByte (&sv.signon, bits);
+ 
+-		MSG_WriteByte (&sv.signon, svent->baseline.modelindex);
+-		MSG_WriteByte (&sv.signon, svent->baseline.frame);
++		if (bits & B_LARGEMODEL)
++			MSG_WriteShort (&sv.signon, svent->baseline.modelindex);
++		else
++			MSG_WriteByte (&sv.signon, svent->baseline.modelindex);
++		if (bits & B_LARGEFRAME)
++			MSG_WriteShort (&sv.signon, svent->baseline.frame);
++		else
++			MSG_WriteByte (&sv.signon, svent->baseline.frame);
+ 		MSG_WriteByte (&sv.signon, svent->baseline.colormap);
+ 		MSG_WriteByte (&sv.signon, svent->baseline.skin);
+ 		for (i=0 ; i<3 ; i++)
+@@ -1157,7 +1226,7 @@ void SV_SpawnServer (char *server)
+ 	ent = EDICT_NUM(0);
+ 	memset (&ent->v, 0, progs->entityfields * 4);
+ 	ent->free = false;
+-	ent->v.model = sv.worldmodel->name - pr_strings;
++	ent->v.model = PR_SetEngineString(sv.worldmodel->name);
+ 	ent->v.modelindex = 1;		// world model
+ 	ent->v.solid = SOLID_BSP;
+ 	ent->v.movetype = MOVETYPE_PUSH;
+@@ -1167,9 +1236,9 @@ void SV_SpawnServer (char *server)
+ 	else
+ 		pr_global_struct->deathmatch = deathmatch.value;
+ 
+-	pr_global_struct->mapname = sv.name - pr_strings;
++	pr_global_struct->mapname = PR_SetEngineString(sv.name);
+ #ifdef QUAKE2
+-	pr_global_struct->startspot = sv.startspot - pr_strings;
++	pr_global_struct->startspot = PR_SetEngineString(sv.startspot);
+ #endif
+ 
+ // serverflags are for cross level information (sigils)
+diff --git a/sv_phys.c b/sv_phys.c
+index e13c0e4..52ebe3d 100644
+--- a/sv_phys.c
++++ b/sv_phys.c
+@@ -98,12 +98,12 @@ void SV_CheckVelocity (edict_t *ent)
+ 	{
+ 		if (IS_NAN(ent->v.velocity[i]))
+ 		{
+-			Con_Printf ("Got a NaN velocity on %s\n", pr_strings + ent->v.classname);
++			Con_Printf ("Got a NaN velocity on %s\n", PR_GetString(ent->v.classname));
+ 			ent->v.velocity[i] = 0;
+ 		}
+ 		if (IS_NAN(ent->v.origin[i]))
+ 		{
+-			Con_Printf ("Got a NaN origin on %s\n", pr_strings + ent->v.classname);
++			Con_Printf ("Got a NaN origin on %s\n", PR_GetString(ent->v.classname));
+ 			ent->v.origin[i] = 0;
+ 		}
+ 		if (ent->v.velocity[i] > sv_maxvelocity.value)
+diff --git a/sys_win.c b/sys_win.c
+index bd9d94b..9349dea 100644
+--- a/sys_win.c
++++ b/sys_win.c
+@@ -26,7 +26,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #include "conproc.h"
+ 
+ #define MINIMUM_WIN_MEMORY		0x0880000
+-#define MAXIMUM_WIN_MEMORY		0x1000000
++#define MAXIMUM_WIN_MEMORY		0x10000000	// Ditto port: 256 MB, for today's larger maps
+ 
+ #define CONSOLE_ERROR_TIMEOUT	60.0	// # of seconds to wait on Sys_Error running
+ 										//  dedicated before exiting
+@@ -265,7 +265,7 @@ void Sys_MakeCodeWriteable (unsigned long startaddr, unsigned long length)
+ {
+ 	DWORD  flOldProtect;
+ 
+-	if (!VirtualProtect((LPVOID)startaddr, length, PAGE_READWRITE, &flOldProtect))
++	if (!VirtualProtect((LPVOID)(uintptr_t)startaddr, length, PAGE_READWRITE, &flOldProtect))
+    		Sys_Error("Protection change failed\n");
+ }
+ 
+@@ -778,16 +778,21 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
+ // take the greater of all the available memory or half the total memory,
+ // but at least 8 Mb and no more than 16 Mb, unless they explicitly
+ // request otherwise
+-	parms.memsize = lpBuffer.dwAvailPhys;
++	{
++		// Ditto port: worked out in SIZE_T, since memory sizes no longer fit in an int
++		SIZE_T	m = lpBuffer.dwAvailPhys;
++
++		if (m < MINIMUM_WIN_MEMORY)
++			m = MINIMUM_WIN_MEMORY;
+ 
+-	if (parms.memsize < MINIMUM_WIN_MEMORY)
+-		parms.memsize = MINIMUM_WIN_MEMORY;
++		if (m < (lpBuffer.dwTotalPhys >> 1))
++			m = lpBuffer.dwTotalPhys >> 1;
+ 
+-	if (parms.memsize < (lpBuffer.dwTotalPhys >> 1))
+-		parms.memsize = lpBuffer.dwTotalPhys >> 1;
++		if (m > MAXIMUM_WIN_MEMORY)
++			m = MAXIMUM_WIN_MEMORY;
+ 
+-	if (parms.memsize > MAXIMUM_WIN_MEMORY)
+-		parms.memsize = MAXIMUM_WIN_MEMORY;
++		parms.memsize = (int)m;
++	}
+ 
+ 	if (COM_CheckParm ("-heapsize"))
+ 	{
+@@ -823,19 +828,19 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
+ 		if ((t = COM_CheckParm ("-HFILE")) > 0)
+ 		{
+ 			if (t < com_argc)
+-				hFile = (HANDLE)Q_atoi (com_argv[t+1]);
++				hFile = (HANDLE)(intptr_t)Q_atoi (com_argv[t+1]);
+ 		}
+ 			
+ 		if ((t = COM_CheckParm ("-HPARENT")) > 0)
+ 		{
+ 			if (t < com_argc)
+-				heventParent = (HANDLE)Q_atoi (com_argv[t+1]);
++				heventParent = (HANDLE)(intptr_t)Q_atoi (com_argv[t+1]);
+ 		}
+ 			
+ 		if ((t = COM_CheckParm ("-HCHILD")) > 0)
+ 		{
+ 			if (t < com_argc)
+-				heventChild = (HANDLE)Q_atoi (com_argv[t+1]);
++				heventChild = (HANDLE)(intptr_t)Q_atoi (com_argv[t+1]);
+ 		}
+ 
+ 		InitConProc (hFile, heventParent, heventChild);
+diff --git a/winquake.h b/winquake.h
+index 57bc779..e193f8c 100644
+--- a/winquake.h
++++ b/winquake.h
+@@ -32,6 +32,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ #endif
+ #endif
+ 
++LONG CDAudio_MessageHandler(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
++
+ extern	HINSTANCE	global_hInstance;
+ extern	int			global_nCmdShow;
+ 
+diff --git a/world.c b/world.c
+index e1acfea..33c1962 100644
+--- a/world.c
++++ b/world.c
+@@ -54,7 +54,7 @@ HULL BOXES
+ 
+ 
+ static	hull_t		box_hull;
+-static	dclipnode_t	box_clipnodes[6];
++static	mclipnode_t	box_clipnodes[6];
+ static	mplane_t	box_planes[6];
+ 
+ /*
+@@ -491,7 +491,7 @@ SV_HullPointContents
+ int SV_HullPointContents (hull_t *hull, int num, vec3_t p)
+ {
+ 	float		d;
+-	dclipnode_t	*node;
++	mclipnode_t	*node;
+ 	mplane_t	*plane;
+ 
+ 	while (num >= 0)
+@@ -580,7 +580,7 @@ SV_RecursiveHullCheck
+ */
+ qboolean SV_RecursiveHullCheck (hull_t *hull, int num, float p1f, float p2f, vec3_t p1, vec3_t p2, trace_t *trace)
+ {
+-	dclipnode_t	*node;
++	mclipnode_t	*node;
+ 	mplane_t	*plane;
+ 	float		t1, t2;
+ 	float		frac;
