@@ -34,7 +34,8 @@ DLL taken away, the program must not start and the message must name it.
 
 With glcheck=build/pe/glcheck.exe (user/w64/test/glcheck.c), an OpenGL
 program (opengl32, glu32: Ditto's CPU renderer) must pass all its checks,
-each read back from the frame with glReadPixels.
+each read back from the frame with glReadPixels; and a scene of 960
+triangles drawn on 1, 3 and 4 threads must hash the same.
 
 With netcheck=build/pe/netcheck.exe (user/w64/test/netcheck.c), a program
 checks Windows Sockets over Ditto's loopback (UDP and TCP, select,
@@ -275,10 +276,20 @@ def main():
                 out, st = vm.run("/mnt/glcheck.exe", 300)
                 m = re.search(r"glcheck: (\d+)개 통과, (\d+)개 실패", out)
                 passed = int(m.group(1)) if m else 0
-                if st == 0 and m and m.group(2) == "0" and passed >= 148:
+                if st == 0 and m and m.group(2) == "0" and passed >= 150:
                     ok(f"glcheck.exe (OpenGL 1.1 to 1.5 through opengl32 and glu32, read back with glReadPixels): {passed} checks passed")
                 else:
                     fail(f"glcheck.exe (status {st})", out)
+                # the triangles drawn on 1, 3 and 4 threads: the same picture, bit for bit
+                hashes = []
+                for n in (1, 3, 4):
+                    h, st = vm.run(f"DITTO_GL_THREADS={n} /mnt/glcheck.exe hash", 300)
+                    hm = re.search(r"그림 해시 ([0-9A-F]{8})", h)
+                    hashes.append(hm.group(1) if st == 0 and hm else f"(status {st})")
+                if len(set(hashes)) == 1 and not hashes[0].startswith("("):
+                    ok(f"OpenGL on 1, 3 and 4 threads draws the same picture (hash {hashes[0]})")
+                else:
+                    fail("OpenGL on 1, 3 and 4 threads", " ".join(hashes))
             if "netcheck" in EXTRA:
                 out, st = vm.run("/mnt/netcheck.exe", 300)
                 m = re.search(r"netcheck: (\d+)개 통과, (\d+)개 실패", out)

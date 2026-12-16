@@ -56,9 +56,12 @@
  */
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "gui.h"
 
@@ -1845,8 +1848,8 @@ static void limits(int *x0, int *y0, int *x1, int *y1)
 /* ---- the fast path: whole spans in fixed point ----
  *
  * For the state games draw with nearly always (MODULATE or REPLACE, one
- * mipmap level at a time, depth LESS or LEQUAL, no alpha test, blending
- * off, additive or by source alpha), each row's run inside the triangle
+ * mipmap level at a time, any depth test, the alpha test, blending by
+ * any of the usual factors), each row's run inside the triangle
  * is found from the edge functions at once, and drawn in pieces of up to
  * 16 pixels: everything is computed exactly, with perspective, at both
  * ends of a piece (and the mipmap level at its start), and stepped in
@@ -1866,6 +1869,14 @@ static int fast_unit(const texture *t, GLenum mode, float lod_bias, int second)
     return !(w & (w - 1) || h & (h - 1));
 }
 
+/* the blend factors the fast path knows: all but the constant colour,
+ * and SRC_ALPHA_SATURATE only for the source, as OpenGL has it */
+static int fast_factor(GLenum f, int src)
+{
+    return f == GL_ZERO || f == GL_ONE || (f >= GL_SRC_COLOR && f <= GL_ONE_MINUS_DST_COLOR) ||
+           (src && f == GL_SRC_ALPHA_SATURATE);
+}
+
 static int fast_ok(const texture *t)
 {
     if (exact_only < 0) {
@@ -1879,9 +1890,7 @@ static int fast_ok(const texture *t)
     if (C->blend && (C->blend_eq != 0x8006 || C->blend_eq_a != 0x8006 || C->blend_src_a != C->blend_src ||
                      C->blend_dst_a != C->blend_dst))
         return 0;
-    if (C->blend && !(C->blend_src == GL_ONE && C->blend_dst == GL_ONE) &&
-        !(C->blend_src == GL_SRC_ALPHA && C->blend_dst == GL_ONE_MINUS_SRC_ALPHA))
-        return 0;
+    if (C->blend && (!fast_factor(C->blend_src, 1) || !fast_factor(C->blend_dst, 0))) return 0;
     if (!t) return !C->t1;
     if (!fast_unit(t, C->env_mode, C->env_lod_bias, 0)) return 0;
     /* a second unit (GLQuake's light maps): MODULATE, REPLACE, BLEND or ADD */
@@ -2077,6 +2086,24 @@ static inline int mul255(int a, int b)
     return (p + (p >> 8)) >> 8;
 }
 
+/* a blend factor, 0..255, for channel j of source s and destination d */
+static inline int fast_blend_factor(GLenum f, const int s[4], const int d[4], int j)
+{
+    switch (f) {
+    case GL_ZERO: return 0;
+    case GL_SRC_COLOR: return s[j];
+    case GL_ONE_MINUS_SRC_COLOR: return 255 - s[j];
+    case GL_SRC_ALPHA: return s[3];
+    case GL_ONE_MINUS_SRC_ALPHA: return 255 - s[3];
+    case GL_DST_ALPHA: return d[3];
+    case GL_ONE_MINUS_DST_ALPHA: return 255 - d[3];
+    case GL_DST_COLOR: return d[j];
+    case GL_ONE_MINUS_DST_COLOR: return 255 - d[j];
+    case GL_SRC_ALPHA_SATURATE: return j == 3 ? 255 : s[3] < 255 - d[3] ? s[3] : 255 - d[3];
+    default: return 255;
+    }
+}
+
 /* one run of a row, pixels x0 .. x1 - 1, its edge values at x0 being e:
  * pieces of up to SPAN pixels from one exact point to the next, the end
  * of a piece being the start of the next */
@@ -2088,7 +2115,10 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
     int ztest = C->depth_test && C->depth_func != GL_ALWAYS;
     GLenum zf = C->depth_func;
     int zwrite = C->depth_test && C->depth_write;
-    int blend = !C->blend ? 0 : C->blend_src == GL_ONE ? 1 : 2;
+    /* 1: ONE, ONE; 2: SRC_ALPHA, ONE_MINUS_SRC_ALPHA; 3: any other pair */
+    GLenum bsrc = C->blend_src, bdst = C->blend_dst;
+    int blend = !C->blend ? 0 : bsrc == GL_ONE && bdst == GL_ONE ? 1
+                : bsrc == GL_SRC_ALPHA && bdst == GL_ONE_MINUS_SRC_ALPHA ? 2 : 3;
     int fog = C->fog, replace = t && C->env_mode == GL_REPLACE;
     const texture *t1 = ts->t1;
     GLenum mode1 = t1 ? C->other.env_mode : 0;
@@ -2189,6 +2219,13 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
                 int oR = o >> 16 & 255, oG = o >> 8 & 255, oB = o & 255, oA = o >> 24;
                 if (blend == 1) {
                     R += oR, G += oG, B += oB, A += oA;
+                } else if (blend == 3) {
+                    int sc[4] = { R, G, B, A }, dc[4] = { oR, oG, oB, oA };
+                    for (int j = 0; j < 4; j++) {
+                        int v = sc[j] * fast_blend_factor(bsrc, sc, dc, j) + dc[j] * fast_blend_factor(bdst, sc, dc, j);
+                        sc[j] = (v + 127) / 255;
+                    }
+                    R = sc[0], G = sc[1], B = sc[2], A = sc[3];
                 } else {
                     int sa = A, na = 255 - A;
                     R = (R * sa + oR * na + 127) / 255, G = (G * sa + oG * na + 127) / 255;
@@ -2201,7 +2238,190 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
         a = b;
         x += n;
     }
-    if (C->query) C->query->samples += passed;
+    if (C->query && passed) __atomic_fetch_add(&C->query->samples, passed, __ATOMIC_RELAXED);
+}
+
+/* ---- the fast path on every processor ----
+ *
+ * Inside one primitive (a glEnd, a glDrawArrays or a glDrawElements) no
+ * state changes, so its fast triangles are queued, and then drawn by all
+ * the threads at once, each thread owning every n-th band of BAND rows.
+ * Every pixel is still drawn by one thread, in the triangles' order, so
+ * the picture is the same, bit for bit, as on one thread.  A primitive
+ * that covers few pixels is drawn by the caller alone: waking the others
+ * would cost more than it saves.  DITTO_GL_THREADS=n sets the number of
+ * threads (1: none); the default is one per processor, at most 8. */
+
+enum { BAND = 8, RQ_MAX = 1024, RQ_MAX_THREADS = 8, RQ_MIN_AREA = 6000 };
+
+typedef struct {
+    tri_setup ts;                       /* its v and fc point into this job */
+    vtx v[3];
+    float fc[4];
+    int bx0, bx1, by0, by1;
+    int64_t e0[3], ey[3];
+    int bias[3];
+} rjob;
+
+static struct {
+    int n;                              /* threads, the caller included; 0: not decided */
+    int started;                        /* workers running */
+    int queuing;                        /* inside a primitive, with n > 1 */
+    rjob *q;
+    int nq;
+    long area;
+    glctx *ctx;
+    int gen, done, sleepers, waiting;   /* futex words and their counts */
+} R;
+
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+#define FUTEX_PRIVATE_FLAG 128
+
+static long rq_futex(int *addr, int op, int val)
+{
+    return syscall(SYS_futex, addr, op | FUTEX_PRIVATE_FLAG, val, NULL, NULL, 0);
+}
+
+/* one row of a queued triangle */
+static void rq_row(const rjob *j, int y)
+{
+    int64_t e[3];
+    int xs = j->bx0, xe = j->bx1;
+    for (int i = 0; i < 3; i++) {
+        e[i] = j->e0[i] + j->ey[i] * (y - j->by0);
+        int64_t ex = j->ts.ex[i], have = e[i] + j->bias[i];     /* inside where have + ex * k >= 0 */
+        if (ex > 0) {
+            if (have < 0) {
+                int64_t k = (-have + ex - 1) / ex;
+                if (j->bx0 + k > xs) xs = (int)(j->bx0 + k < j->bx1 ? j->bx0 + k : j->bx1);
+            }
+        } else if (ex < 0) {
+            if (have < 0) {
+                xe = xs;
+            } else {
+                int64_t k = have / -ex + 1;
+                if (j->bx0 + k < xe) xe = (int)(j->bx0 + k);
+            }
+        } else if (have < 0) {
+            xe = xs;
+        }
+    }
+    if (xs >= xe) return;
+    int64_t es[3];
+    for (int i = 0; i < 3; i++) es[i] = e[i] + j->ts.ex[i] * (xs - j->bx0);
+    fast_run(&j->ts, y, xs, xe, es);
+}
+
+/* the queued triangles' rows in thread k's bands, of n threads */
+static void rq_rows(int k, int n)
+{
+    for (int q = 0; q < R.nq; q++) {
+        const rjob *j = &R.q[q];
+        if (n == 1) {
+            for (int y = j->by0; y < j->by1; y++) rq_row(j, y);
+            continue;
+        }
+        int b = j->by0 / BAND;
+        b += ((k - b) % n + n) % n;             /* the first band of k's at or after by0's */
+        for (; b * BAND < j->by1; b += n) {
+            int y0 = b * BAND, y1 = y0 + BAND;
+            if (y0 < j->by0) y0 = j->by0;
+            if (y1 > j->by1) y1 = j->by1;
+            for (int y = y0; y < y1; y++) rq_row(j, y);
+        }
+    }
+}
+
+static void *rq_worker(void *p)
+{
+    int k = (int)(intptr_t)p, seen = 0;
+    for (;;) {
+        int g, spin = 0;
+        while ((g = __atomic_load_n(&R.gen, __ATOMIC_ACQUIRE)) == seen) {
+            if (spin++ < 2000) {
+                __builtin_ia32_pause();
+                continue;
+            }
+            __atomic_fetch_add(&R.sleepers, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&R.gen, __ATOMIC_SEQ_CST) == seen) rq_futex(&R.gen, FUTEX_WAIT, seen);
+            __atomic_fetch_sub(&R.sleepers, 1, __ATOMIC_SEQ_CST);
+        }
+        seen = g;
+        C = R.ctx;
+        rq_rows(k, R.n);
+        if (__atomic_add_fetch(&R.done, 1, __ATOMIC_SEQ_CST) == R.n - 1 &&
+            __atomic_load_n(&R.waiting, __ATOMIC_SEQ_CST))
+            rq_futex(&R.done, FUTEX_WAKE, 1);
+    }
+    return NULL;
+}
+
+static void rq_decide(void)
+{
+    const char *e = getenv("DITTO_GL_THREADS");
+    int n = 0;
+    if (e && *e) {
+        n = atoi(e);
+    } else {
+        cpu_set_t set;
+        if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
+    }
+    if (n < 1) n = 1;
+    if (n > RQ_MAX_THREADS) n = RQ_MAX_THREADS;
+    if (n > 1 && !(R.q = malloc(RQ_MAX * sizeof *R.q))) n = 1;
+    R.n = n;
+}
+
+/* draws the queue, on every thread when it is worth it */
+static void rq_flush(void)
+{
+    if (!R.nq) return;
+    if (R.area >= RQ_MIN_AREA && !R.started) {
+        R.started = 1;
+        for (int k = 1; k < R.n; k++) {
+            pthread_t t;
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, 256u << 10);
+            pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&t, &a, rq_worker, (void *)(intptr_t)k)) R.n = k;    /* fewer, then */
+            pthread_attr_destroy(&a);
+        }
+    }
+    if (R.area >= RQ_MIN_AREA && R.n > 1) {
+        R.ctx = C;
+        __atomic_store_n(&R.done, 0, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&R.gen, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&R.sleepers, __ATOMIC_SEQ_CST)) rq_futex(&R.gen, FUTEX_WAKE, INT32_MAX);
+        rq_rows(0, R.n);
+        int d, spin = 0;
+        while ((d = __atomic_load_n(&R.done, __ATOMIC_SEQ_CST)) != R.n - 1) {
+            if (spin++ < 20000) {
+                __builtin_ia32_pause();
+                continue;
+            }
+            __atomic_store_n(&R.waiting, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&R.done, __ATOMIC_SEQ_CST) == d) rq_futex(&R.done, FUTEX_WAIT, d);
+            __atomic_store_n(&R.waiting, 0, __ATOMIC_SEQ_CST);
+        }
+    } else {
+        rq_rows(0, 1);
+    }
+    R.nq = 0, R.area = 0;
+}
+
+/* around a primitive's triangles */
+static void rq_begin(void)
+{
+    if (!R.n) rq_decide();
+    R.queuing = R.n > 1;
+}
+
+static void rq_end(void)
+{
+    rq_flush();
+    R.queuing = 0;
 }
 
 static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, const float *fc)
@@ -2286,42 +2506,32 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
     if (t) tex_dims(t, &tw, &th, &td);
     int sum = color_sum();
     if (fast_ok(t) && !proj && !(t1 && proj1)) {
-        tri_setup ts = { { v[0], v[1], v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] }, zoff, flat_col, fc,
-                         t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0,
-                         t1, tw1, th1, S1_x, S1_y, T1_x, T1_y, 0 };
+        rjob local, *j = &local;
+        if (R.queuing) {
+            if (R.nq == RQ_MAX) rq_flush();
+            j = &R.q[R.nq];
+        }
+        for (int i = 0; i < 3; i++) j->v[i] = *v[i];
+        if (flat_col) memcpy(j->fc, fc, sizeof j->fc);
+        j->ts = (tri_setup){ { &j->v[0], &j->v[1], &j->v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] },
+                             zoff, flat_col, j->fc,
+                             t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0,
+                             t1, tw1, th1, S1_x, S1_y, T1_x, T1_y, 0 };
         if (t)
-            while (ts.top + 1 < MAX_LEVELS && t->lv[ts.top + 1].px) ts.top++;
+            while (j->ts.top + 1 < MAX_LEVELS && t->lv[j->ts.top + 1].px) j->ts.top++;
         if (t1)
-            while (ts.top1 + 1 < MAX_LEVELS && t1->lv[ts.top1 + 1].px) ts.top1++;
-        for (int y = by0; y < by1; y++) {
-            int64_t e[3];
-            int xs = bx0, xe = bx1;
-            for (int i = 0; i < 3; i++) {
-                e[i] = e0[i] + ey[i] * (y - by0);
-                int64_t have = e[i] + bias[i];      /* inside where have + ex * k >= 0 */
-                if (ex[i] > 0) {
-                    if (have < 0) {
-                        int64_t k = (-have + ex[i] - 1) / ex[i];
-                        if (bx0 + k > xs) xs = (int)(bx0 + k < bx1 ? bx0 + k : bx1);
-                    }
-                } else if (ex[i] < 0) {
-                    if (have < 0) {
-                        xe = xs;
-                    } else {
-                        int64_t k = have / -ex[i] + 1;
-                        if (bx0 + k < xe) xe = (int)(bx0 + k);
-                    }
-                } else if (have < 0) {
-                    xe = xs;
-                }
-            }
-            if (xs >= xe) continue;
-            int64_t es[3];
-            for (int i = 0; i < 3; i++) es[i] = e[i] + ex[i] * (xs - bx0);
-            fast_run(&ts, y, xs, xe, es);
+            while (j->ts.top1 + 1 < MAX_LEVELS && t1->lv[j->ts.top1 + 1].px) j->ts.top1++;
+        j->bx0 = bx0, j->bx1 = bx1, j->by0 = by0, j->by1 = by1;
+        for (int i = 0; i < 3; i++) j->e0[i] = e0[i], j->ey[i] = ey[i], j->bias[i] = bias[i];
+        if (j == &local) {
+            for (int y = by0; y < by1; y++) rq_row(j, y);
+        } else {
+            R.nq++;
+            R.area += (long)(bx1 - bx0) * (by1 - by0);
         }
         return;
     }
+    rq_flush();                         /* the exact path draws now: what was queued goes first */
     for (int y = by0; y < by1; y++) {
         int64_t e[3] = { e0[0], e0[1], e0[2] };
         for (int i = 0; i < 3; i++) e[i] += ey[i] * (y - by0);
@@ -2599,6 +2809,7 @@ static void draw_tri(const vtx *a, const vtx *b, const vtx *c, const vtx *prov)
 
 static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
 {
+    rq_flush();
     vtx a = *a0, b = *b0;
     /* clip against the six planes */
     float t0 = 0, t1 = 1;
@@ -2665,6 +2876,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
 
 static void point(const vtx *v0)
 {
+    rq_flush();
     vtx v = *v0;
     for (int p = 0; p < 6 + C->nuplane; p++)
         if (plane(&v, p) < 0) return;
@@ -2698,6 +2910,7 @@ static void flush_prim(void)
     int flat = C->shade == GL_FLAT;
     C->stipple_count = 0, C->line_reset = 1;
     C->use_edges = C->prim == GL_TRIANGLES || C->prim == GL_QUADS || C->prim == GL_POLYGON;
+    rq_begin();
     switch (C->prim) {
     case GL_POINTS:
         for (int i = 0; i < n; i++) point(&v[i]);
@@ -2755,6 +2968,7 @@ static void flush_prim(void)
         for (int i = 1; i + 1 < n; i++) draw_tri(&v[0], &v[i], &v[i + 1], &v[0]);
         break;
     }
+    rq_end();
     C->nvb = 0;
 }
 

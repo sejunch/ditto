@@ -15,8 +15,9 @@ QEMU = os.environ.get("QEMU", "qemu-system-x86_64")
 
 class Ditto:
     def __init__(self, kernel, initrd, disks=(), mem="1024M", append="console=ttyS0",
-                 drives=()):
-        cmd = [QEMU, "-m", mem, "-no-reboot", "-kernel", kernel, "-initrd", initrd,
+                 drives=(), cpus=None):
+        cpus = cpus or int(os.environ.get("DITTO_CPUS", "1"))
+        cmd = [QEMU, "-m", mem, "-smp", str(cpus), "-no-reboot", "-kernel", kernel, "-initrd", initrd,
                "-append", append, "-display", "none", "-serial", "stdio", "-monitor", "none"]
         for d in disks:
             cmd += ["-drive", f"file={d},if=virtio,format=raw"]

@@ -1839,6 +1839,127 @@ static void s3tc_checks(void)
     glDeleteTextures(1, &t);
 }
 
+/* ---- the same picture on every thread ----
+ *
+ * Ditto's OpenGL draws a primitive's triangles on every processor, each
+ * thread owning bands of rows.  This scene (16 primitives of 60 triangles
+ * in perspective, with mipmaps, two units, the blend factors games use,
+ * the alpha test and fog) is drawn and its colours and depths hashed: the
+ * test (tools/petest.py) runs it on one thread and on several, and the
+ * hashes must be the same. */
+
+static unsigned lcg(unsigned *s)
+{
+    *s = *s * 1103515245u + 12345u;
+    return *s >> 8 & 0xffff;
+}
+
+static float frand(unsigned *s, float lo, float hi) { return lo + (hi - lo) * (float)lcg(s) / 65535.0f; }
+
+static unsigned scene_hash(void)
+{
+    typedef void (WINAPI *ACTIVE)(GLenum);
+    typedef void (WINAPI *MTC2F)(GLenum, GLfloat, GLfloat);
+    ACTIVE active = (ACTIVE)wglGetProcAddress("glActiveTextureARB");
+    MTC2F mtc = (MTC2F)wglGetProcAddress("glMultiTexCoord2fARB");
+    static unsigned char img[64 * 64 * 4], lm[16 * 16 * 4];
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++) {
+            unsigned char *p = img + (y * 64 + x) * 4;
+            p[0] = (unsigned char)(x * 4), p[1] = (unsigned char)(y * 4), p[2] = ((x ^ y) & 8) ? 255 : 40;
+            p[3] = (unsigned char)((x + y) * 2);
+        }
+    for (int i = 0; i < 16 * 16; i++) {
+        lm[i * 4] = (unsigned char)(i * 7), lm[i * 4 + 1] = (unsigned char)(255 - i), lm[i * 4 + 2] = 200;
+        lm[i * 4 + 3] = 255;
+    }
+    GLuint tex[2];
+    glGenTextures(2, tex);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, img);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, lm);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    reset();
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(70, (double)W / H, 1, 50);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glFogi(GL_FOG_MODE, GL_LINEAR);
+    glFogf(GL_FOG_START, 3);
+    glFogf(GL_FOG_END, 12);
+    float fogc[4] = { 0.2f, 0.3f, 0.4f, 1 };
+    glFogfv(GL_FOG_COLOR, fogc);
+    static const GLenum bl[8][2] = { { 0, 0 }, { GL_ONE, GL_ONE }, { GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA },
+                                     { GL_DST_COLOR, GL_ZERO }, { GL_DST_COLOR, GL_SRC_ALPHA },
+                                     { GL_SRC_ALPHA, GL_ONE }, { GL_ONE_MINUS_DST_COLOR, GL_ONE },
+                                     { GL_ZERO, GL_SRC_COLOR } };
+    unsigned seed = 7;
+    for (int pass = 0; pass < 16; pass++) {
+        int two = active && mtc && pass % 4 == 1;
+        glBindTexture(GL_TEXTURE_2D, tex[0]);
+        if (pass % 5 != 4) glEnable(GL_TEXTURE_2D);
+        else glDisable(GL_TEXTURE_2D);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, pass % 3 == 2 ? GL_REPLACE : GL_MODULATE);
+        if (two) {
+            active(0x84C1);
+            glBindTexture(GL_TEXTURE_2D, tex[1]);
+            glEnable(GL_TEXTURE_2D);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+            active(0x84C0);
+        }
+        if (bl[pass % 8][0]) {
+            glEnable(GL_BLEND);
+            glBlendFunc(bl[pass % 8][0], bl[pass % 8][1]);
+        } else {
+            glDisable(GL_BLEND);
+        }
+        if (pass % 2) glEnable(GL_ALPHA_TEST), glAlphaFunc(GL_GREATER, 0.3f);
+        else glDisable(GL_ALPHA_TEST);
+        if (pass % 3 == 0) glEnable(GL_FOG);
+        else glDisable(GL_FOG);
+        glDepthMask(pass % 4 != 3);
+        glBegin(GL_TRIANGLES);
+        for (int i = 0; i < 60; i++) {
+            float cx = frand(&seed, -6, 6), cy = frand(&seed, -4, 4), cz = frand(&seed, -14, -2);
+            for (int k = 0; k < 3; k++) {
+                glColor4f(frand(&seed, 0, 1), frand(&seed, 0, 1), frand(&seed, 0, 1), frand(&seed, 0, 1));
+                glTexCoord2f(frand(&seed, -1, 3), frand(&seed, -1, 3));
+                if (two) mtc(0x84C1, frand(&seed, 0, 1), frand(&seed, 0, 1));
+                glVertex3f(cx + frand(&seed, -3, 3), cy + frand(&seed, -3, 3), cz + frand(&seed, -2, 2));
+            }
+        }
+        glEnd();
+        if (two) {
+            active(0x84C1);
+            glDisable(GL_TEXTURE_2D);
+            active(0x84C0);
+        }
+    }
+    glDepthMask(GL_TRUE);
+    static unsigned char col[W * H * 4];
+    static GLuint dep[W * H];
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, col);
+    glReadPixels(0, 0, W, H, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, dep);
+    unsigned h = 2166136261u;
+    for (int i = 0; i < W * H * 4; i++) h = (h ^ col[i]) * 16777619u;
+    for (int i = 0; i < W * H; i++) h = (h ^ (dep[i] >> 8)) * 16777619u;
+    int lit = 0;
+    for (int i = 0; i < W * H; i++) lit += (col[i * 4] | col[i * 4 + 1] | col[i * 4 + 2]) != 0;
+    glDeleteTextures(2, tex);
+    reset();
+    printf("    그림 해시 %08X (색이 있는 화소 %d개)\n", h, lit);
+    return lit > W * H / 2;
+}
+
+static int hash_only;                   /* glcheck.exe hash: only the scene's hash */
+
 static LRESULT WINAPI proc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
 
 static int run(void)
@@ -1876,6 +1997,15 @@ static int run(void)
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
     check(ver && ver[0] == '1' && ver[1] == '.' && ver[2] == '5' && ven && ext, "glGetString: 버전 1.5, 만든 곳, 확장 목록");
     if (ver && ven) printf("    %s / %s / %s\n", ven, (const char *)glGetString(GL_RENDERER), ver);
+    if (hash_only) {
+        int r = scene_hash();
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(rc);
+        ReleaseDC(win, dc);
+        DestroyWindow(win);
+        fflush(stdout);
+        return !r;
+    }
     GLint vp[4] = { 0, 0, 0, 0 };
     glGetIntegerv(GL_VIEWPORT, vp);
     check(vp[2] == W && vp[3] == H, "처음 뷰포트는 창의 크기");
@@ -2613,6 +2743,8 @@ static int run(void)
     check(dbuf == GL_FRONT && fr == 0x00FF00 && rf == 0x00FF00 && rb == 0xFFFF00 && rbuf == GL_BACK,
           "앞 버퍼에 그리기 (glDrawBuffer(GL_FRONT), glFlush, glReadBuffer)");
 
+    check(scene_hash(), "삼각형 960개의 장면 (멀티텍스처, 블렌딩 8가지, 알파 테스트, 안개): 해시가 스레드 수와 무관 (petest)");
+
     wglMakeCurrent(NULL, NULL);
     check(wglGetCurrentContext() == NULL && wglDeleteContext(rc), "wglDeleteContext");
     ReleaseDC(win, dc);
@@ -2628,5 +2760,6 @@ void start(void)
     char **argv, **envp;
     int si = 0;
     __getmainargs(&argc, &argv, &envp, 0, &si);
+    hash_only = argc > 1 && !strcmp(argv[1], "hash");
     exit(run());
 }
