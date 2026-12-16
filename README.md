@@ -43,7 +43,8 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **여러 CPU** | CPU를 여러 개 켜서 프로그램의 스레드를 나란히 돌림. 커널은 큰 잠금 하나로 지키고(녹화·재생의 "한 번에 하나" 가정을 그대로 둠), 다른 CPU의 TLB를 무효화 요청으로 맞추고, CPU마다 덱을 두고 노는 CPU가 훔쳐 옴. 녹화되는 프로그램은 CPU 0에서 돌아 CPU 수와 상관없이 같은 기록. OpenGL은 그리기를 나머지 CPU에 넘겨 Quake III가 CPU 넷에서 3.1배 빠름 (`make test CPUS=4`, `make check-q3 CPUS=4`, [docs/smp.md](docs/smp.md)) |
 | **소리** | 인텔 HD Audio(요즘 PC의 소리, QEMU `-device intel-hda`)와 AC'97 사운드 카드 드라이버와 OSS 방식의 `/dev/dsp`·`/dev/mixer`. 샘플레이트 변환, 지연을 고르는 조각 크기, 논블로킹과 `poll`. `play`(WAV, 8~32비트·실수·5.1), `tone`, `volume` 명령. 윈도우 프로그램의 `waveOut`도 카드로 나와서 GLQuake와 Quake III에서 소리가 남. 녹음한 소리로 음 높이·길이·끊김을 재는 시험 (`make check-sound`, [docs/sound.md](docs/sound.md)) |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net과 인텔 e1000 랜카드. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
-| **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션. 디스크는 virtio-blk, 실제 PC의 SATA(AHCI) 디스크·CD 드라이브, NVMe SSD ([docs/filesystems.md](docs/filesystems.md)) |
+| **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션. 디스크는 virtio-blk, 실제 PC의 SATA(AHCI) 디스크·CD 드라이브, NVMe SSD, USB 메모리 ([docs/filesystems.md](docs/filesystems.md)) |
+| **USB** | USB 3 컨트롤러(xHCI)와 허브, 키보드(한/영 키와 두벌식 그대로)·마우스·태블릿, USB 메모리·카드 리더·외장 디스크(`/dev/sdb`), 꽂고 빼기 (`make check-usb`, [docs/usb.md](docs/usb.md)) |
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
 | **3D와 게임** | CPU로 그리는 3D 엔진 r3d(원근 보정 텍스처, 밉맵, 빛, 안개, 틈 없는 래스터화)와 1인칭 동굴 게임 "빛 동굴". 같은 게임을 윈도우 .exe로도, OpenGL로 그리는 .exe로도 빌드해 Ditto의 Win32 계층으로 창에 띄움. 호스트, Ditto, 윈도우판에서 같은 그림이 비트 단위로 나오고, 한 판을 녹화해 그대로 재생 (`make check-3d`, [docs/graphics.md](docs/graphics.md)) |
 | **GLQuake** | id Software의 GLQuake(1997, GPL 소스)를 윈도우 .exe 그대로 빌드해 Ditto 창 안에서 실행. 게임 데이터는 자유 데이터 LibreQuake를 소스에서 빌드. 데모 세 개를 끝까지 재생 (`make check-quake`, [ports/quake](ports/quake/README.md)) |
@@ -52,7 +53,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
 | **부팅** | 자체 BIOS 부트로더와 UEFI 부트로더, 둘 다 들어 있어 어느 PC든 켜지는 USB용 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
-| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 70여 개가 든 `ditto-cmd` |
+| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 약 80개가 든 `ditto-cmd` |
 
 ![Ditto의 창 시스템에서 도는 3D 게임 빛 동굴](docs/img/dcave-ditto.png)
 
@@ -115,6 +116,7 @@ make check-boot-uefi  # 같은 디스크를 UEFI 펌웨어(OVMF)로 부팅해서
 make check-net        # virtio·e1000·e1000e 카드로 DHCP, ping, HTTP 양방향, nc, UDP
 make check-ahci       # SATA 디스크와 CD 드라이브(AHCI): 읽기, 파티션, DittoFS 쓰기, q35 기계
 make check-nvme       # NVMe SSD: 512·4K 블록, 파티션, DittoFS 쓰기, 정상 종료, CPU 4개
+make check-usb        # USB(PS/2 없이): 키보드·마우스·태블릿, 허브, USB 메모리 읽기·쓰기, 꽂고 빼기
 make check-sound      # AC'97과 HD Audio 출력을 녹음해 음 높이, 길이, 끊김, 크기 재기
 make check-screen     # 화면에 한글을 쳐서 화면 픽셀을 글꼴과 맞춰 읽기
 make check-ext4 check-fat check-exfat check-iso check-ntfs  # 다른 OS의 파일 시스템
@@ -138,7 +140,8 @@ kernel/proc    프로세스, 스레드, 시그널, ELF, 덱 스케줄러
 kernel/fs      VFS, DittoFS, ext4, FAT, exFAT, ISO 9660, NTFS, ramfs, devfs, procfs, 파이프
 kernel/net     인터페이스, ARP, IPv4, ICMP, UDP, TCP, 유닉스 소켓
 kernel/rr      녹화·재생과 되감기
-kernel/drivers PCI, virtio-blk/net, AHCI(SATA), NVMe, e1000, HD Audio·AC'97 소리, 직렬, PS/2, 프레임버퍼, 터미널
+kernel/drivers PCI, virtio-blk/net, AHCI(SATA), NVMe, USB(xHCI, HID, 저장 장치), e1000, HD Audio·AC'97 소리,
+               직렬, PS/2, 프레임버퍼, 터미널
 user/sh        셸 dsh            user/cmd   ditto-cmd 명령어들
 user/rr        ditto-rr          user/tc    das, dld, ditto-link, han
 user/fs        mkfs/fsck         user/tests 사용자 공간 시험
@@ -148,11 +151,12 @@ user/w64       윈도우 프로그램 실행기 winrun (PE 로더, kernel32, C �
 tools/         이미지 만들기와 시험 도구
 ```
 
-커널 약 4만 9천 줄, 사용자 공간 약 8만 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 4만 줄(OpenGL 9천 줄 포함), 3D가 약 4천 5백 줄).
+커널 약 5만 6천 줄, 사용자 공간 약 8만 3천 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 4만 줄(OpenGL 9천 줄 포함), 3D가 약 4천 5백 줄).
 
 ## 아직 없는 것
 
-IPv6, 커널 TLS, 녹음, USB 장치, 보안 부팅 서명, NTFS·ISO 쓰기.
+IPv6, 커널 TLS, 녹음, 옛 USB 컨트롤러(EHCI·UHCI)와 USB 소리·카메라·랜카드, 보안 부팅 서명,
+NTFS·ISO 쓰기.
 윈도우의 DirectX·Vulkan과 OpenGL 2.0 이상(그래서 셰이더를 쓰는 요즘 3D 게임),
 GPU 가속은 아직 없습니다. OpenGL 1.1부터 1.5까지는 CPU로 그리지만 빠르지 않습니다(QEMU
 안에서 320x240 한 장에 약 0.1초). 3D는 CPU로만 그립니다([docs/graphics.md](docs/graphics.md),
@@ -192,7 +196,9 @@ triangle setup and drawing to the other CPUs, so Quake III runs 3.1 times
 faster on four CPUs than on one.
 
 It mounts ext2/3/4, FAT and exFAT read-write and ISO 9660 and NTFS
-read-only, from virtio disks, a PC's SATA disks and CD drives (AHCI) or NVMe SSDs. It also has a TCP/IP stack with the Linux socket API, virtio-net and
+read-only, from virtio disks, a PC's SATA disks and CD drives (AHCI), NVMe SSDs
+or USB sticks. It drives USB 3 (xHCI) controllers, hubs, keyboards, mice and
+tablets. It also has a TCP/IP stack with the Linux socket API, virtio-net and
 Intel e1000 drivers, sound through Intel HD Audio and AC'97 as OSS `/dev/dsp`,
 the DittoFS journaling file system, a Hangul framebuffer console
 with Korean input, its own BIOS and UEFI boot loaders (one USB image boots

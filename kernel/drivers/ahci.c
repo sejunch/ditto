@@ -158,7 +158,7 @@ struct hba {
     struct port *ports[32];
 };
 
-static int ndisks, ncds;
+static int ncds;
 
 static inline uint32_t hrd(struct hba *h, uint32_t r) { return *(volatile uint32_t *)(h->regs + r); }
 static inline void hwr(struct hba *h, uint32_t r, uint32_t v) { *(volatile uint32_t *)(h->regs + r) = v; }
@@ -561,8 +561,7 @@ static void port_init(struct hba *h, int no)
                                  (uint64_t)id[103] << 48
                            : (uint64_t)id[60] | (uint64_t)id[61] << 16;
         p->can_flush = (id[83] & (1u << 12)) || (id[82] & (1u << 5)) || p->lba48;
-        snprintf(p->bd.name, sizeof p->bd.name, "sd%c", 'a' + ndisks);
-        ndisks++;
+        blk_sd_name(p->bd.name, sizeof p->bd.name);
         p->bd.ops = &disk_ops;
     }
     p->bd.nsectors = sectors;

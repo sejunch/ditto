@@ -9,6 +9,8 @@
 #   UEFI=1      BIOS 대신 UEFI 펌웨어(OVMF)로 켭니다. 요즘 PC처럼 EFI 파티션의
 #               Ditto UEFI 로더로 부팅합니다. OVMF.fd가 다른 곳에 있으면
 #               UEFI=/경로/OVMF.fd (우분투: sudo apt install ovmf)
+#   TABLET=0    USB 태블릿을 빼고 PS/2 마우스만 씁니다. 기본은 USB 태블릿이라
+#               마우스가 QEMU 창에 잡히지 않고 그대로 드나듭니다.
 #
 # 디스크는 snapshot=on이라 Ditto 안에서 무엇을 바꿔도 파일은 그대로입니다.
 # SPDX-License-Identifier: MIT
@@ -27,6 +29,8 @@ for g in quake q3; do
     fi
 done
 set -- "$@" -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0
+# a USB tablet: the pointer goes where the host's is, with no grabbing
+[ "${TABLET:-1}" = 0 ] || set -- "$@" -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0
 case "$(uname -s)" in
 Darwin) set -- "$@" -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 ;;
 *) set -- "$@" -device AC97 ;;

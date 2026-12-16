@@ -1484,6 +1484,266 @@ static int cksum_main(int argc, char **argv)
     return rc;
 }
 
+/* ---- od ---- */
+
+#define OD_MAX_TYPES 8
+struct od_type {
+    char fmt;                       /* x o d u c */
+    int size;                       /* bytes per field */
+    int width;                      /* characters per field, without the space */
+};
+static struct od_type od_types[OD_MAX_TYPES];
+static int od_ntypes;
+static char od_abase = 'o';
+static FILE *od_in;
+static char **od_files;
+static int od_nfiles, od_next;
+static int od_rc;
+
+static bool od_add_type(const char *t)
+{
+    while (*t) {
+        if (od_ntypes == OD_MAX_TYPES) return false;
+        struct od_type ty = { .fmt = *t++ };
+        if (ty.fmt == 'c' || ty.fmt == 'a') {
+            ty.size = 1;
+            ty.width = 3;
+            ty.fmt = 'c';
+        } else if (strchr("xodu", ty.fmt)) {
+            ty.size = ty.fmt == 'o' || ty.fmt == 'x' ? 2 : 4;
+            if (*t == 'C') { ty.size = 1; t++; }
+            else if (*t == 'S') { ty.size = 2; t++; }
+            else if (*t == 'I') { ty.size = 4; t++; }
+            else if (*t == 'L') { ty.size = 8; t++; }
+            else if (isdigit((unsigned char)*t)) ty.size = (int)strtol(t, (char **)&t, 10);
+            if (ty.size != 1 && ty.size != 2 && ty.size != 4 && ty.size != 8) return false;
+            static const int xw[9] = { 0, 2, 4, 0, 8, 0, 0, 0, 16 }, ow[9] = { 0, 3, 6, 0, 11, 0, 0, 0, 22 };
+            static const int dw[9] = { 0, 4, 6, 0, 11, 0, 0, 0, 20 }, uw[9] = { 0, 3, 5, 0, 10, 0, 0, 0, 20 };
+            ty.width = ty.fmt == 'x' ? xw[ty.size] : ty.fmt == 'o' ? ow[ty.size] : ty.fmt == 'd' ? dw[ty.size] : uw[ty.size];
+        } else {
+            return false;
+        }
+        od_types[od_ntypes++] = ty;
+    }
+    return true;
+}
+
+/* -N and -j: 100, 0x40, 1k, 2M, 3b (512-byte blocks) */
+static unsigned long long od_size(const char *s, const char *what)
+{
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 0);
+    if (end == s || errno) diex(2, "%s: 숫자가 아닙니다: %s", what, s);
+    if (*end == 'b') v *= 512, end++;
+    else if (*end == 'k' || *end == 'K') v <<= 10, end++;
+    else if (*end == 'm' || *end == 'M') v <<= 20, end++;
+    else if (*end == 'g' || *end == 'G') v <<= 30, end++;
+    if (*end) diex(2, "%s: 숫자가 아닙니다: %s", what, s);
+    return v;
+}
+
+static int od_getc(void)
+{
+    for (;;) {
+        if (!od_in) {
+            if (od_next >= od_nfiles) return EOF;
+            od_in = open_input(od_files[od_next++]);
+            if (!od_in) {
+                od_rc = 1;
+                continue;
+            }
+        }
+        int c = getc(od_in);
+        if (c != EOF) return c;
+        if (ferror(od_in)) {
+            warne("%s", od_files[od_next - 1]);
+            od_rc = 1;
+        }
+        if (od_in != stdin) fclose(od_in);
+        od_in = NULL;
+    }
+}
+
+static void od_address(unsigned long long a)
+{
+    switch (od_abase) {
+    case 'd': printf("%07llu", a); break;
+    case 'x': printf("%06llx", a); break;
+    case 'o': printf("%07llo", a); break;
+    default: break;
+    }
+}
+
+static void od_line(const unsigned char *b, int n, unsigned long long addr)
+{
+    static const char *const esc[256] = { ['\0'] = "\\0", ['\a'] = "\\a", ['\b'] = "\\b", ['\f'] = "\\f",
+                                          ['\n'] = "\\n", ['\r'] = "\\r", ['\t'] = "\\t", ['\v'] = "\\v" };
+    int aw = od_abase == 'n' ? 0 : od_abase == 'x' ? 6 : 7;
+    for (int t = 0; t < od_ntypes; t++) {
+        const struct od_type *ty = &od_types[t];
+        int fw = ty->width + 1;     /* wide enough that every type's columns line up */
+        for (int u = 0; u < od_ntypes; u++) {
+            int w = ((od_types[u].width + 1) * ty->size + od_types[u].size - 1) / od_types[u].size;
+            if (w > fw) fw = w;
+        }
+        if (t == 0) od_address(addr);
+        else printf("%*s", aw, "");
+        for (int i = 0; i < n; i += ty->size) {
+            unsigned long long v = 0;
+            for (int k = ty->size - 1; k >= 0; k--) v = v << 8 | (i + k < n ? b[i + k] : 0);
+            printf("%*s", fw - ty->width, "");
+            switch (ty->fmt) {
+            case 'x': printf("%0*llx", ty->width, v); break;
+            case 'o': printf("%0*llo", ty->width, v); break;
+            case 'u': printf("%*llu", ty->width, v); break;
+            case 'd': {
+                int bits = ty->size * 8;
+                long long sv = bits == 64 ? (long long)v : (long long)(v << (64 - bits)) >> (64 - bits);
+                printf("%*lld", ty->width, sv);
+                break;
+            }
+            case 'c':
+                if (esc[b[i]]) printf("%3s", esc[b[i]]);
+                else if (b[i] >= 0x20 && b[i] < 0x7F) printf("%3c", b[i]);
+                else printf("%03o", b[i]);
+                break;
+            }
+        }
+        putchar('\n');
+    }
+}
+
+static int od_main(int argc, char **argv)
+{
+    struct opts o;
+    bool verbose = false;
+    unsigned long long skip = 0, limit = ~0ull;
+    int width = 16;
+    od_ntypes = 0;
+    od_abase = 'o';
+    opts_init(&o, argc, argv, "A:t:N:j:w::vbcdxoC");
+    int ch;
+    while ((ch = next_opt(&o)) != -1) {
+        switch (ch) {
+        case 'A':
+            if (!o.val[0] || o.val[1] || !strchr("doxn", o.val[0])) diex(2, "-A: d, o, x, n 중 하나입니다");
+            od_abase = o.val[0];
+            break;
+        case 't':
+            if (!od_add_type(o.val)) diex(2, "-t: 모르는 형식입니다: %s", o.val);
+            break;
+        case 'N': limit = od_size(o.val, "-N"); break;
+        case 'j': skip = od_size(o.val, "-j"); break;
+        case 'w': width = o.val ? (int)parse_long(o.val, "-w") : 32; break;
+        case 'v': verbose = true; break;
+        case 'b': od_add_type("o1"); break;
+        case 'c': od_add_type("c"); break;
+        case 'd': od_add_type("u2"); break;
+        case 'x': od_add_type("x2"); break;
+        case 'o': od_add_type("o2"); break;
+        case 'C':                   /* hexdump -C, the bytes and their text side by side */
+            od_add_type("x1");
+            od_abase = 'X';
+            break;
+        default: usage();
+        }
+    }
+    if (!od_ntypes) od_add_type("o2");
+    if (width < 1 || width > 256) diex(2, "-w: 1에서 256 사이여야 합니다");
+    for (int t = 0; t < od_ntypes; t++)
+        if (width % od_types[t].size) diex(2, "-w %d는 %d바이트 칸으로 나누어떨어지지 않습니다", width, od_types[t].size);
+    static char *dash[] = { "-" };
+    od_nfiles = argc - o.ind;
+    od_files = od_nfiles ? argv + o.ind : dash;
+    if (!od_nfiles) od_nfiles = 1;
+    od_next = 0;
+    od_in = NULL;
+    od_rc = 0;
+
+    unsigned long long addr = 0;
+    for (; addr < skip; addr++)
+        if (od_getc() == EOF) {
+            warnx("파일 끝을 넘어 건너뛸 수 없습니다");
+            return 1;
+        }
+    unsigned char line[256], prev[256];
+    bool have_prev = false, starred = false;
+    bool canon = od_abase == 'X';
+    for (;;) {
+        int n = 0;
+        while (n < width && addr - skip + (unsigned long long)n < limit) {
+            int c = od_getc();
+            if (c == EOF) break;
+            line[n++] = (unsigned char)c;
+        }
+        if (!n) break;
+        if (!verbose && have_prev && n == width && !memcmp(line, prev, (size_t)n)) {
+            if (!starred) puts("*");
+            starred = true;
+        } else if (canon) {
+            printf("%08llx ", addr);
+            for (int i = 0; i < width; i++) {
+                if (i % 8 == 0) putchar(' ');
+                if (i < n) printf("%02x ", line[i]);
+                else fputs("   ", stdout);
+            }
+            fputs(" |", stdout);
+            for (int i = 0; i < n; i++) putchar(line[i] >= 0x20 && line[i] < 0x7F ? line[i] : '.');
+            puts("|");
+            starred = false;
+        } else {
+            od_line(line, n, addr);
+            starred = false;
+        }
+        memcpy(prev, line, (size_t)n);
+        have_prev = n == width;
+        addr += (unsigned long long)n;
+        if (n < width) break;
+    }
+    if (canon) printf("%08llx\n", addr);
+    else if (od_abase != 'n') {
+        od_address(addr);
+        putchar('\n');
+    }
+    if (od_in && od_in != stdin) fclose(od_in);
+    return od_rc;
+}
+
+/* hexdump: only -C and its relatives, which is what people type */
+static int hexdump_main(int argc, char **argv)
+{
+    char *args[argc + 2];
+    int n = 0;
+    args[n++] = "od";
+    args[n++] = "-C";
+    bool ok = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-C")) { ok = true; continue; }
+        if (!strcmp(argv[i], "-v") || !strncmp(argv[i], "-n", 2) || !strncmp(argv[i], "-s", 2) || argv[i][0] != '-' ||
+            !strcmp(argv[i], "--")) {
+            if (!strcmp(argv[i], "-n") || !strcmp(argv[i], "-s")) {
+                if (i + 1 >= argc) usage();
+                static char opt[64][3];
+                char *buf = opt[n % 64];
+                buf[0] = '-'; buf[1] = argv[i][1] == 'n' ? 'N' : 'j'; buf[2] = 0;
+                args[n++] = buf;
+                args[n++] = argv[++i];
+                continue;
+            }
+            if (!strncmp(argv[i], "-n", 2) || !strncmp(argv[i], "-s", 2)) {
+                argv[i][1] = argv[i][1] == 'n' ? 'N' : 'j';
+            }
+            args[n++] = argv[i];
+            continue;
+        }
+        usage();
+    }
+    if (!ok) usage();
+    args[n] = NULL;
+    return od_main(n, args);
+}
+
 /* ---- the table ---- */
 
 const struct command text_commands[] = {
@@ -1526,6 +1786,15 @@ const struct command text_commands[] = {
     { "cksum", cksum_main, "[파일...]",
       "파일의 CRC 검사합과 바이트 수를 보여 줍니다 (POSIX cksum과 같은 값). 디스크 전체(/dev/sda)도 됩니다.",
       "Print the POSIX CRC checksum and byte count of files (disks too, e.g. /dev/sda)." },
+    { "od", od_main, "[-A 진법] [-t 형식] [-bcdxoCv] [-j 건너뛸바이트] [-N 바이트] [-w[폭]] [파일...]",
+      "파일을 8진수·16진수·10진수나 글자로 보여 줍니다 (바이너리 살펴보기).\n"
+      "  -t x1  바이트를 16진수로  -t d4  4바이트 부호 있는 정수  -t u2  -t o1  -t c  글자 (여러 개 겹쳐 쓸 수 있음)\n"
+      "  -A d|o|x|n  주소 진법 (n: 주소 없음)  -j 100  앞 100바이트 건너뛰기  -N 16  16바이트만\n"
+      "  -c  -t c와 같음  -b  -t o1  -x  -t x2  -d  -t u2  -C  hexdump -C 모양  -v  같은 줄도 다 보이기",
+      "Dump files in octal, hex, decimal or characters.\n  -t TYPE (x1 o2 d4 u8 c ...)  -A d|o|x|n  -j skip  -N count  -w width  -v  -C canonical hex+ASCII" },
+    { "hexdump", hexdump_main, "-C [-v] [-n 바이트] [-s 건너뛸바이트] [파일...]",
+      "16진수와 글자를 나란히 보여 줍니다 (od -C 와 같음).",
+      "Canonical hex+ASCII dump (-C only; same as od -C)." },
     { "rev", rev_main, "[파일...]", "각 줄을 글자 단위로 뒤집습니다. 한글도 깨지지 않습니다.", "Reverse each line, character by character." },
     { "sed", sed_main, "[-nEs] [-i[접미사]] {스크립트 | -e 스크립트 | -f 파일} [파일...]",
       "줄 단위로 글을 고칩니다 (스트림 편집기).\n  sed 's/옛/새/g' 파일    sed -n '3,5p'    sed '/^#/d'    sed -i.bak 's/a/b/' 파일\n"

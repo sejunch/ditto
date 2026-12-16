@@ -10,6 +10,11 @@
 # SPDX-License-Identifier: MIT
 
 BUILD   ?= build
+# Outputs that check targets name as prerequisites before their own rules:
+# defined here so the prerequisites are not empty.
+DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
+WINRUN     := $(BUILD)/user/w64/winrun
+FSSTRESS   := $(BUILD)/host/fsstress
 CC      := clang
 LD      := ld.lld
 OBJCOPY := llvm-objcopy
@@ -29,7 +34,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -400,7 +405,6 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 W64_SRCS   := $(sort $(wildcard user/w64/*.c))
 W64_OBJS   := $(patsubst user/w64/%.c,$(BUILD)/user/w64/%.o,$(W64_SRCS))
 W64_H      := $(wildcard user/w64/*.h)
-WINRUN     := $(BUILD)/user/w64/winrun
 
 $(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) tools/w64exports.py
 	@mkdir -p $(dir $@)
@@ -463,6 +467,12 @@ check-ahci: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
 check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
 	@QEMU="$(QEMU)" timeout 900 python3 tools/nvmetest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
+# USB on xHCI with no PS/2 controller: keyboard (typing, Caps Lock, Hangul,
+# key repeat), mouse, tablet, a hub, SuperSpeed and 4K-block disks, DittoFS,
+# unplugging and plugging in, NEC's controller on q35 (tools/usbtest.py).
+check-usb: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
+	@QEMU="$(QEMU)" timeout 900 python3 tools/usbtest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+
 # DittoFS on a virtio disk: two boots, then crashes (tools/disktest.py).
 check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/disktest.py $(BUILD)/ditto.bin \
@@ -471,7 +481,6 @@ check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
 # ext2, ext3 and ext4 disks made by the host's mke2fs: Ditto mounts them,
 # runs fsstress (a static Linux program, tools/fsstress.c) from the disk,
 # and e2fsck -fn must find them clean afterwards (tools/ext4test.py).
-FSSTRESS := $(BUILD)/host/fsstress
 $(FSSTRESS): tools/fsstress.c
 	$(call msg,MUSL,$@)
 	$(Q)mkdir -p $(dir $@) && musl-gcc -static -O2 -Wall -Wextra -o $@ $<
@@ -536,7 +545,6 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
 $(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
@@ -561,9 +569,12 @@ RUN_NET ?= -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-ne
 # An AC'97 sound card on QEMU's default audio output (docs/sound.md).
 # RUN_SOUND= boots without one.
 RUN_SOUND ?= -device AC97
+# A USB tablet, so the pointer moves in and out of QEMU's window without
+# grabbing (docs/usb.md).  RUN_INPUT= leaves only the PS/2 mouse.
+RUN_INPUT ?= -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0
 
 run: kernel $(DITTO_CPIO)
-	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio $(RUN_NET) $(RUN_SOUND)
+	$(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin -initrd $(DITTO_CPIO) -serial stdio $(RUN_NET) $(RUN_SOUND) $(RUN_INPUT)
 
 # Boot Ditto in this terminal only (the console on the serial line).
 run-serial: kernel $(DITTO_CPIO)
@@ -853,7 +864,7 @@ dist: kernel $(DITTO_CPIO) $(DISK_IMG)
 
 # Boot the disk image the way a PC would: BIOS, MBR, Ditto's loader.
 run-disk: $(DISK_IMG)
-	$(QEMU) $(QEMU_FLAGS) -drive file=$(DISK_IMG),format=raw,if=virtio,snapshot=on -serial stdio $(RUN_NET) $(RUN_SOUND)
+	$(QEMU) $(QEMU_FLAGS) -drive file=$(DISK_IMG),format=raw,if=virtio,snapshot=on -serial stdio $(RUN_NET) $(RUN_SOUND) $(RUN_INPUT)
 
 # The boot test again, but through the BIOS and the boot loader, setting
 # the command line in the loader's editor over the serial line.

@@ -9,6 +9,7 @@
 #include <kernel/block.h>
 #include <kernel/pci.h>
 #include <kernel/sound.h>
+#include <kernel/usb.h>
 #include <kernel/fbcon.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
@@ -92,6 +93,7 @@ static void kernel_init(void *arg)
     tty_devices_init();
     fbdev_init();                   /* /dev/fb0 on the same pixels */
     ps2kbd_init();                  /* and the mouse, /dev/input/mice */
+    xhci_init();                    /* USB keyboards, mice, tablets, disks */
 
     /* Become PID 1: the program named by init= (default /sbin/init). */
     static char path[128] = "/sbin/init";

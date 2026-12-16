@@ -20,6 +20,7 @@
 #include <kernel/irq.h>
 #include <kernel/printk.h>
 #include <kernel/multiboot.h>
+#include <kernel/spinlock.h>
 #include <arch/io.h>
 
 #define I8042_DATA   0x60
@@ -289,12 +290,31 @@ static void scancode(uint8_t b)
     press(code, e0);
 }
 
+/* Every keyboard goes through scancode(): the PS/2 one from its interrupt,
+ * USB ones (drivers/usb_hid.c) translated to the same set 1 bytes. */
+static spinlock_t kbd_lock = SPINLOCK_INIT("kbd");
+
+/* The lock keys, as HID numbers its LEDs: Num 1, Caps 2. */
+uint8_t kbd_leds(void)
+{
+    return (uint8_t)((kb.numlock ? 1 : 0) | (kb.caps ? 2 : 0));
+}
+
+void kbd_scancodes(const uint8_t *b, int n)
+{
+    uint64_t fl = spin_lock_irqsave(&kbd_lock);
+    for (int i = 0; i < n; i++) scancode(b[i]);
+    spin_unlock_irqrestore(&kbd_lock, fl);
+}
+
 static void kbd_irq(void *ctx)
 {
     (void)ctx;
     /* Bit 5 of the status says the byte is from the mouse port. */
-    while ((inb(I8042_STATUS) & (ST_OUT_FULL | 0x20)) == ST_OUT_FULL)
-        scancode(inb(I8042_DATA));
+    while ((inb(I8042_STATUS) & (ST_OUT_FULL | 0x20)) == ST_OUT_FULL) {
+        uint8_t b = inb(I8042_DATA);
+        kbd_scancodes(&b, 1);
+    }
 }
 
 void ps2kbd_init(void)

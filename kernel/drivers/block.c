@@ -143,6 +143,14 @@ static void scan_partitions(struct blkdev *disk)
     kfree(buf);
 }
 
+void blk_sd_name(char *out, size_t size)
+{
+    static int next;
+    int i = __atomic_fetch_add(&next, 1, __ATOMIC_SEQ_CST);
+    if (i < 26) snprintf(out, size, "sd%c", 'a' + i);
+    else snprintf(out, size, "sd%c%c", 'a' + i / 26 - 1, 'a' + i % 26);
+}
+
 int blk_register_disk(struct blkdev *disk)
 {
     mutex_lock(&reg_lock);

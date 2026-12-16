@@ -10,7 +10,12 @@
  * does: every reader gets its own copy of the movement, summed until it
  * reads, in 3-byte packets; a reader that writes the knock itself gets
  * 4-byte packets with the wheel.  So X servers, gpm and our own display
- * server all read it the same way.
+ * server all read it the same way.  A reader that asks for 2:1 scaling
+ * (0xE7, as a PS/2 mouse does it in hardware) gets faster movements
+ * doubled.  An absolute pointer (a USB tablet, a touch screen) gives
+ * positions; each reader gets them as movements from where its pointer
+ * was, after one push to the top left corner the first time, so the
+ * reader's pointer lands where the tablet points.  Those are never scaled.
  *
  * Boot option: mouse=off leaves the port alone.
  *
@@ -76,7 +81,11 @@ struct mice_client {
     int dx, dy, dz;
     uint8_t buttons, sent_buttons;
     bool imps;                  /* 4-byte packets with the wheel */
-    uint8_t reply[8];           /* answers to commands written to us */
+    bool scale21;               /* 2:1 scaling (0xE7): pointer acceleration */
+    int home_dx, home_dy;       /* the push to the corner, sent before dx/dy */
+    bool abs_known;             /* abs_x/abs_y: where the tablet put the pointer */
+    int abs_x, abs_y;
+    uint8_t reply[16];          /* answers to commands written to us */
     int nreply;
     uint8_t knock[6];           /* the last bytes written, for the knock */
 };
@@ -89,13 +98,62 @@ static uint64_t packets;        /* packets from the mouse, for the log */
 
 static bool client_ready(struct mice_client *c)
 {
-    return c->nreply || c->dx || c->dy || c->dz || c->buttons != c->sent_buttons;
+    return c->nreply || c->home_dx || c->home_dy || c->dx || c->dy || c->dz || c->buttons != c->sent_buttons;
 }
 
 /* ---- packets from the mouse (interrupt context) ---- */
 
 static uint8_t pkt[4];
 static int pkt_len;
+
+/* PS/2 2:1 scaling: 0 1 1 3 6 9, then twice the movement */
+static int scale21(int v)
+{
+    static const int small[6] = { 0, 1, 1, 3, 6, 9 };
+    int a = v < 0 ? -v : v;
+    a = a < 6 ? small[a] : 2 * a;
+    return v < 0 ? -a : a;
+}
+
+void mice_input(int dx, int dy, int dz, uint8_t buttons)
+{
+    uint64_t fl = spin_lock_irqsave(&mice_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &clients) {
+        struct mice_client *c = deck_entry(pos, struct mice_client, node);
+        c->dx += c->scale21 ? scale21(dx) : dx;
+        c->dy += c->scale21 ? scale21(dy) : dy;
+        c->dz += dz;
+        c->buttons = buttons;
+    }
+    spin_unlock_irqrestore(&mice_lock, fl);
+    wake_up(&mice_wq);
+}
+
+/* A position from an absolute pointer, on a screen of w x h. */
+void mice_absolute(int x, int y, int w, int h, int dz, uint8_t buttons)
+{
+    uint64_t fl = spin_lock_irqsave(&mice_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &clients) {
+        struct mice_client *c = deck_entry(pos, struct mice_client, node);
+        if (!c->abs_known) {
+            /* from wherever its pointer is, to the corner: then both agree */
+            c->home_dx = -2 * w;
+            c->home_dy = 2 * h;
+            c->abs_x = c->abs_y = 0;
+            c->abs_known = true;
+        }
+        c->dx += x - c->abs_x;
+        c->dy -= y - c->abs_y;
+        c->abs_x = x;
+        c->abs_y = y;
+        c->dz += dz;
+        c->buttons = buttons;
+    }
+    spin_unlock_irqrestore(&mice_lock, fl);
+    wake_up(&mice_wq);
+}
 
 static void packet_done(void)
 {
@@ -104,19 +162,8 @@ static void packet_done(void)
     int dx = pkt[1] - ((b0 << 4) & 0x100);
     int dy = pkt[2] - ((b0 << 3) & 0x100);
     int dz = has_wheel ? (int8_t)(pkt[3] << 4) >> 4 : 0;
-    uint8_t buttons = b0 & 7;
     packets++;
-    uint64_t fl = spin_lock_irqsave(&mice_lock);
-    struct deck_node *pos, *tmp;
-    deck_for_each(pos, tmp, &clients) {
-        struct mice_client *c = deck_entry(pos, struct mice_client, node);
-        c->dx += dx;
-        c->dy += dy;
-        c->dz += dz;
-        c->buttons = buttons;
-    }
-    spin_unlock_irqrestore(&mice_lock, fl);
-    wake_up(&mice_wq);
+    mice_input(dx, dy, dz, b0 & 7);
 }
 
 static void mouse_byte(uint8_t b)
@@ -171,10 +218,21 @@ static int take(struct mice_client *c, uint8_t *out)
         c->nreply = 0;
         return n;
     }
-    int dx = clamp127(c->dx), dy = clamp127(c->dy), dz = c->dz > 7 ? 7 : c->dz < -8 ? -8 : c->dz;
-    c->dx -= dx;
-    c->dy -= dy;
-    c->dz -= dz;
+    int dx, dy, dz;
+    if (c->home_dx || c->home_dy) {             /* the push to the corner comes first, alone */
+        dx = clamp127(c->home_dx);
+        dy = clamp127(c->home_dy);
+        dz = 0;
+        c->home_dx -= dx;
+        c->home_dy -= dy;
+    } else {
+        dx = clamp127(c->dx);
+        dy = clamp127(c->dy);
+        dz = c->dz > 7 ? 7 : c->dz < -8 ? -8 : c->dz;
+        c->dx -= dx;
+        c->dy -= dy;
+        c->dz -= dz;
+    }
     out[0] = (uint8_t)(0x08 | (c->buttons & 7) | (dx < 0 ? 0x10 : 0) | (dy < 0 ? 0x20 : 0));
     out[1] = (uint8_t)dx;
     out[2] = (uint8_t)dy;
@@ -187,7 +245,7 @@ static int take(struct mice_client *c, uint8_t *out)
 static int64_t mice_read(struct file *f, void *buf, uint64_t len, uint64_t *pos, bool user)
 {
     struct mice_client *c = f->priv;
-    uint8_t tmp[8];
+    uint8_t tmp[16];
     if (len == 0) return 0;
     for (;;) {
         uint64_t fl = spin_lock_irqsave(&mice_lock);
@@ -228,6 +286,10 @@ static int64_t mice_write(struct file *f, const void *buf, uint64_t len, uint64_
         case 0xFF: {                            /* reset */
             static const uint8_t r[3] = { 0xFA, 0xAA, 0x00 };
             c->imps = false;
+            c->scale21 = false;
+            c->dx = c->dy = c->dz = 0;          /* a reset mouse has moved nowhere */
+            c->home_dx = c->home_dy = 0;
+            c->abs_known = false;               /* the next tablet position homes again */
             reply(c, r, 3);
             break;
         }
@@ -241,6 +303,12 @@ static int64_t mice_write(struct file *f, const void *buf, uint64_t len, uint64_
             reply(c, r, 4);
             break;
         }
+        case 0xE7:                              /* scaling 2:1 */
+        case 0xE6:                              /* scaling 1:1 */
+        case 0xF6:                              /* defaults */
+            c->scale21 = b == 0xE7;
+            reply(c, &ack, 1);
+            break;
         default:
             reply(c, &ack, 1);
         }
@@ -267,6 +335,17 @@ static const struct file_ops mice_fops = {
     .write = mice_write,
     .poll = mice_poll,
 };
+
+/* /dev/input/mice, once, for whichever mouse comes first. */
+void mice_register(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    chrdev_register(INPUT_MAJOR, "input", &mice_fops);
+    vfs_mkdir_at(vfs_root(), "/dev/input", 0755);
+    devfs_add("input/mice", S_IFCHR | 0660, MKDEV(INPUT_MAJOR, MICE_MINOR));
+}
 
 void ps2mouse_init(void)
 {
@@ -298,9 +377,7 @@ void ps2mouse_init(void)
     to_mouse(0xF3); to_mouse(80);
     if (to_mouse(0xF2)) has_wheel = read_aux() == 3;
 
-    chrdev_register(INPUT_MAJOR, "input", &mice_fops);
-    vfs_mkdir_at(vfs_root(), "/dev/input", 0755);
-    devfs_add("input/mice", S_IFCHR | 0660, MKDEV(INPUT_MAJOR, MICE_MINOR));
+    mice_register();
     to_mouse(0xF4);                             /* start reporting */
     if (irq_request_isa(12, mouse_irq, NULL, "mouse") < 0) {
         printk("ps2mouse: 인터럽트를 받지 못함\n");

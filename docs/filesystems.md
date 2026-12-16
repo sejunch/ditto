@@ -12,6 +12,7 @@ Ditto는 자기 파일 시스템 DittoFS 말고도 다른 운영 체제가 쓰�
 | PC의 SATA 디스크·SSD | `/dev/sda`, `/dev/sdb` ... | `drivers/ahci.c` |
 | SATA CD·DVD 드라이브 (읽기 전용) | `/dev/sr0` ... | `drivers/ahci.c` |
 | NVMe SSD (M.2, PCIe) | `/dev/nvme0n1`, `/dev/nvme1n1` ... | `drivers/nvme.c` |
+| USB 메모리, 카드 리더, 외장 디스크 | `/dev/sdb` ... (SATA 디스크와 같은 차례) | `drivers/usb_storage.c` ([usb.md](usb.md)) |
 
 파티션은 뒤에 번호가 붙습니다(`/dev/sda1`, 이름이 숫자로 끝나면 `p`를 넣어
 `/dev/nvme0n1p1`). MBR과 GPT를 읽습니다. 리눅스와 같은 이름입니다.
@@ -25,7 +26,7 @@ LBA의 DMA 명령으로, CD는 ATAPI 패킷의 SCSI READ(10)으로 읽고 2048�
 켜고 EIO를 돌려줍니다. 인터럽트가 사라져도 100ms마다 살피므로 멈추지 않습니다.
 
 아직 없는 것: RAID("Intel RST") 모드, SATA의 4K 논리 섹터 디스크, 핫플러그,
-명령 여러 개를 한꺼번에(NCQ), USB 저장 장치. `make check-ahci`가 QEMU의 ICH9
+명령 여러 개를 한꺼번에(NCQ). `make check-ahci`가 QEMU의 ICH9
 AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만들기와 쓰기(호스트의
 `fsck.dittofs`와 `dfs.py`로 확인), 다시 부팅해서 읽기, q35 기계와 빈 CD
 드라이브를 시험합니다. 실제 PC로는 아직 확인하지 못했습니다.
@@ -153,5 +154,6 @@ drives). `make check-ahci` tests reads, partitions, a CD, DittoFS writes
 checked on the host, and a q35 machine. NVMe SSDs (`/dev/nvme0n1`,
 partitions `/dev/nvme0n1p1`) with 512-byte or 4096-byte blocks, writes of
 less than a block done by read-modify-write, FLUSH on sync and a normal
-shutdown on poweroff; `make check-nvme` tests them. Not yet: RAID mode,
-4Kn SATA disks, NCQ, multiple NVMe queues, MSI-X, TRIM, USB storage.
+shutdown on poweroff; `make check-nvme` tests them. USB sticks and external
+disks appear as `/dev/sdX` (docs/usb.md, `make check-usb`). Not yet: RAID mode,
+4Kn SATA disks, NCQ, multiple NVMe queues, MSI-X, TRIM.

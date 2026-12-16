@@ -50,6 +50,9 @@ struct blkdev *blk_by_name(const char *name);       /* "vda1" or "/dev/vda1" */
 int blk_rw(struct blkdev *bd, uint64_t sector, uint32_t count, void *buf, bool write);
 int blk_flush(struct blkdev *bd);
 
+/* The next SCSI-style disk name: sda, sdb, ... (SATA and USB disks share them). */
+void blk_sd_name(char *out, size_t size);
+
 /* file_ops for /dev/vd* nodes */
 const struct file_ops *blkdev_fops(uint64_t rdev);
 

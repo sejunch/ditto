@@ -36,6 +36,11 @@ struct tty;
 int64_t vt_kd_ioctl(struct tty *t, uint32_t cmd, uint64_t arg);
 void fbdev_init(void);
 void ps2mouse_init(void);
+/* For other mice (USB): movement as a PS/2 mouse counts it (y up, the
+ * wheel positive towards the user), and /dev/input/mice for them. */
+void mice_input(int dx, int dy, int dz, uint8_t buttons);
+void mice_absolute(int x, int y, int w, int h, int dz, uint8_t buttons);
+void mice_register(void);
 
 /* Move the console and tty1 onto `scr`, drawing the kernel log again. */
 void vt_switch_screen(struct screen *scr);
@@ -53,5 +58,8 @@ bool vt_hangul_mode(void);
 
 /* The PS/2 keyboard as tty1's keyboard; `kbd=off` leaves it alone. */
 void ps2kbd_init(void);
+/* Scancode set 1 bytes from any keyboard (0xE0 prefixes included). */
+void kbd_scancodes(const uint8_t *b, int n);
+uint8_t kbd_leds(void);                 /* bit 0 Num Lock, bit 1 Caps Lock */
 
 #endif

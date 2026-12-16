@@ -1020,11 +1020,11 @@ static void pointer_moved(void)
 
 static void mouse_packet(const uint8_t *p)
 {
+    /* Acceleration is the mouse's 2:1 scaling, asked for at open: the kernel
+     * leaves a tablet's movements alone, so its pointer stays under the
+     * host's. */
     int dx = (int8_t)p[1], dy = -(int8_t)p[2];
     int dz = (int8_t)(uint8_t)(p[3] << 4) >> 4;
-    /* A little acceleration for fast movements. */
-    if (dx > 6 || dx < -6) dx *= 2;
-    if (dy > 6 || dy < -6) dy *= 2;
     int ox = px_, oy = py_;
     move_pointer(px_ + dx, py_ + dy);
     if (px_ != ox || py_ != oy) pointer_moved();
@@ -1286,7 +1286,8 @@ static void open_input(void)
 
     mouse_fd = open("/dev/input/mice", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (mouse_fd >= 0) {
-        static const uint8_t knock[] = { 0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2 };
+        /* the IntelliMouse knock and its id (the wheel), then 2:1 scaling */
+        static const uint8_t knock[] = { 0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2, 0xE7 };
         uint8_t ack[16];
         if (write(mouse_fd, knock, sizeof knock) == (ssize_t)sizeof knock) {
             ssize_t n = read(mouse_fd, ack, sizeof ack);
