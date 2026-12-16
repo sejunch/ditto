@@ -7,9 +7,9 @@
     dist/ditto.bin      the kernel and its initramfs, for QEMU's -kernel or
     dist/ditto-initramfs.cpio   GRUB (docs/booting.md)
     dist/run.sh, run.bat        start QEMU with the screen, network and sound
-    dist/games.img      (when given the games) an ext4 disk with GLQuake and
-                        the Quake III engine with OpenArena, and the scripts
-                        that start them
+    dist/quake.qcow2    (when given the games) ext4 disks, compressed, with
+    dist/q3.qcow2       GLQuake, and the Quake III engine with OpenArena,
+                        each with the script that starts it
     dist/시작하기.md     docs/quickstart.md
     dist/버전.txt        the commit and the date it was made
 
@@ -45,46 +45,62 @@ def copy_tree(src, dst, skip=()):
                 shutil.copy(os.path.join(d, f), os.path.join(dst, rel, f))
 
 
-def games_image(out, quake, q3):
+def game_disk(out, name, fill):
+    """an ext4 disk out/NAME.qcow2 (NAME.img without qemu-img) whose root
+    holds what fill(dir) puts there.  qcow2 because it is compressed: the
+    project folder takes files under 500 MB, and QEMU reads it as is."""
     with tempfile.TemporaryDirectory(prefix="mkdist.") as tmp:
         disk = os.path.join(tmp, "disk")
         os.makedirs(disk)
-        if quake:
-            exe, game = quake
-            q = os.path.join(disk, "quake")
-            os.makedirs(os.path.join(q, "id1"))
-            shutil.copy(exe, q)
-            for n in os.listdir(os.path.join(game, "id1")):
-                src = os.path.join(game, "id1", n)
-                if n.lower().endswith(".pak"):
-                    shutil.copy(src, os.path.join(q, "id1"))
-                elif n == "maps" and os.path.isdir(src):
-                    shutil.copytree(src, os.path.join(q, "id1", "maps"))
-            shutil.copy(os.path.join(here, "dist", "quake.sh"), disk)
-        if q3:
-            build, game = q3
-            q = os.path.join(disk, "q3")
-            base = os.path.join(q, "baseoa")
-            os.makedirs(base)
-            shutil.copy(os.path.join(build, "ioquake3.exe"), q)
-            # the data, without what the test runs left behind
-            copy_tree(os.path.join(game, "baseoa"), base,
-                      skip={"screenshots", "demos", "qconsole.log", "games.log", "q3config.cfg"} |
-                           {n for n in os.listdir(os.path.join(game, "baseoa"))
-                            if n.endswith(".cfg") and n != "default.cfg" or n.endswith(".dll")})
-            for n in os.listdir(os.path.join(build, "baseoa")):
-                if n.endswith(".dll"):
-                    shutil.copy(os.path.join(build, "baseoa", n), base)
-            shutil.copy(os.path.join(here, "dist", "q3.sh"), disk)
+        fill(disk)
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(disk) for f in fs)
-        img = os.path.join(out, "games.img")
-        if os.path.exists(img):
-            os.unlink(img)
-        mb = size // (1 << 20) * 9 // 8 + 128
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", "games", "-d", disk, img, "%dM" % mb],
+        img = os.path.join(tmp, name + ".img")
+        mb = size // (1 << 20) * 9 // 8 + 64
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-L", name, "-d", disk, img, "%dM" % mb],
                        check=True, stdout=subprocess.DEVNULL)
-        print("mkdist: games.img %d MB (%s)" % (mb, ", ".join(
-            x for x, y in (("GLQuake", quake), ("Quake III + OpenArena", q3)) if y)))
+        for old in (name + ".img", name + ".qcow2"):
+            if os.path.exists(os.path.join(out, old)):
+                os.unlink(os.path.join(out, old))
+        if shutil.which("qemu-img"):
+            dst = os.path.join(out, name + ".qcow2")
+            subprocess.run(["qemu-img", "convert", "-c", "-O", "qcow2", img, dst], check=True)
+        else:
+            dst = os.path.join(out, name + ".img")
+            shutil.move(img, dst)
+        print("mkdist: %s %d MB (파일 %d MB)" % (os.path.basename(dst), os.path.getsize(dst) >> 20, size >> 20))
+
+
+def quake_disk(out, exe, game):
+    def fill(disk):
+        q = os.path.join(disk, "quake")
+        os.makedirs(os.path.join(q, "id1"))
+        shutil.copy(exe, q)
+        for n in os.listdir(os.path.join(game, "id1")):
+            src = os.path.join(game, "id1", n)
+            if n.lower().endswith(".pak"):
+                shutil.copy(src, os.path.join(q, "id1"))
+            elif n == "maps" and os.path.isdir(src):
+                shutil.copytree(src, os.path.join(q, "id1", "maps"))
+        shutil.copy(os.path.join(here, "dist", "quake.sh"), disk)
+    game_disk(out, "quake", fill)
+
+
+def q3_disk(out, build, game):
+    def fill(disk):
+        q = os.path.join(disk, "q3")
+        base = os.path.join(q, "baseoa")
+        os.makedirs(base)
+        shutil.copy(os.path.join(build, "ioquake3.exe"), q)
+        # the data, without what the test runs left behind
+        top = os.listdir(os.path.join(game, "baseoa"))
+        skip = {"screenshots", "demos", "qconsole.log", "games.log", "q3config.cfg", "challenges.dat"}
+        skip |= {n for n in top if (n.endswith(".cfg") and n != "default.cfg") or n.endswith(".dll")}
+        copy_tree(os.path.join(game, "baseoa"), base, skip)
+        for n in os.listdir(os.path.join(build, "baseoa")):
+            if n.endswith(".dll"):
+                shutil.copy(os.path.join(build, "baseoa", n), base)
+        shutil.copy(os.path.join(here, "dist", "q3.sh"), disk)
+    game_disk(out, "q3", fill)
 
 
 def main():
@@ -101,8 +117,10 @@ def main():
         f.write(bat)
     shutil.copy(os.path.join(root, "docs", "quickstart.md"), os.path.join(out, "시작하기.md"))
     quake, q3 = opt("--quake", 2), opt("--q3", 2)
-    if quake or q3:
-        games_image(out, quake, q3)
+    if quake:
+        quake_disk(out, *quake)
+    if q3:
+        q3_disk(out, *q3)
     try:
         rev = subprocess.run(["git", "-c", "safe.directory=*", "-C", root, "log", "-1", "--format=%h %s"],
                              capture_output=True, text=True).stdout.strip()

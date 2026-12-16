@@ -8,7 +8,7 @@
 | `run.bat` / `run.sh` | 윈도우 / 맥·리눅스에서 QEMU로 켜기 (화면, 네트워크, 소리 포함) |
 | `ditto.img` | 디스크 이미지. QEMU가 PC처럼 켜고, USB 메모리에 쓰면 실제 PC에서도 켬 |
 | `ditto.bin`, `ditto-initramfs.cpio` | 커널과 램디스크. QEMU의 `-kernel`이나 GRUB으로 켤 때 |
-| `games.img` | (있으면) GLQuake와 Quake III 엔진 + OpenArena가 든 게임 디스크 |
+| `quake.qcow2`, `q3.qcow2` | (있으면) 게임 디스크: GLQuake, Quake III 엔진 + OpenArena. 압축된 QEMU 디스크라 그대로 붙습니다 |
 | `버전.txt` | 어느 커밋으로 만들었는지 |
 
 ## 1. QEMU 설치
@@ -107,14 +107,17 @@ han 팩토리얼.han                  # 3628800
 
 **여러 CPU.** `cat /proc/ditto/smp`가 CPU마다 한 일을 보여 줍니다.
 
-**게임** (`games.img`가 있을 때). 셸에서 디스크를 붙이고 창 시스템을 켠 뒤,
-시작 메뉴 → 터미널에서:
+**게임** (게임 디스크가 있을 때). 셸에서 디스크를 붙이고 창 시스템을 켠 뒤,
+시작 메뉴 → 터미널에서 켭니다. `run`은 GLQuake 디스크를 `/dev/vdb`, Quake III
+디스크를 `/dev/vdc`로 붙입니다.
 
 ```sh
-mount /dev/vdb /mnt      # 먼저, 창 시스템을 켜기 전 셸에서
+mkdir -p /games/quake /games/q3      # 먼저, 창 시스템을 켜기 전 셸에서
+mount /dev/vdb /games/quake
+mount /dev/vdc /games/q3
 dwin
-sh /mnt/quake.sh         # GLQuake (LibreQuake 데이터)
-sh /mnt/q3.sh            # Quake III 엔진 + OpenArena
+sh /games/quake/quake.sh     # 터미널에서: GLQuake (LibreQuake 데이터)
+sh /games/q3/q3.sh           # Quake III 엔진 + OpenArena
 ```
 
 둘 다 윈도우용 .exe 그대로이고, 그림은 CPU가 그리며, 소리도 납니다. 다만

@@ -17,7 +17,12 @@ if ! command -v "$QEMU" >/dev/null 2>&1; then
 fi
 set -- -m "${MEM:-2048M}" -smp "${CPUS:-4}" -no-reboot \
     -drive file=ditto.img,format=raw,if=virtio,snapshot=on
-[ -f games.img ] && set -- "$@" -drive file=games.img,format=raw,if=virtio,snapshot=on
+# game disks, in this order: GLQuake is /dev/vdb, Quake III /dev/vdc
+for g in quake q3; do
+    if [ -f $g.qcow2 ]; then set -- "$@" -drive file=$g.qcow2,format=qcow2,if=virtio,snapshot=on
+    elif [ -f $g.img ]; then set -- "$@" -drive file=$g.img,format=raw,if=virtio,snapshot=on
+    fi
+done
 set -- "$@" -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0
 case "$(uname -s)" in
 Darwin) set -- "$@" -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 ;;
