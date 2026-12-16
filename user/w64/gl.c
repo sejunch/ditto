@@ -32,18 +32,24 @@
  * transfer and pixel maps.
  *
  * Past 1.1, as a Windows driver gives them, by wglGetProcAddress (core
- * names and the extensions' names both) and in glGetString(GL_EXTENSIONS);
- * GL_VERSION stays 1.1 until a version is whole:
- *   1.2  packed pixel types, BGRA, edge clamping, the base and max level
+ * names and the extensions' names both) and in glGetString(GL_EXTENSIONS),
+ * all of 1.2 to 1.5 but the optional imaging subset, so GL_VERSION is 1.5:
+ *   1.2  3D textures, packed pixel types, BGRA, edge clamping, the base and max level
  *        and LOD clamps, separate specular colour, rescaled normals,
  *        glDrawRangeElements, the blend colour and equations of the
  *        imaging subset (MIN, MAX, SUBTRACT, REVERSE_SUBTRACT)
  *   1.3  two texture units (also GL_SGIS_multitexture, as GLQuake asks),
+ *        cube maps with NORMAL_MAP and REFLECTION_MAP texgen,
  *        GL_COMBINE with DOT3 and the crossbar, compressed textures (S3TC
  *        DXT1, 3 and 5, decoded when given), the border clamp, transposed matrices, sample coverage kept
  *   1.4  mirrored repeat, the LOD bias, glBlendFuncSeparate, the
  *        secondary colour, fog coordinates, glWindowPos, point size
- *        attenuation, glMultiDrawArrays/Elements, automatic mipmaps
+ *        attenuation, glMultiDrawArrays/Elements, automatic mipmaps,
+ *        depth textures and the shadow comparison (with PCF when linear)
+ *   1.5  vertex and index buffer objects, occlusion queries, the
+ *        shadow functions past LEQUAL and GEQUAL
+ *   and texture coordinates divided by q at each pixel, for projected
+ *   textures
  *   wgl  WGL_EXT_swap_control, WGL_ARB/EXT_extensions_string
  *
  * SPDX-License-Identifier: MIT
@@ -137,6 +143,8 @@ enum {
 
 #define MAX_LIGHTS 8
 #define MAX_LEVELS 13                   /* textures up to 4096x4096 */
+#define MAX_3D_SIZE 256                 /* 3D textures up to 256x256x256 */
+#define MAX_CUBE_SIZE 2048
 #define STACK_MV 32
 #define STACK_OTHER 4
 #define MAX_NAMES 64                   /* the selection name stack */
@@ -156,6 +164,10 @@ typedef struct {
     uint8_t *blob;                      /* a compressed image as given, for glGetCompressedTexImage */
     int blob_size;
     GLenum blob_fmt;                    /* its S3TC format; 0: not compressed */
+    int d;                              /* a 3D texture's depth in slices (px holds them one after
+                                         * another, the nearest first); 0 for the others */
+    int depth;                          /* the texels are depths, 0 .. DEPTH_MAX (ARB_depth_texture) */
+    GLenum ifmt;                        /* a depth level's internal format, as given */
 } level;
 
 static void lv_free(level *l)
@@ -172,17 +184,24 @@ typedef struct texture {
     GLenum min, mag, wrap_s, wrap_t;
     int gen_mipmap;
     int one_d;                          /* a 1D texture: t is not wrapped */
+    GLenum target;                      /* what it was first bound to (1D, 2D, 3D, cube map); 0 not yet */
     float border[4];                    /* GL_TEXTURE_BORDER_COLOR, for GL_CLAMP_TO_BORDER */
     uint32_t border_px;
     int base, max_level;                /* the levels used (GL_TEXTURE_BASE_LEVEL, _MAX_LEVEL) */
     float min_lod, max_lod, lod_bias;   /* (GL_TEXTURE_MIN_LOD, _MAX_LOD, _LOD_BIAS) */
+    GLenum wrap_r;                      /* 3D textures (1.2) */
+    level *faces;                       /* a cube map's six faces (+X, -X, +Y, -Y, +Z, -Z), MAX_LEVELS
+                                         * each, made when the first is given; lv is not used */
+    GLenum cmp_mode, cmp_func;          /* ARB_shadow: TEXTURE_COMPARE_MODE and _FUNC */
+    GLenum depth_mode;                  /* ARB_depth_texture: DEPTH_TEXTURE_MODE */
 } texture;
 
 static void tex_defaults(texture *t)
 {
     t->min = GL_NEAREST_MIPMAP_LINEAR, t->mag = GL_LINEAR;
-    t->wrap_s = t->wrap_t = GL_REPEAT;
+    t->wrap_s = t->wrap_t = t->wrap_r = GL_REPEAT;
     t->base = 0, t->max_level = 1000;
+    t->cmp_mode = 0, t->cmp_func = GL_LEQUAL, t->depth_mode = 0x1909;  /* NONE, LEQUAL, LUMINANCE */
     t->min_lod = -1000, t->max_lod = 1000, t->lod_bias = 0;
     memset(t->border, 0, sizeof t->border);
     t->border_px = 0;
@@ -245,8 +264,8 @@ typedef struct {
 typedef struct {
     float c[4];                         /* clip coordinates */
     float col[8];                       /* colour, 0..1: the primary, then the secondary (1.4 colour sum) */
-    float s, t;                         /* texture coordinates */
-    float s1, t1;                       /* unit 1's, when it is on */
+    float s, t, r, q;                   /* texture coordinates, not yet divided by q */
+    float s1, t1, r1, q1;               /* unit 1's, when it is on */
     int edge;                           /* the edge flag: an edge starts here */
     float fog;                          /* fog factor: 1 none, 0 all fog */
     float psize;                        /* a point's size after 1.4's attenuation; 0: glPointSize's */
@@ -256,7 +275,7 @@ typedef struct {
 /* texture coordinate generation, for s, t, r and q */
 typedef struct {
     int on[4];
-    GLenum mode[4];                     /* EYE_LINEAR, OBJECT_LINEAR, SPHERE_MAP */
+    GLenum mode[4];                     /* EYE_LINEAR, OBJECT_LINEAR, SPHERE_MAP, NORMAL_MAP, REFLECTION_MAP */
     float obj[4][4], eye[4][4];         /* the eye planes as kept: times the modelview's inverse */
 } texgen;
 
@@ -280,8 +299,8 @@ static void comb_defaults(combine *c)
 /* what a texture unit keeps (GL_ARB_multitexture) */
 typedef struct {
     texgen gen;
-    int tex2d, tex1d, tex_ident, ntx;
-    GLuint bound, bound1d;
+    int tex2d, tex1d, tex3d, texcube, tex_ident, ntx;
+    GLuint bound, bound1d, bound3d, boundcube;
     GLenum env_mode;
     float env_color[4];
     float env_lod_bias;                 /* GL_TEXTURE_FILTER_CONTROL's GL_TEXTURE_LOD_BIAS */
@@ -378,6 +397,10 @@ typedef struct glctx {
     int tex1d;                          /* GL_TEXTURE_1D: on (GL_TEXTURE_2D comes first) */
     GLuint bound1d;
     texture tex0_1d;                    /* the default 1D texture */
+    int tex3d, texcube;                 /* GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP on: a cube map comes
+                                         * before 3D, 3D before 2D */
+    GLuint bound3d, boundcube;
+    texture tex0_3d, tex0_cube;         /* the default 3D texture and cube map */
     texgen gen;                         /* the active unit's */
     int gen_any, gen1_any;              /* while drawing: unit 0's, unit 1's on */
     /* stipples, logical operations, edge flags, colour index (kept only) */
@@ -420,6 +443,8 @@ typedef struct glctx {
     int unpack_align, pack_align, unpack_row;
     int unpack_skip_rows, unpack_skip_pixels, unpack_swap, unpack_lsb;
     int pack_row, pack_skip_rows, pack_skip_pixels, pack_swap, pack_lsb;
+    int unpack_image_height, unpack_skip_images, pack_image_height, pack_skip_images;  /* 3D images (1.2) */
+    struct proxy_answer { int w, h, d, border; GLenum ifmt; } proxy[4];  /* the last proxy asked for: 1D, 2D, 3D, cube */
     /* pixel transfer: scale and bias, index shift and offset, the maps */
     float px_scale[4], px_bias[4], depth_scale, depth_bias;
     int map_color, map_stencil, index_shift, index_offset;
@@ -440,7 +465,7 @@ typedef struct glctx {
     struct saved *attr;
     int nattr;
     array client[4][9];                 /* vertex, normal, colour, unit 0's, unit 1's texture, edge, index, secondary, fog */
-    int client_saved_unit[4], client_store[4][12];
+    int client_saved_unit[4], client_store[4][16];
     GLbitfield client_mask[4];
     int nclient;
     /* GL_ARB_multitexture, two units. The texture fields above (tex2d,
@@ -613,7 +638,10 @@ static void defaults(glctx *g)
     g->cur_tex[3] = 1;
     tex_defaults(&g->tex0);
     tex_defaults(&g->tex0_1d);
+    tex_defaults(&g->tex0_3d);
+    tex_defaults(&g->tex0_cube);
     g->tex0_1d.one_d = 1;
+    g->tex0.target = GL_TEXTURE_2D, g->tex0_1d.target = 0xDE0, g->tex0_3d.target = 0x806F, g->tex0_cube.target = 0x8513;
     g->unpack_align = g->pack_align = 4;
     g->zoom[0] = g->zoom[1] = 1;
 }
@@ -764,29 +792,112 @@ static texture *bound_tex1d(GLuint name)
     return t ? t : &C->tex0_1d;
 }
 
+static int is_3d(const texture *t) { return t->target == 0x806F; }
+static int is_cube(const texture *t) { return t->target == 0x8513; }
+
+/* the texture bound to a target under this name: the target's default
+ * texture for 0 or a name that is gone */
+static texture *bound_of(GLenum target, GLuint name)
+{
+    texture *def = target == 0xDE0 ? &C->tex0_1d : target == 0x806F ? &C->tex0_3d : target == 0x8513 ? &C->tex0_cube
+                                                                                                      : &C->tex0;
+    if (!name) return def;
+    texture *t = tex_find(name, 0);
+    return t && (t->target == target || (!t->target && target == GL_TEXTURE_2D)) ? t : def;
+}
+
 /* the texture a call with this target works on, NULL for a bad target */
 static texture *target_tex(GLenum target)
 {
     if (target == GL_TEXTURE_2D) return bound_tex();
     if (target == 0xDE0) return bound_tex1d(C->bound1d);
+    if (target == 0x806F) return bound_of(0x806F, C->bound3d);
+    if (target == 0x8513) return bound_of(0x8513, C->boundcube);   /* GL_TEXTURE_CUBE_MAP */
     return NULL;
+}
+
+/* a texture's levels: face f's (0 .. 5) of a cube map, the texture's own
+ * of the others. A cube map with no face given has none. */
+static level *tex_levels(const texture *t, int f)
+{
+    static level none[MAX_LEVELS];
+    if (!is_cube(t)) return (level *)t->lv;
+    return t->faces ? t->faces + f * MAX_LEVELS : none;
+}
+
+/* the levels an image call (glTexImage2D and the like) on this target
+ * works on, and their texture in *tp: a cube map face's for the six face
+ * targets, made on first use. NULL for another target, with no error. */
+static level *image_levels(GLenum target, texture **tp)
+{
+    if (target >= 0x8515 && target <= 0x851A) {     /* TEXTURE_CUBE_MAP_POSITIVE_X .. NEGATIVE_Z */
+        texture *t = bound_of(0x8513, C->boundcube);
+        if (!t->faces && !(t->faces = calloc(6 * MAX_LEVELS, sizeof *t->faces))) {
+            err(GL_OUT_OF_MEMORY);
+            return NULL;
+        }
+        *tp = t;
+        return t->faces + (target - 0x8515) * MAX_LEVELS;
+    }
+    if (target != GL_TEXTURE_2D && target != 0xDE0 && target != 0x806F) return NULL;
+    *tp = target_tex(target);
+    return (*tp)->lv;
+}
+
+static void tex_free(texture *t)
+{
+    for (int l = 0; l < MAX_LEVELS; l++) lv_free(&t->lv[l]);
+    if (t->faces) {
+        for (int i = 0; i < 6 * MAX_LEVELS; i++) lv_free(&t->faces[i]);
+        free(t->faces);
+        t->faces = NULL;
+    }
 }
 
 static int mipmapped(GLenum f) { return f >= GL_NEAREST_MIPMAP_NEAREST && f <= GL_LINEAR_MIPMAP_LINEAR; }
 
-/* a texture is complete when it has level 0 and, if its filter wants
- * mipmaps, every level down to 1x1 */
-static int tex_ready(const texture *t)
+/* a texture is complete when it has its base level and, if its filter
+ * wants mipmaps, every level down to 1x1 (1x1x1); a cube map when each
+ * face is, square and the same size */
+static int levels_ready(const texture *t, const level *lv)
 {
-    if (t->base < 0 || t->base >= MAX_LEVELS || t->max_level < t->base || !t->lv[t->base].px) return 0;
+    if (t->base < 0 || t->base >= MAX_LEVELS || t->max_level < t->base || !lv[t->base].px) return 0;
     if (!mipmapped(t->min)) return 1;
-    int w = t->lv[t->base].w, h = t->lv[t->base].h, n = t->base + 1;
-    while ((w > 1 || h > 1) && n <= t->max_level) {
-        w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
-        if (n >= MAX_LEVELS || !t->lv[n].px || t->lv[n].w != w || t->lv[n].h != h) return 0;
+    int w = lv[t->base].w, h = lv[t->base].h, d = lv[t->base].d, n = t->base + 1;
+    while ((w > 1 || h > 1 || d > 1) && n <= t->max_level) {
+        w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1, d = d > 1 ? d / 2 : d;
+        if (n >= MAX_LEVELS || !lv[n].px || lv[n].w != w || lv[n].h != h || lv[n].d != d) return 0;
         n++;
     }
     return 1;
+}
+
+static int tex_ready(const texture *t)
+{
+    if (!is_cube(t)) return levels_ready(t, t->lv);
+    if (!t->faces) return 0;
+    for (int f = 0; f < 6; f++) {
+        const level *b = &t->faces[f * MAX_LEVELS + (t->base >= 0 && t->base < MAX_LEVELS ? t->base : 0)];
+        if (!levels_ready(t, t->faces + f * MAX_LEVELS) || b->w != b->h || b->w != t->faces[t->base].w) return 0;
+    }
+    return 1;
+}
+
+/* the size of a texture's base level, as the rasterizer scales texture
+ * coordinate slopes by: a cube map's face size on each axis, as its
+ * coordinates are a direction */
+static void tex_dims(const texture *t, float *w, float *h, float *d)
+{
+    const level *b = &tex_levels(t, 0)[t->base];
+    *w = (float)b->w, *h = (float)b->h;
+    *d = is_3d(t) ? (float)b->d : is_cube(t) ? (float)b->w : 0;
+}
+
+/* r is needed per pixel: a 3D texture's or a cube map's third coordinate,
+ * a depth texture's reference value */
+static int tex_uses_r(const texture *t)
+{
+    return t && (is_3d(t) || is_cube(t) || tex_levels(t, 0)[t->base].depth);
 }
 
 /* the texture's levels and filtering are the plain ones, which the fast
@@ -794,7 +905,7 @@ static int tex_ready(const texture *t)
  * by repeating or clamping to the edge */
 static int plain_sampling(const texture *t)
 {
-    return t->base == 0 && t->max_level >= MAX_LEVELS && t->min_lod <= -1000 && t->max_lod >= 1000 &&
+    return !is_3d(t) && !is_cube(t) && !t->lv[0].depth && t->base == 0 && t->max_level >= MAX_LEVELS && t->min_lod <= -1000 && t->max_lod >= 1000 &&
            t->lod_bias == 0 && (t->wrap_s == GL_REPEAT || t->wrap_s == GL_CLAMP || t->wrap_s == 0x812F) &&
            (t->one_d || t->wrap_t == GL_REPEAT || t->wrap_t == GL_CLAMP || t->wrap_t == 0x812F);
 }
@@ -811,6 +922,10 @@ static void swap_units(void)
     SWAP_FIELD(C->tex2d, o->tex2d);
     SWAP_FIELD(C->tex1d, o->tex1d);
     SWAP_FIELD(C->bound1d, o->bound1d);
+    SWAP_FIELD(C->tex3d, o->tex3d);
+    SWAP_FIELD(C->texcube, o->texcube);
+    SWAP_FIELD(C->bound3d, o->bound3d);
+    SWAP_FIELD(C->boundcube, o->boundcube);
     SWAP_FIELD(C->tex_ident, o->tex_ident);
     SWAP_FIELD(C->ntx, o->ntx);
     SWAP_FIELD(C->bound, o->bound);
@@ -839,19 +954,24 @@ static void units_out(int did)
     if (did & 2) swap_arrays(), C->swapped &= ~2;
 }
 
+/* the texture a unit's enables pick, if it is complete: a cube map
+ * before 3D, 3D before 2D, 2D before 1D */
+static const texture *enabled_tex(int cube, int t3, int t2, int t1, GLuint bc, GLuint b3, GLuint b2, GLuint b1)
+{
+    texture *t;
+    if (cube) t = bound_of(0x8513, bc);
+    else if (t3) t = bound_of(0x806F, b3);
+    else if (t2) t = bound_of(GL_TEXTURE_2D, b2);
+    else if (t1) t = bound_tex1d(b1);
+    else return NULL;
+    return tex_ready(t) ? t : NULL;
+}
+
 /* unit 1's texture, if it is on and complete; with units_in done */
 static const texture *unit1_texture(void)
 {
-    texture *t;
-    if (C->other.tex2d) {
-        t = tex_find(C->other.bound, 0);
-        if (!t) t = &C->tex0;
-    } else if (C->other.tex1d) {
-        t = bound_tex1d(C->other.bound1d);
-    } else {
-        return NULL;
-    }
-    return tex_ready(t) ? t : NULL;
+    const texunit *o = &C->other;
+    return enabled_tex(o->texcube, o->tex3d, o->tex2d, o->tex1d, o->boundcube, o->bound3d, o->bound, o->bound1d);
 }
 
 /* a unit's name (ARB or SGIS) as 0 or 1, or -1 */
@@ -862,31 +982,52 @@ static int unit_of(GLenum u)
     return -1;
 }
 
-static void make_mipmaps(texture *t)
+/* the levels below level 0, each the box-filtered half of the one above
+ * (2x2 texels, 2x2x2 for 3D; depths averaged as depths) */
+static void make_mipmaps_lv(level *lv)
 {
     for (int l = 1; l < MAX_LEVELS; l++) {
-        level *a = &t->lv[l - 1];
-        if (a->w <= 1 && a->h <= 1) break;
-        int w = a->w > 1 ? a->w / 2 : 1, h = a->h > 1 ? a->h / 2 : 1;
-        uint32_t *p = malloc((size_t)w * h * 4);
+        level *a = &lv[l - 1];
+        int ad = a->d > 1 ? a->d : 1;
+        if (a->w <= 1 && a->h <= 1 && ad <= 1) break;
+        int w = a->w > 1 ? a->w / 2 : 1, h = a->h > 1 ? a->h / 2 : 1, d = ad > 1 ? ad / 2 : 1;
+        uint32_t *p = malloc((size_t)w * h * d * 4);
         if (!p) return;
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++) {
-                int x0 = a->w > 1 ? 2 * x : 0, y0 = a->h > 1 ? 2 * y : 0;
-                int x1 = a->w > 1 ? x0 + 1 : x0, y1 = a->h > 1 ? y0 + 1 : y0;
-                uint32_t q[4] = { a->px[y0 * a->w + x0], a->px[y0 * a->w + x1], a->px[y1 * a->w + x0], a->px[y1 * a->w + x1] };
-                uint32_t out = 0;
-                for (int sh = 0; sh < 32; sh += 8) {
-                    unsigned s = 0;
-                    for (int k = 0; k < 4; k++) s += q[k] >> sh & 255;
-                    out |= (uint32_t)((s + 2) / 4) << sh;
+        int nz = a->d > 0 ? 2 : 1;
+        for (int z = 0; z < d; z++)
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    int x0 = a->w > 1 ? 2 * x : 0, y0 = a->h > 1 ? 2 * y : 0, z0 = ad > 1 ? 2 * z : 0;
+                    int xs[2] = { x0, a->w > 1 ? x0 + 1 : x0 }, ys[2] = { y0, a->h > 1 ? y0 + 1 : y0 };
+                    int zs[2] = { z0, ad > 1 ? z0 + 1 : z0 };
+                    uint32_t q[8];
+                    int n = 0;
+                    for (int k = 0; k < nz; k++)
+                        for (int j = 0; j < 2; j++)
+                            for (int i = 0; i < 2; i++) q[n++] = a->px[((size_t)zs[k] * a->h + ys[j]) * a->w + xs[i]];
+                    uint32_t out = 0;
+                    if (a->depth) {
+                        uint64_t s = 0;
+                        for (int k = 0; k < n; k++) s += q[k] & DEPTH_MAX;
+                        out = (uint32_t)((s + (uint64_t)n / 2) / (uint64_t)n);
+                    } else {
+                        for (int sh = 0; sh < 32; sh += 8) {
+                            unsigned s = 0;
+                            for (int k = 0; k < n; k++) s += q[k] >> sh & 255;
+                            out |= (uint32_t)((s + (unsigned)n / 2) / (unsigned)n) << sh;
+                        }
+                    }
+                    p[((size_t)z * h + y) * w + x] = out;
                 }
-                p[y * w + x] = out;
-            }
-        lv_free(&t->lv[l]);
-        t->lv[l] = (level){ .w = w, .h = h, .px = p };
+        int depth = a->depth;
+        GLenum ifmt = a->ifmt;
+        int three = a->d > 0;
+        lv_free(&lv[l]);
+        lv[l] = (level){ .w = w, .h = h, .d = three ? d : 0, .px = p, .depth = depth, .ifmt = ifmt };
     }
 }
+
+static void make_mipmaps(texture *t) { make_mipmaps_lv(t->lv); }
 
 /* a texel index wrapped into 0 .. n - 1; -1 for the border colour */
 static int wrap(int i, int n, GLenum mode)
@@ -945,9 +1086,99 @@ static void sample_level(const texture *t, const level *l, float s, float tt, in
         o[i] = (c00[i] * (1 - a) + c10[i] * a) * (1 - b) + (c01[i] * (1 - a) + c11[i] * a) * b;
 }
 
-/* rho: texels of the base level per pixel along the longer screen axis;
- * bias: the texture unit's LOD bias */
-static void sample(const texture *t, float s, float tt, float rho, float bias, float o[4])
+static int compare(GLenum f, float a, float b);
+
+/* one texel of a 3D or depth texture as a colour: a depth compared with
+ * the reference value r (ARB_shadow) or as it is, spread over the
+ * channels as DEPTH_TEXTURE_MODE says */
+static void texel4(const texture *t, const level *l, int x, int y, int z, float r, float o[4])
+{
+    int wx = wrap(x, l->w, t->wrap_s), wy = t->one_d ? 0 : wrap(y, l->h, t->wrap_t);
+    int wz = l->d > 0 ? wrap(z, l->d, t->wrap_r) : 0;
+    float d;
+    if (wx < 0 || wy < 0 || wz < 0) {
+        if (!l->depth) {
+            unpack4(t->border_px, o);
+            return;
+        }
+        d = t->border[0];
+    } else {
+        uint32_t p = l->px[((size_t)wz * l->h + wy) * l->w + wx];
+        if (!l->depth) {
+            unpack4(p, o);
+            return;
+        }
+        d = (float)p * (1.0f / (float)DEPTH_MAX);
+    }
+    float v = t->cmp_mode == 0x884E ? (compare(t->cmp_func, r, d) ? 1.0f : 0.0f) : d;   /* COMPARE_R_TO_TEXTURE */
+    switch (t->depth_mode) {
+    case 0x8049: o[0] = o[1] = o[2] = o[3] = v; break;          /* INTENSITY */
+    case 0x1906: o[0] = o[1] = o[2] = 1, o[3] = v; break;       /* ALPHA, white as alpha textures are */
+    default: o[0] = o[1] = o[2] = v, o[3] = 1; break;           /* LUMINANCE */
+    }
+}
+
+/* a level of a 3D or depth texture: nearest, or linear in each direction
+ * (with a depth comparison, the share of the four texels that pass) */
+static void sample_level_x(const texture *t, const level *l, float s, float tt, float rr, float cr, int linear, float o[4])
+{
+    int three = l->d > 0;
+    float u = s * l->w, v = tt * l->h, w = three ? rr * l->d : 0;
+    if (!linear) {
+        texel4(t, l, (int)floorf(u), (int)floorf(v), (int)floorf(w), cr, o);
+        return;
+    }
+    u -= 0.5f, v -= 0.5f;
+    if (three) w -= 0.5f;
+    float fu = floorf(u), fv = floorf(v), fw = floorf(w);
+    int x = (int)fu, y = (int)fv, z = (int)fw;
+    float a = u - fu, b = v - fv, c = three ? w - fw : 0;
+    for (int i = 0; i < 4; i++) o[i] = 0;
+    for (int k = 0; k < (three ? 2 : 1); k++) {
+        float wk = three ? (k ? c : 1 - c) : 1;
+        for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 2; i++) {
+                float wt = wk * (j ? b : 1 - b) * (i ? a : 1 - a), q[4];
+                texel4(t, l, x + i, y + j, z + k, cr, q);
+                for (int n = 0; n < 4; n++) o[n] += q[n] * wt;
+            }
+    }
+}
+
+static void sample_lv(const texture *t, const level *all, float s, float tt, float rr, float cr, float rho, float bias,
+                      float o[4]);
+
+static void sample_one(const texture *t, const level *l, float s, float tt, float rr, float cr, int lin, float o[4])
+{
+    if (l->d > 0 || l->depth) sample_level_x(t, l, s, tt, rr, cr, lin, o);
+    else sample_level(t, l, s, tt, lin, o);
+}
+
+/* u: s, t, r and rho, the texels of the base level per pixel along the
+ * longer screen axis; bias: the texture unit's LOD bias. A cube map's
+ * s, t, r is a direction: its longest axis picks the face, and the face
+ * is sampled as a 2D texture. */
+static void sample(const texture *t, const float *u, float bias, float o[4])
+{
+    float s = u[0], tt = u[1], rr = u[2], rho = u[3];
+    float cr = rr < 0 ? 0 : rr > 1 ? 1 : rr;    /* a depth comparison's reference value, clamped */
+    const level *all = t->lv;
+    if (is_cube(t)) {
+        float ax = fabsf(s), ay = fabsf(tt), az = fabsf(rr), sc, tc, ma;
+        int f;
+        if (ax >= ay && ax >= az) ma = ax, f = s >= 0 ? 0 : 1, sc = s >= 0 ? -rr : rr, tc = -tt;
+        else if (ay >= az) ma = ay, f = tt >= 0 ? 2 : 3, sc = s, tc = tt >= 0 ? rr : -rr;
+        else ma = az, f = rr >= 0 ? 4 : 5, sc = rr >= 0 ? s : -s, tc = -tt;
+        if (ma == 0) ma = 1;
+        s = (sc / ma + 1) * 0.5f, tt = (tc / ma + 1) * 0.5f, rr = 0;
+        rho /= 2 * ma;                  /* the direction's slope, scaled to the face */
+        all = tex_levels(t, f);
+    }
+    sample_lv(t, all, s, tt, rr, cr, rho, bias, o);
+}
+
+static void sample_lv(const texture *t, const level *all, float s, float tt, float rr, float cr, float rho, float bias,
+                      float o[4])
 {
     int base = t->base;
     float lod = (rho > 0 ? log2f(rho) : -1000.0f) + t->lod_bias + bias;
@@ -955,27 +1186,27 @@ static void sample(const texture *t, float s, float tt, float rho, float bias, f
     if (lod > t->max_lod) lod = t->max_lod;
     if (lod <= 0 || !mipmapped(t->min)) {
         GLenum f = lod <= 0 ? t->mag : t->min;
-        sample_level(t, &t->lv[base], s, tt, f == GL_LINEAR || f == GL_LINEAR_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_LINEAR, o);
+        sample_one(t, &all[base], s, tt, rr, cr, f == GL_LINEAR || f == GL_LINEAR_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_LINEAR, o);
         return;
     }
     int top = 0;
-    while (base + top + 1 < MAX_LEVELS && base + top + 1 <= t->max_level && t->lv[base + top + 1].px) top++;
-    const level *lv = &t->lv[base];     /* the levels below are counted from base */
+    while (base + top + 1 < MAX_LEVELS && base + top + 1 <= t->max_level && all[base + top + 1].px) top++;
+    const level *lv = &all[base];       /* the levels below are counted from base */
     int lin = t->min == GL_LINEAR_MIPMAP_NEAREST || t->min == GL_LINEAR_MIPMAP_LINEAR;
     if (t->min == GL_NEAREST_MIPMAP_NEAREST || t->min == GL_LINEAR_MIPMAP_NEAREST) {
         int l = (int)(lod + 0.5f);
         if (l > top) l = top;
-        sample_level(t, &lv[l], s, tt, lin, o);
+        sample_one(t, &lv[l], s, tt, rr, cr, lin, o);
         return;
     }
     int l0 = (int)lod;
     if (l0 >= top) {
-        sample_level(t, &lv[top], s, tt, lin, o);
+        sample_one(t, &lv[top], s, tt, rr, cr, lin, o);
         return;
     }
     float f = lod - l0, a[4], b[4];
-    sample_level(t, &lv[l0], s, tt, lin, a);
-    sample_level(t, &lv[l0 + 1], s, tt, lin, b);
+    sample_one(t, &lv[l0], s, tt, rr, cr, lin, a);
+    sample_one(t, &lv[l0 + 1], s, tt, rr, cr, lin, b);
     for (int i = 0; i < 4; i++) o[i] = a[i] + (b[i] - a[i]) * f;
 }
 
@@ -1086,7 +1317,24 @@ static float fog_factor(float z)
 static const float *gen_coords(const texgen *g, const float obj[4], const float eye[4], const float ne[3],
                                const float tc[4], float out[4])
 {
-    float sphere[2] = { 0, 0 };
+    float sphere[2] = { 0, 0 }, refl[3] = { 0, 0, 0 }, nm[3] = { ne[0], ne[1], ne[2] };
+    int want_refl = 0;
+    for (int c = 0; c < 3; c++) want_refl |= g->on[c] && g->mode[c] == 0x8512;
+    if (want_refl) {
+        /* REFLECTION_MAP (1.3): the view reflected about the unit normal */
+        float u[3] = { eye[0], eye[1], eye[2] };
+        float l = sqrtf(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        if (l > 0) u[0] /= l, u[1] /= l, u[2] /= l;
+        float n[3] = { ne[0], ne[1], ne[2] };
+        float nl = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (nl > 0) n[0] /= nl, n[1] /= nl, n[2] /= nl;
+        float d = 2 * (n[0] * u[0] + n[1] * u[1] + n[2] * u[2]);
+        for (int i = 0; i < 3; i++) refl[i] = u[i] - d * n[i];
+    }
+    if (C->normalize || C->rescale_normal) {   /* NORMAL_MAP: the eye normal, as lighting would see it */
+        float nl = sqrtf(nm[0] * nm[0] + nm[1] * nm[1] + nm[2] * nm[2]);
+        if (nl > 0) nm[0] /= nl, nm[1] /= nl, nm[2] /= nl;
+    }
     if (g->mode[0] == 0x2402 || g->mode[1] == 0x2402) {
         /* the reflection of the view about the normal, folded onto a sphere */
         float u[3] = { eye[0], eye[1], eye[2] };
@@ -1112,6 +1360,8 @@ static const float *gen_coords(const texgen *g, const float obj[4], const float 
             break;
         }
         case 0x2402: out[c] = c < 2 ? sphere[c] : tc[c]; break;    /* SPHERE_MAP: s and t only */
+        case 0x8511: out[c] = c < 3 ? nm[c] : tc[c]; break;        /* NORMAL_MAP: s, t and r */
+        case 0x8512: out[c] = c < 3 ? refl[c] : tc[c]; break;      /* REFLECTION_MAP */
         default: {                              /* EYE_LINEAR */
             const float *p = g->eye[c];
             out[c] = p[0] * eye[0] + p[1] * eye[1] + p[2] * eye[2] + p[3] * eye[3];
@@ -1168,17 +1418,16 @@ static void emit(const float obj[4], const float col[4], const float nrm[3], con
         memcpy(t, tc, sizeof t);
     else
         m_apply(&C->tx[C->ntx - 1], tc, t);
-    float q = t[3] != 0 && t[3] != 1 ? 1.0f / t[3] : 1;
-    v->s = t[0] * q, v->t = t[1] * q;
+    /* divided by q at each pixel; q = 0 is taken as no division at all */
+    v->s = t[0], v->t = t[1], v->r = t[2], v->q = t[3] != 0 ? t[3] : 1;
     if (C->t1) {
         if (C->tex1_ident)
             memcpy(t, tc1, sizeof t);
         else
             m_apply(&C->other.tx[C->other.ntx - 1], tc1, t);
-        q = t[3] != 0 && t[3] != 1 ? 1.0f / t[3] : 1;
-        v->s1 = t[0] * q, v->t1 = t[1] * q;
+        v->s1 = t[0], v->t1 = t[1], v->r1 = t[2], v->q1 = t[3] != 0 ? t[3] : 1;
     } else {
-        v->s1 = v->t1 = 0;
+        v->s1 = v->t1 = v->r1 = 0, v->q1 = 1;
     }
     v->psize = 0;
     if (C->point_att[0] != 1 || C->point_att[1] != 0 || C->point_att[2] != 0) {
@@ -1451,10 +1700,11 @@ static void tex_combine(float c[4], const float k[4], const combine *cb, const f
     c[3] = clamp01(out[3] * cb->scale_a);
 }
 
-/* the per-fragment operations, from the texture on; c is changed. u1 is
- * unit 1's s, t and rho, NULL when the primitive has none */
-static void fragment(int x, int y, float z, float c[4], const texture *t, float s, float tt, float rho, float fog,
-                     const float *u1, const float *spec)
+/* the per-fragment operations, from the texture on; c is changed. u0
+ * and u1 are units 0's and 1's s, t, r and rho (u1 NULL when the
+ * primitive has none) */
+static void fragment(int x, int y, float z, float c[4], const texture *t, const float *u0, float fog, const float *u1,
+                     const float *spec)
 {
     size_t i = (size_t)y * C->w + x;
     uint32_t zi = zfix(z);
@@ -1462,8 +1712,8 @@ static void fragment(int x, int y, float z, float c[4], const texture *t, float 
     if (!zpass && !C->stencil_test) return;
     float k0[4], k1[4], prim[4];
     const float *units[2] = { NULL, NULL };
-    if (t) sample(t, s, tt, rho, C->env_lod_bias, k0), units[0] = k0;
-    if (u1 && C->t1) sample(C->t1, u1[0], u1[1], u1[2], C->other.env_lod_bias, k1), units[1] = k1;
+    if (t) sample(t, u0, C->env_lod_bias, k0), units[0] = k0;
+    if (u1 && C->t1) sample(C->t1, u1, C->other.env_lod_bias, k1), units[1] = k1;
     memcpy(prim, c, sizeof prim);
     if (t) {
         if (C->env_mode == 0x8570) tex_combine(c, k0, &C->comb, C->env_color, prim, units);    /* COMBINE */
@@ -1550,11 +1800,7 @@ static void fragment(int x, int y, float z, float c[4], const texture *t, float 
 
 static const texture *active_texture(void)
 {
-    const texture *t;
-    if (C->tex2d) t = bound_tex();
-    else if (C->tex1d) t = bound_tex1d(C->bound1d);
-    else return NULL;
-    return tex_ready(t) ? t : NULL;
+    return enabled_tex(C->texcube, C->tex3d, C->tex2d, C->tex1d, C->boundcube, C->bound3d, C->bound, C->bound1d);
 }
 
 /* the area to draw in: the window, the scissor box if on */
@@ -1859,15 +2105,26 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
     float dldx[3], dldy[3];
     for (int i = 0; i < 3; i++) dldx[i] = (float)ex[i] * inv, dldy[i] = (float)ey[i] * inv;
     float W_x = 0, W_y = 0, S_x = 0, S_y = 0, T_x = 0, T_y = 0, S1_x = 0, S1_y = 0, T1_x = 0, T1_y = 0;
+    float R_x = 0, R_y = 0, Q_x = 0, Q_y = 0, R1_x = 0, R1_y = 0, Q1_x = 0, Q1_y = 0;
     for (int i = 0; i < 3; i++) {
         W_x += dldx[i] * iw[i], W_y += dldy[i] * iw[i];
         S_x += dldx[i] * v[i]->s * iw[i], S_y += dldy[i] * v[i]->s * iw[i];
         T_x += dldx[i] * v[i]->t * iw[i], T_y += dldy[i] * v[i]->t * iw[i];
+        R_x += dldx[i] * v[i]->r * iw[i], R_y += dldy[i] * v[i]->r * iw[i];
+        Q_x += dldx[i] * v[i]->q * iw[i], Q_y += dldy[i] * v[i]->q * iw[i];
         S1_x += dldx[i] * v[i]->s1 * iw[i], S1_y += dldy[i] * v[i]->s1 * iw[i];
         T1_x += dldx[i] * v[i]->t1 * iw[i], T1_y += dldy[i] * v[i]->t1 * iw[i];
+        R1_x += dldx[i] * v[i]->r1 * iw[i], R1_y += dldy[i] * v[i]->r1 * iw[i];
+        Q1_x += dldx[i] * v[i]->q1 * iw[i], Q1_y += dldy[i] * v[i]->q1 * iw[i];
     }
+    /* q other than 1 (projected textures, as shadow maps use) is divided
+     * out at each pixel; with q = 1 everywhere that is W, already known */
+    int proj = v[0]->q != 1 || v[1]->q != 1 || v[2]->q != 1;
+    int proj1 = v[0]->q1 != 1 || v[1]->q1 != 1 || v[2]->q1 != 1;
     const texture *t1 = C->t1;
-    float tw1 = t1 ? (float)t1->lv[t1->base].w : 0, th1 = t1 ? (float)t1->lv[t1->base].h : 0;
+    float tw1 = 0, th1 = 0, td1 = 0;
+    if (t1) tex_dims(t1, &tw1, &th1, &td1);
+    int want_r = tex_uses_r(t), want_r1 = tex_uses_r(t1);
     float zoff = 0;
     if (C->poly_offset_fill) {
         float zx = 0, zy = 0;
@@ -1875,9 +2132,10 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
         float m = fabsf(zx) > fabsf(zy) ? fabsf(zx) : fabsf(zy);
         zoff = C->offset_factor * m + C->offset_units * (1.0f / 16777216.0f);
     }
-    float tw = t ? (float)t->lv[t->base].w : 0, th = t ? (float)t->lv[t->base].h : 0;
+    float tw = 0, th = 0, td = 0;
+    if (t) tex_dims(t, &tw, &th, &td);
     int sum = color_sum();
-    if (fast_ok(t)) {
+    if (fast_ok(t) && !proj) {
         tri_setup ts = { { v[0], v[1], v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] }, zoff, flat_col, fc,
                          t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0 };
         if (t)
@@ -1927,29 +2185,52 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
             float c[8];
             if (flat_col) memcpy(c, fc, sum ? 8 * sizeof *c : 4 * sizeof *c);
             else for (int j = 0; j < (sum ? 7 : 4); j++) c[j] = q0 * v[0]->col[j] + q1 * v[1]->col[j] + q2 * v[2]->col[j];
-            float s = 0, tt = 0, rho = 0;
+            float u0[4] = { 0, 0, 0, 0 };
             if (t) {
                 float S = l0 * v[0]->s * iw[0] + l1 * v[1]->s * iw[1] + l2 * v[2]->s * iw[2];
                 float T = l0 * v[0]->t * iw[0] + l1 * v[1]->t * iw[1] + l2 * v[2]->t * iw[2];
-                s = S * r, tt = T * r;
-                float r2 = r * r;
-                float dsx = (S_x * W - S * W_x) * r2 * tw, dtx = (T_x * W - T * W_x) * r2 * th;
-                float dsy = (S_y * W - S * W_y) * r2 * tw, dty = (T_y * W - T * W_y) * r2 * th;
+                float Q = W, Qx = W_x, Qy = W_y, iq = r;
+                if (proj) {
+                    Q = l0 * v[0]->q * iw[0] + l1 * v[1]->q * iw[1] + l2 * v[2]->q * iw[2];
+                    Qx = Q_x, Qy = Q_y, iq = Q != 0 ? 1.0f / Q : 0;
+                }
+                float iq2 = iq * iq;
+                float dsx = (S_x * Q - S * Qx) * iq2 * tw, dtx = (T_x * Q - T * Qx) * iq2 * th;
+                float dsy = (S_y * Q - S * Qy) * iq2 * tw, dty = (T_y * Q - T * Qy) * iq2 * th;
                 float ax = dsx * dsx + dtx * dtx, ay = dsy * dsy + dty * dty;
-                rho = sqrtf(ax > ay ? ax : ay);
+                u0[0] = S * iq, u0[1] = T * iq;
+                if (want_r) {
+                    float R = l0 * v[0]->r * iw[0] + l1 * v[1]->r * iw[1] + l2 * v[2]->r * iw[2];
+                    float drx = (R_x * Q - R * Qx) * iq2 * td, dry = (R_y * Q - R * Qy) * iq2 * td;
+                    ax += drx * drx, ay += dry * dry;
+                    u0[2] = R * iq;
+                }
+                u0[3] = sqrtf(ax > ay ? ax : ay);
             }
             float fog = q0 * v[0]->fog + q1 * v[1]->fog + q2 * v[2]->fog;
-            float u1[3];
+            float u1[4] = { 0, 0, 0, 0 };
             if (t1) {
                 float S = l0 * v[0]->s1 * iw[0] + l1 * v[1]->s1 * iw[1] + l2 * v[2]->s1 * iw[2];
                 float T = l0 * v[0]->t1 * iw[0] + l1 * v[1]->t1 * iw[1] + l2 * v[2]->t1 * iw[2];
-                float r2 = r * r;
-                float dsx = (S1_x * W - S * W_x) * r2 * tw1, dtx = (T1_x * W - T * W_x) * r2 * th1;
-                float dsy = (S1_y * W - S * W_y) * r2 * tw1, dty = (T1_y * W - T * W_y) * r2 * th1;
+                float Q = W, Qx = W_x, Qy = W_y, iq = r;
+                if (proj1) {
+                    Q = l0 * v[0]->q1 * iw[0] + l1 * v[1]->q1 * iw[1] + l2 * v[2]->q1 * iw[2];
+                    Qx = Q1_x, Qy = Q1_y, iq = Q != 0 ? 1.0f / Q : 0;
+                }
+                float iq2 = iq * iq;
+                float dsx = (S1_x * Q - S * Qx) * iq2 * tw1, dtx = (T1_x * Q - T * Qx) * iq2 * th1;
+                float dsy = (S1_y * Q - S * Qy) * iq2 * tw1, dty = (T1_y * Q - T * Qy) * iq2 * th1;
                 float ax = dsx * dsx + dtx * dtx, ay = dsy * dsy + dty * dty;
-                u1[0] = S * r, u1[1] = T * r, u1[2] = sqrtf(ax > ay ? ax : ay);
+                u1[0] = S * iq, u1[1] = T * iq;
+                if (want_r1) {
+                    float R = l0 * v[0]->r1 * iw[0] + l1 * v[1]->r1 * iw[1] + l2 * v[2]->r1 * iw[2];
+                    float drx = (R1_x * Q - R * Qx) * iq2 * td1, dry = (R1_y * Q - R * Qy) * iq2 * td1;
+                    ax += drx * drx, ay += dry * dry;
+                    u1[2] = R * iq;
+                }
+                u1[3] = sqrtf(ax > ay ? ax : ay);
             }
-            fragment(x, y, z, c, t, s, tt, rho, fog, t1 ? u1 : NULL, sum ? c + 4 : NULL);
+            fragment(x, y, z, c, t, u0, fog, t1 ? u1 : NULL, sum ? c + 4 : NULL);
         }
     }
 }
@@ -1970,8 +2251,12 @@ static void lerp_vtx(vtx *o, const vtx *a, const vtx *b, float t)
     for (int i = 0; i < 8; i++) o->col[i] = a->col[i] + (b->col[i] - a->col[i]) * t;
     o->s = a->s + (b->s - a->s) * t;
     o->t = a->t + (b->t - a->t) * t;
+    o->r = a->r + (b->r - a->r) * t;
+    o->q = a->q + (b->q - a->q) * t;
     o->s1 = a->s1 + (b->s1 - a->s1) * t;
     o->t1 = a->t1 + (b->t1 - a->t1) * t;
+    o->r1 = a->r1 + (b->r1 - a->r1) * t;
+    o->q1 = a->q1 + (b->q1 - a->q1) * t;
     o->edge = 1;
     o->fog = a->fog + (b->fog - a->fog) * t;
     o->psize = a->psize;
@@ -2056,7 +2341,7 @@ static void fb_vertex(const vtx *v)
     if (C->fb_type == GL_3D) return;
     for (int i = 0; i < 4; i++) fb_put(v->col[i]);
     if (C->fb_type == GL_3D_COLOR) return;
-    fb_put(v->s), fb_put(v->t), fb_put(0), fb_put(1);
+    fb_put(v->s), fb_put(v->t), fb_put(v->r), fb_put(v->q);
 }
 
 /* a clipped primitive in window coordinates, reported instead of drawn */
@@ -2079,7 +2364,7 @@ static void report_raster(GLenum token)
     memset(&v, 0, sizeof v);
     v.x = C->raster[0], v.y = C->raster[1], v.z = C->raster[2], v.c[3] = C->raster[3];
     memcpy(v.col, C->raster_col, sizeof v.col);
-    v.s = C->cur_tex[0], v.t = C->cur_tex[1];
+    v.s = C->cur_tex[0], v.t = C->cur_tex[1], v.r = C->cur_tex[2], v.q = C->cur_tex[3];
     report(token, &v, 1);
 }
 
@@ -2203,8 +2488,10 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
         float c[8];
         for (int j = 0; j < 7; j++) c[j] = flat ? fc[j] : A.col[j] + (B.col[j] - A.col[j]) * f;
         float z = A.z + (B.z - A.z) * f;
-        float s = A.s + (B.s - A.s) * f, tt = A.t + (B.t - A.t) * f;
-        float u1[3] = { A.s1 + (B.s1 - A.s1) * f, A.t1 + (B.t1 - A.t1) * f, 1 };
+        float iq = 1 / (A.q + (B.q - A.q) * f), iq1 = 1 / (A.q1 + (B.q1 - A.q1) * f);
+        float u0[4] = { (A.s + (B.s - A.s) * f) * iq, (A.t + (B.t - A.t) * f) * iq, (A.r + (B.r - A.r) * f) * iq, 1 };
+        float u1[4] = { (A.s1 + (B.s1 - A.s1) * f) * iq1, (A.t1 + (B.t1 - A.t1) * f) * iq1,
+                        (A.r1 + (B.r1 - A.r1) * f) * iq1, 1 };
         float fog = A.fog + (B.fog - A.fog) * f;
         if (C->line_stipple_on) {
             int bit = (C->stipple_count++ / C->stipple_factor) & 15;
@@ -2216,7 +2503,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
             else px += k - (wide - 1) / 2;
             if (px < lx0 || py < ly0 || px >= lx1 || py >= ly1) continue;
             float cc[4] = { c[0], c[1], c[2], c[3] };
-            fragment(px, py, z, cc, t, s, tt, 1, fog, u1, sum ? c + 4 : NULL);
+            fragment(px, py, z, cc, t, u0, fog, u1, sum ? c + 4 : NULL);
         }
     }
 }
@@ -2243,8 +2530,8 @@ static void point(const vtx *v0)
         for (int x = x0; x < x0 + size; x++) {
             if (x < lx0 || y < ly0 || x >= lx1 || y >= ly1) continue;
             float c[4] = { v.col[0], v.col[1], v.col[2], v.col[3] };
-            float u1[3] = { v.s1, v.t1, 1 };
-            fragment(x, y, v.z, c, t, v.s, v.t, 1, v.fog, u1, sum ? v.col + 4 : NULL);
+            float u0[4] = { v.s / v.q, v.t / v.q, v.r / v.q, 1 }, u1[4] = { v.s1 / v.q1, v.t1 / v.q1, v.r1 / v.q1, 1 };
+            fragment(x, y, v.z, c, t, u0, v.fog, u1, sum ? v.col + 4 : NULL);
         }
 }
 
@@ -2986,6 +3273,8 @@ static int *cap_flag(GLenum cap)
     case GL_CULL_FACE: return &C->cull;
     case GL_TEXTURE_2D: return &C->tex2d;
     case 0xDE0: return &C->tex1d;               /* GL_TEXTURE_1D */
+    case 0x806F: return &C->tex3d;              /* GL_TEXTURE_3D */
+    case 0x8513: return &C->texcube;            /* GL_TEXTURE_CUBE_MAP */
     case 0xC60: case 0xC61: case 0xC62: case 0xC63: return &C->gen.on[cap - 0xC60];  /* TEXTURE_GEN_S..Q */
     case GL_LINE_STIPPLE: return &C->line_stipple_on;
     case 0xB42: return &C->poly_stipple_on;     /* GL_POLYGON_STIPPLE */
@@ -3034,17 +3323,28 @@ static void x_bind_texture(GLenum target, GLuint name)
 {
     if (!C) return;
     RECE(OP_BINDTEX, target, name, 0);
-    if (target != GL_TEXTURE_2D && target != 0xDE0) {
+    if (target != GL_TEXTURE_2D && target != 0xDE0 && target != 0x806F && target != 0x8513) {
         err(GL_INVALID_ENUM);
         return;
     }
-    if (name && !tex_find(name, 1)) {
+    texture *t = NULL;
+    if (name && !(t = tex_find(name, 1))) {
         err(GL_OUT_OF_MEMORY);
         return;
+    }
+    if (t) {
+        /* a texture is of the kind it was first bound as */
+        if (t->target && t->target != target) {
+            err(GL_INVALID_OPERATION);
+            return;
+        }
+        t->target = target, t->one_d = target == 0xDE0;
     }
     glctx *g = owner();
     if (name >= g->next_tex) g->next_tex = name + 1;
     if (target == 0xDE0) C->bound1d = name;
+    else if (target == 0x806F) C->bound3d = name;
+    else if (target == 0x8513) C->boundcube = name;
     else C->bound = name;
 }
 
@@ -3239,7 +3539,22 @@ static void x_tex_param(GLenum target, GLenum pname, const float *v)
         if (!wrap_mode_ok(e)) goto bad_enum;
         t->wrap_t = e;
         break;
-    case 0x8072: break;                 /* TEXTURE_WRAP_R: no 3D textures yet, kept nowhere */
+    case 0x8072:                        /* TEXTURE_WRAP_R */
+        if (!wrap_mode_ok(e)) goto bad_enum;
+        t->wrap_r = e;
+        break;
+    case 0x884C:                        /* TEXTURE_COMPARE_MODE: NONE or COMPARE_R_TO_TEXTURE */
+        if (e != 0 && e != 0x884E) goto bad_enum;
+        t->cmp_mode = e;
+        break;
+    case 0x884D:                        /* TEXTURE_COMPARE_FUNC: any of the eight (EXT_shadow_funcs) */
+        if (e < GL_NEVER || e > GL_ALWAYS) goto bad_enum;
+        t->cmp_func = e;
+        break;
+    case 0x884B:                        /* DEPTH_TEXTURE_MODE: LUMINANCE, INTENSITY, ALPHA */
+        if (e != 0x1909 && e != 0x8049 && e != 0x1906) goto bad_enum;
+        t->depth_mode = e;
+        break;
     case GL_GENERATE_MIPMAP: t->gen_mipmap = v[0] != 0; break;
     case 0x1004:                        /* BORDER_COLOR */
         for (int i = 0; i < 4; i++) t->border[i] = clamp01(v[i]);
@@ -3438,7 +3753,7 @@ static void x_bitmap(int w, int h, float xo, float yo, float xm, float ym, const
                 if (px < lx0 || py < ly0 || px >= lx1 || py >= ly1) continue;
                 float c[4];
                 memcpy(c, C->raster_col, sizeof c);
-                fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL, NULL);
+                fragment(px, py, C->raster[2], c, NULL, NULL, 1, NULL, NULL);
             }
     }
     if (C->raster_valid) C->raster[0] += xm, C->raster[1] += ym;
@@ -3960,22 +4275,98 @@ static uint32_t *unpack_image(int w, int h, GLenum format, GLenum type, const vo
     return out;
 }
 
-static void tex_image(GLenum target, int lvl, int w, int h, int border, GLenum format, GLenum type, const void *pixels)
+static int is_face(GLenum target) { return target >= 0x8515 && target <= 0x851A; }
+
+/* PROXY_TEXTURE_1D, _2D, _3D, _CUBE_MAP: the slot their answer is kept in */
+static int proxy_slot(GLenum target)
 {
-    if (!C) return;
-    if (target != GL_TEXTURE_2D && target != 0xDE0) {
-        if (target != 0x8064 && target != 0x8063 /* PROXY_TEXTURE_2D, _1D */) err(GL_INVALID_ENUM);
+    switch (target) {
+    case 0x8063: return 0;
+    case 0x8064: return 1;
+    case 0x8070: return 2;
+    case 0x851B: return 3;
+    }
+    return -1;
+}
+
+/* a texture image tried on a proxy: kept when it would fit, all zero
+ * when it wouldn't; only the level and border are errors */
+static void proxy_image(GLenum target, int lvl, GLint internal, int w, int h, int d, int border)
+{
+    int slot = proxy_slot(target), max = slot == 2 ? MAX_3D_SIZE : slot == 3 ? MAX_CUBE_SIZE : 4096;
+    if (lvl < 0 || lvl >= MAX_LEVELS || border < 0 || border > 1 || w < 0 || h < 0 || d < 0) {
+        err(GL_INVALID_VALUE);
         return;
     }
-    if (lvl < 0 || lvl >= MAX_LEVELS || w < 0 || h < 0 || w > 4096 || h > 4096 || border < 0 || border > 1) {
+    int bh = slot == 0 ? 0 : border, bd = slot == 2 ? border : 0;
+    int fits = w - 2 * border <= max >> lvl && h - 2 * bh <= max >> lvl && d - 2 * bd <= max >> lvl &&
+               (slot != 3 || w == h);
+    C->proxy[slot].w = fits ? w : 0;
+    C->proxy[slot].h = fits ? h : 0;
+    C->proxy[slot].d = fits ? d : 0;
+    C->proxy[slot].border = fits ? border : 0;
+    C->proxy[slot].ifmt = fits ? (GLenum)internal : 0;
+}
+static int depth_ifmt(GLint f) { return f == 0x1902 || (f >= 0x81A5 && f <= 0x81A7); }  /* DEPTH_COMPONENT, 16, 24, 32 */
+
+/* the levels a read of this image target sees (a cube map face's, or the
+ * texture's own), NULL for another target */
+static const level *read_levels(GLenum target)
+{
+    if (is_face(target)) return tex_levels(bound_of(0x8513, C->boundcube), (int)(target - 0x8515));
+    texture *t = target == GL_TEXTURE_2D || target == 0xDE0 || target == 0x806F ? target_tex(target) : NULL;
+    return t ? t->lv : NULL;
+}
+
+/* a DEPTH_COMPONENT image as depths 0 .. DEPTH_MAX, through the depth
+ * scale and bias */
+static uint32_t *unpack_depths(int w, int h, GLenum type, const void *pixels)
+{
+    if (packed(type) || type == 0x1A00) {       /* a packed type or GL_BITMAP: not for depths */
+        err(packed(type) ? GL_INVALID_OPERATION : GL_INVALID_ENUM);
+        return NULL;
+    }
+    float *v = unpack_values(w, h, 0x1902, type, pixels);
+    if (!v) return NULL;
+    uint32_t *o = malloc((size_t)(w > 0 ? w : 1) * (h > 0 ? h : 1) * 4);
+    if (!o) {
+        free(v);
+        err(GL_OUT_OF_MEMORY);
+        return NULL;
+    }
+    for (size_t i = 0; i < (size_t)w * h; i++) o[i] = zfix(v[i] * C->depth_scale + C->depth_bias);
+    free(v);
+    return o;
+}
+
+/* glTexImage1D and 2D, for 1D, 2D and the cube map faces; a depth
+ * format makes a depth texture (ARB_depth_texture, 1D and 2D only) */
+static void tex_image(GLenum target, int lvl, GLint internal, int w, int h, int border, GLenum format, GLenum type,
+                      const void *pixels)
+{
+    if (!C) return;
+    int face = is_face(target);
+    if (target != GL_TEXTURE_2D && target != 0xDE0 && !face) {
+        if (proxy_slot(target) >= 0 && target != 0x8070) proxy_image(target, lvl, internal, w, h, 1, border);
+        else err(GL_INVALID_ENUM);
+        return;
+    }
+    int max = (face ? MAX_CUBE_SIZE : 4096) + 2 * border;
+    if (lvl < 0 || lvl >= MAX_LEVELS || w < 0 || h < 0 || w > max || h > max || border < 0 || border > 1 ||
+        (face && w != h)) {
         err(GL_INVALID_VALUE);
+        return;
+    }
+    int depth = format == 0x1902;
+    if (depth != depth_ifmt(internal) || (depth && face)) {
+        err(GL_INVALID_OPERATION);
         return;
     }
     uint32_t *px = NULL;
     int bh = target == 0xDE0 ? 0 : border;      /* a 1D texture's border is at its ends only */
     int iw = w - 2 * border, ih = h - 2 * bh;
     if (iw > 0 && ih > 0) {
-        uint32_t *all = unpack_image(w, h, format, type, pixels);
+        uint32_t *all = depth ? unpack_depths(w, h, type, pixels) : unpack_image(w, h, format, type, pixels);
         if (!all) return;
         if (border) {
             /* the border is dropped: the texture is the inner part */
@@ -3990,39 +4381,177 @@ static void tex_image(GLenum target, int lvl, int w, int h, int border, GLenum f
         } else
             px = all;
     }
-    texture *t = target_tex(target);
-    t->one_d = target == 0xDE0;
-    lv_free(&t->lv[lvl]);
-    t->lv[lvl] = (level){ .w = px ? iw : 0, .h = px ? ih : 0, .px = px };
-    if (lvl == 0 && t->gen_mipmap && px) make_mipmaps(t);
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv) {
+        free(px);
+        return;
+    }
+    if (!face) t->one_d = target == 0xDE0;
+    lv_free(&lv[lvl]);
+    lv[lvl] = (level){ .w = px ? iw : 0, .h = px ? ih : 0, .px = px, .depth = depth, .ifmt = depth ? (GLenum)internal : 0 };
+    if (lvl == 0 && t->gen_mipmap && px) make_mipmaps_lv(lv);
 }
 
 static void tex_sub_image(GLenum target, int lvl, int xo, int yo, int w, int h, GLenum format, GLenum type,
                           const void *pixels)
 {
     if (!C) return;
-    texture *t = target_tex(target);
-    if (!t) {
+    if (target != GL_TEXTURE_2D && target != 0xDE0 && !is_face(target)) {
         err(GL_INVALID_ENUM);
         return;
     }
-    if (lvl < 0 || lvl >= MAX_LEVELS || !t->lv[lvl].px) {
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv) return;
+    if (lvl < 0 || lvl >= MAX_LEVELS || !lv[lvl].px) {
         err(GL_INVALID_OPERATION);
         return;
     }
-    level *l = &t->lv[lvl];
+    level *l = &lv[lvl];
     if (xo < 0 || yo < 0 || w < 0 || h < 0 || xo + w > l->w || yo + h > l->h) {
         err(GL_INVALID_VALUE);
         return;
     }
+    if (l->depth != (format == 0x1902)) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
     if (!w || !h) return;
-    uint32_t *p = unpack_image(w, h, format, type, pixels);
+    uint32_t *p = l->depth ? unpack_depths(w, h, type, pixels) : unpack_image(w, h, format, type, pixels);
     if (!p) return;
     free(l->blob);                      /* no longer the blocks as given */
     l->blob = NULL, l->blob_size = 0, l->blob_fmt = 0;
     for (int y = 0; y < h; y++) memcpy(l->px + (size_t)(yo + y) * l->w + xo, p + (size_t)y * w, (size_t)w * 4);
     free(p);
-    if (lvl == 0 && t->gen_mipmap) make_mipmaps(t);
+    if (lvl == 0 && t->gen_mipmap) make_mipmaps_lv(lv);
+}
+
+/* ---- 3D textures (1.2, EXT_texture3D) ----
+ * A 3D image is d images of w x h, one after another; UNPACK_IMAGE_HEIGHT
+ * and UNPACK_SKIP_IMAGES say where each starts. */
+
+/* slice z of a 3D image given to glTexImage3D and the like, w x h */
+static uint32_t *unpack_slice(int w, int h, int z, GLenum format, GLenum type, const void *pixels)
+{
+    int ih = C->unpack_image_height > 0 ? C->unpack_image_height : h, save = C->unpack_skip_rows;
+    C->unpack_skip_rows = save + (C->unpack_skip_images + z) * ih;
+    uint32_t *p = unpack_image(w, h, format, type, pixels);
+    C->unpack_skip_rows = save;
+    return p;
+}
+
+static void tex_image_3d(GLenum target, int lvl, GLint internal, int w, int h, int d, int border, GLenum format,
+                         GLenum type, const void *pixels)
+{
+    if (!C) return;
+    if (target != 0x806F) {
+        if (target == 0x8070) proxy_image(target, lvl, internal, w, h, d, border);    /* PROXY_TEXTURE_3D */
+        else err(GL_INVALID_ENUM);
+        return;
+    }
+    int max = MAX_3D_SIZE + 2 * border;
+    if (lvl < 0 || lvl >= MAX_LEVELS || w < 0 || h < 0 || d < 0 || w > max || h > max || d > max || border < 0 ||
+        border > 1) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    if (format == 0x1902 || depth_ifmt(internal)) {     /* no 3D depth textures */
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    int iw = w - 2 * border, ih = h - 2 * border, id = d - 2 * border;
+    uint32_t *px = NULL;
+    if (iw > 0 && ih > 0 && id > 0) {
+        px = malloc((size_t)iw * ih * id * 4);
+        if (!px) {
+            err(GL_OUT_OF_MEMORY);
+            return;
+        }
+        for (int z = 0; z < id; z++) {
+            uint32_t *sl = unpack_slice(w, h, z + border, format, type, pixels);
+            if (!sl) {
+                free(px);
+                return;
+            }
+            for (int y = 0; y < ih; y++)
+                memcpy(px + ((size_t)z * ih + y) * iw, sl + (size_t)(y + border) * w + border, (size_t)iw * 4);
+            free(sl);
+        }
+    }
+    texture *t = target_tex(0x806F);
+    lv_free(&t->lv[lvl]);
+    t->lv[lvl] = (level){ .w = px ? iw : 0, .h = px ? ih : 0, .d = px ? id : 0, .px = px };
+    if (lvl == 0 && t->gen_mipmap && px) make_mipmaps_lv(t->lv);
+}
+
+/* level lvl of the bound 3D texture, if it has one; else an error */
+static level *level_3d(GLenum target, int lvl)
+{
+    if (target != 0x806F) {
+        err(GL_INVALID_ENUM);
+        return NULL;
+    }
+    if (lvl < 0 || lvl >= MAX_LEVELS) {
+        err(GL_INVALID_VALUE);
+        return NULL;
+    }
+    level *l = &target_tex(0x806F)->lv[lvl];
+    if (!l->px) {
+        err(GL_INVALID_OPERATION);
+        return NULL;
+    }
+    return l;
+}
+
+static void tex_sub_image_3d(GLenum target, int lvl, int xo, int yo, int zo, int w, int h, int d, GLenum format,
+                             GLenum type, const void *pixels)
+{
+    if (!C) return;
+    level *l = level_3d(target, lvl);
+    if (!l) return;
+    if (xo < 0 || yo < 0 || zo < 0 || w < 0 || h < 0 || d < 0 || xo + w > l->w || yo + h > l->h || zo + d > l->d) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    if (format == 0x1902) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    if (!w || !h || !d) return;
+    for (int z = 0; z < d; z++) {
+        uint32_t *sl = unpack_slice(w, h, z, format, type, pixels);
+        if (!sl) return;
+        for (int y = 0; y < h; y++)
+            memcpy(l->px + ((size_t)(zo + z) * l->h + yo + y) * l->w + xo, sl + (size_t)y * w, (size_t)w * 4);
+        free(sl);
+    }
+    texture *t = target_tex(0x806F);
+    if (lvl == 0 && t->gen_mipmap) make_mipmaps_lv(t->lv);
+}
+
+static uint32_t *grab(int x, int y, int w, int h);
+
+static void copy_tex_sub_image_3d(GLenum target, int lvl, int xo, int yo, int zo, int x, int y, int w, int h)
+{
+    if (!C) return;
+    level *l = level_3d(target, lvl);
+    if (!l) return;
+    if (xo < 0 || yo < 0 || zo < 0 || w < 0 || h < 0 || xo + w > l->w || yo + h > l->h || zo >= l->d) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    if (!w || !h) return;
+    uint32_t *p = grab(x, y, w, h);
+    if (!p) {
+        err(GL_OUT_OF_MEMORY);
+        return;
+    }
+    for (int j = 0; j < h; j++)
+        memcpy(l->px + ((size_t)zo * l->h + yo + j) * l->w + xo, p + (size_t)j * w, (size_t)w * 4);
+    free(p);
+    texture *t = target_tex(0x806F);
+    if (lvl == 0 && t->gen_mipmap) make_mipmaps_lv(t->lv);
 }
 
 /* ---- compressed textures: S3TC (EXT_texture_compression_s3tc) ----
@@ -4116,13 +4645,16 @@ static void s3tc_decode(GLenum f, const uint8_t *data, int w, int h, uint32_t *p
 static void compressed_image(GLenum target, int lvl, GLenum fmt, int w, int h, int border, int size, const void *data)
 {
     if (!C) return;
-    texture *t = target_tex(target);
-    if (!t) {
-        if (target != 0x8064) err(GL_INVALID_ENUM);   /* PROXY_TEXTURE_2D */
+    if (target != GL_TEXTURE_2D && !is_face(target)) {
+        if (target != 0x8064 && target != 0x851B) err(GL_INVALID_ENUM);   /* PROXY_TEXTURE_2D, _CUBE_MAP */
         return;
     }
-    if (!s3tc_block_bytes(fmt) || target != GL_TEXTURE_2D) {
+    if (!s3tc_block_bytes(fmt)) {
         err(GL_INVALID_ENUM);
+        return;
+    }
+    if (is_face(target) && w != h) {
+        err(GL_INVALID_VALUE);
         return;
     }
     if (lvl < 0 || lvl >= MAX_LEVELS || w < 0 || h < 0 || w > 4096 || h > 4096 || border != 0 ||
@@ -4143,25 +4675,34 @@ static void compressed_image(GLenum target, int lvl, GLenum fmt, int w, int h, i
         memcpy(blob, data, (size_t)size);
         s3tc_decode(fmt, blob, w, h, px, w, 0, 0, h);
     }
-    lv_free(&t->lv[lvl]);
-    t->one_d = 0;
-    t->lv[lvl] = (level){ px ? w : 0, px ? h : 0, px, blob, px ? size : 0, px ? fmt : 0 };
-    if (lvl == 0 && t->gen_mipmap && px) make_mipmaps(t);
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv) {
+        free(px), free(blob);
+        return;
+    }
+    lv_free(&lv[lvl]);
+    if (!is_face(target)) t->one_d = 0;
+    lv[lvl] = (level){ .w = px ? w : 0, .h = px ? h : 0, .px = px, .blob = blob, .blob_size = px ? size : 0,
+                       .blob_fmt = px ? fmt : 0 };
+    if (lvl == 0 && t->gen_mipmap && px) make_mipmaps_lv(lv);
 }
 
 static void compressed_sub_image(GLenum target, int lvl, int xo, int yo, int w, int h, GLenum fmt, int size, const void *data)
 {
     if (!C) return;
-    texture *t = target_tex(target);
-    if (!t || target != GL_TEXTURE_2D) {
+    if (target != GL_TEXTURE_2D && !is_face(target)) {
         err(GL_INVALID_ENUM);
         return;
     }
-    if (lvl < 0 || lvl >= MAX_LEVELS || !t->lv[lvl].px || t->lv[lvl].blob_fmt != fmt) {
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv) return;
+    if (lvl < 0 || lvl >= MAX_LEVELS || !lv[lvl].px || lv[lvl].blob_fmt != fmt) {
         err(GL_INVALID_OPERATION);
         return;
     }
-    level *l = &t->lv[lvl];
+    level *l = &lv[lvl];
     /* whole blocks only, but for the edge of the level */
     if (xo < 0 || yo < 0 || w < 0 || h < 0 || xo + w > l->w || yo + h > l->h || (xo & 3) || (yo & 3) ||
         ((w & 3) && xo + w != l->w) || ((h & 3) && yo + h != l->h)) {
@@ -4179,7 +4720,7 @@ static void compressed_sub_image(GLenum target, int lvl, int xo, int yo, int w, 
     for (int by = 0; by < bh; by++)
         memcpy(l->blob + ((size_t)(yo / 4 + by) * lbw + xo / 4) * bs, (const uint8_t *)data + (size_t)by * bw * bs,
                (size_t)bw * bs);
-    if (lvl == 0 && t->gen_mipmap) make_mipmaps(t);
+    if (lvl == 0 && t->gen_mipmap) make_mipmaps_lv(lv);
 }
 
 
@@ -4366,7 +4907,7 @@ static void draw_pixels(int w, int h, GLenum format, GLenum type, const void *pi
                     }
                     float c[4];
                     unpack4(src[x], c);
-                    fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL, NULL);
+                    fragment(px, py, C->raster[2], c, NULL, NULL, 1, NULL, NULL);
                 }
         }
     }
@@ -4515,12 +5056,14 @@ static void pop_attrib(void)
         const texunit *so = &s->other;
         o->tex2d = so->tex2d, o->bound = so->bound, o->env_mode = so->env_mode;
         o->tex1d = so->tex1d, o->bound1d = so->bound1d, o->gen = so->gen, o->env_lod_bias = so->env_lod_bias;
+        o->tex3d = so->tex3d, o->bound3d = so->bound3d, o->texcube = so->texcube, o->boundcube = so->boundcube;
         o->comb = so->comb;
         memcpy(o->env_color, so->env_color, sizeof o->env_color);
         turned = 0;
     }
     if (m & 0x2000) {
         C->other.tex2d = s->other.tex2d, C->other.tex1d = s->other.tex1d;
+        C->other.tex3d = s->other.tex3d, C->other.texcube = s->other.texcube;
         memcpy(C->other.gen.on, s->other.gen.on, sizeof C->other.gen.on);
         memcpy(C->gen.on, s->gen.on, sizeof C->gen.on);
     }
@@ -4567,7 +5110,7 @@ static void pop_attrib(void)
     if (m & 0x2000) {
         RESTORE(depth_test), RESTORE(blend), RESTORE(cull), RESTORE(tex2d), RESTORE(alpha_test), RESTORE(fog);
         RESTORE(lighting), RESTORE(color_material), RESTORE(normalize), RESTORE(scissor_test), RESTORE(poly_offset_fill);
-        RESTORE(stencil_test), RESTORE(clip_on), RESTORE(tex1d);
+        RESTORE(stencil_test), RESTORE(clip_on), RESTORE(tex1d), RESTORE(tex3d), RESTORE(texcube);
         for (int i = 0; i < MAX_LIGHTS; i++) C->lights[i].on = s->lights[i].on;
     }
     if (m & 0x4000) {
@@ -4576,7 +5119,7 @@ static void pop_attrib(void)
         RESTORE(blend_eq), RESTORE(blend_eq_a), RESTORE(blend_color);
     }
     if (m & 0x40000) RESTORE(tex2d), RESTORE(bound), RESTORE(env_mode), RESTORE(env_color), RESTORE(tex1d), RESTORE(bound1d), RESTORE(gen);
-    if (m & 0x40000) RESTORE(env_lod_bias), RESTORE(comb);
+    if (m & 0x40000) RESTORE(env_lod_bias), RESTORE(comb), RESTORE(tex3d), RESTORE(bound3d), RESTORE(texcube), RESTORE(boundcube);
     if (m & 0x80000) RESTORE(scissor_test), RESTORE(scissor);
     if (turned) swap_units(), C->active_unit ^= 1;
     C->mv_inv_ok = 0;
@@ -4633,6 +5176,14 @@ static int get_values(GLenum p, double *o)
     case 0xC31: o[0] = 1; return 1;                  /* RGBA_MODE */
     case GL_TEXTURE_BINDING_2D: o[0] = C->bound; return 1;
     case 0x8068: o[0] = C->bound1d; return 1;              /* GL_TEXTURE_BINDING_1D */
+    case 0x806A: o[0] = C->bound3d; return 1;              /* GL_TEXTURE_BINDING_3D */
+    case 0x8514: o[0] = C->boundcube; return 1;            /* GL_TEXTURE_BINDING_CUBE_MAP */
+    case 0x8073: o[0] = MAX_3D_SIZE; return 1;             /* GL_MAX_3D_TEXTURE_SIZE */
+    case 0x851C: o[0] = MAX_CUBE_SIZE; return 1;           /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */
+    case 0x806D: o[0] = C->unpack_skip_images; return 1;   /* UNPACK_SKIP_IMAGES */
+    case 0x806E: o[0] = C->unpack_image_height; return 1;  /* UNPACK_IMAGE_HEIGHT */
+    case 0x806B: o[0] = C->pack_skip_images; return 1;     /* PACK_SKIP_IMAGES */
+    case 0x806C: o[0] = C->pack_image_height; return 1;    /* PACK_IMAGE_HEIGHT */
     case GL_CURRENT_COLOR: for (int i = 0; i < 4; i++) o[i] = C->cur_col[i]; return 4;
     case GL_CURRENT_NORMAL: for (int i = 0; i < 3; i++) o[i] = C->cur_nrm[i]; return 3;
     case GL_CURRENT_TEXTURE_COORDS:
@@ -5413,7 +5964,8 @@ static void x_tex_gen(GLenum coord, GLenum pname, const float *v)
     switch (pname) {
     case 0x2500: {                                  /* GL_TEXTURE_GEN_MODE */
         GLenum m = (GLenum)v[0];
-        if (m != 0x2400 && m != 0x2401 && !(m == 0x2402 && c < 2)) {
+        /* SPHERE_MAP for s and t; NORMAL_MAP and REFLECTION_MAP (1.3) for s, t and r */
+        if (m != 0x2400 && m != 0x2401 && !(m == 0x2402 && c < 2) && !((m == 0x8511 || m == 0x8512) && c < 3)) {
             err(GL_INVALID_ENUM);
             return;
         }
@@ -6088,12 +6640,16 @@ WINAPI void opengl32_glDeleteTextures(GLsizei n, const GLuint *names)
         if (!names[i]) continue;
         texture *t = tex_find(names[i], 0);
         if (!t) continue;
-        for (int l = 0; l < MAX_LEVELS; l++) lv_free(&t->lv[l]);
+        tex_free(t);
         memset(t, 0, sizeof *t);
         if (C->bound == names[i]) C->bound = 0;
         if (C->other.bound == names[i]) C->other.bound = 0;
         if (C->bound1d == names[i]) C->bound1d = 0;
         if (C->other.bound1d == names[i]) C->other.bound1d = 0;
+        if (C->bound3d == names[i]) C->bound3d = 0;
+        if (C->other.bound3d == names[i]) C->other.bound3d = 0;
+        if (C->boundcube == names[i]) C->boundcube = 0;
+        if (C->other.boundcube == names[i]) C->other.boundcube = 0;
     }
 }
 
@@ -6111,7 +6667,7 @@ WINAPI void opengl32_glBindTexture(GLenum target, GLuint name) { x_bind_texture(
 WINAPI void opengl32_glTexImage2D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLsizei h, GLint border,
                                   GLenum format, GLenum type, const void *pixels)
 {
-    tex_image(target, lvl, w, h, border, format, type, pixels);
+    tex_image(target, lvl, internal, w, h, border, format, type, pixels);
 }
 
 WINAPI void opengl32_glTexImage1D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLint border, GLenum format,
@@ -6121,7 +6677,7 @@ WINAPI void opengl32_glTexImage1D(GLenum target, GLint lvl, GLint internal, GLsi
         if (C) err(GL_INVALID_ENUM);
         return;
     }
-    tex_image(target, lvl, w, 1, border, format, type, pixels);
+    tex_image(target, lvl, internal, w, 1, border, format, type, pixels);
 }
 
 WINAPI void opengl32_glTexSubImage1D(GLenum target, GLint lvl, GLint x, GLsizei w, GLenum format, GLenum type,
@@ -6140,33 +6696,58 @@ WINAPI void opengl32_glTexSubImage2D(GLenum target, GLint lvl, GLint x, GLint y,
     tex_sub_image(target, lvl, x, y, w, h, format, type, pixels);
 }
 
-static void copy_tex_image(GLenum target, int lvl, int x, int y, int w, int h)
+/* the depth buffer's values in a rectangle, through the depth scale and
+ * bias; outside the window, the far plane */
+static uint32_t *grab_depth(int x, int y, int w, int h)
+{
+    uint32_t *p = malloc((size_t)(w > 0 ? w : 1) * (h > 0 ? h : 1) * 4);
+    if (!p) return NULL;
+    int xfer = C->depth_scale != 1 || C->depth_bias != 0;
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++) {
+            int sx = x + i, sy = y + j;
+            uint32_t d = C->depth && sx >= 0 && sy >= 0 && sx < C->w && sy < C->h ? C->depth[(size_t)sy * C->w + sx] : DEPTH_MAX;
+            if (xfer) d = zfix((float)d / (float)DEPTH_MAX * C->depth_scale + C->depth_bias);
+            p[(size_t)j * w + i] = d;
+        }
+    return p;
+}
+
+/* glCopyTexImage: from the colour buffer, or the depth buffer for a depth
+ * format */
+static void copy_tex_image(GLenum target, int lvl, GLint internal, int x, int y, int w, int h)
 {
     if (!C) return;
-    texture *t = target_tex(target);
-    if (!t) {
+    if (target != GL_TEXTURE_2D && target != 0xDE0 && !is_face(target)) {
         err(GL_INVALID_ENUM);
         return;
     }
-    if (lvl < 0 || lvl >= MAX_LEVELS || w <= 0 || h <= 0) {
+    if (lvl < 0 || lvl >= MAX_LEVELS || w <= 0 || h <= 0 || (is_face(target) && w != h)) {
         err(GL_INVALID_VALUE);
         return;
     }
-    uint32_t *p = grab(x, y, w, h);
+    int depth = depth_ifmt(internal);
+    if (depth && is_face(target)) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv) return;
+    uint32_t *p = depth ? grab_depth(x, y, w, h) : grab(x, y, w, h);
     if (!p) {
         err(GL_OUT_OF_MEMORY);
         return;
     }
-    lv_free(&t->lv[lvl]);
-    t->lv[lvl] = (level){ .w = w, .h = h, .px = p };
-    if (lvl == 0 && t->gen_mipmap) make_mipmaps(t);
+    lv_free(&lv[lvl]);
+    lv[lvl] = (level){ .w = w, .h = h, .px = p, .depth = depth, .ifmt = depth ? (GLenum)internal : 0 };
+    if (lvl == 0 && t->gen_mipmap) make_mipmaps_lv(lv);
 }
 
 static void copy_tex_sub_image(GLenum target, int lvl, int xo, int yo, int x, int y, int w, int h)
 {
     if (!C) return;
-    texture *t = target_tex(target);
-    if (!t) {
+    if (target != GL_TEXTURE_2D && target != 0xDE0 && !is_face(target)) {
         err(GL_INVALID_ENUM);
         return;
     }
@@ -6174,25 +6755,31 @@ static void copy_tex_sub_image(GLenum target, int lvl, int xo, int yo, int x, in
         err(GL_INVALID_VALUE);
         return;
     }
-    level *l = &t->lv[lvl];
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv) return;
+    level *l = &lv[lvl];
     if (!l->px || xo < 0 || yo < 0 || xo + w > l->w || yo + h > l->h || w <= 0 || h <= 0) {
         err(GL_INVALID_VALUE);
         return;
     }
-    uint32_t *p = grab(x, y, w, h);
+    uint32_t *p = l->depth ? grab_depth(x, y, w, h) : grab(x, y, w, h);
     if (!p) return;
+    free(l->blob);
+    l->blob = NULL, l->blob_size = 0, l->blob_fmt = 0;
     for (int j = 0; j < h; j++) memcpy(l->px + (size_t)(yo + j) * l->w + xo, p + (size_t)j * w, (size_t)w * 4);
     free(p);
+    if (lvl == 0 && t->gen_mipmap) make_mipmaps_lv(lv);
 }
 
 WINAPI void opengl32_glCopyTexImage2D(GLenum target, GLint lvl, GLenum internal, GLint x, GLint y, GLsizei w, GLsizei h,
                                       GLint border)
 {
-    if (target != GL_TEXTURE_2D) {
+    if (target != GL_TEXTURE_2D && !is_face(target)) {
         if (C) err(GL_INVALID_ENUM);
         return;
     }
-    copy_tex_image(target, lvl, x, y, w, h);
+    copy_tex_image(target, lvl, (GLint)internal, x, y, w, h);
 }
 
 WINAPI void opengl32_glCopyTexImage1D(GLenum target, GLint lvl, GLenum internal, GLint x, GLint y, GLsizei w,
@@ -6202,13 +6789,13 @@ WINAPI void opengl32_glCopyTexImage1D(GLenum target, GLint lvl, GLenum internal,
         if (C) err(GL_INVALID_ENUM);
         return;
     }
-    copy_tex_image(target, lvl, x, y, w, 1);
+    copy_tex_image(target, lvl, (GLint)internal, x, y, w, 1);
 }
 
 WINAPI void opengl32_glCopyTexSubImage2D(GLenum target, GLint lvl, GLint xo, GLint yo, GLint x, GLint y, GLsizei w,
                                          GLsizei h)
 {
-    if (target != GL_TEXTURE_2D) {
+    if (target != GL_TEXTURE_2D && !is_face(target)) {
         if (C) err(GL_INVALID_ENUM);
         return;
     }
@@ -6255,6 +6842,10 @@ static int get_tex_param(GLenum target, GLenum p, float *v)
     case GL_TEXTURE_MAG_FILTER: *v = (float)t->mag; return 1;
     case GL_TEXTURE_WRAP_S: *v = (float)t->wrap_s; return 1;
     case GL_TEXTURE_WRAP_T: *v = (float)t->wrap_t; return 1;
+    case 0x8072: *v = (float)t->wrap_r; return 1;
+    case 0x884C: *v = (float)t->cmp_mode; return 1;
+    case 0x884D: *v = (float)t->cmp_func; return 1;
+    case 0x884B: *v = (float)t->depth_mode; return 1;
     case GL_GENERATE_MIPMAP: *v = (float)t->gen_mipmap; return 1;
     case 0x8066: *v = 1; return 1;                      /* GL_TEXTURE_PRIORITY */
     case 0x8067: *v = 1; return 1;                      /* GL_TEXTURE_RESIDENT */
@@ -6287,24 +6878,42 @@ WINAPI void opengl32_glGetTexParameterfv(GLenum target, GLenum p, GLfloat *v)
 WINAPI void opengl32_glGetTexLevelParameteriv(GLenum target, GLint lvl, GLenum p, GLint *v)
 {
     if (!C || lvl < 0 || lvl >= MAX_LEVELS) return;
-    if (target == 0x8064 || target == 0x8063) {     /* PROXY_TEXTURE_2D, _1D: every size up to 4096 fits */
-        *v = p == GL_TEXTURE_WIDTH || p == GL_TEXTURE_HEIGHT ? 1 : 0;
+    int slot = proxy_slot(target);
+    if (slot >= 0) {
+        /* the answer to the last image tried on the proxy (or zeros) */
+        const struct proxy_answer *a = &C->proxy[slot];
+        int on = a->w > 0, depth = on && depth_ifmt((GLint)a->ifmt);
+        switch (p) {
+        case GL_TEXTURE_WIDTH: *v = a->w; break;
+        case GL_TEXTURE_HEIGHT: *v = a->h; break;
+        case 0x8071: *v = slot == 2 ? a->d : on; break;        /* TEXTURE_DEPTH */
+        case 0x1005: *v = a->border; break;                    /* TEXTURE_BORDER */
+        case 0x1003: *v = (GLint)a->ifmt; break;               /* TEXTURE_INTERNAL_FORMAT */
+        case 0x805C: case 0x805D: case 0x805E: case 0x805F:    /* RED..ALPHA_SIZE */
+            *v = on && !depth ? 8 : 0;
+            break;
+        case 0x884A: *v = depth ? 24 : 0; break;               /* DEPTH_SIZE */
+        default: *v = 0;
+        }
         return;
     }
-    texture *t = target_tex(target);
-    if (!t) {
+    const level *lv = read_levels(target);
+    if (!lv) {
         err(GL_INVALID_ENUM);
         return;
     }
+    const level *l = &lv[lvl];
     switch (p) {
-    case GL_TEXTURE_WIDTH: *v = t->lv[lvl].w; break;
-    case GL_TEXTURE_HEIGHT: *v = t->lv[lvl].h; break;
+    case GL_TEXTURE_WIDTH: *v = l->w; break;
+    case GL_TEXTURE_HEIGHT: *v = l->h; break;
+    case 0x8071: *v = l->d > 0 ? l->d : l->px ? 1 : 0; break;  /* TEXTURE_DEPTH */
     case 0x1003:                                                /* TEXTURE_INTERNAL_FORMAT */
-        *v = t->lv[lvl].blob_fmt ? (GLint)t->lv[lvl].blob_fmt : t->lv[lvl].px ? 4 : 0;
+        *v = l->blob_fmt ? (GLint)l->blob_fmt : l->depth ? (GLint)l->ifmt : l->px ? 4 : 0;
         break;
-    case 0x86A1: *v = t->lv[lvl].blob_fmt != 0; break;         /* TEXTURE_COMPRESSED */
-    case 0x86A0: *v = t->lv[lvl].blob_size; break;             /* TEXTURE_COMPRESSED_IMAGE_SIZE */
-    case 0x805C: case 0x805D: case 0x805E: case 0x805F: *v = 8; break;  /* RED..ALPHA_SIZE */
+    case 0x86A1: *v = l->blob_fmt != 0; break;                 /* TEXTURE_COMPRESSED */
+    case 0x86A0: *v = l->blob_size; break;                     /* TEXTURE_COMPRESSED_IMAGE_SIZE */
+    case 0x805C: case 0x805D: case 0x805E: case 0x805F: *v = l->px && !l->depth ? 8 : 0; break;  /* RED..ALPHA_SIZE */
+    case 0x884A: *v = l->depth ? 24 : 0; break;                 /* TEXTURE_DEPTH_SIZE */
     default: *v = 0;
     }
 }
@@ -6318,18 +6927,39 @@ WINAPI void opengl32_glGetTexLevelParameterfv(GLenum target, GLint lvl, GLenum p
 
 WINAPI void opengl32_glGetTexImage(GLenum target, GLint lvl, GLenum format, GLenum type, void *out)
 {
-    if (!C || !target_tex(target) || lvl < 0 || lvl >= MAX_LEVELS || !out) return;
-    level *l = &target_tex(target)->lv[lvl];
-    if (!l->px) return;
-    /* through the colour buffer's reader: swap the level in for a moment */
+    if (!C) return;
+    const level *lv = read_levels(target);
+    if (!lv) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (lvl < 0 || lvl >= MAX_LEVELS) {
+        err(GL_INVALID_VALUE);
+        return;
+    }
+    const level *l = &lv[lvl];
+    if (!l->px || !out) return;
+    if (l->depth != (format == 0x1902)) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    /* through the colour (or depth) buffer's reader: swap the level in
+     * for a moment, a 3D level a slice at a time */
     uint32_t *c = C->color;
     uint32_t *d = C->depth;
-    int w = C->w, h = C->h;
+    int w = C->w, h = C->h, save = C->pack_skip_rows, old_target = C->target;
+    GLenum rb = C->read_buffer;
     uint32_t *dz = calloc((size_t)l->w * l->h, sizeof *dz);
     if (!dz) return;
-    C->color = l->px, C->depth = dz, C->w = l->w, C->h = l->h;
-    read_pixels(0, 0, l->w, l->h, format, type, out);
-    C->color = c, C->depth = d, C->w = w, C->h = h;
+    C->target = 0, C->read_buffer = GL_BACK;    /* so the reader reads C->color */
+    int n = l->d > 0 ? l->d : 1, ih = C->pack_image_height > 0 ? C->pack_image_height : l->h;
+    for (int z = 0; z < n; z++) {
+        uint32_t *sl = l->px + (size_t)z * l->w * l->h;
+        C->color = l->depth ? dz : sl, C->depth = l->depth ? sl : dz, C->w = l->w, C->h = l->h;
+        if (l->d > 0) C->pack_skip_rows = save + (C->pack_skip_images + z) * ih;
+        read_pixels(0, 0, l->w, l->h, format, type, out);
+    }
+    C->color = c, C->depth = d, C->w = w, C->h = h, C->pack_skip_rows = save, C->target = old_target, C->read_buffer = rb;
     free(dz);
 }
 
@@ -6402,6 +7032,10 @@ static void pixel_store(GLenum p, int v)
     case 0xD02: C->pack_row = v; break;
     case 0xD03: C->pack_skip_rows = v; break;
     case 0xD04: C->pack_skip_pixels = v; break;
+    case 0x806B: C->pack_skip_images = v; break;
+    case 0x806C: C->pack_image_height = v; break;
+    case 0x806D: C->unpack_skip_images = v; break;
+    case 0x806E: C->unpack_image_height = v; break;
     default: err(GL_INVALID_ENUM); return;
     }
     if (v < 0 && p != 0xCF0 && p != 0xCF1 && p != 0xD00 && p != 0xD01) {
@@ -6413,6 +7047,10 @@ static void pixel_store(GLenum p, int v)
         case 0xD02: C->pack_row = 0; break;
         case 0xD03: C->pack_skip_rows = 0; break;
         case 0xD04: C->pack_skip_pixels = 0; break;
+        case 0x806B: C->pack_skip_images = 0; break;
+        case 0x806C: C->pack_image_height = 0; break;
+        case 0x806D: C->unpack_skip_images = 0; break;
+        case 0x806E: C->unpack_image_height = 0; break;
         }
     }
 }
@@ -6466,7 +7104,7 @@ static void draw_values(int w, int h, GLenum format, const float *v)
                     if (format == 0x1902) {
                         float c[4];
                         memcpy(c, C->raster_col, sizeof c);
-                        fragment(px, py, val, c, NULL, 0, 0, 0, 1, NULL, NULL);
+                        fragment(px, py, val, c, NULL, NULL, 1, NULL, NULL);
                     } else if (format == GL_STENCIL_INDEX) {
                         uint8_t *sp = C->stencil + (size_t)py * C->w + px;
                         unsigned m = C->stencil_write & 0xff;
@@ -6474,7 +7112,7 @@ static void draw_values(int w, int h, GLenum format, const float *v)
                     } else {                    /* COLOR_INDEX, kept by a display list */
                         float c[4];
                         unpack4(index_to_argb(val), c);
-                        fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL, NULL);
+                        fragment(px, py, C->raster[2], c, NULL, NULL, 1, NULL, NULL);
                     }
                 }
         }
@@ -6595,8 +7233,8 @@ WINAPI void opengl32_glGetPointerv(GLenum p, void **v)
 }
 
 static const char vendor[] = "천세준 (Ditto)";
-static const char renderer[] = "Ditto 소프트웨어 렌더러 (CPU, OpenGL 1.1)";
-static const char version[] = "1.1.0 Ditto";
+static const char renderer[] = "Ditto 소프트웨어 렌더러 (CPU, OpenGL 1.5)";
+static const char version[] = "1.5.0 Ditto";
 /* each name ends in a space, as programs of the time search for "name " */
 static const char extensions[] =
     "GL_ARB_multitexture GL_SGIS_multitexture GL_EXT_texture_object GL_EXT_vertex_array "
@@ -6611,7 +7249,34 @@ static const char extensions[] =
     "GL_ARB_texture_env_combine GL_EXT_texture_env_combine GL_ARB_texture_env_crossbar "
     "GL_ARB_texture_env_dot3 GL_EXT_texture_env_dot3 GL_ARB_texture_compression "
     "GL_EXT_texture_compression_s3tc GL_S3_s3tc GL_ARB_vertex_buffer_object GL_ARB_occlusion_query "
+    "GL_EXT_texture3D GL_ARB_texture_cube_map GL_EXT_texture_cube_map GL_ARB_depth_texture GL_ARB_shadow "
+    "GL_EXT_shadow_funcs "
     "WGL_ARB_extensions_string WGL_EXT_extensions_string ";
+
+/* The list is oldest first.  Some games of the late 1990s copy the
+ * string into a fixed buffer (GLQuake's console log has 1,024 bytes) and
+ * overrun it on a longer list, as they did with the drivers of the time;
+ * DITTO_GL_EXTENSIONS_LIMIT=N gives them only the names that fit in N
+ * bytes, the way those drivers' "extension limit" settings did.  The
+ * functions stay reachable by wglGetProcAddress either way. */
+static const char *extensions_for_program(void)
+{
+    static char cut[sizeof extensions];
+    static int done;
+    if (!done) {
+        done = 1;
+        const char *e = getenv("DITTO_GL_EXTENSIONS_LIMIT");
+        long limit = e && *e ? strtol(e, NULL, 10) : 0;
+        if (limit > 0 && (size_t)limit < sizeof extensions - 1) {
+            size_t n = 0;
+            for (size_t i = 0; extensions[i] && i < (size_t)limit; i++)
+                if (extensions[i] == ' ') n = i + 1;       /* whole names, each with its space */
+            memcpy(cut, extensions, n);
+            cut[n] = 0;
+        }
+    }
+    return cut[0] ? cut : extensions;
+}
 
 WINAPI const GLubyte *opengl32_glGetString(GLenum name)
 {
@@ -6619,7 +7284,7 @@ WINAPI const GLubyte *opengl32_glGetString(GLenum name)
     case GL_VENDOR: return (const GLubyte *)vendor;
     case GL_RENDERER: return (const GLubyte *)renderer;
     case GL_VERSION: return (const GLubyte *)version;
-    case GL_EXTENSIONS: return (const GLubyte *)extensions;
+    case GL_EXTENSIONS: return (const GLubyte *)extensions_for_program();
     }
     if (C) err(GL_INVALID_ENUM);
     return NULL;
@@ -6647,6 +7312,8 @@ WINAPI void opengl32_glPushClientAttrib(GLbitfield mask)
     st[0] = C->unpack_align, st[1] = C->unpack_row, st[2] = C->unpack_skip_rows, st[3] = C->unpack_skip_pixels;
     st[4] = C->unpack_swap, st[5] = C->unpack_lsb, st[6] = C->pack_align, st[7] = C->pack_row;
     st[8] = C->pack_skip_rows, st[9] = C->pack_skip_pixels, st[10] = C->pack_swap, st[11] = C->pack_lsb;
+    st[12] = C->unpack_image_height, st[13] = C->unpack_skip_images, st[14] = C->pack_image_height;
+    st[15] = C->pack_skip_images;
 }
 
 WINAPI void opengl32_glPopClientAttrib(void)
@@ -6670,6 +7337,8 @@ WINAPI void opengl32_glPopClientAttrib(void)
         C->unpack_align = st[0], C->unpack_row = st[1], C->unpack_skip_rows = st[2], C->unpack_skip_pixels = st[3];
         C->unpack_swap = st[4], C->unpack_lsb = st[5], C->pack_align = st[6], C->pack_row = st[7];
         C->pack_skip_rows = st[8], C->pack_skip_pixels = st[9], C->pack_swap = st[10], C->pack_lsb = st[11];
+        C->unpack_image_height = st[12], C->unpack_skip_images = st[13], C->pack_image_height = st[14];
+        C->pack_skip_images = st[15];
     }
 }
 
@@ -7095,9 +7764,8 @@ WINAPI BOOL opengl32_wglDeleteContext(HANDLE ctx)
         }
     pthread_mutex_unlock(&ctx_lock);
     if (C == g) C = NULL, cur_dc = NULL;
-    for (int i = 0; i < g->ntex; i++)
-        for (int l = 0; l < MAX_LEVELS; l++) lv_free(&g->tex[i].lv[l]);
-    for (int l = 0; l < MAX_LEVELS; l++) lv_free(&g->tex0.lv[l]), lv_free(&g->tex0_1d.lv[l]);
+    for (int i = 0; i < g->ntex; i++) tex_free(&g->tex[i]);
+    tex_free(&g->tex0), tex_free(&g->tex0_1d), tex_free(&g->tex0_3d), tex_free(&g->tex0_cube);
     for (int i = 0; i < g->nlists; i++) list_free(&g->lists[i]);
     list_free(&g->build);
     free(g->tex);
@@ -7337,15 +8005,46 @@ static WINAPI void ext_glCompressedTexSubImage1D(GLenum target, GLint lvl, GLint
     (void)target, (void)lvl, (void)x, (void)w, (void)fmt, (void)size, (void)data;
     err(GL_INVALID_ENUM);
 }
+/* S3TC is for 2D images (and cube map faces) only */
+static WINAPI void ext_glCompressedTexImage3D(GLenum target, GLint lvl, GLenum fmt, GLsizei w, GLsizei h, GLsizei d,
+                                              GLint border, GLsizei size, const void *data)
+{
+    (void)target, (void)lvl, (void)fmt, (void)w, (void)h, (void)d, (void)border, (void)size, (void)data;
+    err(GL_INVALID_ENUM);
+}
+static WINAPI void ext_glCompressedTexSubImage3D(GLenum target, GLint lvl, GLint x, GLint y, GLint z, GLsizei w,
+                                                 GLsizei h, GLsizei d, GLenum fmt, GLsizei size, const void *data)
+{
+    (void)target, (void)lvl, (void)x, (void)y, (void)z, (void)w, (void)h, (void)d, (void)fmt, (void)size, (void)data;
+    err(GL_INVALID_ENUM);
+}
+
+/* EXT_texture3D (1.2) */
+static WINAPI void ext_glTexImage3D(GLenum target, GLint lvl, GLint internal, GLsizei w, GLsizei h, GLsizei d,
+                                    GLint border, GLenum format, GLenum type, const void *pixels)
+{
+    tex_image_3d(target, lvl, internal, w, h, d, border, format, type, pixels);
+}
+static WINAPI void ext_glTexSubImage3D(GLenum target, GLint lvl, GLint x, GLint y, GLint z, GLsizei w, GLsizei h,
+                                       GLsizei d, GLenum format, GLenum type, const void *pixels)
+{
+    tex_sub_image_3d(target, lvl, x, y, z, w, h, d, format, type, pixels);
+}
+static WINAPI void ext_glCopyTexSubImage3D(GLenum target, GLint lvl, GLint xo, GLint yo, GLint zo, GLint x, GLint y,
+                                           GLsizei w, GLsizei h)
+{
+    copy_tex_sub_image_3d(target, lvl, xo, yo, zo, x, y, w, h);
+}
+
 static WINAPI void ext_glGetCompressedTexImage(GLenum target, GLint lvl, void *out)
 {
     if (!C) return;
-    texture *t = target_tex(target);
-    if (!t || lvl < 0 || lvl >= MAX_LEVELS) {
-        err(t ? GL_INVALID_VALUE : GL_INVALID_ENUM);
+    const level *lv = read_levels(target);
+    if (!lv || lvl < 0 || lvl >= MAX_LEVELS) {
+        err(lv ? GL_INVALID_VALUE : GL_INVALID_ENUM);
         return;
     }
-    const level *l = &t->lv[lvl];
+    const level *l = &lv[lvl];
     if (!l->blob_fmt) {
         err(GL_INVALID_OPERATION);
         return;
@@ -7824,6 +8523,8 @@ static const struct {
     CORE_EXT(glLoadTransposeMatrixf, ARB), CORE_EXT(glLoadTransposeMatrixd, ARB),
     CORE_EXT(glCompressedTexImage2D, ARB), CORE_EXT(glCompressedTexSubImage2D, ARB),
     CORE_EXT(glCompressedTexImage1D, ARB), CORE_EXT(glCompressedTexSubImage1D, ARB), CORE_EXT(glGetCompressedTexImage, ARB),
+    CORE_EXT(glCompressedTexImage3D, ARB), CORE_EXT(glCompressedTexSubImage3D, ARB),
+    CORE_EXT(glTexImage3D, EXT), CORE_EXT(glTexSubImage3D, EXT), CORE_EXT(glCopyTexSubImage3D, EXT),
     CORE_EXT(glMultTransposeMatrixf, ARB), CORE_EXT(glMultTransposeMatrixd, ARB), CORE_EXT(glSampleCoverage, ARB),
     SEC_ALL(f), SEC_ALL(d), SEC_ALL(b), SEC_ALL(ub), SEC_ALL(s), SEC_ALL(us), SEC_ALL(i), SEC_ALL(ui),
     CORE_EXT(glSecondaryColorPointer, EXT),
@@ -8054,18 +8755,19 @@ WINAPI int glu32_gluUnProject(GLdouble wx, GLdouble wy, GLdouble wz, const GLdou
 WINAPI int glu32_gluBuild2DMipmaps(GLenum target, GLint internal, GLsizei w, GLsizei h, GLenum format, GLenum type,
                                    const void *data)
 {
-    if (!C || target != GL_TEXTURE_2D || w <= 0 || h <= 0) return 100900;   /* GLU_INVALID_ENUM */
-    tex_image(target, 0, w, h, 0, format, type, data);
-    texture *t = bound_tex();
-    if (!t->lv[0].px) return 100902;    /* GLU_OUT_OF_MEMORY */
-    make_mipmaps(t);
+    if (!C || (target != GL_TEXTURE_2D && !is_face(target)) || w <= 0 || h <= 0) return 100900;   /* GLU_INVALID_ENUM */
+    tex_image(target, 0, format == 0x1902 ? 0x1902 : internal, w, h, 0, format, type, data);
+    texture *t;
+    level *lv = image_levels(target, &t);
+    if (!lv || !lv[0].px) return 100902;    /* GLU_OUT_OF_MEMORY */
+    make_mipmaps_lv(lv);
     return 0;
 }
 
 WINAPI int glu32_gluBuild1DMipmaps(GLenum target, GLint internal, GLsizei w, GLenum format, GLenum type, const void *data)
 {
     if (!C || target != 0xDE0 || w <= 0) return 100900;   /* GLU_INVALID_ENUM */
-    tex_image(target, 0, w, 1, 0, format, type, data);
+    tex_image(target, 0, format == 0x1902 ? 0x1902 : internal, w, 1, 0, format, type, data);
     texture *t = bound_tex1d(C->bound1d);
     if (!t->lv[0].px) return 100902;    /* GLU_OUT_OF_MEMORY */
     make_mipmaps(t);

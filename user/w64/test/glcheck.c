@@ -1246,6 +1246,366 @@ static void gl15_checks(void)
     glDisable(GL_DEPTH_TEST);
 }
 
+/* OpenGL 1.2 and 1.3 textures that came later: 3D textures, cube maps,
+ * depth textures with the shadow compare (ARB_depth_texture and
+ * ARB_shadow, core in 1.4) and coordinates divided by q per pixel */
+#define X_TEXTURE_3D 0x806F
+#define X_PROXY_TEXTURE_3D 0x8070
+#define X_TEXTURE_DEPTH 0x8071
+#define X_TEXTURE_WRAP_R 0x8072
+#define X_MAX_3D_TEXTURE_SIZE 0x8073
+#define X_TEXTURE_BINDING_3D 0x806A
+#define X_PACK_SKIP_IMAGES 0x806B
+#define X_UNPACK_SKIP_IMAGES 0x806D
+#define X_UNPACK_IMAGE_HEIGHT 0x806E
+#define X_CLAMP_TO_EDGE 0x812F
+#define X_GENERATE_MIPMAP 0x8191
+#define X_NORMAL_MAP 0x8511
+#define X_REFLECTION_MAP 0x8512
+#define X_TEXTURE_CUBE_MAP 0x8513
+#define X_TEXTURE_BINDING_CUBE_MAP 0x8514
+#define X_CUBE_POSITIVE_X 0x8515
+#define X_PROXY_TEXTURE_CUBE_MAP 0x851B
+#define X_MAX_CUBE_MAP_TEXTURE_SIZE 0x851C
+#define X_DEPTH_COMPONENT24 0x81A6
+#define X_TEXTURE_DEPTH_SIZE 0x884A
+#define X_DEPTH_TEXTURE_MODE 0x884B
+#define X_TEXTURE_COMPARE_MODE 0x884C
+#define X_TEXTURE_COMPARE_FUNC 0x884D
+#define X_COMPARE_R_TO_TEXTURE 0x884E
+
+typedef void(WINAPI *PFTI3)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+typedef void(WINAPI *PFTSI3)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum,
+                             const void *);
+typedef void(WINAPI *PFCTSI3)(GLenum, GLint, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+
+/* a quad at one r, s and t from 0 to 1 */
+static void rquad(float x0, float y0, float x1, float y1, float r)
+{
+    glBegin(GL_QUADS);
+    glTexCoord3f(0, 0, r), glVertex2f(x0, y0);
+    glTexCoord3f(1, 0, r), glVertex2f(x1, y0);
+    glTexCoord3f(1, 1, r), glVertex2f(x1, y1);
+    glTexCoord3f(0, 1, r), glVertex2f(x0, y1);
+    glEnd();
+}
+
+/* a quad whose corners all look in one direction */
+static void dquad(float x0, float y0, float x1, float y1, float s, float t, float r)
+{
+    glTexCoord3f(s, t, r);
+    glBegin(GL_QUADS);
+    glVertex2f(x0, y0), glVertex2f(x1, y0), glVertex2f(x1, y1), glVertex2f(x0, y1);
+    glEnd();
+}
+
+static void tex_target_checks(void)
+{
+    PFTI3 ti3 = gp("glTexImage3D");
+    PFTSI3 tsi3 = gp("glTexSubImage3D");
+    PFCTSI3 ctsi3 = gp("glCopyTexSubImage3D");
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    check(ti3 && tsi3 && ctsi3 && gp("glTexImage3DEXT") && gp("glCompressedTexImage3D") &&
+              strstr(ext, "GL_EXT_texture3D ") && strstr(ext, "GL_ARB_texture_cube_map ") &&
+              strstr(ext, "GL_ARB_depth_texture ") && strstr(ext, "GL_ARB_shadow "),
+          "3D 텍스처 함수와 확장 이름 (EXT_texture3D, ARB_texture_cube_map, ARB_depth_texture, ARB_shadow)");
+    if (!ti3 || !tsi3 || !ctsi3) return;
+    glGetError();
+
+    /* a 3D texture 2x2x4: red, green, blue, white slices, picked by r */
+    reset();
+    static const unsigned char rgbw[4][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 },
+                                              { 255, 255, 255, 255 } };
+    unsigned char vol[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) memcpy(vol + 4 * i, rgbw[i / 4], 4);
+    GLuint t3 = 0;
+    glGenTextures(1, &t3);
+    glBindTexture(X_TEXTURE_3D, t3);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    ti3(X_TEXTURE_3D, 0, GL_RGBA, 2, 2, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, vol);
+    glTexParameteri(X_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(X_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(X_TEXTURE_3D);
+    for (int k = 0; k < 4; k++) rquad(10 + 20 * k, 10, 25 + 20 * k, 25, (k + 0.5f) / 4);
+    rquad(10, 40, 25, 55, 1.125f);                  /* the default wrap repeats r: red */
+    unsigned slice[4] = { px(17, 17), px(37, 17), px(57, 17), px(77, 17) }, wrapped = px(17, 47);
+    GLint binding = 0, depth = 0, wrap_r = 0, max3d = 0, on = glIsEnabled(X_TEXTURE_3D);
+    glGetIntegerv(X_TEXTURE_BINDING_3D, &binding);
+    glGetTexLevelParameteriv(X_TEXTURE_3D, 0, X_TEXTURE_DEPTH, &depth);
+    glGetTexParameteriv(X_TEXTURE_3D, X_TEXTURE_WRAP_R, &wrap_r);
+    glGetIntegerv(X_MAX_3D_TEXTURE_SIZE, &max3d);
+    for (int k = 0; k < 4; k++) report("slice", slice[k], (unsigned)rgbw[k][0] << 16 | rgbw[k][1] << 8 | rgbw[k][2]);
+    check(slice[0] == 0xFF0000 && slice[1] == 0x00FF00 && slice[2] == 0x0000FF && slice[3] == 0xFFFFFF &&
+              wrapped == 0xFF0000 && on && binding == (GLint)t3 && depth == 4 && wrap_r == GL_REPEAT && max3d >= 64,
+          "3D 텍스처: r로 층 고르기, r 반복, 묶음·깊이·최대 크기 조회");
+
+    /* clamped r, then linear between two slices */
+    glTexParameteri(X_TEXTURE_3D, X_TEXTURE_WRAP_R, X_CLAMP_TO_EDGE);
+    rquad(30, 40, 45, 55, 1.125f);                  /* clamped: the last slice, white */
+    unsigned clamped = px(37, 47);
+    glTexParameteri(X_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    rquad(50, 40, 65, 55, 0.5f);                    /* half green, half blue */
+    unsigned mid = px(57, 47);
+    report("clamp", clamped, 0xFFFFFF);
+    report("linear r", mid, 0x008080);
+    check(clamped == 0xFFFFFF && near(mid, 0x008080, 3), "3D 텍스처: r 가장자리 고정, 두 층 사이 선형 보간");
+    glTexParameteri(X_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    /* replaced in part, copied from the screen, read back slice by slice */
+    static const unsigned char yellow[16] = { 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255 };
+    tsi3(X_TEXTURE_3D, 0, 0, 0, 1, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, yellow);
+    glDisable(X_TEXTURE_3D);
+    glColor3f(1, 0, 1);
+    quad(100, 60, 110, 70, 0);                      /* magenta on the screen */
+    glColor3f(1, 1, 1);
+    ctsi3(X_TEXTURE_3D, 0, 0, 0, 2, 102, 62, 2, 2); /* into slice 2 */
+    GLenum copy_err = glGetError();
+    unsigned char back[64];
+    memset(back, 0, sizeof back);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glGetTexImage(X_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    unsigned char skipped[80];
+    memset(skipped, 0, sizeof skipped);
+    glPixelStorei(X_PACK_SKIP_IMAGES, 1);           /* the first image's room in memory is left alone */
+    glGetTexImage(X_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, skipped);
+    glPixelStorei(X_PACK_SKIP_IMAGES, 0);
+    check(copy_err == GL_NO_ERROR && back[16] == 255 && back[17] == 255 && back[18] == 0 && back[32] == 255 &&
+              back[33] == 0 && back[34] == 255 && back[48] == 255 && back[49] == 255 && back[50] == 255 &&
+              back[0] == 255 && back[1] == 0 && skipped[0] == 0 && skipped[15] == 0 && skipped[16] == 255 &&
+              skipped[17] == 0 && skipped[32] == 255 && skipped[34] == 0,
+          "glTexSubImage3D, glCopyTexSubImage3D, glGetTexImage로 층마다 읽기 (GL_PACK_SKIP_IMAGES)");
+
+    /* unpacking skips whole images; a proxy too big reports 0 */
+    static const unsigned char three[12] = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255 };
+    glPixelStorei(X_UNPACK_SKIP_IMAGES, 2);
+    ti3(X_TEXTURE_3D, 0, GL_RGBA, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, three);
+    glPixelStorei(X_UNPACK_SKIP_IMAGES, 0);
+    memset(back, 0, 4);
+    glGetTexImage(X_TEXTURE_3D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    GLint pw = -1, pw2 = -1;
+    ti3(X_PROXY_TEXTURE_3D, 0, GL_RGBA, 4096, 4096, 4096, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGetTexLevelParameteriv(X_PROXY_TEXTURE_3D, 0, GL_TEXTURE_WIDTH, &pw);
+    ti3(X_PROXY_TEXTURE_3D, 0, GL_RGBA, 32, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGetTexLevelParameteriv(X_PROXY_TEXTURE_3D, 0, GL_TEXTURE_WIDTH, &pw2);
+    check(back[0] == 0 && back[1] == 0 && back[2] == 255 && pw == 0 && pw2 == 32 && glGetError() == GL_NO_ERROR,
+          "GL_UNPACK_SKIP_IMAGES, 3D 대리 텍스처");
+
+    /* mipmaps made by GL_GENERATE_MIPMAP average 2x2x2 */
+    unsigned char big[4 * 4 * 4 * 4];
+    for (int i = 0; i < 64; i++) memcpy(big + 4 * i, i < 32 ? rgbw[0] : rgbw[2], 4);   /* red below, blue above */
+    glTexParameteri(X_TEXTURE_3D, X_GENERATE_MIPMAP, GL_TRUE);
+    ti3(X_TEXTURE_3D, 0, GL_RGBA, 4, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, big);
+    unsigned char l1[2 * 2 * 2 * 4], l2[4];
+    glGetTexImage(X_TEXTURE_3D, 1, GL_RGBA, GL_UNSIGNED_BYTE, l1);
+    glGetTexImage(X_TEXTURE_3D, 2, GL_RGBA, GL_UNSIGNED_BYTE, l2);
+    GLint d2 = 0;
+    glGetTexLevelParameteriv(X_TEXTURE_3D, 2, X_TEXTURE_DEPTH, &d2);
+    check(l1[0] == 255 && l1[2] == 0 && l1[16] == 0 && l1[18] == 255 && l2[0] >= 126 && l2[0] <= 129 &&
+              l2[2] >= 126 && l2[2] <= 129 && l2[1] == 0 && d2 == 1,
+          "3D 텍스처 밉맵 자동 생성 (2x2x2 평균)");
+
+    /* a 2D texture name can't be bound as 3D */
+    GLuint t2 = 0;
+    glGenTextures(1, &t2);
+    glBindTexture(GL_TEXTURE_2D, t2);
+    glBindTexture(X_TEXTURE_3D, t2);
+    GLenum mismatch = glGetError();
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(X_TEXTURE_3D, 0);
+    glDeleteTextures(1, &t3);
+    check(mismatch == GL_INVALID_OPERATION && glGetError() == GL_NO_ERROR, "다른 종류로 묶은 이름은 GL_INVALID_OPERATION");
+
+    /* a cube map, one colour a face: +x red, -x green, +y blue, -y yellow, +z magenta, -z cyan */
+    reset();
+    static const unsigned char faces[6][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 },
+                                               { 255, 255, 0, 255 }, { 255, 0, 255, 255 }, { 0, 255, 255, 255 } };
+    static const unsigned face_rgb[6] = { 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF };
+    static const float dirs[6][3] = { { 1, 0.2f, -0.3f }, { -1, 0.3f, 0.1f }, { 0.1f, 1, 0.2f },
+                                      { -0.2f, -1, 0.3f }, { 0.3f, -0.1f, 1 }, { -0.2f, 0.4f, -1 } };
+    GLuint tc = 0;
+    glGenTextures(1, &tc);
+    glBindTexture(X_TEXTURE_CUBE_MAP, tc);
+    for (int f = 0; f < 6; f++)
+        glTexImage2D(X_CUBE_POSITIVE_X + f, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, faces[f]);
+    glTexParameteri(X_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(X_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    static const unsigned char blue2d[4] = { 0, 0, 255, 255 };
+    GLuint tb = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blue2d);     /* 2D on too: the cube map wins */
+    glEnable(X_TEXTURE_CUBE_MAP);
+    int faces_ok = 1;
+    for (int f = 0; f < 6; f++) {
+        dquad(10 + 20 * f, 10, 25 + 20 * f, 25, dirs[f][0], dirs[f][1], dirs[f][2]);
+        unsigned c = px(17 + 20 * f, 17);
+        report("face", c, face_rgb[f]);
+        if (c != face_rgb[f]) faces_ok = 0;
+    }
+    GLint cb = 0, maxcube = 0;
+    glGetIntegerv(X_TEXTURE_BINDING_CUBE_MAP, &cb);
+    glGetIntegerv(X_MAX_CUBE_MAP_TEXTURE_SIZE, &maxcube);
+    check(faces_ok && cb == (GLint)tc && maxcube >= 256, "큐브맵: 방향마다 여섯 면 고르기, 2D보다 우선");
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tb);
+
+    /* a face that isn't square, and a proxy */
+    GLint cpw = -1;
+    glTexImage2D(X_PROXY_TEXTURE_CUBE_MAP, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGetTexLevelParameteriv(X_PROXY_TEXTURE_CUBE_MAP, 0, GL_TEXTURE_WIDTH, &cpw);
+    glGetError();
+    glTexImage2D(X_CUBE_POSITIVE_X, 0, GL_RGBA, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    GLenum not_square = glGetError();
+    check(cpw == 64 && not_square == GL_INVALID_VALUE, "큐브맵 대리 텍스처, 정사각형 아닌 면은 GL_INVALID_VALUE");
+
+    /* texgen: normal map looks along the normal; reflection map bounces the view */
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -100, 100);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, X_NORMAL_MAP);
+    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, X_NORMAL_MAP);
+    glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, X_NORMAL_MAP);
+    glEnable(GL_TEXTURE_GEN_S);
+    glEnable(GL_TEXTURE_GEN_T);
+    glEnable(GL_TEXTURE_GEN_R);
+    glNormal3f(-1, 0, 0);
+    quad(10, 40, 25, 55, -50);
+    glNormal3f(0, 0, 1);
+    quad(30, 40, 45, 55, -50);
+    unsigned nx = px(17, 47), nz = px(37, 47);
+    GLint mode = 0;
+    glGetTexGeniv(GL_R, GL_TEXTURE_GEN_MODE, &mode);
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, X_REFLECTION_MAP);
+    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, X_REFLECTION_MAP);
+    glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, X_REFLECTION_MAP);
+    /* small quads straight ahead of the eye, moved on the screen by the projection */
+    glMatrixMode(GL_PROJECTION);
+    glTranslatef(7, 67, 0);
+    glMatrixMode(GL_MODELVIEW);
+    glNormal3f(0, 0, 1);                            /* facing the eye: the view comes straight back */
+    quad(-5, -5, 5, 5, -50);
+    unsigned rz = px(7, 67);
+    glMatrixMode(GL_PROJECTION);
+    glTranslatef(0, 18, 0);
+    glMatrixMode(GL_MODELVIEW);
+    glNormal3f(0.7071f, 0, 0.7071f);                /* a mirror at 45 degrees: the view turns to +x */
+    quad(-5, -5, 5, 5, -50);
+    unsigned rx = px(7, 85);
+    glTexGeni(GL_Q, GL_TEXTURE_GEN_MODE, X_REFLECTION_MAP);  /* not for q */
+    GLenum q_err = glGetError();
+    glDisable(GL_TEXTURE_GEN_S);
+    glDisable(GL_TEXTURE_GEN_T);
+    glDisable(GL_TEXTURE_GEN_R);
+    glDisable(X_TEXTURE_CUBE_MAP);
+    glDeleteTextures(1, &tc);
+    report("normal -x", nx, 0x00FF00);
+    report("normal +z", nz, 0xFF00FF);
+    report("reflect +z", rz, 0xFF00FF);
+    report("reflect +x", rx, 0xFF0000);
+    check(nx == 0x00FF00 && nz == 0xFF00FF && mode == X_NORMAL_MAP && rz == 0xFF00FF && rx == 0xFF0000 &&
+              q_err == GL_INVALID_ENUM,
+          "GL_NORMAL_MAP, GL_REFLECTION_MAP 좌표 생성 (q에는 GL_INVALID_ENUM)");
+
+    /* a depth texture: as grey, then compared with r */
+    reset();
+    static const float dd[2] = { 0.25f, 0.75f };
+    GLuint td = 0;
+    glGenTextures(1, &td);
+    glBindTexture(GL_TEXTURE_2D, td);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, 2, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, dd);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+    rquad(0, 10, 40, 20, 0.5f);
+    unsigned g0 = px(5, 15), g1 = px(35, 15);
+    GLint dsize = 0, ifmt = 0, dmode = 0, cmode = -1, cfunc = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, X_TEXTURE_DEPTH_SIZE, &dsize);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &ifmt);
+    glGetTexParameteriv(GL_TEXTURE_2D, X_DEPTH_TEXTURE_MODE, &dmode);
+    glGetTexParameteriv(GL_TEXTURE_2D, X_TEXTURE_COMPARE_MODE, &cmode);
+    glGetTexParameteriv(GL_TEXTURE_2D, X_TEXTURE_COMPARE_FUNC, &cfunc);
+    report("depth .25", g0, 0x404040);
+    report("depth .75", g1, 0xBFBFBF);
+    check(near(g0, 0x404040, 1) && near(g1, 0xBFBFBF, 1) && dsize >= 16 && ifmt == GL_DEPTH_COMPONENT &&
+              dmode == GL_LUMINANCE && cmode == 0 && cfunc == GL_LEQUAL,
+          "깊이 텍스처를 회색으로 (GL_DEPTH_TEXTURE_MODE, 깊이 비트, 기본 비교 설정)");
+
+    glTexParameteri(GL_TEXTURE_2D, X_TEXTURE_COMPARE_MODE, X_COMPARE_R_TO_TEXTURE);
+    rquad(0, 30, 40, 40, 0.5f);                     /* r <= depth: lit on the right only */
+    unsigned le0 = px(5, 35), le1 = px(35, 35);
+    glTexParameteri(GL_TEXTURE_2D, X_TEXTURE_COMPARE_FUNC, GL_GEQUAL);
+    rquad(0, 50, 40, 60, 0.5f);
+    unsigned ge0 = px(5, 55), ge1 = px(35, 55);
+    glTexParameteri(GL_TEXTURE_2D, X_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    rquad(0, 70, 40, 80, 0.5f);                     /* filtered: x 20 is 52.5% of the way to the lit texel */
+    unsigned pcf = px(20, 75);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, X_DEPTH_TEXTURE_MODE, GL_ALPHA);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glColor3f(1, 0, 0);
+    rquad(0, 90, 40, 100, 0.5f);                    /* the result in alpha: the shadowed half is cut */
+    unsigned a0 = px(5, 95), a1 = px(35, 95);
+    glDisable(GL_ALPHA_TEST);
+    glColor3f(1, 1, 1);
+    report("le", le0, 0);
+    report("le", le1, 0xFFFFFF);
+    report("pcf", pcf, 0x868686);
+    check(le0 == 0 && le1 == 0xFFFFFF && ge0 == 0xFFFFFF && ge1 == 0 && near(pcf, 0x868686, 3) && a0 == 0 &&
+              a1 == 0xFF0000,
+          "그림자 비교: GL_LEQUAL, GL_GEQUAL, 선형 거르기(PCF), 알파로 내기");
+
+    /* a depth texture copied from the depth buffer, then read back */
+    reset();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    quad(0, 0, 8, 16, 0);                           /* depth 0.5 on the left half */
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, X_DEPTH_COMPONENT24, 0, 0, 16, 16, 0);
+    GLenum cerr = glGetError();
+    float depths[16 * 16];
+    memset(depths, 0, sizeof depths);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depths);
+    GLint cifmt = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &cifmt);
+    unsigned char rgba[16 * 16 * 4];
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    GLenum ferr = glGetError();
+    glTexParameteri(GL_TEXTURE_2D, X_DEPTH_TEXTURE_MODE, GL_LUMINANCE);
+    glTexParameteri(GL_TEXTURE_2D, X_TEXTURE_COMPARE_MODE, X_COMPARE_R_TO_TEXTURE);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_TEXTURE_2D);
+    rquad(0, 20, 16, 36, 0.75f);                    /* nearer than 0.75 on the left: in shadow */
+    unsigned s0 = px(3, 28), s1 = px(12, 28);
+    printf("    (깊이 %g, %g)\n", depths[2 * 16 + 2], depths[2 * 16 + 12]);
+    check(cerr == GL_NO_ERROR && fabsf(depths[2 * 16 + 2] - 0.5f) < 0.001f && depths[2 * 16 + 12] > 0.999f &&
+              cifmt == X_DEPTH_COMPONENT24 && ferr == GL_INVALID_OPERATION && s0 == 0 && s1 == 0xFFFFFF,
+          "깊이 버퍼에서 glCopyTexImage2D로 그림자 지도 만들기, 깊이로 읽기");
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &td);
+    glDeleteTextures(1, &t2);
+
+    /* coordinates divided by q per pixel: s/q goes 0 to 1 but faster at first */
+    reset();
+    static const unsigned char rg[8] = { 255, 0, 0, 255, 0, 255, 0, 255 };
+    GLuint tq = tex2(2, 1, GL_RGBA, GL_UNSIGNED_BYTE, rg);
+    glBegin(GL_QUADS);
+    glTexCoord4f(0, 0, 0, 1), glVertex2f(0, 10);
+    glTexCoord4f(3, 0, 0, 3), glVertex2f(80, 10);
+    glTexCoord4f(3, 3, 0, 3), glVertex2f(80, 20);
+    glTexCoord4f(0, 1, 0, 1), glVertex2f(0, 20);
+    glEnd();
+    /* s/q = 3f/(1+2f): one half at f = 1/4, x = 20 */
+    unsigned q0 = px(17, 15), q1 = px(23, 15), q2 = px(38, 15);
+    glDeleteTextures(1, &tq);
+    glDisable(GL_TEXTURE_2D);
+    report("q 17", q0, 0xFF0000);
+    report("q 23", q1, 0x00FF00);
+    check(q0 == 0xFF0000 && q1 == 0x00FF00 && q2 == 0x00FF00 && glGetError() == GL_NO_ERROR,
+          "q로 화소마다 나누는 투영 텍스처 좌표");
+}
+
 static void s3tc_checks(void)
 {
     PFCTI cti = (PFCTI)gp("glCompressedTexImage2D");
@@ -1351,7 +1711,7 @@ static int run(void)
           "wglCreateContext, wglMakeCurrent");
     const char *ver = (const char *)glGetString(GL_VERSION), *ven = (const char *)glGetString(GL_VENDOR);
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
-    check(ver && ver[0] == '1' && ver[1] == '.' && ven && ext, "glGetString: 버전 1.x, 만든 곳, 확장 목록");
+    check(ver && ver[0] == '1' && ver[1] == '.' && ver[2] == '5' && ven && ext, "glGetString: 버전 1.5, 만든 곳, 확장 목록");
     if (ver && ven) printf("    %s / %s / %s\n", ven, (const char *)glGetString(GL_RENDERER), ver);
     GLint vp[4] = { 0, 0, 0, 0 };
     glGetIntegerv(GL_VIEWPORT, vp);
@@ -2056,6 +2416,7 @@ static int run(void)
     combine_checks();
     s3tc_checks();
     gl15_checks();
+    tex_target_checks();
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();

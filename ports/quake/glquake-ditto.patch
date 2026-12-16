@@ -726,6 +726,25 @@ index 43c20ca..2dc7c16 100644
  #include "conproc.h"
  #include "quakedef.h"
  
+diff --git a/console.c b/console.c
+index cad58f8..f4d4912 100644
+--- a/console.c
++++ b/console.c
+@@ -353,11 +353,12 @@ Con_DebugLog
+ void Con_DebugLog(char *file, char *fmt, ...)
+ {
+     va_list argptr; 
+-    static char data[1024];
++    static char data[4096];	// Ditto port: was 1024, smaller than a Con_Printf message (4096);
++				// a long GL_EXTENSIONS line overran it into the console's variables
+     int fd;
+     
+     va_start(argptr, fmt);
+-    vsprintf(data, fmt, argptr);
++    _vsnprintf(data, sizeof(data) - 1, fmt, argptr);	// the last byte stays 0
+     va_end(argptr);
+     fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0666);
+     write(fd, data, strlen(data));
 diff --git a/ditto_port.h b/ditto_port.h
 new file mode 100644
 index 0000000..d4ceab6

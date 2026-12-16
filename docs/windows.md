@@ -113,7 +113,7 @@ $ dcave.exe                    # 창 시스템 안에서: 시작 메뉴의 "빛 
 $ dcave.exe --bench 120 --seed 3   # 창 없이 걷고 그림 해시만
 ```
 
-## OpenGL 1.1 (opengl32, glu32)
+## OpenGL 1.1~1.5 (opengl32, glu32)
 
 ![OpenGL판 빛 동굴이 Ditto의 창 시스템 안에서 도는 모습](img/dcave-gl.png)
 
@@ -155,24 +155,34 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
 
 1.1 다음 판의 기능은 실제 윈도우 드라이버처럼 `wglGetProcAddress`로 줍니다. 같은
 함수를 1.x 정식 이름(`glBlendEquation`)과 확장 이름(`glBlendEquationEXT`) 둘 다로
-찾을 수 있고, `glGetString(GL_EXTENSIONS)`에도 적혀 있습니다. 한 판이 통째로 다
-들어가기 전까지 `GL_VERSION`은 1.1로 둡니다.
+찾을 수 있고, `glGetString(GL_EXTENSIONS)`에도 적혀 있습니다. 1.2부터 1.5까지가
+선택 사항인 이미징 부분 집합(색 표, 합성곱, 히스토그램)만 빼고 다 들어 있어서
+`GL_VERSION`은 1.5입니다.
 
-- **1.2**: 묶음 픽셀 형식(`5_6_5`, `4_4_4_4_REV`, `8_8_8_8`, `2_10_10_10_REV` 등
+- **1.2**: 3D 텍스처(`glTexImage3D`·`glTexSubImage3D`·`glCopyTexSubImage3D`, r 좌표로
+  층을 고르고 층 사이도 선형 보간, r 감싸기, 3D 밉맵 자동 생성, 이미지 건너뛰기와 높이
+  저장 옵션, 대리 텍스처), 묶음 픽셀 형식(`5_6_5`, `4_4_4_4_REV`, `8_8_8_8`, `2_10_10_10_REV` 등
   12가지, 올리기와 읽기 모두), BGRA, 가장자리 고정, 기본·최대 밉맵 단계와 LOD 범위,
   반사광 따로 더하기(`GL_SEPARATE_SPECULAR_COLOR`), 법선 크기 맞추기,
   `glDrawRangeElements`, 블렌드 상수 색과 식(최소, 최대, 빼기, 거꾸로 빼기)
 - **1.3**: 텍스처 유닛 2개(`GL_ARB_multitexture`, GLQuake가 쓰는
-  `GL_SGIS_multitexture`도), 테두리 고정과 테두리 색, 전치 행렬
+  `GL_SGIS_multitexture`도), 큐브맵(여섯 면, 방향 벡터로 면 고르기, 하늘 상자와
+  반사에 쓰는 `GL_NORMAL_MAP`·`GL_REFLECTION_MAP` 좌표 생성), 테두리 고정과 테두리 색, 전치 행렬
   (`glLoadTransposeMatrixf`), 샘플 커버리지 값
 - **1.4**: 거울 반복(`GL_MIRRORED_REPEAT`), LOD 치우침(텍스처별, 유닛별),
   `glBlendFuncSeparate`, 보조 색(`glSecondaryColor3f`, 배열도), 안개 좌표
   (`glFogCoordf`, 배열도), `glWindowPos`, 거리에 따라 작아지는 점
-  (`glPointParameterfv`), `glMultiDrawArrays`·`glMultiDrawElements`, 밉맵 자동 생성
+  (`glPointParameterfv`), `glMultiDrawArrays`·`glMultiDrawElements`, 밉맵 자동 생성,
+  깊이 텍스처와 그림자 비교(`GL_ARB_depth_texture`, `GL_ARB_shadow`: 깊이 버퍼를
+  `glCopyTexImage2D`로 그림자 지도로 떠서 r과 비교, 선형 거르기면 네 텍셀의 비교를
+  섞는 PCF, 결과를 밝기·세기·알파로)
 - **1.5**: 버퍼 객체(`GL_ARB_vertex_buffer_object`: `glGenBuffers`, `glBufferData`,
   `glBufferSubData`, `glMapBuffer` 등 11개, 정점·법선·색·텍스처 좌표 배열과
   `glDrawElements`의 번호를 버퍼 안의 위치로 읽음), 가림 질의
-  (`GL_ARB_occlusion_query`: 깊이 검사를 통과한 화소 수를 셈)
+  (`GL_ARB_occlusion_query`: 깊이 검사를 통과한 화소 수를 셈), 그림자 비교 함수
+  여덟 가지(`GL_EXT_shadow_funcs`)
+- **투영 텍스처**: 텍스처 좌표의 q를 화소마다 나눠서, 손전등이나 그림자 지도를
+  장면에 비추는 투영 텍스처가 원근에 맞게 나옵니다
 - **텍스처 결합(1.3)**: `GL_COMBINE` 환경의 여덟 가지 식(바꾸기, 곱하기, 더하기,
   부호 있게 더하기, 보간, 빼기, `DOT3_RGB`·`DOT3_RGBA`로 하는 범프 매핑), 색과 알파를
   따로, 소스 셋과 피연산자, 배율 1·2·4, 다른 유닛의 텍스처를 쓰는 crossbar
@@ -180,6 +190,11 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
   `glGetCompressedTexImage`, S3TC의 DXT1(알파 있는 것과 없는 것)·DXT3·DXT5.
   올린 바이트를 그대로 갖고 있다가 돌려주고, 그릴 때는 풀어서 씁니다
 - **wgl**: `wglSwapIntervalEXT`, `wglGetExtensionsStringARB`
+- **확장 목록 길이 제한**: 확장 이름은 오래된 것부터 적습니다. 1990년대 후반
+  게임 가운데는 이 목록을 고정 크기 버퍼에 베끼다가 목록이 길면 메모리를 넘어
+  쓰는 것이 있습니다(원래 GLQuake의 `-condebug` 로그는 1,024바이트). 당시
+  드라이버의 "확장 제한" 설정처럼 `DITTO_GL_EXTENSIONS_LIMIT=300`을 주면 300바이트
+  안에 드는 이름까지만 알려 줍니다. 함수는 `wglGetProcAddress`로 그대로 찾을 수 있습니다
 - 그 밖에 `GL_EXT_compiled_vertex_array`(`glLockArraysEXT`), `GL_EXT_texture_env_add`,
   `GL_EXT_texture_object`, `GL_EXT_vertex_array`처럼 1990년대 후반 게임이 찾던 것들
 
@@ -193,12 +208,14 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
 24비트 정수입니다. 정확한 길과의 차이는 255단계 중 한두 단계이고,
 `DITTO_GL_EXACT=1`을 주면 모든 화소가 정확한 길을 탑니다.
 
-`glcheck.exe`(`user/w64/test/glcheck.c`)가 122가지를 그려서 `glReadPixels`로
+`glcheck.exe`(`user/w64/test/glcheck.c`)가 144가지를 그려서 `glReadPixels`로
 읽어 맞춰 봅니다. 공유 변에 빈틈이나 두 번 칠한 화소가 없는지, 깊이 값,
 밉맵 단계 선택, 빛의 세기, 안개, 리스트, 배열, 스텐실 그림자 볼륨, 클리핑 평면,
 멀티텍스처, 누적 버퍼, 선택 모드의 맞은 기록, 피드백 값, 이밸류에이터 곡면,
 픽셀 전송, 앞 버퍼, 묶음 픽셀, 거울 반복과 테두리 색, LOD 치우침, 블렌드 식,
-보조 색과 반사광, 안개 좌표, 점 감쇠, 텍스처 결합과 DOT3, DXT 블록 풀기 같은 것들입니다. 빠른 길과 정확한 길(`DITTO_GL_EXACT=1`) 모두,
+보조 색과 반사광, 안개 좌표, 점 감쇠, 텍스처 결합과 DOT3, DXT 블록 풀기, 버퍼 객체,
+가림 질의, 3D 텍스처의 층, 큐브맵의 여섯 면, 반사 좌표, 그림자 비교와 PCF,
+투영 좌표 같은 것들입니다. 빠른 길과 정확한 길(`DITTO_GL_EXACT=1`) 모두,
 호스트에서도 Ditto 안에서도 통과합니다(`make check-pe`).
 
 ### OpenGL판 "빛 동굴"
@@ -231,7 +248,7 @@ QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터
 ```sh
 $ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (OpenGL 판)"
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
-$ glcheck.exe                          # OpenGL 검사 130가지
+$ glcheck.exe                          # OpenGL 검사 144가지
 ```
 
 ### GLQuake
@@ -364,7 +381,8 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 솔직하게 적습니다.
 
 - **DirectX, Vulkan, OpenGL 2.0 이상**: 없습니다. OpenGL은 1.1 전체와
-  1.2~1.5의 대부분을 CPU로 그립니다(위). 3D 텍스처, 큐브맵, 깊이 텍스처, 색 번호 모드, 셰이더는 아직 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
+  1.2~1.5를 CPU로 그립니다(위). 색 번호 모드와 셰이더(2.0의 GLSL, ARB 어셈블리
+  셰이더)는 아직 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
   가속도 없어서 빠르지 않습니다.
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,
