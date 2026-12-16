@@ -19,7 +19,8 @@ the three game DLLs.  Q3_GAME holds baseoa/ with OpenArena's data
 2. Ditto, from its serial shell, with the files the timedemo opened on an
    ext4 disk: the same demo plays to the end with the same frame count.
 3. Ditto's screen: ioquake3 started from a terminal of the window system
-   opens its own window and draws the level in it.
+   opens its own window and draws the level in it; keys and the mouse
+   sent through QEMU turn the view and walk.
 
 SPDX-License-Identifier: MIT
 """
@@ -200,6 +201,50 @@ def serial_runs(kernel, initrd, img, want):
         m.close()
 
 
+def view(m, box):
+    px = wintest.pixels(m)
+    return {(x, y): px(x, y) for x in range(box[0], box[2], 4) for y in range(box[1], box[3] - 90, 4)}
+
+
+def changed(a, b):
+    return sum(a[k] != b[k] for k in a) / len(a)
+
+
+def play(m, box):
+    """the window takes the keyboard and the mouse: the left arrow (+left)
+    and the mouse turn the view, the up arrow (+forward) walks.  The sky and
+    the lights move by themselves, so each change is weighed against how
+    much the view changes in the same time with no input; the status bar at
+    the bottom (health, armour, the weapon) is left out"""
+    time.sleep(10)
+    a = view(m, box)
+    time.sleep(10)
+    b = view(m, box)
+    idle = changed(a, b)
+    m.cmd("sendkey left 1500")
+    time.sleep(12)
+    c = view(m, box)
+    turn = changed(b, c)
+    check("ioquake3_left_arrow_turns_the_view", turn > max(0.6, idle + 0.25),
+          ["%.0f%% changed after the left arrow, %.0f%% with no input" % (turn * 100, idle * 100)])
+    for _ in range(12):
+        m.cmd("mouse_move 40 0")
+        time.sleep(0.4)
+    time.sleep(12)
+    d = view(m, box)
+    look = changed(c, d)
+    check("ioquake3_mouse_turns_the_view", look > max(0.6, idle + 0.25),
+          ["%.0f%% changed after moving the mouse, %.0f%% with no input" % (look * 100, idle * 100)])
+    m.cmd("sendkey up 2500")
+    time.sleep(12)
+    e = view(m, box)
+    walk = changed(d, e)
+    check("ioquake3_up_arrow_walks", walk > max(0.4, idle + 0.15),
+          ["%.0f%% changed after the up arrow, %.0f%% with no input" % (walk * 100, idle * 100)])
+    print("      입력 없이 %.0f%%, 왼쪽 화살표 %.0f%%, 마우스 %.0f%%, 위 화살표 %.0f%% 바뀜"
+          % (idle * 100, turn * 100, look * 100, walk * 100))
+
+
 def screen_runs(kernel, initrd, img, keep):
     print("Ditto (화면):")
     with tempfile.TemporaryDirectory(prefix="q3test.") as tmp:
@@ -261,6 +306,8 @@ def screen_runs(kernel, initrd, img, keep):
                   ["%.0f%% of the window changed from the first look, %d colours" % (frac * 100, ncols)])
             if box:
                 print("      창 %dx%d, 처음에서 %.0f%% 바뀜, 색 %d가지" % (box[2] - box[0], box[3] - box[1], frac * 100, ncols))
+            if ok:
+                play(m, box)
         finally:
             m.stop()
 
@@ -269,6 +316,7 @@ def main():
     kernel, initrd, winrun, out, game = map(os.path.abspath, sys.argv[1:6])
     keep = os.environ.get("Q3_KEEP")
     host_only = "--host" in sys.argv[6:]
+    no_serial = "--no-serial" in sys.argv[6:]          # for working on the screen part
     with tempfile.TemporaryDirectory(prefix="q3test.") as tmp:
         run_dir, demo, frames, files = host_runs(winrun, out, game, tmp)
         if keep:
@@ -277,7 +325,8 @@ def main():
                 shutil.copy(shot, os.path.join(os.path.abspath(keep), "q3test-host.tga"))
         if not host_only:
             img = ext4_image(run_dir, demo, files, tmp)
-            serial_runs(kernel, initrd, img, frames)
+            if not no_serial:
+                serial_runs(kernel, initrd, img, frames)
             screen_runs(kernel, initrd, img, keep and os.path.join(os.path.abspath(keep), "ioquake3-ditto.ppm"))
     print("q3test: 통과 %d개, 실패 %d개" % (results.count(True), results.count(False)))
     sys.exit(0 if all(results) else 1)
