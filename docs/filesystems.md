@@ -11,8 +11,10 @@ Ditto는 자기 파일 시스템 DittoFS 말고도 다른 운영 체제가 쓰�
 | 가상 기계의 virtio 디스크 | `/dev/vda`, `/dev/vdb` ... | `drivers/virtio_blk.c` |
 | PC의 SATA 디스크·SSD | `/dev/sda`, `/dev/sdb` ... | `drivers/ahci.c` |
 | SATA CD·DVD 드라이브 (읽기 전용) | `/dev/sr0` ... | `drivers/ahci.c` |
+| NVMe SSD (M.2, PCIe) | `/dev/nvme0n1`, `/dev/nvme1n1` ... | `drivers/nvme.c` |
 
-파티션은 뒤에 번호가 붙습니다(`/dev/sda1`). MBR과 GPT를 읽습니다.
+파티션은 뒤에 번호가 붙습니다(`/dev/sda1`, 이름이 숫자로 끝나면 `p`를 넣어
+`/dev/nvme0n1p1`). MBR과 GPT를 읽습니다. 리눅스와 같은 이름입니다.
 
 AHCI 드라이버는 회사에 상관없이 PCI 분류(01:06:01)로 컨트롤러를 찾습니다.
 2008년쯤 이후의 PC, QEMU의 q35 기계, VirtualBox와 VMware의 SATA 컨트롤러가
@@ -22,11 +24,37 @@ LBA의 DMA 명령으로, CD는 ATAPI 패킷의 SCSI READ(10)으로 읽고 2048�
 512바이트 섹터로 나눠 줍니다. 명령이 실패하거나 10초 넘게 걸리면 포트를 다시
 켜고 EIO를 돌려줍니다. 인터럽트가 사라져도 100ms마다 살피므로 멈추지 않습니다.
 
-아직 없는 것: NVMe SSD, RAID("Intel RST") 모드, 4K 논리 섹터 디스크, 핫플러그,
+아직 없는 것: RAID("Intel RST") 모드, SATA의 4K 논리 섹터 디스크, 핫플러그,
 명령 여러 개를 한꺼번에(NCQ), USB 저장 장치. `make check-ahci`가 QEMU의 ICH9
 AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만들기와 쓰기(호스트의
 `fsck.dittofs`와 `dfs.py`로 확인), 다시 부팅해서 읽기, q35 기계와 빈 CD
 드라이브를 시험합니다. 실제 PC로는 아직 확인하지 못했습니다.
+
+### NVMe
+
+요즘 노트북과 데스크톱의 M.2 SSD는 SATA가 아니라 NVMe로 말합니다. Ditto의 NVMe
+드라이버는 PCI 분류(01:08:02)로 컨트롤러를 찾으니 회사(삼성, WD, SK하이닉스,
+인텔...)에 상관없습니다. 컨트롤러를 멈췄다가 관리용 큐를 메모리에 놓고 다시
+켜고, 신원(IDENTIFY)을 물어 모델, 일련번호, 펌웨어, 쓰기 캐시를 알아낸 뒤 읽기
+쓰기용 큐 한 쌍(64칸)을 만듭니다. 이름공간(namespace)마다 디스크 하나가 생깁니다.
+
+- 블록 크기는 512바이트와 4096바이트(요즘 SSD의 "4Kn")를 모두 압니다. 4K
+  디스크에 512바이트 단위로 쓰면 드라이버가 블록을 읽어 그 부분만 바꿔 다시
+  씁니다. 그보다 큰 블록이나 블록마다 붙는 메타데이터 형식은 아직 거절합니다.
+- 한 번에 64 KiB까지 PRP 목록으로 보냅니다. 인터럽트가 없거나 사라져도 10ms마다
+  완료 큐를 살피고, 30초 안에 끝나지 않은 명령은 EIO로 돌려줍니다.
+- `sync`는 쓰기 캐시가 있는 SSD에 FLUSH를 보냅니다. 끌 때(`poweroff`,
+  `reboot`)는 정상 종료(CC.SHN)를 알려 SSD가 캐시와 자기 표를 정리하게 합니다.
+  그렇지 않으면 다음에 켤 때 SSD가 갑작스러운 정전으로 여기고 복구합니다.
+
+`make check-nvme`가 QEMU의 NVMe 컨트롤러 두 개로 512바이트 디스크(파티션 포함)
+읽기, 4K 디스크에 DittoFS 만들기와 쓰기(호스트의 `fsck.dittofs`, `dfs.py`로
+확인), `dd`로 블록 경계에 걸친 몇 바이트 쓰기(호스트에서 그 자리와 앞뒤가 맞는지
+확인), 정상 종료 메시지, CPU 네 개에서 동시에 두 파일 쓰기, q35 기계를
+시험합니다. 실제 SSD로는 아직 확인하지 못했습니다.
+
+아직 없는 것: 여러 큐(CPU마다 하나), MSI-X 인터럽트, TRIM(DSM), 전원 상태 관리,
+여러 이름공간을 쓰는 공유 SSD 기능.
 
 | 파일 시스템 | 읽기 | 쓰기 | 주로 쓰는 곳 | 시험 상대 |
 |---|---|---|---|---|
@@ -122,5 +150,8 @@ own tools has been tried yet.
 Disks: virtio-blk (`/dev/vda`...) and SATA through any AHCI controller
 (`/dev/sda`... for disks and SSDs, `/dev/sr0`... for read-only CD/DVD
 drives). `make check-ahci` tests reads, partitions, a CD, DittoFS writes
-checked on the host, and a q35 machine. Not yet: NVMe, RAID mode, 4Kn
-disks, NCQ, USB storage.
+checked on the host, and a q35 machine. NVMe SSDs (`/dev/nvme0n1`,
+partitions `/dev/nvme0n1p1`) with 512-byte or 4096-byte blocks, writes of
+less than a block done by read-modify-write, FLUSH on sync and a normal
+shutdown on poweroff; `make check-nvme` tests them. Not yet: RAID mode,
+4Kn SATA disks, NCQ, multiple NVMe queues, MSI-X, TRIM, USB storage.

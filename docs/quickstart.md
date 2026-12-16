@@ -148,7 +148,7 @@ PC의 부팅 메뉴(보통 켤 때 F12, F11, Esc 중 하나)에서 USB를 고릅
 - 랜카드는 인텔 PRO/1000(e1000, 82574L) 계열만 압니다.
 - SATA 디스크와 CD 드라이브는 AHCI로 보입니다(`/dev/sda`, `/dev/sr0`). BIOS
   설정에서 SATA 모드가 RAID나 "Intel RST"로 되어 있으면 보이지 않으니 AHCI로
-  바꿔야 합니다. NVMe SSD는 아직 모릅니다. 어느 경우든 Ditto 자체는 램디스크로
+  바꿔야 합니다. M.2 NVMe SSD는 `/dev/nvme0n1`로 보입니다. 어느 경우든 Ditto 자체는 램디스크로
   돌기 때문에 셸까지는 뜹니다. **PC 디스크에 쓰기 전에는 꼭 백업하세요.**
   `mount`만 하고 읽기만 해 보는 것을 권합니다.
 - 키보드는 PS/2입니다. USB 키보드는 PC 설정의 "USB legacy support"가 켜져

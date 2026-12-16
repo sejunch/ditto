@@ -10,6 +10,19 @@
 #include <arch/cpu.h>
 #include <arch/io.h>
 
+static void (*shutdown_fns[8])(void);
+static int nshutdown;
+
+void power_on_shutdown(void (*fn)(void))
+{
+    if (nshutdown < (int)(sizeof shutdown_fns / sizeof shutdown_fns[0])) shutdown_fns[nshutdown++] = fn;
+}
+
+void power_shutdown_devices(void)
+{
+    for (int i = 0; i < nshutdown; i++) shutdown_fns[i]();
+}
+
 void machine_reboot(void)
 {
     cli();

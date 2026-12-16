@@ -7,7 +7,7 @@
  * its own help in that language.
  *
  *   files.c   ls cat cp mv rm mkdir rmdir ln touch chmod stat readlink
- *             basename dirname du find realpath
+ *             basename dirname du find realpath dd
  *   text.c    head tail wc sort uniq grep tr cut tee seq yes more rev
  *   sed.c     sed (listed in text.c's table)
  *   util.c    echo printf test [ pwd xargs

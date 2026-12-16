@@ -73,7 +73,10 @@ static void add_partition(struct blkdev *disk, int no, uint64_t start, uint64_t 
     if (len > disk->nsectors - start) len = disk->nsectors - start;
     struct blkdev *p = kzalloc(sizeof *p);
     if (!p) return;
-    snprintf(p->name, sizeof p->name, "%s%d", disk->name, no);
+    /* nvme0n1 -> nvme0n1p1, as Linux names them: a digit then a digit reads badly */
+    size_t dl = strlen(disk->name);
+    bool digit = dl && disk->name[dl - 1] >= '0' && disk->name[dl - 1] <= '9';
+    snprintf(p->name, sizeof p->name, digit ? "%sp%d" : "%s%d", disk->name, no);
     p->dev = disk->dev + (uint64_t)no;
     p->start = start;
     p->nsectors = len;

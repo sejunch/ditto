@@ -929,7 +929,10 @@ int64_t sys_reboot(int magic1, int magic2, uint32_t cmd, void *arg)
     if (cred()->euid != 0) return -EPERM;
     if (magic1 != (int)0xfee1dead) return -EINVAL;
     /* Ditto writes the disks out before the power goes, whoever forgot to. */
-    if (cmd == 0x01234567 || cmd == 0x4321FEDC || cmd == 0xCDEF0123) vfs_sync_all();
+    if (cmd == 0x01234567 || cmd == 0x4321FEDC || cmd == 0xCDEF0123) {
+        vfs_sync_all();
+        power_shutdown_devices();
+    }
     switch (cmd) {
     case 0x01234567:                    /* RESTART */
         printk("reboot: restarting\n");

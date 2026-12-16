@@ -59,5 +59,6 @@ void blk_describe_partitions(struct sbuf *s);       /* /proc/partitions */
 /* drivers */
 void virtio_blk_init(void);
 void ahci_init(void);
+void nvme_init(void);
 
 #endif

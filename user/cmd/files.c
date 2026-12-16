@@ -1649,6 +1649,254 @@ static int find_main(int argc, char **argv)
     return f_rc;
 }
 
+/* ---- dd: copy blocks, the way disk images are written ---- */
+
+/* 512, 4k, 1M, 2G, 1MB (1000*1000), 2x512; false on nonsense. */
+static bool dd_number(const char *s, unsigned long long *out)
+{
+    unsigned long long total = 1;
+    for (;;) {
+        char *end;
+        errno = 0;
+        unsigned long long v = strtoull(s, &end, 10);
+        if (end == s || errno) return false;
+        unsigned long long mul = 1;
+        const char *suf = end;
+        if (*suf == 'c') { mul = 1; suf++; }
+        else if (*suf == 'w') { mul = 2; suf++; }
+        else if (*suf == 'b') { mul = 512; suf++; }
+        else if (*suf && strchr("kKMGT", *suf)) {
+            int shift = *suf == 'T' ? 40 : *suf == 'G' ? 30 : *suf == 'M' ? 20 : 10;
+            unsigned long long p1000 = *suf == 'T' ? 1000000000000ull : *suf == 'G' ? 1000000000ull
+                                     : *suf == 'M' ? 1000000ull : 1000ull;
+            suf++;
+            if (*suf == 'B') { mul = p1000; suf++; }
+            else {
+                if (*suf == 'i' && suf[1] == 'B') suf += 2;
+                mul = 1ull << shift;
+            }
+        }
+        total *= v * mul;
+        if (*suf == 'x') {
+            s = suf + 1;
+            continue;
+        }
+        if (*suf) return false;
+        *out = total;
+        return true;
+    }
+}
+
+static double dd_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void dd_bytes(char *out, size_t n, unsigned long long b)
+{
+    if (b >= 1000ull * 1000 * 1000) snprintf(out, n, "%.1f GB", (double)b / 1e9);
+    else if (b >= 1000ull * 1000) snprintf(out, n, "%.1f MB", (double)b / 1e6);
+    else if (b >= 1000) snprintf(out, n, "%.1f kB", (double)b / 1e3);
+    else snprintf(out, n, "%llu B", b);
+}
+
+struct dd_stats { unsigned long long in_full, in_part, out_full, out_part, bytes; double start; };
+
+static void dd_report(const struct dd_stats *st, int level)
+{
+    if (level == 0) return;
+    if (level >= 1) {
+        fprintf(stderr, TR("%llu+%llu 레코드 들어옴\n%llu+%llu 레코드 나감\n", "%llu+%llu records in\n%llu+%llu records out\n"),
+                st->in_full, st->in_part, st->out_full, st->out_part);
+    }
+    if (level >= 2) {
+        double secs = dd_now() - st->start;
+        char h[32], r[32];
+        dd_bytes(h, sizeof h, st->bytes);
+        dd_bytes(r, sizeof r, secs > 0 ? (unsigned long long)((double)st->bytes / secs) : 0);
+        fprintf(stderr, TR("%llu 바이트 (%s) 복사함, %.3f 초, %s/s\n", "%llu bytes (%s) copied, %.3f s, %s/s\n"),
+                st->bytes, h, secs, r);
+    }
+}
+
+/* read() until n bytes or the end: a pipe gives what it has. */
+static ssize_t dd_read(int fd, char *buf, size_t n, bool full)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return got ? (ssize_t)got : -1;
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+        if (!full) break;
+    }
+    return (ssize_t)got;
+}
+
+static bool dd_write(int fd, const char *buf, size_t n)
+{
+    while (n) {
+        ssize_t w = write(fd, buf, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        buf += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+static int dd_main(int argc, char **argv)
+{
+    const char *in = NULL, *out = NULL;
+    unsigned long long ibs = 512, obs = 512, count = ~0ull, skip = 0, seek = 0;
+    bool notrunc = false, fsync_end = false, pad = false, noerror = false, fullblock = false;
+    bool count_bytes = false, skip_bytes = false, seek_bytes = false;
+    int level = 2;          /* status: 2 all, 1 no speed line, 0 none, 3 progress */
+    for (int i = 1; i < argc; i++) {
+        char *a = argv[i];
+        char *eq = strchr(a, '=');
+        if (!eq) diex(1, TR("알 수 없는 인자입니다: %s (이름=값 꼴로 씁니다)", "unexpected argument: %s (use name=value)"), a);
+        *eq = 0;
+        const char *v = eq + 1;
+        unsigned long long num = 0;
+        bool is_num = dd_number(v, &num);
+        if (!strcmp(a, "if")) in = v;
+        else if (!strcmp(a, "of")) out = v;
+        else if (!strcmp(a, "bs") && is_num && num) ibs = obs = num;
+        else if (!strcmp(a, "ibs") && is_num && num) ibs = num;
+        else if (!strcmp(a, "obs") && is_num && num) obs = num;
+        else if (!strcmp(a, "count") && is_num) count = num;
+        else if (!strcmp(a, "skip") && is_num) skip = num;
+        else if (!strcmp(a, "seek") && is_num) seek = num;
+        else if (!strcmp(a, "status")) {
+            if (!strcmp(v, "none")) level = 0;
+            else if (!strcmp(v, "noxfer")) level = 1;
+            else if (!strcmp(v, "progress")) level = 3;
+            else diex(1, TR("status는 none, noxfer, progress 중 하나입니다", "status is none, noxfer or progress"));
+        } else if (!strcmp(a, "conv") || !strcmp(a, "iflag") || !strcmp(a, "oflag")) {
+            char *list = strdup(v);
+            for (char *w = strtok(list, ","); w; w = strtok(NULL, ",")) {
+                if (!strcmp(w, "notrunc")) notrunc = true;
+                else if (!strcmp(w, "fsync") || !strcmp(w, "fdatasync")) fsync_end = true;
+                else if (!strcmp(w, "sync")) pad = true;
+                else if (!strcmp(w, "noerror")) noerror = true;
+                else if (!strcmp(w, "fullblock")) fullblock = true;
+                else if (!strcmp(w, "count_bytes")) count_bytes = true;
+                else if (!strcmp(w, "skip_bytes")) skip_bytes = true;
+                else if (!strcmp(w, "seek_bytes")) seek_bytes = true;
+                else if (!strcmp(w, "direct") || !strcmp(w, "dsync") || !strcmp(w, "nocreat")) { }
+                else diex(1, TR("모르는 %s 값입니다: %s", "unknown %s value: %s"), a, w);
+            }
+            free(list);
+        } else {
+            diex(1, TR("알 수 없는 인자이거나 값이 틀렸습니다: %s=%s", "bad operand: %s=%s"), a, v);
+        }
+    }
+    int ifd = 0, ofd = 1;
+    if (in && (ifd = open(in, O_RDONLY)) < 0) diee(1, "%s", in);
+    if (out) {
+        int fl = O_WRONLY | O_CREAT;
+        if (!notrunc && !seek) fl |= O_TRUNC;
+        if ((ofd = open(out, fl, 0666)) < 0) diee(1, "%s", out);
+        if (!notrunc && seek) {
+            struct stat st;
+            if (fstat(ofd, &st) == 0 && S_ISREG(st.st_mode))
+                ftruncate(ofd, (off_t)(seek_bytes ? seek : seek * obs));
+        }
+    }
+    char *buf = malloc(ibs > obs ? ibs : obs);
+    char *obuf = ibs == obs ? buf : malloc(obs);
+    if (!buf || !obuf) diex(1, TR("메모리가 모자랍니다", "out of memory"));
+
+    unsigned long long skip_at = skip_bytes ? skip : skip * ibs;
+    if (skip_at && lseek(ifd, (off_t)skip_at, SEEK_SET) < 0) {
+        /* a pipe: read and drop */
+        for (unsigned long long left = skip_at; left;) {
+            size_t n = left < ibs ? (size_t)left : (size_t)ibs;
+            ssize_t r = dd_read(ifd, buf, n, true);
+            if (r <= 0) break;
+            left -= (unsigned long long)r;
+        }
+    }
+    unsigned long long seek_at = seek_bytes ? seek : seek * obs;
+    if (seek_at && lseek(ofd, (off_t)seek_at, SEEK_SET) < 0) diee(1, "%s", out ? out : TR("표준 출력", "stdout"));
+
+    struct dd_stats st = { 0, 0, 0, 0, 0, dd_now() };
+    double last = st.start;
+    size_t pending = 0;         /* bytes in obuf, when ibs != obs */
+    unsigned long long left = count_bytes ? count : ~0ull, blocks = 0;
+    int rc = 0;
+    while ((count_bytes ? left > 0 : blocks < count)) {
+        size_t want = (size_t)(count_bytes && left < ibs ? left : ibs);
+        ssize_t r = dd_read(ifd, buf, want, fullblock || ifd != 0);
+        if (r < 0) {
+            warne("%s", in ? in : TR("표준 입력", "stdin"));
+            rc = 1;
+            if (!noerror) break;
+            if (lseek(ifd, (off_t)want, SEEK_CUR) < 0) break;
+            r = 0;
+            if (pad) { memset(buf, 0, want); r = (ssize_t)want; }
+            else continue;
+        }
+        if (r == 0) break;
+        if ((size_t)r == want) st.in_full++;
+        else st.in_part++;
+        if (pad && (size_t)r < ibs) {
+            memset(buf + r, 0, ibs - (size_t)r);
+            r = (ssize_t)ibs;
+        }
+        blocks++;
+        if (count_bytes) left -= (unsigned long long)r < left ? (unsigned long long)r : left;
+        if (ibs == obs) {
+            if (!dd_write(ofd, buf, (size_t)r)) {
+                warne("%s", out ? out : TR("표준 출력", "stdout"));
+                rc = 1;
+                break;
+            }
+            if ((size_t)r == obs) st.out_full++;
+            else st.out_part++;
+        } else {
+            size_t off = 0;
+            while (off < (size_t)r) {
+                size_t take = obs - pending < (size_t)r - off ? obs - pending : (size_t)r - off;
+                memcpy(obuf + pending, buf + off, take);
+                pending += take;
+                off += take;
+                if (pending == obs) {
+                    if (!dd_write(ofd, obuf, obs)) { warne("%s", out); rc = 1; goto done; }
+                    st.out_full++;
+                    pending = 0;
+                }
+            }
+        }
+        st.bytes += (unsigned long long)r;
+        if (level == 3 && dd_now() - last >= 1.0) {
+            last = dd_now();
+            char h[32];
+            dd_bytes(h, sizeof h, st.bytes);
+            fprintf(stderr, TR("\r%llu 바이트 (%s) 복사함, %.0f 초 ", "\r%llu bytes (%s) copied, %.0f s "), st.bytes, h,
+                    last - st.start);
+        }
+    }
+    if (pending) {
+        if (!dd_write(ofd, obuf, pending)) { warne("%s", out); rc = 1; }
+        else st.out_part++;
+    }
+done:
+    if (fsync_end && fsync(ofd) < 0) { warne("%s", out ? out : "fsync"); rc = 1; }
+    if (level == 3) fprintf(stderr, "\n");
+    dd_report(&st, level);
+    if (ofd != 1 && close(ofd) < 0) { warne("%s", out); rc = 1; }
+    return rc;
+}
+
 /* ---- the table ---- */
 
 const struct command files_commands[] = {
@@ -1707,5 +1955,19 @@ const struct command files_commands[] = {
       "  동작: -print  -print0  -delete  -exec 명령 {} ;",
       "Find files.\n  tests: -name -iname -path -type -size -mtime -newer -empty -maxdepth -mindepth ! -o ( )\n"
       "  actions: -print -print0 -delete -exec cmd {} ;" },
+    { "dd", dd_main, "[if=입력] [of=출력] [bs=크기] [count=개수] [skip=N] [seek=N] [conv=...] [status=...]",
+      "블록 단위로 복사합니다. 디스크 이미지를 USB나 디스크에 쓸 때 씁니다.\n"
+      "  if= of=  입력과 출력 (기본 표준 입출력)    bs=4M  한 번에 읽고 쓰는 크기 (ibs= obs= 따로도)\n"
+      "  count=N  N블록만    skip=N  입력의 앞 N블록 건너뛰기    seek=N  출력의 앞 N블록 건너뛰기\n"
+      "  크기: 512, 4k(K), 1M, 2G (1024배), 1MB (1000배), 2x512\n"
+      "  conv=notrunc  출력 파일을 자르지 않기   conv=fsync  끝에 디스크까지 쓰기   conv=sync  모자란 블록은 0으로\n"
+      "  conv=noerror  읽기 오류에도 계속   iflag=fullblock  블록을 끝까지 채워 읽기\n"
+      "  iflag=count_bytes,skip_bytes  oflag=seek_bytes  개수를 바이트로\n"
+      "  status=progress  1초마다 진행    status=none  아무것도 쓰지 않기    status=noxfer  속도 줄 빼기",
+      "Copy blocks, as when writing a disk image.\n"
+      "  if= of= input/output  bs= ibs= obs= block sizes  count= skip= seek= blocks\n"
+      "  sizes: 512 4k 1M 2G (x1024) 1MB (x1000) 2x512\n"
+      "  conv=notrunc,fsync,sync,noerror  iflag=fullblock,count_bytes,skip_bytes  oflag=seek_bytes\n"
+      "  status=progress|none|noxfer" },
     { NULL, NULL, NULL, NULL, NULL },
 };
