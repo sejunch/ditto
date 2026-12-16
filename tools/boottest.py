@@ -11,6 +11,11 @@ usage: boottest.py KERNEL INITRD   (QEMU and QEMU_FLAGS from the environment)
        boottest.py --disk IMAGE    (boot a disk made by tools/mkdisk.py through
                                     the BIOS and Ditto's own boot loader, and
                                     set the command line in its editor)
+       boottest.py --uefi IMAGE    (the same disk through UEFI firmware and
+                                    boot/efi.c; OVMF_CODE and OVMF_VARS name
+                                    the firmware, UEFI_MACHINE the machine,
+                                    UEFI_COPY=1 says the loader was built to
+                                    move the kernel on the way out)
 
 SPDX-License-Identifier: MIT
 """
@@ -18,14 +23,27 @@ import os
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
-disk = sys.argv[2] if sys.argv[1] == "--disk" else None
+uefi = sys.argv[1] == "--uefi"
+disk = sys.argv[2] if sys.argv[1] in ("--disk", "--uefi") else None
 qemu = os.environ.get("QEMU", "qemu-system-x86_64")
 flags = shlex.split(os.environ.get("QEMU_FLAGS", "-m 512M -no-reboot"))
-if disk:
+if uefi:
+    machine = os.environ.get("UEFI_MACHINE", "q35")
+    log_path = os.path.join(os.path.dirname(disk), f"boottest-uefi-{machine}.log")
+    # the firmware writes its variables: give it a copy to write
+    vars_copy = os.path.join(tempfile.mkdtemp(prefix="ditto-uefi-"), "vars.fd")
+    shutil.copy(os.environ["OVMF_VARS"], vars_copy)
+    boot = ["-machine", machine,
+            "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF_CODE']}",
+            "-drive", f"if=pflash,format=raw,file={vars_copy}",
+            "-drive", f"file={disk},format=raw,if={'virtio' if machine == 'q35' else 'ide'},snapshot=on"]
+elif disk:
     log_path = os.path.join(os.path.dirname(disk), "boottest-disk.log")
     boot = ["-drive", f"file={disk},format=raw,if=virtio,snapshot=on"]
 else:
@@ -109,8 +127,34 @@ def ask(name, cmd, expect, timeout=30):
     prompt(10)
 
 
-print("boot: Ditto 이미지로 부팅해서 콘솔에 명령을 쳐 봅니다" + (" (디스크, 자체 부트로더)" if disk else ""))
-if disk:
+print("boot: Ditto 이미지로 부팅해서 콘솔에 명령을 쳐 봅니다" +
+      (f" (UEFI, {machine})" if uefi else " (디스크, 자체 부트로더)" if disk else ""))
+if uefi:
+    # The firmware finds the EFI partition and starts BOOTX64.EFI, which
+    # talks on the serial line through the firmware's console.
+    check("efi_greets", wait_for(rb"Ditto UEFI boot loader", 120) is not None)
+    check("efi_countdown", wait_for(rb"Press E to edit the command line", 30) is not None)
+    proc.stdin.write(b"e")
+    proc.stdin.flush()
+    check("efi_editor", wait_for(rb"Command line \(Enter boots", 10) is not None)
+    # the line from DITTO.CFG: erase it one key at a time, then type ours
+    for _ in range(80):
+        proc.stdin.write(b"\x7f")
+        proc.stdin.flush()
+        time.sleep(0.01)
+    for ch in b"console=ttyS0 hello=uefi\r":
+        proc.stdin.write(bytes([ch]))
+        proc.stdin.flush()
+        time.sleep(0.03)
+    check("efi_reads_files", wait_for(rb"INITRD\.CPI \.\.\. [0-9]+ KiB", 60) is not None)
+    copy = os.environ.get("UEFI_COPY") == "1"
+    check("efi_kernel_place", wait_for(rb"Starting Ditto \(the kernel moves" if copy else rb"Starting Ditto:", 30) is not None)
+    # the kernel gets our line, and where the ACPI tables are
+    check("efi_cmdline", wait_for(rb'command line "console=ttyS0 hello=uefi acpi_rsdp=0x[0-9a-f]+"', 60) is not None)
+    check("efi_memory_map", wait_for(rb"pmm: [0-9]+ MiB free", 30) is not None)
+    check("efi_acpi", wait_for(rb"acpi: rev [0-9]", 30) is not None)
+    check("efi_screen", wait_for(re.escape("1024x768, 32비트 (UEFI GOP)".encode()), 90) is not None)
+elif disk:
     # The loader talks on the serial line too: wait for its countdown,
     # open the editor, clear the line and type our own.
     check("loader_greets", wait_for(rb"Ditto boot loader", 30) is not None)
@@ -150,6 +194,12 @@ send("jobs > /tmp/jobs")
 prompt(10)
 ask("job_control", "grep -c 'sleep 50' /tmp/jobs", r"1")
 ask("files", "mkdir -p /tmp/t && echo 저장 > /tmp/t/f && cat /tmp/t/f", r"저장")
+if uefi and machine == "q35":
+    # Ditto's own FAT driver reads the EFI partition it was started from.
+    ask("esp_mount", "mkdir -p /mnt/esp && mount -t vfat /dev/vda3 /mnt/esp && ls /mnt/esp/EFI/BOOT | grep -ci bootx64",
+        r"1")
+    ask("esp_config", "grep -c timeout= /mnt/esp/DITTO/DITTO.CFG", r"1")
+    ask("esp_umount", "umount /mnt/esp && echo done", r"done")
 
 # A shell that ends is replaced by a new one.
 send("exit")
@@ -166,6 +216,8 @@ except subprocess.TimeoutExpired:
     check("qemu_stopped", False, "QEMU still running 30 s after poweroff")
     proc.kill()
     proc.wait()
+if uefi:
+    shutil.rmtree(os.path.dirname(vars_copy), ignore_errors=True)
 
 print(f"boot: {passed + failed}개 중 {passed}개 통과, {failed}개 실패 (기록: {log_path})")
 sys.exit(1 if failed else 0)

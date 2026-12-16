@@ -1,11 +1,12 @@
 # 부팅
 
-Ditto는 세 가지 방법으로 부팅합니다.
+Ditto는 네 가지 방법으로 부팅합니다.
 
 | 방법 | 명령 | 쓰는 것 |
 |------|------|---------|
 | QEMU에 커널을 바로 | `make run`, `make run-serial` | QEMU의 Multiboot 로더 |
-| 디스크 이미지 | `make disk`, `make run-disk` | BIOS → Ditto 부트로더 (`boot/`) |
+| 디스크 이미지, BIOS | `make disk`, `make run-disk` | BIOS → Ditto 부트로더 (`boot/mbr.S`, `boot/loader.S`) |
+| 같은 디스크 이미지, UEFI | `make disk`, `make check-boot-uefi` | UEFI 펌웨어 → Ditto UEFI 로더 (`boot/efi.c`) |
 | GRUB | `multiboot /ditto.bin` + `module /ditto-initramfs.cpio initramfs` | GRUB |
 
 커널(`build/ditto.bin`)은 Multiboot 1 커널입니다. 그래서 어느 로더로든 같은
@@ -14,7 +15,7 @@ Ditto는 세 가지 방법으로 부팅합니다.
 ## 디스크 이미지와 Ditto 부트로더
 
 ```sh
-make disk                       # build/ditto.img (약 8 MiB)
+make disk                       # build/ditto.img (약 48 MiB)
 make run-disk                   # QEMU가 PC처럼 BIOS로 부팅
 sudo dd if=build/ditto.img of=/dev/sdX bs=4M conv=fsync   # USB 메모리에 쓰기
 ```
@@ -22,9 +23,13 @@ sudo dd if=build/ditto.img of=/dev/sdX bs=4M conv=fsync   # USB 메모리에 쓰
 `make dist`는 이 이미지와 QEMU 실행 스크립트를 `dist/`에 모읍니다
 ([quickstart.md](quickstart.md)).
 
-USB 메모리에 쓰면 BIOS로, 또는 UEFI의 레거시(CSM) 모드로 켜는 PC에서
-부팅됩니다. `dd`는 대상 장치를 통째로 덮어쓰므로 장치 이름을 꼭 확인하세요.
-UEFI만 되는 기계에서 부팅하는 로더는 아직 없습니다.
+USB 메모리에 쓰면 BIOS(또는 UEFI의 레거시 CSM 모드)로 켜는 PC와 UEFI로만
+켜는 PC 모두에서 부팅됩니다. 한 이미지에 두 길이 다 들어 있습니다. BIOS는
+MBR의 코드를, UEFI 펌웨어는 EFI 시스템 파티션의 `\EFI\BOOT\BOOTX64.EFI`를
+실행합니다. `dd`는 대상 장치를 통째로 덮어쓰므로 장치 이름을 꼭 확인하세요.
+
+UEFI의 **보안 부팅(Secure Boot)**이 켜져 있으면 펌웨어가 서명되지 않은
+`BOOTX64.EFI`를 거절합니다. PC 설정에서 보안 부팅을 끄고 켜야 합니다.
 
 ### 이미지의 모양
 
@@ -32,8 +37,22 @@ UEFI만 되는 기계에서 부팅하는 로더는 아직 없습니다.
 LBA 0          MBR (boot/mbr.S)과 파티션 표
 LBA 1..64      2단계 로더 (boot/loader.S, 32 KiB 안)
 1 MiB          파티션 1 (종류 0xDA, 활성): 커널, 그다음 4 KiB 경계에 initramfs
+그 뒤          파티션 3 (종류 0xEF, EFI 시스템 파티션, FAT32 34 MiB 이상):
+                 \EFI\BOOT\BOOTX64.EFI   UEFI 로더 (boot/efi.c)
+                 \DITTO\DITTO.BIN         커널
+                 \DITTO\INITRD.CPI        initramfs
+                 \DITTO\DITTO.CFG         cmdline=... 과 timeout=...
+그 뒤          파티션 2 (종류 0x83, --data를 줄 때만)
 ```
 
+EFI 파티션이 3번 칸을 쓰는 것은 데이터 파티션이 있든 없든 2번
+(`/dev/vda2` 등)으로 남게 하려는 것입니다. 커널과 initramfs가 두 번
+들어가서 이미지가 그만큼 커지지만, 두 로더가 서로를 몰라도 됩니다.
+FAT32는 호스트에 mkfs.fat이나 mtools가 없어도 되도록 `tools/fat32.py`가
+직접 씁니다. 512바이트 클러스터, FAT 두 벌, FSInfo와 6번 섹터의 예비 부트
+섹터까지 마이크로소프트 명세대로이고, `tools/fatcheck.py`(따로 만든
+검사기)와 Ditto 자신의 FAT 드라이버로 확인합니다. Ditto 안에서는
+`mount -t vfat /dev/vda3 /mnt`처럼 열어서 `DITTO.CFG`를 고칠 수 있습니다.
 `tools/mkdisk.py`가 이미지를 만듭니다. 커널 파일의 Multiboot 헤더를 읽어서
 "어디에 몇 바이트를 올리고 어디로 뛸지"를 로더의 헤더에 적어 두기 때문에,
 로더는 시키는 대로 복사만 하면 됩니다. `--data 파일`을 주면 파일 시스템
@@ -72,6 +91,44 @@ LBA 1..64      2단계 로더 (boot/loader.S, 32 KiB 안)
 boot: loader "Ditto boot loader", command line "console=ttyS0"
 ```
 
+### UEFI 로더가 하는 일
+
+`boot/efi.c`는 EDK II나 gnu-efi 없이, 필요한 UEFI 표만 직접 적은 약
+800줄짜리 C 프로그램입니다. clang(윈도우 대상)으로 컴파일하고 lld-link로
+PE 파일(`/subsystem:efi_application`)을 만듭니다.
+
+1. 자기를 읽어 들인 파티션(LoadedImage → SimpleFileSystem)에서
+   `\DITTO\DITTO.CFG`를 읽고, 시간을 세는 동안 `E`를 누르면 명령줄을
+   고칠 수 있게 합니다. 글은 영어입니다. 펌웨어 글꼴에 한글이 없기
+   때문입니다.
+2. 커널의 Multiboot 헤더를 먼저 읽어서, 커널이 들어갈 1 MiB 자리를
+   다른 무엇보다 먼저 잡습니다(AllocatePages, 주소 지정). 펌웨어가 그
+   자리를 이미 쓰고 있으면 빈 쪽만 잡아 두고, 커널은 나중에 옮깁니다.
+3. 커널과 initramfs를 1 GiB 아래에 읽습니다. 커널은 자기 페이지 표를
+   만들기 전에는 처음 1 GiB만 보기 때문입니다.
+4. 그래픽 출력 프로토콜(GOP)로 화면 모드를 고릅니다. 명령줄의
+   `fb=너비x높이`, 없으면 1024x768, 그것도 없으면 지금 모드입니다.
+   프레임버퍼 주소와 색 배치를 Multiboot 정보에 적습니다.
+5. 펌웨어 설정 표에서 ACPI RSDP를 찾아 명령줄에 `acpi_rsdp=0x...`로
+   붙입니다. UEFI PC는 커널이 원래 뒤지던 BIOS 영역에 RSDP를 두지 않아도
+   되기 때문입니다.
+6. 메모리 지도를 받아 ExitBootServices로 펌웨어에서 나옵니다. UEFI의
+   메모리 종류를 Multiboot 종류로 바꾸고(부트 서비스 메모리는 이제 빈
+   메모리), 정렬하고, 이웃한 같은 종류를 합쳐 64칸 안에 넣습니다.
+7. `boot/efitramp.S`로 뜁니다. 이 코드는 자기 GDT를 싣고 32비트 코드로
+   넘어간 뒤 페이징과 EFER.LME를 꺼서 롱 모드를 빠져나오고, 그다음에야
+   커널을 1 MiB로 복사합니다(2에서 미뤄 둔 경우). 펌웨어의 페이지 표가 그
+   자리에 있을 수 있어서, 페이징을 끈 뒤에 복사해야 안전합니다. 마지막으로
+   EAX=0x2BADB002, EBX=Multiboot 정보로 커널에 들어갑니다.
+
+커널은 어느 로더가 자기를 불렀는지 모릅니다. 다만 화면이 어디서 왔는지는
+기록에 남깁니다.
+
+```
+boot: loader "Ditto UEFI", command line "acpi_rsdp=0x3f77e014"
+fbcon: 1024x768, 32비트 (UEFI GOP), 글자 128x48칸, 글꼴 161구간
+```
+
 ### 명령줄
 
 | 항목 | 뜻 |
@@ -81,9 +138,11 @@ boot: loader "Ditto boot loader", command line "console=ttyS0"
 | `fb=1280x720` | 화면 크기 (로더의 VESA 모드, 또는 커널이 표준 VGA에 요청) |
 | `init=경로` | PID 1로 돌릴 프로그램 (기본 `/sbin/init`) |
 | `ktest` | 커널 단위 시험을 돌리고 끄기 |
+| `acpi_rsdp=0x주소` | ACPI 표의 시작(UEFI 로더가 붙임). 틀리면 경고하고 BIOS 영역을 뒤짐 |
 
 이미지에 넣을 기본 명령줄은 `make disk DISK_CMDLINE="console=ttyS0"`,
-기다리는 시간은 `DISK_TIMEOUT=0`(기다리지 않음)으로 바꿉니다.
+기다리는 시간은 `DISK_TIMEOUT=0`(기다리지 않음)으로 바꿉니다. 두 값은
+BIOS 로더의 헤더와 EFI 파티션의 `DITTO.CFG`에 똑같이 들어갑니다.
 
 ## 시험
 
@@ -91,7 +150,17 @@ boot: loader "Ditto boot loader", command line "console=ttyS0"
 make check-boot        # QEMU -kernel로 부팅해서 셸을 써 봄 (21가지)
 make check-boot-disk   # BIOS와 Ditto 부트로더로 부팅, 로더 편집기로 명령줄을
                        # 바꾼 뒤 같은 시험 (28가지, VESA 화면 포함)
+make check-boot-uefi   # 같은 디스크를 UEFI 펌웨어(OVMF)로: q35 기계 33가지,
+                       # pc 기계 30가지
 ```
+
+`check-boot-uefi`는 먼저 `tools/fat32.py`의 자체 시험과 `tools/fatcheck.py`
+검사를 돌리고, OVMF로 두 번 부팅합니다. q35 기계에서는 로더가 커널을
+1 MiB에 바로 놓고, 셸이 뜬 뒤 Ditto의 FAT 드라이버로 EFI 파티션을 열어
+봅니다. pc 기계에서는 커널을 나가는 길에 옮기도록(`-DEFI_TEST_COPY`) 만든
+로더를 써서, 펌웨어가 1 MiB를 쓰는 PC에서 타는 길을 시험합니다. 두 번 모두
+로더 편집기로 명령줄을 바꾸고, ACPI 표, 메모리 지도, GOP 화면을 커널이
+받는지 확인합니다. clang, lld-link나 OVMF가 없으면 건너뜁니다.
 
 VESA 모드 고르기는 QEMU의 네 가지 그래픽 카드(`-vga std`, `cirrus`, `virtio`,
 `vmware`)에서 확인했습니다. cirrus는 1024x768에서 24비트 모드만 주기 때문에

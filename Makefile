@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -798,10 +798,46 @@ $(BOOT_MBR): $(BUILD)/boot/mbr.o
 $(BOOT_LOADER): $(BUILD)/boot/loader.o boot/boot.ld
 	@$(LD) -m elf_i386 -T boot/boot.ld --oformat=binary $< -o $@
 
+# The UEFI boot loader, BOOTX64.EFI (boot/efi.c): a PE program, so clang
+# for the Windows target and lld-link, as for the Windows programs.  With
+# it the disk image gets an EFI system partition and boots on UEFI PCs
+# too; without those tools the image is BIOS-only, as before.
+EFI_CC     ?= clang
+EFI_LINK   ?= lld-link
+EFI_CFLAGS := --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
+              -fshort-wchar -fno-builtin -mgeneral-regs-only -Wall -Wextra -Werror
+BOOT_EFI   := $(BUILD)/boot/BOOTX64.EFI
+HAVE_EFI   := $(shell command -v $(EFI_CC) >/dev/null && command -v $(EFI_LINK) >/dev/null && echo yes)
+
+$(BUILD)/boot/efitramp.obj: boot/efitramp.S
+	@mkdir -p $(dir $@)
+	@echo "  AS       $<"
+	@$(EFI_CC) --target=x86_64-pc-windows-msvc -c $< -o $@
+
+$(BUILD)/boot/efi.obj: boot/efi.c
+	@mkdir -p $(dir $@)
+	@echo "  CC EFI   $<"
+	@$(EFI_CC) $(EFI_CFLAGS) -c $< -o $@
+
+$(BUILD)/boot/efi-copy.obj: boot/efi.c
+	@mkdir -p $(dir $@)
+	@$(EFI_CC) $(EFI_CFLAGS) -DEFI_TEST_COPY -c $< -o $@
+
+$(BUILD)/boot/%.EFI: $(BUILD)/boot/efitramp.obj
+	@echo "  LINK     $@"
+	@$(EFI_LINK) /nologo /subsystem:efi_application /entry:efi_main /nodefaultlib \
+	    /out:$@ $(filter %.obj,$^)
+$(BOOT_EFI): $(BUILD)/boot/efi.obj
+$(BUILD)/boot/BOOTX64-copy.EFI: $(BUILD)/boot/efi-copy.obj
+
+efi: $(BOOT_EFI)
+
 disk: $(DISK_IMG)
-$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/mkdisk.py
+$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/mkdisk.py tools/fat32.py \
+             $(if $(HAVE_EFI),$(BOOT_EFI))
 	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
-	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) -o $@
+	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) \
+	    $(if $(HAVE_EFI),--efi $(BOOT_EFI)) -o $@
 
 # A folder to boot Ditto from without building it (docs/quickstart.md):
 # the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
@@ -818,6 +854,26 @@ run-disk: $(DISK_IMG)
 # the command line in the loader's editor over the serial line.
 check-boot-disk: $(DISK_IMG)
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py --disk $(DISK_IMG)
+
+# The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
+# machines: q35 with the kernel put in place by the loader, and the older
+# pc machine with a loader built to move it on the way out of UEFI, the
+# path taken when a PC's firmware keeps its own data at 1 MiB.
+OVMF_CODE ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd))
+OVMF_VARS ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/edk2/ovmf/OVMF_VARS.fd))
+UEFI_COPY_IMG := $(BUILD)/ditto-uefi-copy.img
+$(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio tools/mkdisk.py \
+                  tools/fat32.py $(BUILD)/boot/BOOTX64-copy.EFI
+	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
+	    --initrd $(BUILD)/ditto-initramfs.cpio --timeout 1 --efi $(BUILD)/boot/BOOTX64-copy.EFI -o $@
+check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG)
+	@if [ -z "$(HAVE_EFI)" ] || [ -z "$(OVMF_CODE)" ] || [ -z "$(OVMF_VARS)" ]; then \
+	    echo "check-boot-uefi: skipped (needs clang, lld-link and OVMF)"; exit 0; fi; \
+	python3 tools/fat32.py && python3 tools/fatcheck.py check $(DISK_IMG) && \
+	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=q35 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
+	    python3 tools/boottest.py --uefi $(DISK_IMG) && \
+	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=pc UEFI_COPY=1 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
+	    python3 tools/boottest.py --uefi $(UEFI_COPY_IMG)
 
 # Boot with a virtio-net card on QEMU's user network and use it: DHCP,
 # ping, HTTP both ways, nc, UDP.  See tools/nettest.py.

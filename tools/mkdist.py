@@ -3,7 +3,7 @@
 
     dist/ditto.img      the disk image: QEMU boots it like a PC (BIOS, MBR,
                         Ditto's loader), and written to a USB stick it boots
-                        a PC in BIOS or legacy (CSM) mode
+                        a PC with a BIOS or with UEFI (its EFI partition)
     dist/ditto.bin      the kernel and its initramfs, for QEMU's -kernel or
     dist/ditto-initramfs.cpio   GRUB (docs/booting.md)
     dist/run.sh, run.bat        start QEMU with the screen, network and sound

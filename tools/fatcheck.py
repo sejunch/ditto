@@ -39,7 +39,7 @@ class Volume:
         if not self.looks_like_bpb(b) and b[510:512] == b"\x55\xaa":
             for i in range(4):
                 e = b[446 + 16 * i: 462 + 16 * i]
-                if e[4] in (0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E):
+                if e[4] in (0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E, 0xEF):
                     self.base = struct.unpack_from("<I", e, 8)[0] * 512
                     break
             b = self.sector(0)

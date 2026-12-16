@@ -290,8 +290,11 @@ static int run_command(struct port *p, const uint8_t fis[20], const uint8_t *pac
     if (r) {
         if (r == -ETIMEDOUT) p->timeouts++;
         else p->errors++;
-        printk("%s: command %02x failed (tfd %02x, is %08x, serr %08x)\n", p->bd.name, fis[2],
-               prd(p, PxTFD), p->irq_status | prd(p, PxIS), prd(p, PxSERR));
+        /* An optical drive answers "check condition" for ordinary things,
+         * such as having no disc in; its callers decide what that means. */
+        if (!packet || r == -ETIMEDOUT)
+            printk("%s: command %02x failed (tfd %02x, is %08x, serr %08x)\n", p->bd.name, fis[2],
+                   prd(p, PxTFD), p->irq_status | prd(p, PxIS), prd(p, PxSERR));
         port_recover(p);
         return -EIO;
     }

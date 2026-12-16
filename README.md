@@ -51,7 +51,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
-| **부팅** | 자체 BIOS 부트로더와 USB에 쓸 수 있는 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
+| **부팅** | 자체 BIOS 부트로더와 UEFI 부트로더, 둘 다 들어 있어 어느 PC든 켜지는 USB용 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
 | **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 70여 개가 든 `ditto-cmd` |
 
 ![Ditto의 창 시스템에서 도는 3D 게임 빛 동굴](docs/img/dcave-ditto.png)
@@ -111,6 +111,7 @@ make test             # 사용자 공간 시험 23묶음 (make test T=net 처럼
 make test CPUS=4      # 같은 시험을 CPU 4개로 (어느 시험이든 CPUS=N)
 make check-boot       # 부팅해서 사람처럼 명령을 쳐 보기
 make check-boot-disk  # BIOS와 자체 부트로더로 부팅해서 같은 시험
+make check-boot-uefi  # 같은 디스크를 UEFI 펌웨어(OVMF)로 부팅해서 같은 시험
 make check-net        # virtio·e1000·e1000e 카드로 DHCP, ping, HTTP 양방향, nc, UDP
 make check-ahci       # SATA 디스크와 CD 드라이브(AHCI): 읽기, 파티션, DittoFS 쓰기, q35 기계
 make check-sound      # AC'97과 HD Audio 출력을 녹음해 음 높이, 길이, 끊김, 크기 재기
@@ -128,7 +129,7 @@ make check-fs check-disk check-das check-dld check-hanlang
 ## 소스 둘러보기
 
 ```
-boot/          BIOS 부트로더 (MBR, 2단계)
+boot/          부트로더: BIOS (MBR, 2단계)와 UEFI (BOOTX64.EFI)
 kernel/arch    x86-64: 부팅, GDT/IDT, 페이지 테이블, APIC, 여러 CPU, 시스템 호출 입구
 kernel/core    시작, 시간, 인터럽트, 부팅 정보, 커널 시험
 kernel/mm      물리·가상 메모리, 힙
@@ -150,7 +151,7 @@ tools/         이미지 만들기와 시험 도구
 
 ## 아직 없는 것
 
-UEFI 부트로더, IPv6, 커널 TLS, 녹음과 다른 사운드 카드(HD Audio 등), NTFS·ISO 쓰기.
+IPv6, 커널 TLS, 녹음, NVMe·USB 장치, 보안 부팅 서명, NTFS·ISO 쓰기.
 윈도우의 DirectX·Vulkan과 OpenGL 2.0 이상(그래서 셰이더를 쓰는 요즘 3D 게임),
 GPU 가속은 아직 없습니다. OpenGL 1.1부터 1.5까지는 CPU로 그리지만 빠르지 않습니다(QEMU
 안에서 320x240 한 장에 약 0.1초). 3D는 CPU로만 그립니다([docs/graphics.md](docs/graphics.md),
@@ -193,7 +194,8 @@ It mounts ext2/3/4, FAT and exFAT read-write and ISO 9660 and NTFS
 read-only, from virtio disks or a PC's SATA disks and CD drives (AHCI). It also has a TCP/IP stack with the Linux socket API, virtio-net and
 Intel e1000 drivers, sound through Intel HD Audio and AC'97 as OSS `/dev/dsp`,
 the DittoFS journaling file system, a Hangul framebuffer console
-with Korean input, its own BIOS boot loader, a self-hosting toolchain (`das`
+with Korean input, its own BIOS and UEFI boot loaders (one USB image boots
+either kind of PC), a self-hosting toolchain (`das`
 assembler, `dld` linker) and the Korean programming language hanlang as its
 scripting language. Messages and help are Korean-first and switch to
 English with `LANG`.

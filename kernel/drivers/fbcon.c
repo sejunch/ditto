@@ -361,7 +361,7 @@ struct screen *fbcon_init(void)
     pci_register_driver(&bochs_driver);
     pci_register_driver(&vbox_driver);
     if (!font_load()) return NULL;
-    const char *from = "부트 로더 VESA";
+    const char *from = strcmp(boot_info.loader, "Ditto UEFI") ? "부트 로더 VESA" : "UEFI GOP";
     if (!boot_fb()) {
         from = "표준 VGA";
         if (!std_vga_mode()) {

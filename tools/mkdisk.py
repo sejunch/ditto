@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""mkdisk.py: build a bootable Ditto disk image (BIOS, MBR).
+"""mkdisk.py: build a bootable Ditto disk image (BIOS and UEFI, MBR).
 
     mkdisk.py --mbr mbr.bin --loader loader.bin --kernel ditto.bin \\
               --initrd ditto-initramfs.cpio [--cmdline "..."] [--timeout 3] \\
-              [--data data.img] -o ditto.img
+              [--efi BOOTX64.EFI] [--data data.img] -o ditto.img
 
 The image:
 
@@ -12,21 +12,34 @@ The image:
     1 MiB            partition 1 (type 0xDA, "non-file-system data",
                      marked active): the kernel's bytes, then the
                      initramfs on the next 4 KiB boundary
-    after it         partition 2 (type 0x83), only with --data: a file
+    after it         partition 3 (type 0xEF), only with --efi: the EFI
+                     system partition, FAT32, with \\EFI\\BOOT\\BOOTX64.EFI
+                     (boot/efi.c) and \\DITTO\\ holding the kernel, the
+                     initramfs and DITTO.CFG (the command line and the
+                     countdown); tools/fat32.py writes it
+    after that       partition 2 (type 0x83), only with --data: a file
                      system image to carry along, such as DittoFS
+
+The EFI partition takes slot 3 so that the data partition keeps its
+number (/dev/vda2 and the like) with or without it.
 
 The kernel's own Multiboot header (the "a.out kludge" kind, which
 boot/loader.S relies on) says where its bytes go and where to jump;
 this script reads it so that the loader only has to copy.
 
-Write the image to a USB stick with dd and a PC with a BIOS (or UEFI in
-legacy "CSM" mode) boots it; QEMU boots it with -drive file=ditto.img.
+Write the image to a USB stick with dd and a PC boots it, with a BIOS
+through partition 1 and with UEFI through partition 3; QEMU boots it
+with -drive file=ditto.img, and with OVMF as its firmware the UEFI way.
 
 SPDX-License-Identifier: MIT
 """
 import argparse
+import os
 import struct
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fat32 import make_fat32  # noqa: E402
 
 SECTOR = 512
 LOADER_SECTORS = 64
@@ -86,6 +99,7 @@ def main():
     ap.add_argument("--cmdline", default="")
     ap.add_argument("--timeout", type=int, default=3)
     ap.add_argument("--data", help="a file system image for partition 2")
+    ap.add_argument("--efi", help="BOOTX64.EFI: add an EFI system partition (partition 3)")
     ap.add_argument("-o", "--output", required=True)
     a = ap.parse_args()
 
@@ -116,14 +130,29 @@ def main():
                      initrd_lba if initrd else 0, len(initrd), a.timeout)
     loader[56:56 + 256] = cmd + bytes(256 - len(cmd))
 
-    table = part_entry(True, 0xDA, PART1_LBA, part1_len)
+    slots = [part_entry(True, 0xDA, PART1_LBA, part1_len), bytes(16), bytes(16), bytes(16)]
     total = part1_end
+    esp = b""
+    if a.efi:
+        esp_lba = total
+        cfg = f"# Ditto's UEFI boot loader reads this (boot/efi.c)\ncmdline={a.cmdline}\ntimeout={a.timeout}\n"
+        files = {
+            "EFI/BOOT/BOOTX64.EFI": open(a.efi, "rb").read(),
+            "DITTO/DITTO.BIN": kernel,
+            "DITTO/INITRD.CPI": initrd,
+            "DITTO/DITTO.CFG": cfg.encode(),
+        }
+        need = sum(len(v) for v in files.values())
+        esp_mib = max(34, (need * 5 // 4 >> 20) + 2)
+        esp = make_fat32(esp_mib << 20, files, label="DITTO EFI", hidden=esp_lba)
+        slots[2] = part_entry(False, 0xEF, esp_lba, len(esp) // SECTOR)
+        total = esp_lba + len(esp) // SECTOR
     if data:
-        data_lba = part1_end
+        data_lba = total
         data_len = (sectors(len(data)) + 2047) // 2048 * 2048
-        table += part_entry(False, 0x83, data_lba, data_len)
+        slots[1] = part_entry(False, 0x83, data_lba, data_len)
         total = data_lba + data_len
-    table += bytes(64 - len(table))
+    table = b"".join(slots)
 
     img = bytearray(total * SECTOR)
     img[0:len(mbr)] = mbr
@@ -134,11 +163,14 @@ def main():
     k = kernel[kstart:kstart + ksize]
     img[kernel_lba * SECTOR:kernel_lba * SECTOR + len(k)] = k
     img[initrd_lba * SECTOR:initrd_lba * SECTOR + len(initrd)] = initrd
+    if esp:
+        img[esp_lba * SECTOR:esp_lba * SECTOR + len(esp)] = esp
     if data:
         img[data_lba * SECTOR:data_lba * SECTOR + len(data)] = data
     open(a.output, "wb").write(img)
     print(f"mkdisk: {a.output}: {len(img) // (1024 * 1024)} MiB, kernel {ksize // 1024} KiB at "
-          f"{load_addr:#x}, initramfs {len(initrd) // 1024} KiB" + (f", data {len(data) // 1024} KiB" if data else ""))
+          f"{load_addr:#x}, initramfs {len(initrd) // 1024} KiB" + (f", EFI partition {len(esp) >> 20} MiB" if esp else "")
+          + (f", data {len(data) // 1024} KiB" if data else ""))
 
 
 if __name__ == "__main__":

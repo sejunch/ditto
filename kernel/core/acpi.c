@@ -11,6 +11,7 @@
  */
 #include <kernel/acpi.h>
 #include <kernel/mm.h>
+#include <kernel/multiboot.h>
 #include <kernel/printk.h>
 #include <kernel/vmm.h>
 #include <arch/io.h>
@@ -256,11 +257,24 @@ void acpi_reset(void)
 void acpi_init(void)
 {
     const struct rsdp *r = NULL;
+    /* A UEFI loader passes the address the firmware gave it: a UEFI PC
+     * need not keep anything in the BIOS areas searched below. */
+    const char *given = boot_cmdline_get("acpi_rsdp");
+    if (given) {
+        paddr_t pa = (paddr_t)strtoul(given, NULL, 0);
+        const struct rsdp *g = pa ? ioremap(pa, 36, PTE_CACHE_WB) : NULL;
+        if (g && memcmp(g->sig, "RSD PTR ", 8) == 0 && checksum_ok(g, 20))
+            r = g;
+        else
+            pr_warn("acpi: acpi_rsdp=%s is not an RSDP; searching the BIOS areas\n", given);
+    }
     /* EBDA segment pointer at 0x40E, then the BIOS area. */
-    ioremap(0x400, 0x100, PTE_CACHE_WB);           /* BIOS data area */
-    paddr_t ebda = (paddr_t)(*(volatile uint16_t *)phys_to_virt(0x40E)) << 4;
-    if (ebda >= 0x80000 && ebda < 0xA0000)
-        r = scan_rsdp(ebda, ebda + 1024);
+    if (!r) {
+        ioremap(0x400, 0x100, PTE_CACHE_WB);       /* BIOS data area */
+        paddr_t ebda = (paddr_t)(*(volatile uint16_t *)phys_to_virt(0x40E)) << 4;
+        if (ebda >= 0x80000 && ebda < 0xA0000)
+            r = scan_rsdp(ebda, ebda + 1024);
+    }
     if (!r)
         r = scan_rsdp(0xE0000, 0x100000);
     if (!r) {
