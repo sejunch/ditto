@@ -184,6 +184,17 @@ typedef void GLvoid;
 #define GL_REPLACE 0x1E01
 #define GL_INCR 0x1E02
 #define GL_DECR 0x1E03
+#define GL_INVERT 0x150A
+#define GL_ADD 0x104
+#define GL_STENCIL_INDEX 0x1901
+#define GL_STENCIL_CLEAR_VALUE 0xB91
+#define GL_STENCIL_FUNC 0xB92
+#define GL_STENCIL_VALUE_MASK 0xB93
+#define GL_STENCIL_FAIL 0xB94
+#define GL_STENCIL_PASS_DEPTH_FAIL 0xB95
+#define GL_STENCIL_PASS_DEPTH_PASS 0xB96
+#define GL_STENCIL_REF 0xB97
+#define GL_STENCIL_WRITEMASK 0xB98
 #define GL_VENDOR 0x1F00
 #define GL_RENDERER 0x1F01
 #define GL_VERSION 0x1F02
@@ -322,10 +333,11 @@ void APIENTRY glPointSize(GLfloat s);
 void APIENTRY glHint(GLenum target, GLenum mode);
 void APIENTRY glLineStipple(GLint factor, GLushort pattern);
 void APIENTRY glPolygonStipple(const GLubyte *mask);
-void APIENTRY glClipPlane(GLenum plane, const GLdouble *eq);
+void APIENTRY glClipPlane(GLenum which, const GLdouble *eq);
+void APIENTRY glGetClipPlane(GLenum which, GLdouble *eq);
 void APIENTRY glStencilFunc(GLenum f, GLint ref, GLuint mask);
 void APIENTRY glStencilMask(GLuint mask);
-void APIENTRY glStencilOp(GLenum a, GLenum b, GLenum c);
+void APIENTRY glStencilOp(GLenum fail, GLenum zfail, GLenum zpass);
 void APIENTRY glLogicOp(GLenum op);
 void APIENTRY glDrawBuffer(GLenum b);
 void APIENTRY glReadBuffer(GLenum b);
@@ -395,6 +407,8 @@ void APIENTRY glTexEnvfv(GLenum target, GLenum p, const GLfloat *v);
 void APIENTRY glTexEnvf(GLenum target, GLenum p, GLfloat v);
 void APIENTRY glTexEnvi(GLenum target, GLenum p, GLint v);
 void APIENTRY glTexEnviv(GLenum target, GLenum p, const GLint *v);
+void APIENTRY glGetTexEnvfv(GLenum target, GLenum p, GLfloat *v);
+void APIENTRY glGetTexEnviv(GLenum target, GLenum p, GLint *v);
 void APIENTRY glPixelStorei(GLenum p, GLint v);
 void APIENTRY glPixelStoref(GLenum p, GLfloat v);
 void APIENTRY glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void *out);

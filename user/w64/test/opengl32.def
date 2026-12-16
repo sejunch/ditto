@@ -85,6 +85,7 @@ glFrustum
 glGenLists
 glGenTextures
 glGetBooleanv
+glGetClipPlane
 glGetDoublev
 glGetError
 glGetFloatv
@@ -93,6 +94,8 @@ glGetLightfv
 glGetMaterialfv
 glGetPointerv
 glGetString
+glGetTexEnvfv
+glGetTexEnviv
 glGetTexImage
 glGetTexLevelParameterfv
 glGetTexLevelParameteriv

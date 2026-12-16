@@ -42,6 +42,7 @@ memset
 memmove
 memcmp
 strlen
+strstr
 __acrt_iob_func
 fopen
 fclose

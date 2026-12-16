@@ -25,11 +25,15 @@
  * DITTO_GL_EXACT=1 every pixel takes the exact road.  Depth is kept as
  * 24-bit integers either way.
  *
- * What is not here: the stencil buffer (cleared and ignored), the
+ * What is not here: the
  * accumulation buffer, feedback and selection, evaluators, texture
- * coordinate generation, 1D and 3D textures, user clip planes and line
- * stipple (both accepted and ignored), and extensions (wglGetProcAddress
- * answers NULL, glGetString(GL_EXTENSIONS) is empty).
+ * coordinate generation, 1D and 3D textures, line stipple (accepted and
+ * ignored), and the extensions beyond those below.
+ *
+ * Extensions (glGetString(GL_EXTENSIONS), functions by wglGetProcAddress):
+ * two texture units (GL_ARB_multitexture, and GL_SGIS_multitexture as
+ * GLQuake asks for it), GL_EXT_texture_env_add, edge clamping, BGRA
+ * pixels, and the 1.0-era names of texture objects and vertex arrays.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -95,7 +99,10 @@ enum {
     GL_ALPHA = 0x1906, GL_RGB = 0x1907, GL_RGBA = 0x1908, GL_LUMINANCE = 0x1909, GL_LUMINANCE_ALPHA = 0x190A,
     GL_POINT = 0x1B00, GL_LINE = 0x1B01, GL_FILL = 0x1B02,
     GL_FLAT = 0x1D00, GL_SMOOTH = 0x1D01,
-    GL_KEEP = 0x1E00, GL_REPLACE = 0x1E01, GL_INCR = 0x1E02, GL_DECR = 0x1E03,
+    GL_KEEP = 0x1E00, GL_REPLACE = 0x1E01, GL_INCR = 0x1E02, GL_DECR = 0x1E03, GL_INVERT = 0x150A, GL_ADD = 0x0104,
+    GL_STENCIL_INDEX = 0x1901, GL_STENCIL_CLEAR_VALUE = 0xB91, GL_STENCIL_FUNC = 0xB92, GL_STENCIL_VALUE_MASK = 0xB93,
+    GL_STENCIL_FAIL = 0xB94, GL_STENCIL_PASS_DEPTH_FAIL = 0xB95, GL_STENCIL_PASS_DEPTH_PASS = 0xB96,
+    GL_STENCIL_REF = 0xB97, GL_STENCIL_WRITEMASK = 0xB98,
     GL_VENDOR = 0x1F00, GL_RENDERER = 0x1F01, GL_VERSION = 0x1F02, GL_EXTENSIONS = 0x1F03,
     GL_MODULATE = 0x2100, GL_DECAL = 0x2101, GL_TEXTURE_ENV_MODE = 0x2200, GL_TEXTURE_ENV_COLOR = 0x2201,
     GL_TEXTURE_ENV = 0x2300,
@@ -176,9 +183,19 @@ typedef struct {
     float c[4];                         /* clip coordinates */
     float col[4];                       /* colour, 0..1 */
     float s, t;                         /* texture coordinates */
+    float s1, t1;                       /* unit 1's, when it is on */
     float fog;                          /* fog factor: 1 none, 0 all fog */
     float x, y, z, iw;                  /* window coordinates after the divide */
 } vtx;
+
+/* what a texture unit keeps (GL_ARB_multitexture) */
+typedef struct {
+    int tex2d, tex_ident, ntx;
+    GLuint bound;
+    GLenum env_mode;
+    float env_color[4];
+    mat4 tx[STACK_OTHER];
+} texunit;
 
 typedef struct glctx {
     HANDLE hwnd;
@@ -186,6 +203,7 @@ typedef struct glctx {
     int w, h;
     uint32_t *color;                    /* the back buffer */
     uint32_t *depth;                /* 24 bits: 0 near .. DEPTH_MAX far */
+    uint8_t *stencil;               /* 8 bits */
     /* matrices */
     mat4 mv[STACK_MV], pr[STACK_OTHER], tx[STACK_OTHER];
     int nmv, npr, ntx;
@@ -204,6 +222,15 @@ typedef struct glctx {
     float alpha_ref, fog_density, fog_start, fog_end, fog_color[4];
     float clear_color[4], clear_depth;
     int color_mask[4];
+    /* the stencil buffer's state */
+    int stencil_test, stencil_ref, clear_stencil;
+    GLuint stencil_mask, stencil_write;
+    GLenum stencil_func, stencil_fail, stencil_zfail, stencil_zpass;
+    /* user clip planes: in eye space as given, in clip space for drawing */
+    int clip_on[6];
+    double clip_eye[6][4];
+    float uplane[6][4];
+    int nuplane;
     float point_size, line_width, offset_factor, offset_units;
     GLenum env_mode;
     float env_color[4];
@@ -247,8 +274,21 @@ typedef struct glctx {
     /* glPushAttrib, glPushClientAttrib */
     struct saved *attr;
     int nattr;
-    array client[4][4];
+    array client[4][5];                 /* vertex, normal, colour, unit 0's, unit 1's texture */
+    int client_saved_unit[4];
     int nclient;
+    /* GL_ARB_multitexture, two units. The texture fields above (tex2d,
+     * bound, env_mode, env_color, tx, ntx, tex_ident) are the active
+     * unit's, and ta is the client unit's; the other unit's are kept here.
+     * While a primitive is drawn, unit 0 is brought in, so other is unit 1. */
+    int active_unit, client_unit;
+    int swapped;                        /* 1: units swapped for drawing, 2: arrays */
+    texunit other;
+    array ta_other;
+    float cur_tex1[4];                  /* unit 1's current texture coordinates */
+    const texture *t1;                  /* unit 1's texture while drawing, NULL off */
+    int tex1_ident;
+    int begin_did;                      /* what glBegin swapped, for glEnd */
     struct glctx *next;                 /* every context, for SwapBuffers */
 } glctx;
 
@@ -326,6 +366,8 @@ static void defaults(glctx *g)
     g->zn = 0, g->zf = 1;
     g->depth_write = 1;
     g->depth_func = GL_LESS;
+    g->stencil_func = GL_ALWAYS, g->stencil_mask = g->stencil_write = 0xff;
+    g->stencil_fail = g->stencil_zfail = g->stencil_zpass = GL_KEEP;
     g->blend_src = GL_ONE, g->blend_dst = GL_ZERO;
     g->cull_face = GL_BACK, g->front_face = GL_CCW, g->shade = GL_SMOOTH;
     g->alpha_func = GL_ALWAYS;
@@ -336,6 +378,10 @@ static void defaults(glctx *g)
     for (int i = 0; i < 4; i++) g->color_mask[i] = 1;
     g->point_size = g->line_width = 1;
     g->env_mode = GL_MODULATE;
+    g->other.env_mode = GL_MODULATE;
+    g->other.ntx = 1, g->other.tex_ident = 1;
+    for (int i = 0; i < STACK_OTHER; i++) m_ident(&g->other.tx[i]);
+    g->cur_tex1[3] = 1;
     g->light_ambient[0] = g->light_ambient[1] = g->light_ambient[2] = 0.2f, g->light_ambient[3] = 1;
     for (int i = 0; i < MAX_LIGHTS; i++) {
         light *l = &g->lights[i];
@@ -372,9 +418,11 @@ static void fit(void)
     if (w == C->w && h == C->h && C->color) return;
     uint32_t *c = calloc((size_t)w * h, 4);
     uint32_t *d = malloc((size_t)w * h * sizeof *d);
-    if (!c || !d) {
+    uint8_t *st = calloc((size_t)w * h, 1);
+    if (!c || !d || !st) {
         free(c);
         free(d);
+        free(st);
         err(GL_OUT_OF_MEMORY);
         return;
     }
@@ -382,7 +430,8 @@ static void fit(void)
     int first = !C->color;
     free(C->color);
     free(C->depth);
-    C->color = c, C->depth = d, C->w = w, C->h = h;
+    free(C->stencil);
+    C->color = c, C->depth = d, C->stencil = st, C->w = w, C->h = h;
     if (first) {
         /* as on Windows, the viewport and scissor start as the window */
         C->vx = C->vy = 0, C->vw = w, C->vh = h;
@@ -440,6 +489,58 @@ static int tex_ready(const texture *t)
         n++;
     }
     return 1;
+}
+
+/* ---- texture units ---- */
+
+#define SWAP_FIELD(a, b) do { __typeof__(a) tmp_ = (a); (a) = (b); (b) = tmp_; } while (0)
+
+/* the active unit's state for the other unit's */
+static void swap_units(void)
+{
+    texunit *o = &C->other;
+    SWAP_FIELD(C->tex2d, o->tex2d);
+    SWAP_FIELD(C->tex_ident, o->tex_ident);
+    SWAP_FIELD(C->ntx, o->ntx);
+    SWAP_FIELD(C->bound, o->bound);
+    SWAP_FIELD(C->env_mode, o->env_mode);
+    for (int i = 0; i < 4; i++) SWAP_FIELD(C->env_color[i], o->env_color[i]);
+    for (int i = 0; i < STACK_OTHER; i++) SWAP_FIELD(C->tx[i], o->tx[i]);
+}
+
+static void swap_arrays(void) { SWAP_FIELD(C->ta, C->ta_other); }
+
+/* before drawing: unit 0 in the fields, unit 1 in other (and the same for
+ * the arrays). What was swapped is returned, for units_out. */
+static int units_in(void)
+{
+    int did = 0;
+    if (C->active_unit == 1 && !(C->swapped & 1)) swap_units(), C->swapped |= 1, did |= 1;
+    if (C->client_unit == 1 && !(C->swapped & 2)) swap_arrays(), C->swapped |= 2, did |= 2;
+    return did;
+}
+
+static void units_out(int did)
+{
+    if (did & 1) swap_units(), C->swapped &= ~1;
+    if (did & 2) swap_arrays(), C->swapped &= ~2;
+}
+
+/* unit 1's texture, if it is on and complete; with units_in done */
+static const texture *unit1_texture(void)
+{
+    if (!C->other.tex2d) return NULL;
+    texture *t = tex_find(C->other.bound, 0);
+    if (!t) t = &C->tex0;
+    return tex_ready(t) ? t : NULL;
+}
+
+/* a unit's name (ARB or SGIS) as 0 or 1, or -1 */
+static int unit_of(GLenum u)
+{
+    if (u == 0x84C0 || u == 0x835E) return 0;  /* GL_TEXTURE0_ARB, GL_TEXTURE0_SGIS */
+    if (u == 0x84C1 || u == 0x835F) return 1;
+    return -1;
 }
 
 static void make_mipmaps(texture *t)
@@ -633,7 +734,7 @@ static float fog_factor(float z)
 }
 
 /* a vertex as given: transformed and lit, into the vertex buffer */
-static void emit(const float obj[4], const float col[4], const float nrm[3], const float tc[4])
+static void emit(const float obj[4], const float col[4], const float nrm[3], const float tc[4], const float tc1[4])
 {
     if (C->nvb == C->capvb) {
         int cap = C->capvb ? C->capvb * 2 : 256;
@@ -667,17 +768,60 @@ static void emit(const float obj[4], const float col[4], const float nrm[3], con
         m_apply(&C->tx[C->ntx - 1], tc, t);
     float q = t[3] != 0 && t[3] != 1 ? 1.0f / t[3] : 1;
     v->s = t[0] * q, v->t = t[1] * q;
+    if (C->t1) {
+        if (C->tex1_ident)
+            memcpy(t, tc1, sizeof t);
+        else
+            m_apply(&C->other.tx[C->other.ntx - 1], tc1, t);
+        q = t[3] != 0 && t[3] != 1 ? 1.0f / t[3] : 1;
+        v->s1 = t[0] * q, v->t1 = t[1] * q;
+    } else {
+        v->s1 = v->t1 = 0;
+    }
     v->fog = C->fog ? fog_factor(eye[3] != 0 && eye[3] != 1 ? eye[2] / eye[3] : eye[2]) : 1;
+}
+
+static int invert4(const double *m, double *inv);
+static void x_clip_plane(GLenum which, const float *eq);
+
+/* the enabled user clip planes, carried from eye into clip space:
+ * plane . eye = (plane . P^-1) . clip */
+static void clip_planes(void)
+{
+    C->nuplane = 0;
+    int any = 0;
+    for (int k = 0; k < 6; k++) any |= C->clip_on[k];
+    if (!any) return;
+    double pm[16], pi[16];
+    for (int i = 0; i < 16; i++) pm[i] = C->pr[C->npr - 1].m[i];
+    if (!invert4(pm, pi)) return;
+    for (int k = 0; k < 6; k++) {
+        if (!C->clip_on[k]) continue;
+        float *u = C->uplane[C->nuplane++];
+        for (int c = 0; c < 4; c++) {
+            double d = 0;
+            for (int r = 0; r < 4; r++) d += C->clip_eye[k][r] * pi[c * 4 + r];
+            u[c] = (float)d;
+        }
+    }
 }
 
 /* before vertices: the matrices don't change between glBegin and glEnd */
 static void prepare_vertices(void)
 {
     m_mul(&C->mvp, &C->pr[C->npr - 1], &C->mv[C->nmv - 1]);
+    clip_planes();
     const float *m = C->tx[C->ntx - 1].m;
     C->tex_ident = 1;
     for (int i = 0; i < 16; i++)
         if (m[i] != (i % 5 == 0 ? 1.0f : 0.0f)) C->tex_ident = 0;
+    C->t1 = unit1_texture();
+    if (C->t1) {
+        m = C->other.tx[C->other.ntx - 1].m;
+        C->tex1_ident = 1;
+        for (int i = 0; i < 16; i++)
+            if (m[i] != (i % 5 == 0 ? 1.0f : 0.0f)) C->tex1_ident = 0;
+    }
 }
 
 /* ---- fragments ---- */
@@ -732,32 +876,96 @@ static uint32_t pack4(const float c[4])
     return (uint32_t)a << 24 | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
 }
 
-/* the per-fragment operations, from the texture on; c is changed */
-static void fragment(int x, int y, float z, float c[4], const texture *t, float s, float tt, float rho, float fog)
+/* the stencil test: (ref & mask) against (stored & mask) */
+static int stencil_passes(uint8_t v)
+{
+    unsigned m = C->stencil_mask & 0xff, r = (unsigned)C->stencil_ref & m, d = v & m;
+    switch (C->stencil_func) {
+    case GL_NEVER: return 0;
+    case GL_LESS: return r < d;
+    case GL_LEQUAL: return r <= d;
+    case GL_GREATER: return r > d;
+    case GL_GEQUAL: return r >= d;
+    case GL_EQUAL: return r == d;
+    case GL_NOTEQUAL: return r != d;
+    default: return 1;
+    }
+}
+
+/* a stencil operation, through the write mask */
+static void stencil_apply(uint8_t *p, GLenum op)
+{
+    unsigned v = *p, n;
+    switch (op) {
+    case GL_ZERO: n = 0; break;
+    case GL_REPLACE: n = (unsigned)C->stencil_ref & 0xff; break;
+    case GL_INCR: n = v < 255 ? v + 1 : 255; break;
+    case GL_DECR: n = v > 0 ? v - 1 : 0; break;
+    case GL_INVERT: n = ~v & 0xff; break;
+    case 0x8507: n = (v + 1) & 0xff; break;  /* INCR_WRAP (1.4, harmless here) */
+    case 0x8508: n = (v - 1) & 0xff; break;  /* DECR_WRAP */
+    default: return;                         /* KEEP */
+    }
+    unsigned w = C->stencil_write & 0xff;
+    *p = (uint8_t)((v & ~w) | (n & w));
+}
+
+/* a texture unit's colour k applied to the fragment's c */
+static void tex_env(float c[4], const float k[4], GLenum mode, const float env[4])
+{
+    switch (mode) {
+    case GL_REPLACE: c[0] = k[0], c[1] = k[1], c[2] = k[2], c[3] = k[3]; break;
+    case GL_DECAL:
+        for (int j = 0; j < 3; j++) c[j] = c[j] * (1 - k[3]) + k[j] * k[3];
+        break;
+    case GL_BLEND:
+        for (int j = 0; j < 3; j++) c[j] = c[j] * (1 - k[j]) + env[j] * k[j];
+        c[3] *= k[3];
+        break;
+    case GL_ADD:                                /* GL_EXT_texture_env_add */
+        for (int j = 0; j < 3; j++) c[j] = c[j] + k[j] > 1 ? 1 : c[j] + k[j];
+        c[3] *= k[3];
+        break;
+    default:
+        for (int j = 0; j < 4; j++) c[j] *= k[j];
+        break;
+    }
+}
+
+/* the per-fragment operations, from the texture on; c is changed. u1 is
+ * unit 1's s, t and rho, NULL when the primitive has none */
+static void fragment(int x, int y, float z, float c[4], const texture *t, float s, float tt, float rho, float fog,
+                     const float *u1)
 {
     size_t i = (size_t)y * C->w + x;
     uint32_t zi = zfix(z);
-    if (C->depth_test && !compare(C->depth_func, (float)zi, (float)C->depth[i])) return;
+    int zpass = !C->depth_test || compare(C->depth_func, (float)zi, (float)C->depth[i]);
+    if (!zpass && !C->stencil_test) return;
     if (t) {
         float k[4];
         sample(t, s, tt, rho, k);
-        switch (C->env_mode) {
-        case GL_REPLACE: c[0] = k[0], c[1] = k[1], c[2] = k[2], c[3] = k[3]; break;
-        case GL_DECAL:
-            for (int j = 0; j < 3; j++) c[j] = c[j] * (1 - k[3]) + k[j] * k[3];
-            break;
-        case GL_BLEND:
-            for (int j = 0; j < 3; j++) c[j] = c[j] * (1 - k[j]) + C->env_color[j] * k[j];
-            c[3] *= k[3];
-            break;
-        default:
-            for (int j = 0; j < 4; j++) c[j] *= k[j];
-            break;
-        }
+        tex_env(c, k, C->env_mode, C->env_color);
+    }
+    if (u1 && C->t1) {
+        float k[4];
+        sample(C->t1, u1[0], u1[1], u1[2], k);
+        tex_env(c, k, C->other.env_mode, C->other.env_color);
     }
     if (C->fog)
         for (int j = 0; j < 3; j++) c[j] = c[j] * fog + C->fog_color[j] * (1 - fog);
     if (C->alpha_test && !compare(C->alpha_func, c[3], C->alpha_ref)) return;
+    if (C->stencil_test) {
+        uint8_t *sp = C->stencil + i;
+        if (!stencil_passes(*sp)) {
+            stencil_apply(sp, C->stencil_fail);
+            return;
+        }
+        if (!zpass) {
+            stencil_apply(sp, C->stencil_zfail);
+            return;
+        }
+        stencil_apply(sp, C->stencil_zpass);
+    }
     if (C->depth_test && C->depth_write) C->depth[i] = zi;
     uint32_t old = C->color[i];
     if (C->blend) {
@@ -819,6 +1027,7 @@ static int fast_ok(const texture *t)
         exact_only = e && *e == '1';
     }
     if (exact_only) return 0;
+    if (C->stencil_test || C->t1) return 0;
     if (C->alpha_test || !(C->color_mask[0] & C->color_mask[1] & C->color_mask[2] & C->color_mask[3])) return 0;
     if (C->depth_test && C->depth_func != GL_LESS && C->depth_func != GL_LEQUAL && C->depth_func != GL_ALWAYS) return 0;
     if (C->blend && !(C->blend_src == GL_ONE && C->blend_dst == GL_ONE) &&
@@ -1075,12 +1284,16 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
     float iw[3] = { v[0]->iw, v[1]->iw, v[2]->iw };
     float dldx[3], dldy[3];
     for (int i = 0; i < 3; i++) dldx[i] = (float)ex[i] * inv, dldy[i] = (float)ey[i] * inv;
-    float W_x = 0, W_y = 0, S_x = 0, S_y = 0, T_x = 0, T_y = 0;
+    float W_x = 0, W_y = 0, S_x = 0, S_y = 0, T_x = 0, T_y = 0, S1_x = 0, S1_y = 0, T1_x = 0, T1_y = 0;
     for (int i = 0; i < 3; i++) {
         W_x += dldx[i] * iw[i], W_y += dldy[i] * iw[i];
         S_x += dldx[i] * v[i]->s * iw[i], S_y += dldy[i] * v[i]->s * iw[i];
         T_x += dldx[i] * v[i]->t * iw[i], T_y += dldy[i] * v[i]->t * iw[i];
+        S1_x += dldx[i] * v[i]->s1 * iw[i], S1_y += dldy[i] * v[i]->s1 * iw[i];
+        T1_x += dldx[i] * v[i]->t1 * iw[i], T1_y += dldy[i] * v[i]->t1 * iw[i];
     }
+    const texture *t1 = C->t1;
+    float tw1 = t1 ? (float)t1->lv[0].w : 0, th1 = t1 ? (float)t1->lv[0].h : 0;
     float zoff = 0;
     if (C->poly_offset_fill) {
         float zx = 0, zy = 0;
@@ -1150,7 +1363,17 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
                 rho = sqrtf(ax > ay ? ax : ay);
             }
             float fog = q0 * v[0]->fog + q1 * v[1]->fog + q2 * v[2]->fog;
-            fragment(x, y, z, c, t, s, tt, rho, fog);
+            float u1[3];
+            if (t1) {
+                float S = l0 * v[0]->s1 * iw[0] + l1 * v[1]->s1 * iw[1] + l2 * v[2]->s1 * iw[2];
+                float T = l0 * v[0]->t1 * iw[0] + l1 * v[1]->t1 * iw[1] + l2 * v[2]->t1 * iw[2];
+                float r2 = r * r;
+                float dsx = (S1_x * W - S * W_x) * r2 * tw1, dtx = (T1_x * W - T * W_x) * r2 * th1;
+                float dsy = (S1_y * W - S * W_y) * r2 * tw1, dty = (T1_y * W - T * W_y) * r2 * th1;
+                float ax = dsx * dsx + dtx * dtx, ay = dsy * dsy + dty * dty;
+                u1[0] = S * r, u1[1] = T * r, u1[2] = sqrtf(ax > ay ? ax : ay);
+            }
+            fragment(x, y, z, c, t, s, tt, rho, fog, t1 ? u1 : NULL);
         }
     }
 }
@@ -1171,12 +1394,18 @@ static void lerp_vtx(vtx *o, const vtx *a, const vtx *b, float t)
     for (int i = 0; i < 4; i++) o->col[i] = a->col[i] + (b->col[i] - a->col[i]) * t;
     o->s = a->s + (b->s - a->s) * t;
     o->t = a->t + (b->t - a->t) * t;
+    o->s1 = a->s1 + (b->s1 - a->s1) * t;
+    o->t1 = a->t1 + (b->t1 - a->t1) * t;
     o->fog = a->fog + (b->fog - a->fog) * t;
 }
 
 /* distance to clip plane p (0..5: x>=-w, x<=w, y.., z..), inside >= 0 */
 static float plane(const vtx *v, int p)
 {
+    if (p >= 6) {
+        const float *u = C->uplane[p - 6];
+        return u[0] * v->c[0] + u[1] * v->c[1] + u[2] * v->c[2] + u[3] * v->c[3];
+    }
     float s = (p & 1) ? -1.0f : 1.0f;
     return v->c[3] + s * v->c[p >> 1];
 }
@@ -1184,7 +1413,7 @@ static float plane(const vtx *v, int p)
 static int clip_poly(vtx *in, int n, vtx *tmp)
 {
     vtx *a = in, *b = tmp;
-    for (int p = 0; p < 6 && n; p++) {
+    for (int p = 0; p < 6 + C->nuplane && n; p++) {
         int m = 0;
         for (int i = 0; i < n; i++) {
             const vtx *u = &a[i], *w = &a[(i + 1) % n];
@@ -1206,7 +1435,7 @@ static void line_seg(const vtx *a, const vtx *b, int flat, const float *fc);
 static unsigned outcode(const vtx *v)
 {
     unsigned o = 0;
-    for (int p = 0; p < 6; p++)
+    for (int p = 0; p < 6 + C->nuplane; p++)
         if (plane(v, p) < 0) o |= 1u << p;
     return o;
 }
@@ -1260,7 +1489,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
     vtx a = *a0, b = *b0;
     /* clip against the six planes */
     float t0 = 0, t1 = 1;
-    for (int p = 0; p < 6; p++) {
+    for (int p = 0; p < 6 + C->nuplane; p++) {
         float da = plane(&a, p), db = plane(&b, p);
         if (da < 0 && db < 0) return;
         if (da < 0) {
@@ -1293,6 +1522,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
         for (int j = 0; j < 4; j++) c[j] = flat ? fc[j] : A.col[j] + (B.col[j] - A.col[j]) * f;
         float z = A.z + (B.z - A.z) * f;
         float s = A.s + (B.s - A.s) * f, tt = A.t + (B.t - A.t) * f;
+        float u1[3] = { A.s1 + (B.s1 - A.s1) * f, A.t1 + (B.t1 - A.t1) * f, 1 };
         float fog = A.fog + (B.fog - A.fog) * f;
         for (int k = 0; k < wide; k++) {
             int px = (int)floorf(x), py = (int)floorf(y);
@@ -1300,7 +1530,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
             else px += k - (wide - 1) / 2;
             if (px < lx0 || py < ly0 || px >= lx1 || py >= ly1) continue;
             float cc[4] = { c[0], c[1], c[2], c[3] };
-            fragment(px, py, z, cc, t, s, tt, 1, fog);
+            fragment(px, py, z, cc, t, s, tt, 1, fog, u1);
         }
     }
 }
@@ -1308,7 +1538,7 @@ static void line_seg(const vtx *a0, const vtx *b0, int flat, const float *fc)
 static void point(const vtx *v0)
 {
     vtx v = *v0;
-    for (int p = 0; p < 6; p++)
+    for (int p = 0; p < 6 + C->nuplane; p++)
         if (plane(&v, p) < 0) return;
     to_window(&v);
     const texture *t = active_texture();
@@ -1321,7 +1551,8 @@ static void point(const vtx *v0)
         for (int x = x0; x < x0 + size; x++) {
             if (x < lx0 || y < ly0 || x >= lx1 || y >= ly1) continue;
             float c[4] = { v.col[0], v.col[1], v.col[2], v.col[3] };
-            fragment(x, y, v.z, c, t, v.s, v.t, 1, v.fog);
+            float u1[3] = { v.s1, v.t1, 1 };
+            fragment(x, y, v.z, c, t, v.s, v.t, 1, v.fog, u1);
         }
 }
 
@@ -1393,7 +1624,7 @@ enum {
     OP_BLENDFUNC, OP_DEPTHFUNC, OP_DEPTHMASK, OP_CALLLIST, OP_FOG, OP_TEXENV, OP_ALPHAFUNC, OP_COLORMAT, OP_CULLFACE,
     OP_FRONTFACE, OP_LINEWIDTH, OP_POINTSIZE, OP_POLYMODE, OP_POLYOFFSET, OP_SCISSOR, OP_VIEWPORT, OP_CLEAR,
     OP_CLEARCOLOR, OP_CLEARDEPTH, OP_COLORMASK, OP_TEXPARAM, OP_RASTERPOS, OP_BITMAP, OP_LISTBASE, OP_DEPTHRANGE,
-    OP_HINT,
+    OP_HINT, OP_CLIPPLANE, OP_STENCILFUNC, OP_STENCILMASK, OP_STENCILOP, OP_CLEARSTENCIL, OP_ACTIVETEX, OP_MULTITEX,
 };
 
 static glctx *owner(void) { return C->share ? C->share : C; }
@@ -1449,7 +1680,7 @@ static void x_vertex(float x, float y, float z, float w)
     float f[4] = { x, y, z, w };
     RECF(OP_VERTEX, 0, 0, f, 4);
     if (!C->in_begin) return;
-    emit(f, C->cur_col, C->cur_nrm, C->cur_tex);
+    emit(f, C->cur_col, C->cur_nrm, C->cur_tex, C->cur_tex1);
 }
 
 static void x_color(float r, float g, float b, float a)
@@ -1476,6 +1707,52 @@ static void x_texcoord(float s, float t, float r, float q)
     memcpy(C->cur_tex, f, sizeof f);
 }
 
+/* glMultiTexCoord: unit 0's are glTexCoord's */
+static void x_multi_texcoord(GLenum unit, float s, float t, float r, float q)
+{
+    if (!C) return;
+    int u = unit_of(unit);
+    if (u < 0) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (u == 0) {
+        x_texcoord(s, t, r, q);
+        return;
+    }
+    float f[4] = { s, t, r, q };
+    RECF(OP_MULTITEX, 1, 0, f, 4);
+    memcpy(C->cur_tex1, f, sizeof f);
+}
+
+/* glActiveTextureARB: which unit the texture calls change */
+static void x_active_texture(GLenum unit)
+{
+    if (!C) return;
+    RECE(OP_ACTIVETEX, unit, 0, 0);
+    int u = unit_of(unit);
+    if (u < 0) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (C->in_begin) {
+        err(GL_INVALID_OPERATION);
+        return;
+    }
+    if (u != C->active_unit) swap_units(), C->active_unit = u;
+}
+
+static void x_client_active_texture(GLenum unit)
+{
+    if (!C) return;
+    int u = unit_of(unit);
+    if (u < 0) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    if (u != C->client_unit) swap_arrays(), C->client_unit = u;
+}
+
 static void x_begin(GLenum mode)
 {
     if (!C) return;
@@ -1492,6 +1769,7 @@ static void x_begin(GLenum mode)
     C->prim = mode;
     C->nvb = 0;
     C->in_begin = 1;
+    C->begin_did = units_in();
     prepare_vertices();
 }
 
@@ -1506,6 +1784,9 @@ static void x_end(void)
     C->in_begin = 0;
     if (C->color) flush_prim();
     C->nvb = 0;
+    units_out(C->begin_did);
+    C->begin_did = 0;
+    C->t1 = NULL;
 }
 
 static void x_matrix_mode(GLenum m)
@@ -1577,6 +1858,7 @@ static int *cap_flag(GLenum cap)
 {
     switch (cap) {
     case GL_DEPTH_TEST: return &C->depth_test;
+    case GL_STENCIL_TEST: return &C->stencil_test;
     case GL_BLEND: return &C->blend;
     case GL_CULL_FACE: return &C->cull;
     case GL_TEXTURE_2D: return &C->tex2d;
@@ -1589,6 +1871,7 @@ static int *cap_flag(GLenum cap)
     case GL_POLYGON_OFFSET_FILL: return &C->poly_offset_fill;
     }
     if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + MAX_LIGHTS) return &C->lights[cap - GL_LIGHT0].on;
+    if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + 6) return &C->clip_on[cap - GL_CLIP_PLANE0];
     return NULL;
 }
 
@@ -1596,14 +1879,14 @@ static int *cap_flag(GLenum cap)
 static int quiet_cap(GLenum cap)
 {
     switch (cap) {
-    case GL_DITHER: case GL_LINE_SMOOTH: case GL_POLYGON_SMOOTH: case GL_LINE_STIPPLE: case GL_STENCIL_TEST:
+    case GL_DITHER: case GL_LINE_SMOOTH: case GL_POLYGON_SMOOTH: case GL_LINE_STIPPLE:
     case GL_POLYGON_OFFSET_LINE: case GL_POLYGON_OFFSET_POINT: case 0xB10 /* POINT_SMOOTH */:
     case 0xB42 /* POLYGON_STIPPLE */: case 0xBF1 /* COLOR_LOGIC_OP */: case 0xBF2 /* LOGIC_OP */:
     case 0xC60: case 0xC61: case 0xC62: case 0xC63 /* TEXTURE_GEN_S..Q */: case 0xDE0 /* TEXTURE_1D */:
     case 0x809D /* MULTISAMPLE */: case 0x8C3A /* hmm */: case 0xD80 /* AUTO_NORMAL */:
         return 1;
     }
-    return cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + 6;
+    return 0;
 }
 
 static void x_enable(GLenum cap, int on)
@@ -1783,6 +2066,13 @@ static void x_clear(GLbitfield mask)
             for (int x = x0; x < x1; x++) row[x] = d;
         }
     }
+    if ((mask & GL_STENCIL_BUFFER_BIT) && (C->stencil_write & 0xff)) {
+        unsigned w = C->stencil_write & 0xff, v = (unsigned)C->clear_stencil & w;
+        for (int y = y0; y < y1; y++) {
+            uint8_t *row = C->stencil + (size_t)y * C->w;
+            for (int x = x0; x < x1; x++) row[x] = (uint8_t)((row[x] & ~w) | v);
+        }
+    }
 }
 
 /* the raster position: a point through the pipeline, kept in window
@@ -1847,7 +2137,7 @@ static void x_bitmap(int w, int h, float xo, float yo, float xm, float ym, const
                 if (px < lx0 || py < ly0 || px >= lx1 || py >= ly1) continue;
                 float c[4];
                 memcpy(c, C->raster_col, sizeof c);
-                fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1);
+                fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL);
             }
     }
     if (owned) free((void *)bits);
@@ -1880,6 +2170,15 @@ static void run_op(const lop *o)
     case OP_BLENDFUNC: C->blend_src = o->e[0], C->blend_dst = o->e[1]; break;
     case OP_DEPTHFUNC: C->depth_func = o->e[0]; break;
     case OP_DEPTHMASK: C->depth_write = o->e[0] != 0; break;
+    case OP_STENCILFUNC:
+        C->stencil_func = o->e[0], C->stencil_mask = o->e[2];
+        C->stencil_ref = (GLint)o->e[1] < 0 ? 0 : (GLint)o->e[1] > 255 ? 255 : (GLint)o->e[1];
+        break;
+    case OP_STENCILMASK: C->stencil_write = o->e[0]; break;
+    case OP_STENCILOP: C->stencil_fail = o->e[0], C->stencil_zfail = o->e[1], C->stencil_zpass = o->e[2]; break;
+    case OP_CLEARSTENCIL: C->clear_stencil = (GLint)o->e[0]; break;
+    case OP_ACTIVETEX: x_active_texture(o->e[0]); break;
+    case OP_MULTITEX: x_multi_texcoord(0x84C1, f[0], f[1], f[2], f[3]); break;
     case OP_CALLLIST: run_list(o->e[0]); break;
     case OP_FOG: x_fog(o->e[0], f); break;
     case OP_TEXENV: x_tex_env(o->e[0], f); break;
@@ -1911,6 +2210,7 @@ static void run_op(const lop *o)
     }
     case OP_DEPTHRANGE: C->zn = clamp01(f[0]), C->zf = clamp01(f[1]); break;
     case OP_HINT: break;
+    case OP_CLIPPLANE: x_clip_plane(o->e[0], f); break;
     }
 }
 
@@ -2113,6 +2413,30 @@ static uint32_t *grab(int x, int y, int w, int h)
 static void read_pixels(int x, int y, int w, int h, GLenum format, GLenum type, void *out)
 {
     if (!C || !out || w <= 0 || h <= 0) return;
+    if (format == GL_STENCIL_INDEX /* the values themselves */) {
+        int ts = type_size(type);
+        if (!ts) {
+            err(GL_INVALID_ENUM);
+            return;
+        }
+        size_t al = (size_t)(C->pack_align > 0 ? C->pack_align : 1);
+        size_t stride = ((size_t)w * ts + al - 1) / al * al;
+        for (int j = 0; j < h; j++) {
+            uint8_t *q = (uint8_t *)out + (size_t)j * stride;
+            for (int i = 0; i < w; i++, q += ts) {
+                int sx = x + i, sy = y + j;
+                unsigned v = C->stencil && sx >= 0 && sy >= 0 && sx < C->w && sy < C->h ?
+                             C->stencil[(size_t)sy * C->w + sx] : 0;
+                switch (type) {
+                case GL_UNSIGNED_BYTE: case GL_BYTE: *q = (uint8_t)v; break;
+                case GL_UNSIGNED_SHORT: case GL_SHORT: *(uint16_t *)q = (uint16_t)v; break;
+                case GL_UNSIGNED_INT: case GL_INT: *(uint32_t *)q = v; break;
+                case GL_FLOAT: *(float *)q = (float)v; break;
+                }
+            }
+        }
+        return;
+    }
     int nc = comps(format), ts = type_size(type);
     if (!nc || !ts) {
         err(GL_INVALID_ENUM);
@@ -2230,7 +2554,7 @@ static void draw_pixels(int w, int h, GLenum format, GLenum type, const void *pi
                     }
                     float c[4];
                     unpack4(src[x], c);
-                    fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1);
+                    fragment(px, py, C->raster[2], c, NULL, 0, 0, 0, 1, NULL);
                 }
         }
     }
@@ -2261,6 +2585,12 @@ static float array_comp(const array *a, int i, int k, int norm)
 static void array_element(int i)
 {
     if (i < 0) return;
+    int did = units_in();
+    if (C->ta_other.on && C->ta_other.ptr) {
+        const array *a = &C->ta_other;
+        x_multi_texcoord(0x84C1, array_comp(a, i, 0, 0), a->size > 1 ? array_comp(a, i, 1, 0) : 0,
+                         a->size > 2 ? array_comp(a, i, 2, 0) : 0, a->size > 3 ? array_comp(a, i, 3, 0) : 1);
+    }
     if (C->ca.on && C->ca.ptr)
         x_color(array_comp(&C->ca, i, 0, 1), array_comp(&C->ca, i, 1, 1), array_comp(&C->ca, i, 2, 1),
                 C->ca.size > 3 ? array_comp(&C->ca, i, 3, 1) : 1);
@@ -2271,6 +2601,7 @@ static void array_element(int i)
     if (C->va.on && C->va.ptr)
         x_vertex(array_comp(&C->va, i, 0, 0), array_comp(&C->va, i, 1, 0), C->va.size > 2 ? array_comp(&C->va, i, 2, 0) : 0,
                  C->va.size > 3 ? array_comp(&C->va, i, 3, 0) : 1);
+    units_out(did);
 }
 
 static void set_array(array *a, int size, GLenum type, GLsizei stride, const void *ptr)
@@ -2331,6 +2662,19 @@ static void pop_attrib(void)
     C->nattr--;
     GLbitfield m = C->attr[C->nattr].mask;
     const glctx *s = &C->attr[C->nattr].s;
+    /* the units in the order they were saved in, the active one back with
+     * the texture bit, as it is part of it */
+    int turned = s->active_unit != C->active_unit;
+    if (turned) swap_units(), C->active_unit = s->active_unit;
+    if (m & 0x40000) {
+        texunit *o = &C->other;
+        const texunit *so = &s->other;
+        o->tex2d = so->tex2d, o->bound = so->bound, o->env_mode = so->env_mode;
+        memcpy(o->env_color, so->env_color, sizeof o->env_color);
+        turned = 0;
+    }
+    if (m & 0x2000) C->other.tex2d = s->other.tex2d;
+    if (m & 0x1) memcpy(C->cur_tex1, s->cur_tex1, sizeof C->cur_tex1);
     if (m & 0x1) RESTORE(cur_col), RESTORE(cur_nrm), RESTORE(cur_tex), RESTORE(raster), RESTORE(raster_col), RESTORE(raster_valid);
     if (m & 0x2) RESTORE(point_size);
     if (m & 0x4) RESTORE(line_width);
@@ -2344,11 +2688,17 @@ static void pop_attrib(void)
     }
     if (m & 0x80) RESTORE(fog), RESTORE(fog_mode), RESTORE(fog_density), RESTORE(fog_start), RESTORE(fog_end), RESTORE(fog_color);
     if (m & 0x100) RESTORE(depth_test), RESTORE(depth_func), RESTORE(depth_write), RESTORE(clear_depth);
+    if (m & 0x400) {
+        RESTORE(stencil_test), RESTORE(stencil_func), RESTORE(stencil_ref), RESTORE(stencil_mask);
+        RESTORE(stencil_write), RESTORE(stencil_fail), RESTORE(stencil_zfail), RESTORE(stencil_zpass);
+        RESTORE(clear_stencil);
+    }
     if (m & 0x800) RESTORE(vx), RESTORE(vy), RESTORE(vw), RESTORE(vh), RESTORE(zn), RESTORE(zf);
-    if (m & 0x1000) RESTORE(mode), RESTORE(normalize);
+    if (m & 0x1000) RESTORE(mode), RESTORE(normalize), RESTORE(clip_on), RESTORE(clip_eye);
     if (m & 0x2000) {
         RESTORE(depth_test), RESTORE(blend), RESTORE(cull), RESTORE(tex2d), RESTORE(alpha_test), RESTORE(fog);
         RESTORE(lighting), RESTORE(color_material), RESTORE(normalize), RESTORE(scissor_test), RESTORE(poly_offset_fill);
+        RESTORE(stencil_test), RESTORE(clip_on);
         for (int i = 0; i < MAX_LIGHTS; i++) C->lights[i].on = s->lights[i].on;
     }
     if (m & 0x4000) {
@@ -2357,6 +2707,7 @@ static void pop_attrib(void)
     }
     if (m & 0x40000) RESTORE(tex2d), RESTORE(bound), RESTORE(env_mode), RESTORE(env_color);
     if (m & 0x80000) RESTORE(scissor_test), RESTORE(scissor);
+    if (turned) swap_units(), C->active_unit ^= 1;
     C->mv_inv_ok = 0;
 }
 
@@ -2390,17 +2741,32 @@ static int get_values(GLenum p, double *o)
     case GL_MAX_LIST_NESTING: o[0] = MAX_LIST_DEPTH; return 1;
     case GL_MAX_VIEWPORT_DIMS: o[0] = o[1] = 4096; return 2;
     case 0xD3B: o[0] = ATTR_MAX; return 1;           /* MAX_ATTRIB_STACK_DEPTH */
-    case 0x84E2: o[0] = 1; return 1;                 /* MAX_TEXTURE_UNITS */
     case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS: o[0] = 8; return 1;
     case GL_DEPTH_BITS: o[0] = 24; return 1;
-    case GL_STENCIL_BITS: o[0] = 0; return 1;
+    case GL_STENCIL_BITS: o[0] = 8; return 1;
+    case GL_STENCIL_CLEAR_VALUE: o[0] = (float)C->clear_stencil; return 1;
+    case GL_STENCIL_FUNC: o[0] = (float)C->stencil_func; return 1;
+    case GL_STENCIL_VALUE_MASK: o[0] = (float)C->stencil_mask; return 1;
+    case GL_STENCIL_FAIL: o[0] = (float)C->stencil_fail; return 1;
+    case GL_STENCIL_PASS_DEPTH_FAIL: o[0] = (float)C->stencil_zfail; return 1;
+    case GL_STENCIL_PASS_DEPTH_PASS: o[0] = (float)C->stencil_zpass; return 1;
+    case GL_STENCIL_REF: o[0] = (float)C->stencil_ref; return 1;
+    case GL_STENCIL_WRITEMASK: o[0] = (float)C->stencil_write; return 1;
+    case GL_STENCIL_TEST: o[0] = (float)C->stencil_test; return 1;
     case 0xD50: o[0] = 0; return 1;                  /* SUBPIXEL_BITS (well, 8; few ask) */
     case GL_DOUBLEBUFFER: o[0] = 1; return 1;
     case 0xC40: o[0] = 1; return 1;                  /* RGBA_MODE */
     case GL_TEXTURE_BINDING_2D: o[0] = C->bound; return 1;
     case GL_CURRENT_COLOR: for (int i = 0; i < 4; i++) o[i] = C->cur_col[i]; return 4;
     case GL_CURRENT_NORMAL: for (int i = 0; i < 3; i++) o[i] = C->cur_nrm[i]; return 3;
-    case GL_CURRENT_TEXTURE_COORDS: for (int i = 0; i < 4; i++) o[i] = C->cur_tex[i]; return 4;
+    case GL_CURRENT_TEXTURE_COORDS:
+        for (int i = 0; i < 4; i++) o[i] = C->active_unit ? C->cur_tex1[i] : C->cur_tex[i];
+        return 4;
+    case 0x84E0: o[0] = 0x84C0 + C->active_unit; return 1;     /* GL_ACTIVE_TEXTURE_ARB */
+    case 0x84E1: o[0] = 0x84C0 + C->client_unit; return 1;     /* GL_CLIENT_ACTIVE_TEXTURE_ARB */
+    case 0x84E2: o[0] = 2; return 1;                           /* GL_MAX_TEXTURE_UNITS_ARB */
+    case 0x835C: o[0] = 0x835E + C->active_unit; return 1;     /* GL_SELECTED_TEXTURE_SGIS */
+    case 0x835D: o[0] = 2; return 1;                           /* GL_MAX_TEXTURES_SGIS */
     case 0xB07: for (int i = 0; i < 4; i++) o[i] = C->raster[i]; return 4;   /* CURRENT_RASTER_POSITION */
     case 0xB08: o[0] = C->raster_valid; return 1;
     case GL_DEPTH_FUNC: o[0] = C->depth_func; return 1;
@@ -2784,7 +3150,12 @@ WINAPI void opengl32_glClearDepth(GLclampd d)
     C->clear_depth = v;
 }
 
-WINAPI void opengl32_glClearStencil(GLint s) {}
+WINAPI void opengl32_glClearStencil(GLint s)
+{
+    if (!C) return;
+    RECE(OP_CLEARSTENCIL, (GLenum)s, 0, 0);
+    C->clear_stencil = s;
+}
 WINAPI void opengl32_glClearIndex(GLfloat c) {}
 WINAPI void opengl32_glClearAccum(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {}
 
@@ -2887,10 +3258,66 @@ WINAPI void opengl32_glPointSize(GLfloat s)
 WINAPI void opengl32_glHint(GLenum target, GLenum mode) {}
 WINAPI void opengl32_glLineStipple(GLint factor, GLushort pattern) {}
 WINAPI void opengl32_glPolygonStipple(const GLubyte *mask) {}
-WINAPI void opengl32_glClipPlane(GLenum plane, const GLdouble *eq) {}
-WINAPI void opengl32_glStencilFunc(GLenum f, GLint ref, GLuint mask) {}
-WINAPI void opengl32_glStencilMask(GLuint mask) {}
-WINAPI void opengl32_glStencilOp(GLenum a, GLenum b, GLenum c) {}
+static void x_clip_plane(GLenum which, const float *eq)
+{
+    if (!C) return;
+    if (which < GL_CLIP_PLANE0 || which >= GL_CLIP_PLANE0 + 6) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    RECF(OP_CLIPPLANE, which, 0, eq, 4);
+    /* kept in eye space: the plane times the inverse of the modelview */
+    double mm[16], mi[16];
+    for (int i = 0; i < 16; i++) mm[i] = C->mv[C->nmv - 1].m[i];
+    if (!invert4(mm, mi)) return;
+    double *e = C->clip_eye[which - GL_CLIP_PLANE0];
+    for (int c = 0; c < 4; c++) {
+        double d = 0;
+        for (int r = 0; r < 4; r++) d += eq[r] * mi[c * 4 + r];
+        e[c] = d;
+    }
+}
+
+WINAPI void opengl32_glClipPlane(GLenum which, const GLdouble *eq)
+{
+    if (!eq) return;
+    float f[4] = { (float)eq[0], (float)eq[1], (float)eq[2], (float)eq[3] };
+    x_clip_plane(which, f);
+}
+
+WINAPI void opengl32_glGetClipPlane(GLenum which, GLdouble *eq)
+{
+    if (!C || !eq) return;
+    if (which < GL_CLIP_PLANE0 || which >= GL_CLIP_PLANE0 + 6) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    memcpy(eq, C->clip_eye[which - GL_CLIP_PLANE0], 4 * sizeof *eq);
+}
+WINAPI void opengl32_glStencilFunc(GLenum f, GLint ref, GLuint mask)
+{
+    if (!C) return;
+    if (f < GL_NEVER || f > GL_ALWAYS) {
+        err(GL_INVALID_ENUM);
+        return;
+    }
+    RECE(OP_STENCILFUNC, f, (GLenum)ref, mask);
+    C->stencil_func = f, C->stencil_ref = ref < 0 ? 0 : ref > 255 ? 255 : ref, C->stencil_mask = mask;
+}
+
+WINAPI void opengl32_glStencilMask(GLuint mask)
+{
+    if (!C) return;
+    RECE(OP_STENCILMASK, mask, 0, 0);
+    C->stencil_write = mask;
+}
+
+WINAPI void opengl32_glStencilOp(GLenum fail, GLenum zfail, GLenum zpass)
+{
+    if (!C) return;
+    RECE(OP_STENCILOP, fail, zfail, zpass);
+    C->stencil_fail = fail, C->stencil_zfail = zfail, C->stencil_zpass = zpass;
+}
 WINAPI void opengl32_glLogicOp(GLenum op) {}
 WINAPI void opengl32_glDrawBuffer(GLenum b) {}
 WINAPI void opengl32_glReadBuffer(GLenum b) {}
@@ -3101,6 +3528,7 @@ WINAPI void opengl32_glDeleteTextures(GLsizei n, const GLuint *names)
         for (int l = 0; l < MAX_LEVELS; l++) free(t->lv[l].px);
         memset(t, 0, sizeof *t);
         if (C->bound == names[i]) C->bound = 0;
+        if (C->other.bound == names[i]) C->other.bound = 0;
     }
 }
 
@@ -3250,6 +3678,26 @@ WINAPI void opengl32_glTexEnviv(GLenum target, GLenum p, const GLint *v)
     tex_envfv(p, f);
 }
 
+static void get_tex_env(GLenum p, float *o)
+{
+    if (!C) return;
+    if (p == GL_TEXTURE_ENV_MODE) o[0] = (float)C->env_mode;
+    else if (p == GL_TEXTURE_ENV_COLOR) memcpy(o, C->env_color, 16);
+    else err(GL_INVALID_ENUM);
+}
+
+WINAPI void opengl32_glGetTexEnvfv(GLenum target, GLenum p, GLfloat *v) { (void)target, get_tex_env(p, v); }
+WINAPI void opengl32_glGetTexEnviv(GLenum target, GLenum p, GLint *v)
+{
+    (void)target;
+    float f[4] = { 0, 0, 0, 0 };
+    get_tex_env(p, f);
+    if (p == GL_TEXTURE_ENV_COLOR)
+        for (int i = 0; i < 4; i++) v[i] = (GLint)(f[i] * 2147483647.0);
+    else
+        v[0] = (GLint)f[0];
+}
+
 /* pixels */
 static void pixel_store(GLenum p, int v)
 {
@@ -3343,7 +3791,11 @@ WINAPI void opengl32_glGetPointerv(GLenum p, void **v)
 static const char vendor[] = "천세준 (Ditto)";
 static const char renderer[] = "Ditto 소프트웨어 렌더러 (CPU, OpenGL 1.1)";
 static const char version[] = "1.1.0 Ditto";
-static const char none[] = "";
+/* each name ends in a space, as programs of the time search for "name " */
+static const char extensions[] =
+    "GL_ARB_multitexture GL_SGIS_multitexture GL_EXT_texture_object GL_EXT_vertex_array "
+    "GL_EXT_compiled_vertex_array GL_EXT_texture_env_add GL_ARB_texture_env_add "
+    "GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp GL_EXT_bgra ";
 
 WINAPI const GLubyte *opengl32_glGetString(GLenum name)
 {
@@ -3351,7 +3803,7 @@ WINAPI const GLubyte *opengl32_glGetString(GLenum name)
     case GL_VENDOR: return (const GLubyte *)vendor;
     case GL_RENDERER: return (const GLubyte *)renderer;
     case GL_VERSION: return (const GLubyte *)version;
-    case GL_EXTENSIONS: return (const GLubyte *)none;
+    case GL_EXTENSIONS: return (const GLubyte *)extensions;
     }
     if (C) err(GL_INVALID_ENUM);
     return NULL;
@@ -3368,8 +3820,10 @@ WINAPI void opengl32_glPushClientAttrib(GLbitfield mask)
         err(GL_STACK_OVERFLOW);
         return;
     }
+    C->client_saved_unit[C->nclient] = C->client_unit;
     array *s = C->client[C->nclient++];
-    s[0] = C->va, s[1] = C->na, s[2] = C->ca, s[3] = C->ta;
+    s[0] = C->va, s[1] = C->na, s[2] = C->ca;
+    s[3] = C->client_unit ? C->ta_other : C->ta, s[4] = C->client_unit ? C->ta : C->ta_other;
 }
 
 WINAPI void opengl32_glPopClientAttrib(void)
@@ -3380,7 +3834,9 @@ WINAPI void opengl32_glPopClientAttrib(void)
         return;
     }
     array *s = C->client[--C->nclient];
-    C->va = s[0], C->na = s[1], C->ca = s[2], C->ta = s[3];
+    C->va = s[0], C->na = s[1], C->ca = s[2];
+    C->client_unit = C->client_saved_unit[C->nclient];
+    C->ta = C->client_unit ? s[4] : s[3], C->ta_other = C->client_unit ? s[3] : s[4];
 }
 
 /* display lists */
@@ -3606,10 +4062,12 @@ static int draw_cached(GLenum mode, int count, GLenum type, const void *idx, int
     }
     if (vb_reserve(count > 1 ? count : 1) < 0) return 0;
     prepare_vertices();
-    float col[4], nrm[3], tc[4];
+    float col[4], nrm[3], tc[4], tc1[4];
     memcpy(col, C->cur_col, sizeof col);
     memcpy(nrm, C->cur_nrm, sizeof nrm);
     memcpy(tc, C->cur_tex, sizeof tc);
+    memcpy(tc1, C->cur_tex1, sizeof tc1);
+    int arr1 = C->t1 && C->ta_other.on && C->ta_other.ptr;
     for (int j = 0; j < n; j++) {
         int i = lo + j;
         if (C->ca.on && C->ca.ptr) {
@@ -3621,10 +4079,14 @@ static int draw_cached(GLenum mode, int count, GLenum type, const void *idx, int
             tc[1] = tc[2] = 0, tc[3] = 1;
             array_read(&C->ta, i, tc, 0);
         }
+        if (arr1) {
+            tc1[1] = tc1[2] = 0, tc1[3] = 1;
+            array_read(&C->ta_other, i, tc1, 0);
+        }
         float v[4] = { 0, 0, 0, 1 };
         array_read(&C->va, i, v, 0);
         C->nvb = 0;
-        emit(v, col, nrm, tc);
+        emit(v, col, nrm, tc, tc1);
         vcache[j] = C->vb[0];
     }
     /* what array_element would have left current: the last element's */
@@ -3638,6 +4100,10 @@ static int draw_cached(GLenum mode, int count, GLenum type, const void *idx, int
         C->cur_tex[1] = C->cur_tex[2] = 0, C->cur_tex[3] = 1;
         array_read(&C->ta, last, C->cur_tex, 0);
     }
+    if (C->ta_other.on && C->ta_other.ptr) {
+        C->cur_tex1[1] = C->cur_tex1[2] = 0, C->cur_tex1[3] = 1;
+        array_read(&C->ta_other, last, C->cur_tex1, 0);
+    }
     for (int i = 0; i < count; i++) C->vb[i] = vcache[index_at(type, idx, first, i) - lo];
     C->nvb = count;
     C->prim = mode;
@@ -3649,24 +4115,32 @@ static int draw_cached(GLenum mode, int count, GLenum type, const void *idx, int
 WINAPI void opengl32_glDrawArrays(GLenum mode, GLint first, GLsizei count)
 {
     if (!C || count < 0) return;
-    if (draw_cached(mode, count, 0, NULL, first)) return;
-    x_begin(mode);
-    for (GLsizei i = 0; i < count; i++) array_element(first + i);
-    x_end();
+    int did = units_in();
+    if (!draw_cached(mode, count, 0, NULL, first)) {
+        x_begin(mode);
+        for (GLsizei i = 0; i < count; i++) array_element(first + i);
+        x_end();
+    }
+    units_out(did);
+    C->t1 = NULL;
 }
 
 WINAPI void opengl32_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *idx)
 {
     if (!C || count < 0 || !idx) return;
-    if (draw_cached(mode, count, type, idx, 0)) return;
-    x_begin(mode);
-    for (GLsizei i = 0; i < count; i++) {
-        int k = type == GL_UNSIGNED_BYTE ? ((const uint8_t *)idx)[i]
-                : type == GL_UNSIGNED_SHORT ? ((const uint16_t *)idx)[i]
-                : (int)((const uint32_t *)idx)[i];
-        array_element(k);
+    int did = units_in();
+    if (!draw_cached(mode, count, type, idx, 0)) {
+        x_begin(mode);
+        for (GLsizei i = 0; i < count; i++) {
+            int k = type == GL_UNSIGNED_BYTE ? ((const uint8_t *)idx)[i]
+                    : type == GL_UNSIGNED_SHORT ? ((const uint16_t *)idx)[i]
+                    : (int)((const uint32_t *)idx)[i];
+            array_element(k);
+        }
+        x_end();
     }
-    x_end();
+    units_out(did);
+    C->t1 = NULL;
 }
 
 /* the layouts of glInterleavedArrays: texture, colour, normal, vertex */
@@ -3783,6 +4257,7 @@ WINAPI BOOL opengl32_wglDeleteContext(HANDLE ctx)
     free(g->lists);
     free(g->color);
     free(g->depth);
+    free(g->stencil);
     free(g->vb);
     free(g->attr);
     free(g);
@@ -3791,7 +4266,141 @@ WINAPI BOOL opengl32_wglDeleteContext(HANDLE ctx)
 
 WINAPI HANDLE opengl32_wglGetCurrentContext(void) { return C; }
 WINAPI HANDLE opengl32_wglGetCurrentDC(void) { return C ? cur_dc : NULL; }
-WINAPI void *opengl32_wglGetProcAddress(const char *name) { return NULL; }
+/* ---- extensions, through wglGetProcAddress ----
+ *
+ * Not exported from opengl32.dll, as on Windows: a program asks for them
+ * by name, after finding the extension in glGetString(GL_EXTENSIONS). */
+
+/* GL_ARB_multitexture */
+static WINAPI void ext_glActiveTextureARB(GLenum u) { x_active_texture(u); }
+static WINAPI void ext_glClientActiveTextureARB(GLenum u) { x_client_active_texture(u); }
+#define MTC(sfx, T)                                                                                            \
+    static WINAPI void ext_glMultiTexCoord1##sfx##ARB(GLenum u, T s) { x_multi_texcoord(u, (float)s, 0, 0, 1); } \
+    static WINAPI void ext_glMultiTexCoord2##sfx##ARB(GLenum u, T s, T t)                                       \
+    {                                                                                                          \
+        x_multi_texcoord(u, (float)s, (float)t, 0, 1);                                                         \
+    }                                                                                                          \
+    static WINAPI void ext_glMultiTexCoord3##sfx##ARB(GLenum u, T s, T t, T r)                                  \
+    {                                                                                                          \
+        x_multi_texcoord(u, (float)s, (float)t, (float)r, 1);                                                  \
+    }                                                                                                          \
+    static WINAPI void ext_glMultiTexCoord4##sfx##ARB(GLenum u, T s, T t, T r, T q)                             \
+    {                                                                                                          \
+        x_multi_texcoord(u, (float)s, (float)t, (float)r, (float)q);                                           \
+    }                                                                                                          \
+    static WINAPI void ext_glMultiTexCoord1##sfx##vARB(GLenum u, const T *v) { x_multi_texcoord(u, (float)v[0], 0, 0, 1); } \
+    static WINAPI void ext_glMultiTexCoord2##sfx##vARB(GLenum u, const T *v)                                    \
+    {                                                                                                          \
+        x_multi_texcoord(u, (float)v[0], (float)v[1], 0, 1);                                                   \
+    }                                                                                                          \
+    static WINAPI void ext_glMultiTexCoord3##sfx##vARB(GLenum u, const T *v)                                    \
+    {                                                                                                          \
+        x_multi_texcoord(u, (float)v[0], (float)v[1], (float)v[2], 1);                                         \
+    }                                                                                                          \
+    static WINAPI void ext_glMultiTexCoord4##sfx##vARB(GLenum u, const T *v)                                    \
+    {                                                                                                          \
+        x_multi_texcoord(u, (float)v[0], (float)v[1], (float)v[2], (float)v[3]);                               \
+    }
+MTC(f, GLfloat)
+MTC(d, GLdouble)
+MTC(i, GLint)
+MTC(s, GLshort)
+#undef MTC
+
+/* GL_SGIS_multitexture, which GLQuake looks for: one call picks the unit
+ * for both the texture state and the texture coordinate array */
+static WINAPI void ext_glSelectTextureSGIS(GLenum u)
+{
+    x_active_texture(u);
+    x_client_active_texture(u);
+}
+static WINAPI void ext_glMTexCoord2fSGIS(GLenum u, GLfloat s, GLfloat t) { x_multi_texcoord(u, s, t, 0, 1); }
+static WINAPI void ext_glMTexCoord2fvSGIS(GLenum u, const GLfloat *v) { x_multi_texcoord(u, v[0], v[1], 0, 1); }
+
+/* GL_EXT_compiled_vertex_array: a promise that the arrays won't change,
+ * which the vertex cache doesn't need */
+static WINAPI void ext_glLockArraysEXT(GLint first, GLsizei count) { (void)first, (void)count; }
+static WINAPI void ext_glUnlockArraysEXT(void) {}
+
+/* GL_EXT_vertex_array: OpenGL 1.1's arrays before 1.1, with a count */
+static WINAPI void ext_glArrayElementEXT(GLint i) { opengl32_glArrayElement(i); }
+static WINAPI void ext_glDrawArraysEXT(GLenum m, GLint first, GLsizei n) { opengl32_glDrawArrays(m, first, n); }
+static WINAPI void ext_glVertexPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei n, const void *p)
+{
+    (void)n;
+    opengl32_glVertexPointer(size, type, stride, p);
+}
+static WINAPI void ext_glColorPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei n, const void *p)
+{
+    (void)n;
+    opengl32_glColorPointer(size, type, stride, p);
+}
+static WINAPI void ext_glTexCoordPointerEXT(GLint size, GLenum type, GLsizei stride, GLsizei n, const void *p)
+{
+    (void)n;
+    opengl32_glTexCoordPointer(size, type, stride, p);
+}
+static WINAPI void ext_glNormalPointerEXT(GLenum type, GLsizei stride, GLsizei n, const void *p)
+{
+    (void)n;
+    opengl32_glNormalPointer(type, stride, p);
+}
+static WINAPI void ext_glIndexPointerEXT(GLenum type, GLsizei stride, GLsizei n, const void *p)
+{
+    (void)n;
+    opengl32_glIndexPointer(type, stride, p);
+}
+static WINAPI void ext_glEdgeFlagPointerEXT(GLsizei stride, GLsizei n, const GLboolean *p)
+{
+    (void)n;
+    opengl32_glEdgeFlagPointer(stride, p);
+}
+static WINAPI void ext_glGetPointervEXT(GLenum p, void **v) { opengl32_glGetPointerv(p, v); }
+
+/* GL_EXT_texture_object: texture objects before 1.1 */
+static WINAPI void ext_glBindTextureEXT(GLenum target, GLuint name) { opengl32_glBindTexture(target, name); }
+static WINAPI void ext_glGenTexturesEXT(GLsizei n, GLuint *names) { opengl32_glGenTextures(n, names); }
+static WINAPI void ext_glDeleteTexturesEXT(GLsizei n, const GLuint *names) { opengl32_glDeleteTextures(n, names); }
+static WINAPI GLboolean ext_glIsTextureEXT(GLuint name) { return opengl32_glIsTexture(name); }
+static WINAPI GLboolean ext_glAreTexturesResidentEXT(GLsizei n, const GLuint *names, GLboolean *res)
+{
+    return opengl32_glAreTexturesResident(n, names, res);
+}
+static WINAPI void ext_glPrioritizeTexturesEXT(GLsizei n, const GLuint *names, const GLclampf *pri)
+{
+    opengl32_glPrioritizeTextures(n, names, pri);
+}
+
+#define EXT(name) { #name, (void *)ext_##name }
+#define EXT_MTC(sfx)                                                                                      \
+    EXT(glMultiTexCoord1##sfx##ARB), EXT(glMultiTexCoord2##sfx##ARB), EXT(glMultiTexCoord3##sfx##ARB),    \
+    EXT(glMultiTexCoord4##sfx##ARB), EXT(glMultiTexCoord1##sfx##vARB), EXT(glMultiTexCoord2##sfx##vARB), \
+    EXT(glMultiTexCoord3##sfx##vARB), EXT(glMultiTexCoord4##sfx##vARB)
+static const struct {
+    const char *name;
+    void *fn;
+} ext_procs[] = {
+    EXT(glActiveTextureARB), EXT(glClientActiveTextureARB), EXT_MTC(f), EXT_MTC(d), EXT_MTC(i), EXT_MTC(s),
+    EXT(glSelectTextureSGIS), EXT(glMTexCoord2fSGIS), EXT(glMTexCoord2fvSGIS),
+    EXT(glLockArraysEXT), EXT(glUnlockArraysEXT),
+    EXT(glArrayElementEXT), EXT(glDrawArraysEXT), EXT(glVertexPointerEXT), EXT(glColorPointerEXT),
+    EXT(glTexCoordPointerEXT), EXT(glNormalPointerEXT), EXT(glIndexPointerEXT), EXT(glEdgeFlagPointerEXT),
+    EXT(glGetPointervEXT),
+    EXT(glBindTextureEXT), EXT(glGenTexturesEXT), EXT(glDeleteTexturesEXT), EXT(glIsTextureEXT),
+    EXT(glAreTexturesResidentEXT), EXT(glPrioritizeTexturesEXT),
+};
+#undef EXT_MTC
+#undef EXT
+
+/* an extension's function by name; NULL for anything else, as on Windows,
+ * where the functions of OpenGL 1.1 itself come from GetProcAddress */
+WINAPI void *opengl32_wglGetProcAddress(const char *name)
+{
+    if (!name) return NULL;
+    for (size_t i = 0; i < sizeof ext_procs / sizeof *ext_procs; i++)
+        if (!strcmp(ext_procs[i].name, name)) return ext_procs[i].fn;
+    return NULL;
+}
 WINAPI void *opengl32_wglGetDefaultProcAddress(const char *name) { return NULL; }
 
 WINAPI BOOL opengl32_wglShareLists(HANDLE a, HANDLE b)

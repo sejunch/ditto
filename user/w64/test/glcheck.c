@@ -554,6 +554,286 @@ static int run(void)
     check(lit > 40 && rp[0] == 50, "글자 (glBitmap 리스트): 화소가 찍히고 다섯 글자만큼 나아감");
     glDeleteLists(font, 128);
 
+    /* the stencil buffer */
+    reset();
+    GLint sbits = 0;
+    glGetIntegerv(GL_STENCIL_BITS, &sbits);
+    glClearColor(0, 0, 0, 1);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 1, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    quad(20, 20, 60, 60, 0);            /* the mask: stencil 1, no colour */
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilFunc(GL_EQUAL, 1, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glColor3f(1, 0, 0);
+    quad(0, 0, W, H, 0);                /* the whole window, kept to the mask */
+    unsigned char sv[2] = { 9, 9 };
+    glReadPixels(40, 40, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &sv[0]);
+    glReadPixels(80, 80, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &sv[1]);
+    check(sbits == 8 && px(40, 40) == 0xFF0000 && px(80, 80) == 0 && px(10, 10) == 0 && sv[0] == 1 && sv[1] == 0,
+          "스텐실: 가린 곳에만 그림, 값 읽기 (8비트)");
+    /* counting overlaps with INCR */
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glStencilFunc(GL_ALWAYS, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
+    quad(10, 10, 50, 50, 0);
+    quad(30, 30, 70, 70, 0);
+    quad(40, 40, 90, 90, 0);
+    unsigned char cnt[3] = { 0, 0, 0 };
+    glReadPixels(15, 15, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &cnt[0]);
+    glReadPixels(35, 35, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &cnt[1]);
+    glReadPixels(45, 45, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &cnt[2]);
+    check(cnt[0] == 1 && cnt[1] == 2 && cnt[2] == 3, "스텐실 INCR: 겹친 수를 셈");
+    /* the depth-fail operation, as shadow volumes use it */
+    glClear(GL_STENCIL_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    quad(0, 0, 60, 60, 0.5f);           /* near */
+    glDepthMask(GL_FALSE);
+    glStencilOp(GL_KEEP, GL_INCR, GL_KEEP);
+    quad(30, 30, 90, 90, -0.5f);        /* far: counted only where hidden */
+    glDepthMask(GL_TRUE);
+    unsigned char zf[2] = { 9, 9 };
+    glReadPixels(45, 45, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &zf[0]);
+    glReadPixels(75, 75, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &zf[1]);
+    check(zf[0] == 1 && zf[1] == 0, "스텐실 깊이 실패 연산 (그림자 볼륨에서 쓰는 방식)");
+    /* the write mask, and the state read back */
+    glClear(GL_STENCIL_BUFFER_BIT);
+    glStencilMask(0x0F);
+    glClearStencil(0xFF);
+    glClear(GL_STENCIL_BUFFER_BIT);
+    unsigned char wm = 0;
+    glReadPixels(5, 5, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &wm);
+    GLint ref = -1, fn = 0;
+    glStencilFunc(GL_NOTEQUAL, 3, 0x7);
+    glGetIntegerv(GL_STENCIL_REF, &ref);
+    glGetIntegerv(GL_STENCIL_FUNC, &fn);
+    check(wm == 0x0F && ref == 3 && fn == GL_NOTEQUAL, "스텐실 쓰기 마스크, 상태 읽기");
+    glStencilMask(0xFF);
+    glDisable(GL_STENCIL_TEST);
+
+    /* user clip planes: given in object space, kept in eye space */
+    reset();
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glPushMatrix();
+    glTranslatef(50, 0, 0);
+    GLdouble eq[4] = { 1, 0, 0, 0 };    /* keep x >= 0 here, x >= 50 in the window */
+    glClipPlane(GL_CLIP_PLANE0, eq);
+    glPopMatrix();
+    glEnable(GL_CLIP_PLANE0);
+    glColor3f(0, 1, 0);
+    quad(10, 10, 90, 90, 0);
+    glBegin(GL_LINES);
+    glVertex2f(10, 95), glVertex2f(90, 95);
+    glEnd();
+    GLdouble back[4] = { 0, 0, 0, 0 };
+    glGetClipPlane(GL_CLIP_PLANE0, back);
+    int cp_on = glIsEnabled(GL_CLIP_PLANE0);
+    glDisable(GL_CLIP_PLANE0);
+    check(px(30, 50) == 0 && px(70, 50) == 0x00FF00 && px(48, 50) == 0 && px(52, 50) == 0x00FF00 &&
+          px(30, 95) == 0 && px(70, 95) == 0x00FF00 && cp_on && back[0] == 1 && back[3] == -50,
+          "사용자 클리핑 평면 (glClipPlane): 면과 선이 잘리고, 눈 좌표로 저장됨");
+
+    /* extensions: GL_ARB_multitexture and friends, by wglGetProcAddress */
+    {
+        typedef void (WINAPI *ACTIVE)(GLenum);
+        typedef void (WINAPI *MTC2F)(GLenum, GLfloat, GLfloat);
+        typedef void (WINAPI *LOCK)(GLint, GLsizei);
+        enum { TEX0 = 0x84C0, TEX1 = 0x84C1, SGIS0 = 0x835E, SGIS1 = 0x835F };
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        ACTIVE active = (ACTIVE)wglGetProcAddress("glActiveTextureARB");
+        ACTIVE client = (ACTIVE)wglGetProcAddress("glClientActiveTextureARB");
+        MTC2F mtc = (MTC2F)wglGetProcAddress("glMultiTexCoord2fARB");
+        ACTIVE select = (ACTIVE)wglGetProcAddress("glSelectTextureSGIS");
+        MTC2F smtc = (MTC2F)wglGetProcAddress("glMTexCoord2fSGIS");
+        LOCK lock = (LOCK)wglGetProcAddress("glLockArraysEXT");
+        void (WINAPI *unlock)(void) = (void (WINAPI *)(void))wglGetProcAddress("glUnlockArraysEXT");
+        GLint units = 0;
+        glGetIntegerv(0x84E2, &units);
+        check(ext && strstr(ext, "GL_ARB_multitexture ") && strstr(ext, "GL_SGIS_multitexture ") &&
+              strstr(ext, "GL_EXT_texture_env_add ") && active && client && mtc && select && smtc && lock && unlock &&
+              wglGetProcAddress("glBindTextureEXT") && !wglGetProcAddress("glNoSuchFunction") && units == 2,
+              "확장 목록과 wglGetProcAddress (멀티텍스처 등), 텍스처 유닛 2개");
+        if (active && client && mtc && select && smtc && lock && unlock) {
+            /* unit 0: orange, one texel; unit 1: white on the left, grey on the right */
+            static const unsigned char orange[3] = { 255, 128, 0 }, wg[6] = { 255, 255, 255, 128, 128, 128 };
+            static const unsigned char blue[3] = { 0, 0, 255 };
+            GLuint tx[3];
+            glGenTextures(3, tx);
+            reset();
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (int k = 0; k < 3; k++) {
+                glBindTexture(GL_TEXTURE_2D, tx[k]);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                if (k == 0) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, orange);
+                if (k == 1) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 2, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, wg);
+                if (k == 2) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, blue);
+            }
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            active(TEX0);
+            glBindTexture(GL_TEXTURE_2D, tx[0]);
+            glEnable(GL_TEXTURE_2D);
+            active(TEX1);
+            glBindTexture(GL_TEXTURE_2D, tx[1]);
+            glEnable(GL_TEXTURE_2D);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+            GLint act = 0, b1 = 0;
+            glGetIntegerv(0x84E0, &act);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &b1);
+            active(TEX0);
+            GLint b0 = 0;
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &b0);
+            glBegin(GL_QUADS);
+            glTexCoord2f(0.5f, 0.5f), mtc(TEX1, 0, 0), glVertex2f(10, 10);
+            mtc(TEX1, 1, 0), glVertex2f(90, 10);
+            mtc(TEX1, 1, 1), glVertex2f(90, 50);
+            mtc(TEX1, 0, 1), glVertex2f(10, 50);
+            glEnd();
+            unsigned l = px(20, 30), r = px(80, 30);
+            report("mtex l", l, 0xFF8000);
+            report("mtex r", r, 0x804000);
+            check(act == TEX1 && b1 == (GLint)tx[1] && b0 == (GLint)tx[0] && near(l, 0xFF8000, 1) && near(r, 0x804000, 2),
+                  "멀티텍스처: 두 유닛을 곱함 (glActiveTextureARB, glMultiTexCoord2fARB)");
+
+            /* unit 1's own texture matrix moves only unit 1's texture */
+            active(TEX1);
+            glMatrixMode(GL_TEXTURE);
+            glTranslatef(0.5f, 0, 0);
+            glMatrixMode(GL_MODELVIEW);
+            active(TEX0);
+            glBegin(GL_QUADS);
+            glTexCoord2f(0.5f, 0.5f), mtc(TEX1, 0, 0), glVertex2f(10, 60);
+            mtc(TEX1, 1, 0), glVertex2f(90, 60);
+            mtc(TEX1, 1, 1), glVertex2f(90, 100);
+            mtc(TEX1, 0, 1), glVertex2f(10, 100);
+            glEnd();
+            l = px(20, 80), r = px(80, 80);
+            active(TEX1);
+            glMatrixMode(GL_TEXTURE);
+            glLoadIdentity();
+            glMatrixMode(GL_MODELVIEW);
+            active(TEX0);
+            check(near(l, 0x804000, 2) && near(r, 0xFF8000, 1), "유닛 1의 텍스처 행렬은 유닛 1에만");
+
+            /* GL_ADD on unit 1, unit 0 replacing: red + blue */
+            glClear(GL_COLOR_BUFFER_BIT);
+            static const unsigned char red[3] = { 255, 0, 0 };
+            glBindTexture(GL_TEXTURE_2D, tx[0]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, red);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+            active(TEX1);
+            glBindTexture(GL_TEXTURE_2D, tx[2]);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_ADD);
+            active(TEX0);
+            glColor3f(0.2f, 0.2f, 0.2f);
+            quad(10, 10, 50, 50, 0);
+            unsigned add = px(30, 30);
+            report("add", add, 0xFF00FF);
+            check(add == 0xFF00FF, "GL_ADD (GL_EXT_texture_env_add): 빨강 더하기 파랑");
+
+            /* unit 1 off: unit 0 alone */
+            active(TEX1);
+            glDisable(GL_TEXTURE_2D);
+            active(TEX0);
+            quad(60, 10, 100, 50, 0);
+            unsigned one = px(80, 30);
+            check(one == 0xFF0000, "유닛 1을 끄면 유닛 0만");
+
+            /* arrays: unit 1's coordinates from glClientActiveTextureARB's
+             * array, drawn with glDrawArrays between glLockArraysEXT and
+             * glUnlockArraysEXT */
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColor3f(1, 1, 1);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+            glBindTexture(GL_TEXTURE_2D, tx[0]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 1, 1, 0, GL_RGB, GL_UNSIGNED_BYTE, orange);
+            active(TEX1);
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, tx[1]);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+            active(TEX0);
+            static const float vtx[8] = { 10, 10, 90, 10, 90, 50, 10, 50 };
+            static const float t0[8] = { .5f, .5f, .5f, .5f, .5f, .5f, .5f, .5f };
+            static const float t1[8] = { 1, 0, 0, 0, 0, 1, 1, 1 };   /* mirrored: grey on the left */
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glVertexPointer(2, GL_FLOAT, 0, vtx);
+            client(TEX0);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2, GL_FLOAT, 0, t0);
+            client(TEX1);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2, GL_FLOAT, 0, t1);
+            lock(0, 4);
+            glDrawArrays(GL_QUADS, 0, 4);
+            unlock();
+            GLint cl = 0;
+            glGetIntegerv(0x84E1, &cl);
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+            client(TEX0);
+            int on0 = glIsEnabled(GL_TEXTURE_COORD_ARRAY);
+            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+            glDisableClientState(GL_VERTEX_ARRAY);
+            l = px(20, 30), r = px(80, 30);
+            report("arr l", l, 0x804000);
+            check(cl == TEX1 && on0 && near(l, 0x804000, 2) && near(r, 0xFF8000, 1),
+                  "멀티텍스처 배열 (glClientActiveTextureARB, glDrawArrays, glLockArraysEXT)");
+
+            /* GLQuake's way: glSelectTextureSGIS and glMTexCoord2fSGIS, in a display list */
+            glClear(GL_COLOR_BUFFER_BIT);
+            GLuint list = glGenLists(1);
+            glNewList(list, GL_COMPILE);
+            select(SGIS0);
+            glBegin(GL_QUADS);
+            smtc(SGIS0, .5f, .5f), smtc(SGIS1, 0, 0), glVertex2f(10, 10);
+            smtc(SGIS1, 1, 0), glVertex2f(90, 10);
+            smtc(SGIS1, 1, 1), glVertex2f(90, 50);
+            smtc(SGIS1, 0, 1), glVertex2f(10, 50);
+            glEnd();
+            glEndList();
+            select(SGIS1);
+            glCallList(list);
+            GLint sel = 0;
+            glGetIntegerv(0x835C, &sel);
+            l = px(20, 30), r = px(80, 30);
+            check(sel == SGIS0 && near(l, 0xFF8000, 1) && near(r, 0x804000, 2),
+                  "GLQuake 방식 (glSelectTextureSGIS, glMTexCoord2fSGIS), 디스플레이 리스트 안에서");
+            glDeleteLists(list, 1);
+
+            /* glPushAttrib(GL_TEXTURE_BIT) keeps both units and the active one */
+            active(TEX1);
+            glPushAttrib(GL_TEXTURE_BIT);
+            glDisable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, tx[2]);
+            active(TEX0);
+            glBindTexture(GL_TEXTURE_2D, tx[2]);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_DECAL);
+            glPopAttrib();
+            GLint pa = 0, pb1 = 0, pb0 = 0, pe0 = 0, pon1 = 0;
+            glGetIntegerv(0x84E0, &pa);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &pb1);
+            pon1 = glIsEnabled(GL_TEXTURE_2D);
+            active(TEX0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &pb0);
+            glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &pe0);
+            check(pa == TEX1 && pb1 == (GLint)tx[1] && pon1 && pb0 == (GLint)tx[0] && pe0 == GL_MODULATE,
+                  "glPushAttrib(GL_TEXTURE_BIT): 두 유닛과 활성 유닛을 되돌림");
+            active(TEX1);
+            glDisable(GL_TEXTURE_2D);
+            active(TEX0);
+            glDisable(GL_TEXTURE_2D);
+            glDeleteTextures(3, tx);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        }
+    }
+
     /* SwapBuffers: what was drawn shows in the window */
     reset();
     glClearColor(0, 0, 1, 1);
