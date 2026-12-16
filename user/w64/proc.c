@@ -1248,6 +1248,30 @@ WINAPI BOOL k32_GetVersionExW(struct os_version *v)
     v->build = 19045;
     v->platform = 2;
     v->csd[0] = 0;
+    if (v->size >= 284) {               /* OSVERSIONINFOEXW: service pack 0, a workstation */
+        BYTE *x = (BYTE *)v + 276;
+        memset(x, 0, 8);
+        x[6] = 1;                       /* VER_NT_WORKSTATION */
+    }
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetVersionExA(BYTE *v)
+{
+    /* OSVERSIONINFOA: five DWORDs and 128 chars; the Ex form adds 8 bytes */
+    DWORD size;
+    memcpy(&size, v, 4);
+    if (size != 148 && size != 156) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    DWORD f[4] = {10, 0, 19045, 2};
+    memcpy(v + 4, f, 16);
+    memset(v + 20, 0, 128);
+    if (size == 156) {
+        memset(v + 148, 0, 8);
+        v[154] = 1;
+    }
     return TRUE;
 }
 

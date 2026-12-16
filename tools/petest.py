@@ -36,6 +36,11 @@ With glcheck=build/pe/glcheck.exe (user/w64/test/glcheck.c), an OpenGL
 program (opengl32, glu32: Ditto's CPU renderer) must pass all its checks,
 each read back from the frame with glReadPixels.
 
+With netcheck=build/pe/netcheck.exe (user/w64/test/netcheck.c), a program
+checks Windows Sockets over Ditto's loopback (UDP and TCP, select,
+non-blocking sockets, names), winmm's timers and wave output, and console
+input records; all its checks must pass.
+
 With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
 program checks user32 and gdi32 with no window system running: classes,
 windows and child buttons, messages and timers, keys and clicks made with
@@ -274,6 +279,14 @@ def main():
                     ok(f"glcheck.exe (OpenGL 1.1 through opengl32 and glu32, read back with glReadPixels): {passed} checks passed")
                 else:
                     fail(f"glcheck.exe (status {st})", out)
+            if "netcheck" in EXTRA:
+                out, st = vm.run("/mnt/netcheck.exe", 300)
+                m = re.search(r"netcheck: (\d+)개 통과, (\d+)개 실패", out)
+                passed = int(m.group(1)) if m else 0
+                if st == 0 and m and m.group(2) == "0" and passed >= 51:
+                    ok(f"netcheck.exe (Windows Sockets on the loopback, winmm timers and wave output, console input): {passed} checks passed")
+                else:
+                    fail(f"netcheck.exe (status {st})", out)
             for name in ("clipboard", "fastlist", "cli", "t64", "w64"):
                 if name not in EXTRA:
                     print(f"petest: {name}.exe not found; skipped")

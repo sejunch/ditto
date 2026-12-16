@@ -358,6 +358,13 @@ static int message_box(const char *text, const char *caption, UINT type)
 
 WINAPI int user32_MessageBoxW(HANDLE w, const WCHAR *text, const WCHAR *caption, UINT type)
 {
+    if (getenv("WINRUN_HEADLESS")) {
+        /* with no screen to look at, the box's words go to stderr too */
+        char *t = text ? w2u(text, -1) : NULL, *c = caption ? w2u(caption, -1) : NULL;
+        fprintf(stderr, "winrun: message box \"%s\": %s\n", c ? c : "", t ? t : "");
+        free(t);
+        free(c);
+    }
     int r = gui_message_box(w, text, caption, type);
     if (r >= 0) return r;
     char *t = text ? w2u(text, -1) : NULL, *c = caption ? w2u(caption, -1) : NULL;

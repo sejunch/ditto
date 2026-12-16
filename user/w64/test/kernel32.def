@@ -99,3 +99,11 @@ DisableThreadLibraryCalls
 CreateToolhelp32Snapshot
 Module32FirstW
 Module32NextW
+GlobalMemoryStatusEx
+GetVersionExA
+PulseEvent
+WriteConsoleInputW
+ReadConsoleInputW
+PeekConsoleInputW
+GetNumberOfConsoleInputEvents
+FlushConsoleInputBuffer

@@ -3252,6 +3252,63 @@ WINAPI LONG user32_ChangeDisplaySettingsExW(const WCHAR *dev, BYTE *dm, HANDLE h
     return user32_ChangeDisplaySettingsW(dm, flags);
 }
 
+WINAPI LONG user32_ChangeDisplaySettingsA(BYTE *dm, DWORD flags)
+{
+    /* DEVMODEA: the same fields, 64 bytes earlier */
+    if (!dm) return 0;
+    DWORD fields, w, h;
+    memcpy(&fields, dm + 40, 4);
+    memcpy(&w, dm + 108, 4);
+    memcpy(&h, dm + 112, 4);
+    if ((fields & DM_PELSWIDTH) && (int)w != screen_w) return -2;
+    if ((fields & DM_PELSHEIGHT) && (int)h != screen_h) return -2;
+    return 0;
+}
+
+WINAPI LONG user32_ChangeDisplaySettingsExA(const char *dev, BYTE *dm, HANDLE hwnd, DWORD flags, void *param)
+{
+    return user32_ChangeDisplaySettingsA(dm, flags);
+}
+
+/* Dialogs come from a program's resources, which aren't read yet: the
+ * template is not found, as Windows says when it isn't there */
+#define ERROR_RESOURCE_NAME_NOT_FOUND 1814
+
+WINAPI HANDLE user32_CreateDialogParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI HANDLE user32_CreateDialogParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI intptr_t user32_DialogBoxParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return -1;
+}
+
+WINAPI intptr_t user32_DialogBoxParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return -1;
+}
+
+/* comctl32: the common controls are drawn by the window system's own
+ * classes, which need no setting up */
+WINAPI void comctl32_InitCommonControls(void)
+{
+}
+
+WINAPI BOOL comctl32_InitCommonControlsEx(const void *icc)
+{
+    return icc != NULL;
+}
+
 /* ---- cursors, icons, colours, DPI ---- */
 
 static int cursor_shown;

@@ -24,6 +24,8 @@ PREFIX = {
     "opengl32": "opengl32",
     "glu32": "glu32",
     "ws2": "ws2_32",
+    "winmm": "winmm",
+    "comctl32": "comctl32",
     "ole32": "ole32",
     "shlwapi": "shlwapi",
     "vcr": "vcruntime140",

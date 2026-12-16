@@ -332,6 +332,15 @@ WINAPI BOOL k32_ResetEvent(HANDLE h)
     return event_op(h, 0);
 }
 
+/* PulseEvent: set, let the waiters run, reset.  Windows itself says a
+ * waiter can miss a pulse (it is kept for old programs), and so it can here. */
+WINAPI BOOL k32_PulseEvent(HANDLE h)
+{
+    if (!event_op(h, 1)) return FALSE;
+    sched_yield();
+    return event_op(h, 0);
+}
+
 WINAPI HANDLE k32_CreateMutexW(void *sa, BOOL owned, const WCHAR *name)
 {
     struct mutex *m = calloc(1, sizeof *m);

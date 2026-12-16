@@ -1,0 +1,18 @@
+LIBRARY winmm.dll
+EXPORTS
+timeGetTime
+timeBeginPeriod
+timeEndPeriod
+timeSetEvent
+timeKillEvent
+waveOutGetNumDevs
+waveOutOpen
+waveOutPrepareHeader
+waveOutUnprepareHeader
+waveOutWrite
+waveOutPause
+waveOutRestart
+waveOutReset
+waveOutClose
+waveOutGetPosition
+joyGetNumDevs

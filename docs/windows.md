@@ -290,6 +290,32 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 처리합니다. 아무도 처리하지 않은 예외는 종류와 위치(`프로그램.exe+0x...` 또는
 `어느.dll+0x...`)를 보고하고 끝납니다.
 
+## 소켓, 소리, 타이머, 콘솔 입력
+
+게임과 네트워크 프로그램이 kernel32 다음으로 많이 쓰는 것들입니다.
+
+- **윈도우 소켓(ws2_32, wsock32)**: Ditto 커널의 TCP/UDP 위에 바로 얹었습니다.
+  소켓은 다른 핸들과 같은 핸들이고, `select`(윈도우의 `fd_set`과 32비트
+  `timeval`), 논블로킹(`ioctlsocket FIONBIO`, `WSAEWOULDBLOCK`), `FIONREAD`,
+  소켓 옵션(시간 제한과 `SO_LINGER`는 윈도우 형식으로 바꿈), `getaddrinfo`와
+  `gethostbyname`(64비트 윈도우의 `hostent`, `addrinfo` 배치)이 있습니다. 오류는
+  `WSAE...` 번호로 돌려줍니다. 옛 게임이 쓰는 wsock32도 같은 함수입니다.
+- **winmm**: `timeGetTime`, 주기 타이머(`timeSetEvent`), 그리고 소리 출력
+  `waveOut...`. 소리 장치는 아직 없어서, 버퍼를 실제 시간에 맞춰 "재생한" 것으로
+  처리하는 무음 장치입니다. 버퍼가 끝날 때 `WHDR_DONE`과 콜백(함수, 창, 스레드,
+  이벤트)이 제때 오므로, 소리 버퍼가 비기를 기다리는 게임도 멈추지 않습니다.
+  조이스틱과 CD 음악(MCI)은 "없음"으로 답합니다.
+- **콘솔 입력 레코드**: `ReadConsoleInput`, `PeekConsoleInput`,
+  `GetNumberOfConsoleInputEvents`, `WriteConsoleInput`. 터미널에서 온 바이트를
+  해석해(화살표, F1~F12, Ctrl 조합, UTF-8 한글) 키 누름과 뗌 두 레코드로
+  만들고, 가상 키 코드와 스캔 코드를 채웁니다.
+- 그 밖에 옛 게임이 부르는 `GlobalMemoryStatusEx`, `GetVersionExA`,
+  `PulseEvent`, `ChangeDisplaySettings`(창 모드로 남음), `InitCommonControls`.
+
+`netcheck.exe`(`user/w64/test/netcheck.c`)가 루프백으로 UDP와 TCP(10만 바이트
+왕복), `select`, 이름 풀이, 타이머, 소리 버퍼, 콘솔 입력 레코드를 55가지로
+확인합니다.
+
 ## Ditto와 이어지는 곳
 
 - **경로**: 윈도우 프로그램에게 `/home/a`는 `C:\home\a`로 보입니다. 윈도우
@@ -322,7 +348,10 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 - **C++ 표준 라이브러리 DLL(msvcp140.dll)**: 없습니다. iostream이나 `std::string`을
   DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
   프로그램은 됩니다).
-- **소켓(ws2_32), COM(ole32), 레지스트리**: 함수가 거의 없습니다.
+- **COM(ole32), 레지스트리**: 함수가 거의 없습니다. 소켓은 IPv4 위주이고
+  `WSAAsyncSelect`, 겹친 입출력(`WSARecv`의 overlapped)은 없습니다.
+- **소리 장치**: 소리를 실제로 내는 장치가 없습니다(`waveOut`은 시간만 맞추는
+  무음 장치).
 - **32비트(x86)와 ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다.
 - **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
   변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).
@@ -340,7 +369,7 @@ make check-pe
 ```
 
 빌드한 컴퓨터의 clang, lld-link, llvm-dlltool로 `pecheck.exe`, `cxxcheck.exe`,
-`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
+`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`, `netcheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
 `user/w64/test/win.h`에 직접 적었습니다), ext4 디스크에 담아 Ditto를 부팅한 뒤
 Ditto의 셸에서 실행합니다. winrun은 정적 링크된 ELF이므로 리눅스 호스트에서도
 `build/user/w64/winrun 프로그램.exe`로 바로 돌려 볼 수 있습니다.

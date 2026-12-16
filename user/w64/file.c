@@ -1943,9 +1943,12 @@ WINAPI HANDLE k32_GetConsoleWindow(void)
     return NULL;
 }
 
+void w64_console_input_flush(void);
+
 WINAPI BOOL k32_FlushConsoleInputBuffer(HANDLE h)
 {
     int fd = console_fd(h);
     if (fd >= 0) tcflush(fd, TCIFLUSH);
+    w64_console_input_flush();
     return TRUE;
 }

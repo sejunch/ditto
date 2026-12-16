@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <sys/sysinfo.h>
+
 #include "w64.h"
 #include "handle.h"
 
@@ -533,4 +535,55 @@ WINAPI BOOL k32_FlushViewOfFile(const void *p, SIZE_T n)
     uintptr_t start = (uintptr_t)p & ~0xfffull;
     if (msync((void *)start, n ? n + ((uintptr_t)p - start) : 4096, MS_SYNC) < 0) return fail_errno();
     return TRUE;
+}
+
+/* ---- how much memory there is ---- */
+
+struct memstatus_ex {
+    DWORD length, load;
+    uint64_t total_phys, avail_phys, total_page, avail_page, total_virt, avail_virt, avail_ext;
+};
+
+WINAPI BOOL k32_GlobalMemoryStatusEx(struct memstatus_ex *m)
+{
+    if (!m || m->length != sizeof *m) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    struct sysinfo si;
+    uint64_t total = 512ull << 20, avail = 256ull << 20, swap = 0, swap_free = 0;
+    if (sysinfo(&si) == 0) {
+        uint64_t u = si.mem_unit ? si.mem_unit : 1;
+        total = si.totalram * u;
+        avail = (si.freeram + si.bufferram) * u;
+        swap = si.totalswap * u;
+        swap_free = si.freeswap * u;
+    }
+    if (avail > total) avail = total;
+    m->load = total ? (DWORD)((total - avail) * 100 / total) : 0;
+    m->total_phys = total;
+    m->avail_phys = avail;
+    m->total_page = total + swap;           /* the commit limit */
+    m->avail_page = avail + swap_free;
+    m->total_virt = 0x7ffffffe0000ull;      /* a 64-bit process's user address space */
+    m->avail_virt = 0x7ffffffe0000ull - (total - avail);
+    m->avail_ext = 0;
+    return TRUE;
+}
+
+/* MEMORYSTATUS: the same with SIZE_T fields, and no failure */
+WINAPI void k32_GlobalMemoryStatus(SIZE_T *m)
+{
+    struct memstatus_ex x;
+    memset(&x, 0, sizeof x);
+    x.length = sizeof x;
+    k32_GlobalMemoryStatusEx(&x);
+    DWORD head[2] = {56, x.load};
+    memcpy(m, head, 8);
+    m[1] = x.total_phys;
+    m[2] = x.avail_phys;
+    m[3] = x.total_page;
+    m[4] = x.avail_page;
+    m[5] = x.total_virt;
+    m[6] = x.avail_virt;
 }
