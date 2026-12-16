@@ -38,9 +38,10 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | | |
 |---|---|
 | **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
-| **리눅스 호환** | 리눅스 시스템 호출 200여 개, ELF 실행, `/proc`. 우분투의 BusyBox 바이너리가 고치지 않고 돌아가고, musl로 정적 링크한 프로그램은 그대로 실행 |
+| **리눅스 호환** | 리눅스 시스템 호출, ELF 실행(동적 링크 포함), `/proc`, `chroot`. 우분투 24.04의 bash, coreutils, python3, perl, git, gcc, make, vim이 고치지 않고 돌아감 (`make check-linux`) |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk ([docs/filesystems.md](docs/filesystems.md)) |
+| **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
@@ -102,22 +103,23 @@ kernel/arch    x86-64: 부팅, GDT/IDT, 페이지 테이블, APIC, 시스템 호
 kernel/core    시작, 시간, 인터럽트, 부팅 정보, 커널 시험
 kernel/mm      물리·가상 메모리, 힙
 kernel/proc    프로세스, 스레드, 시그널, ELF, 덱 스케줄러
-kernel/fs      VFS, ramfs, devfs, procfs, DittoFS, 파이프, 블록 캐시
+kernel/fs      VFS, DittoFS, ext4, FAT, exFAT, ISO 9660, NTFS, ramfs, devfs, procfs, 파이프
 kernel/net     인터페이스, ARP, IPv4, ICMP, UDP, TCP, 유닉스 소켓
 kernel/rr      녹화·재생과 되감기
 kernel/drivers PCI, virtio-blk/net, 직렬, PS/2, 프레임버퍼, 터미널
 user/sh        셸 dsh            user/cmd   ditto-cmd 명령어들
 user/rr        ditto-rr          user/tc    das, dld, ditto-link, han
 user/fs        mkfs/fsck         user/tests 사용자 공간 시험
+user/win       창 시스템 dwin과 프로그램들
 tools/         이미지 만들기와 시험 도구
 ```
 
-커널 약 3만 7천 줄, 사용자 공간 약 3만 2천 줄입니다(C와 어셈블리).
+커널 약 4만 9천 줄, 사용자 공간 약 3만 5천 줄입니다(C와 어셈블리).
 
 ## 아직 없는 것
 
-SMP(여러 CPU), UEFI 부트로더, IPv6, TLS, 그래픽 창 시스템, 동적 링크.
-창 관리자는 다음 차례입니다.
+SMP(여러 CPU), UEFI 부트로더, IPv6, 커널 TLS, 사운드, NTFS·ISO 쓰기.
+윈도우 프로그램 실행과 3D 그래픽은 지금 만드는 중입니다.
 
 ---
 
@@ -127,8 +129,9 @@ SMP(여러 CPU), UEFI 부트로더, IPv6, TLS, 그래픽 창 시스템, 동적 �
 Designed by Sejun Cheon (천세준).
 
 Written from scratch (boot loader, kernel, shell, commands, assembler and
-linker), Ditto runs unmodified Linux binaries (BusyBox, static musl
-programs) through a Linux-compatible system call layer. Its distinctive
+linker), Ditto runs unmodified Linux binaries (Ubuntu 24.04's bash,
+python3, perl, git, gcc, vim, dynamically linked) through a
+Linux-compatible system call layer, and has its own window system. Its distinctive
 feature is deterministic record and replay built into the kernel: record
 any process tree once, replay it exactly (time, randomness, file contents,
 signals, thread interleaving, network input), and step backwards through it
