@@ -78,7 +78,7 @@ static void quote_arg(char **buf, size_t *len, size_t *cap, const char *a)
 /* CommandLineToArgvW's rules, on UTF-8.  The first word is the program
  * name, which ends at the first space (or closing quote) with no
  * backslash rules. */
-static char **split_cmdline(const char *s, int *argc_out)
+char **w64_split_cmdline(const char *s, int *argc_out)
 {
     size_t cap = 8, n = 0;
     char **v = malloc(cap * sizeof *v);
@@ -147,7 +147,7 @@ WINAPI WCHAR **shell32_CommandLineToArgvW(const WCHAR *line, int *argc)
 {
     char *u = w2u(line, -1);
     int n;
-    char **v = split_cmdline(u, &n);
+    char **v = w64_split_cmdline(u, &n);
     free(u);
     /* one block: the pointers, then the strings */
     size_t total = (n + 1) * sizeof(WCHAR *);
@@ -201,6 +201,9 @@ static void env_set(const char *name, const char *val)
     }
     if (val) setenv(name, val, 1);
 }
+
+const char *w64_env_get(const char *name) { return env_get(name); }
+void w64_env_set(const char *name, const char *val) { env_set(name, val); }
 
 /* "/bin:/usr/bin" -> "C:\bin;C:\usr\bin", and back */
 static char *path_list_to_win(const char *s)
@@ -479,7 +482,7 @@ WINAPI HANDLE k32_GetProcessHeap(void);
 static void make_process_parameters(const char *exe)
 {
     struct process_parameters *p = calloc(1, sizeof *p);
-    if (!p) w64_die("no memory for the process parameters");
+    if (!p) w64_die("프로세스 매개변수에 쓸 메모리가 없습니다", "no memory for the process parameters");
     p->max_len = p->len = sizeof *p;
     p->flags = 1;               /* RTL_USER_PROC_PARAMS_NORMALIZED */
     p->std_in = h_std(0);
@@ -568,6 +571,7 @@ typedef void (WINAPI *atexit_fn)(void);
 
 WINAPI _Noreturn void k32_ExitProcess(UINT code)
 {
+    crt_flush_all();
     w64_console_restore();
     fflush(NULL);
     /* Windows' exit codes are 32 bits; Ditto's are 8 */
@@ -581,6 +585,7 @@ struct proc {
     pid_t pid;
     int done;
     DWORD code;
+    int foreign;        /* opened with OpenProcess: not our child, so not ours to wait for */
 };
 
 /* Has the child ended?  (called under sync.c's lock, or alone) */
@@ -589,6 +594,21 @@ int w64_proc_done(void *obj)
     struct proc *p = obj;
     if (!p) return 0;
     if (p->done) return 1;
+    if (p->foreign) {
+        /* gone, or a zombie its parent hasn't collected */
+        char path[48], buf[256];
+        snprintf(path, sizeof path, "/proc/%d/stat", (int)p->pid);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return p->done = 1;
+        ssize_t n = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = 0;
+            char *r = strrchr(buf, ')');
+            if (r && r[1] == ' ' && r[2] == 'Z') return p->done = 1;
+        }
+        return 0;
+    }
     int st;
     pid_t r = waitpid(p->pid, &st, WNOHANG);
     if (r == p->pid) {
@@ -682,16 +702,20 @@ static char *find_program(const char *win)
     int bare = !strpbrk(win, "\\/:");
     char cand[4200];
     const char *exts[] = {"", ".exe", ".EXE", NULL};
+    /* "python3.exe" finds Ditto's own python3 when there's no .exe of
+     * that name: Windows programs name every program with .exe */
+    size_t ul = strlen(u);
+    char *stem = ul > 4 && !strcasecmp(u + ul - 4, ".exe") ? strndup(u, ul - 4) : NULL;
     if (!bare) {
-        for (int i = 0; exts[i]; i++) {
+        char *found = NULL;
+        for (int i = 0; exts[i] && !found; i++) {
             snprintf(cand, sizeof cand, "%s%s", u, exts[i]);
-            if (runnable(cand)) {
-                free(u);
-                return strdup(cand);
-            }
+            if (runnable(cand)) found = strdup(cand);
         }
+        if (!found && stem && runnable(stem)) found = strdup(stem);
+        free(stem);
         free(u);
-        return NULL;
+        return found;
     }
     /* the directories to look in */
     char *dirs = malloc(8192);
@@ -715,8 +739,13 @@ static char *find_program(const char *win)
                 break;
             }
         }
+        if (!found && stem) {
+            snprintf(cand, sizeof cand, "%s/%s", d, stem);
+            if (runnable(cand)) found = strdup(cand);
+        }
     }
     free(dirs);
+    free(stem);
     free(u);
     return found;
 }
@@ -728,11 +757,34 @@ struct proc_info {
 
 #define CREATE_UNICODE_ENVIRONMENT 0x400
 
+static pid_t getppid_of(pid_t pid)
+{
+    char path[48], buf[256];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *r = strrchr(buf, ')');
+    return r && r[1] ? (pid_t)strtol(r + 4, NULL, 10) : -1;
+}
+
 static void proc_destroy(struct wobj *o)
 {
     struct proc *p = (struct proc *)o;
     w64_proc_done(p);       /* reap it if it has ended */
     free(p);
+}
+
+/* "C:\\x", "c:/x", "\\\\?\\C:\\x": an absolute path with a drive */
+static int win_abs_path(const char *a)
+{
+    if ((a[0] == '\\' || a[0] == '/') && (a[1] == '\\' || a[1] == '/') && a[2] == '?' && (a[3] == '\\' || a[3] == '/'))
+        a += 4;
+    return ((a[0] >= 'A' && a[0] <= 'Z') || (a[0] >= 'a' && a[0] <= 'z')) && a[1] == ':' &&
+           (a[2] == '\\' || a[2] == '/');
 }
 
 WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
@@ -741,7 +793,7 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
     char *ucmd = cmd ? w2u(cmd, -1) : NULL;
     char *uapp = app ? w2u(app, -1) : NULL;
     int argc;
-    char **argv = split_cmdline(ucmd ? ucmd : uapp ? uapp : "", &argc);
+    char **argv = w64_split_cmdline(ucmd ? ucmd : uapp ? uapp : "", &argc);
     char *prog = find_program(uapp ? uapp : argv[0]);
     if (!prog) {
         set_error(ERROR_FILE_NOT_FOUND);
@@ -818,6 +870,11 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
                 char *u = path_list_to_unix(p);
                 setenv("PATH", u, 1);
             }
+            /* A Windows program names files with Windows paths; a Ditto
+             * program wouldn't find C:\a\b, so a whole argument
+             * that is an absolute Windows path is given in Ditto's form */
+            for (int i = 1; i < argc; i++)
+                if (win_abs_path(argv[i])) argv[i] = win_to_unix(argv[i]);
             argv[0] = prog;
             execv(prog, argv);
         }
@@ -862,6 +919,27 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
     pi->pid = pid;
     pi->tid = pid;
     return TRUE;
+}
+
+/* Another process by its id.  Ditto can wait for it, read its id and
+ * end it; its exit code is known only for processes this one started. */
+WINAPI HANDLE k32_OpenProcess(DWORD access, BOOL inherit, DWORD pid)
+{
+    if (!pid || (kill((pid_t)pid, 0) < 0 && errno == ESRCH)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    struct proc *p = calloc(1, sizeof *p);
+    if (!p) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    p->o.refs = 1;
+    p->o.destroy = proc_destroy;
+    p->pid = pid;
+    /* a child of ours can be waited for properly */
+    p->foreign = getppid_of(pid) != getpid();
+    return h_new(H_PROCESS, p, -1);
 }
 
 WINAPI BOOL k32_CreateProcessA(const char *app, char *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
@@ -1399,7 +1477,7 @@ static void fill_random(void *buf, size_t n)
         if (r < 0) {
             if (errno == EINTR) continue;
             int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-            if (fd < 0 || read(fd, p, n) != (ssize_t)n) w64_die("no source of random numbers");
+            if (fd < 0 || read(fd, p, n) != (ssize_t)n) w64_die("난수를 얻을 곳이 없습니다", "no source of random numbers");
             close(fd);
             return;
         }

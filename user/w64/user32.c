@@ -1,0 +1,391 @@
+/*
+ * user32.c: the clipboard, and message boxes on the console.
+ *
+ * Ditto's clipboard is a file every program shares: text in UTF-8 at
+ * /tmp/.ditto-clipboard (or wherever DITTO_CLIPBOARD says), and any
+ * other format beside it as "<file>.<format number>".  Windows'
+ * three text formats (CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT) are one
+ * text, converted on the way out, as Windows itself does.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "w64.h"
+
+#define CF_TEXT 1
+#define CF_OEMTEXT 7
+#define CF_UNICODETEXT 13
+#define CF_LOCALE 16
+
+#define ERROR_CLIPBOARD_NOT_OPEN 1418
+
+static pthread_mutex_t clip_lock = PTHREAD_MUTEX_INITIALIZER;
+static int clip_open;
+static pthread_t clip_owner;
+/* what GetClipboardData handed out, freed when the clipboard changes or closes,
+ * as the system owns it on Windows */
+static void *handed[8];
+static int nhanded;
+
+static const char *clip_path(void)
+{
+    const char *p = getenv("DITTO_CLIPBOARD");
+    return p && *p ? p : "/tmp/.ditto-clipboard";
+}
+
+static char *format_path(UINT fmt)
+{
+    char *p;
+    if (fmt == CF_TEXT || fmt == CF_OEMTEXT || fmt == CF_UNICODETEXT) {
+        p = strdup(clip_path());
+    } else if (asprintf(&p, "%s.%u", clip_path(), fmt) < 0) {
+        p = NULL;
+    }
+    return p;
+}
+
+static void forget_handed(void)
+{
+    for (int i = 0; i < nhanded; i++) free(handed[i]);
+    nhanded = 0;
+}
+
+static int is_open_here(void)
+{
+    return clip_open && pthread_equal(clip_owner, pthread_self());
+}
+
+WINAPI BOOL user32_OpenClipboard(HANDLE window)
+{
+    pthread_mutex_lock(&clip_lock);
+    if (clip_open && !pthread_equal(clip_owner, pthread_self())) {
+        pthread_mutex_unlock(&clip_lock);
+        set_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    clip_open = 1;
+    clip_owner = pthread_self();
+    pthread_mutex_unlock(&clip_lock);
+    return TRUE;
+}
+
+WINAPI BOOL user32_CloseClipboard(void)
+{
+    pthread_mutex_lock(&clip_lock);
+    if (!is_open_here()) {
+        pthread_mutex_unlock(&clip_lock);
+        set_error(ERROR_CLIPBOARD_NOT_OPEN);
+        return FALSE;
+    }
+    clip_open = 0;
+    pthread_mutex_unlock(&clip_lock);
+    return TRUE;
+}
+
+static void remove_formats(void)
+{
+    const char *base = clip_path();
+    unlink(base);
+    char *dir = strdup(base), *slash = strrchr(dir, '/');
+    const char *name = slash ? slash + 1 : base;
+    if (slash) *slash = 0;
+    else strcpy(dir, ".");
+    char *pattern;
+    if (asprintf(&pattern, "%s.", name) >= 0) {
+        /* the other formats: <name>.<number> */
+        for (UINT f = 1; f < 0x10000; f = f < 32 ? f + 1 : f == 32 ? 0xC000 : f + 1) {
+            if (f == CF_TEXT || f == CF_OEMTEXT || f == CF_UNICODETEXT) continue;
+            char *p;
+            if (asprintf(&p, "%s/%s%u", dir, pattern, f) < 0) break;
+            unlink(p);
+            free(p);
+            if (f >= 0xC010) break;     /* registered formats Ditto hands out: a few */
+        }
+        free(pattern);
+    }
+    free(dir);
+}
+
+WINAPI BOOL user32_EmptyClipboard(void)
+{
+    pthread_mutex_lock(&clip_lock);
+    if (!is_open_here()) {
+        pthread_mutex_unlock(&clip_lock);
+        set_error(ERROR_CLIPBOARD_NOT_OPEN);
+        return FALSE;
+    }
+    remove_formats();
+    forget_handed();
+    pthread_mutex_unlock(&clip_lock);
+    return TRUE;
+}
+
+static int write_file(const char *path, const void *data, size_t n)
+{
+    char *tmp;
+    if (asprintf(&tmp, "%s.%d.tmp", path, (int)getpid()) < 0) return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        free(tmp);
+        return -1;
+    }
+    const char *p = data;
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            free(tmp);
+            return -1;
+        }
+        p += w;
+        n -= w;
+    }
+    close(fd);
+    int r = rename(tmp, path);
+    free(tmp);
+    return r;
+}
+
+static char *read_file(const char *path, size_t *n)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    size_t cap = 4096, len = 0;
+    char *b = malloc(cap + 1);
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            char *nb = realloc(b, cap + 1);
+            if (!nb) {
+                free(b);
+                close(fd);
+                return NULL;
+            }
+            b = nb;
+        }
+        ssize_t r = read(fd, b + len, cap - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        len += r;
+    }
+    close(fd);
+    b[len] = 0;
+    *n = len;
+    return b;
+}
+
+/* SetClipboardData: the text goes to the shared file */
+WINAPI HANDLE user32_SetClipboardData(UINT fmt, HANDLE mem)
+{
+    pthread_mutex_lock(&clip_lock);
+    if (!is_open_here()) {
+        pthread_mutex_unlock(&clip_lock);
+        set_error(ERROR_CLIPBOARD_NOT_OPEN);
+        return NULL;
+    }
+    if (!mem) {
+        /* delayed rendering: Ditto has no owner window to ask later */
+        pthread_mutex_unlock(&clip_lock);
+        set_error(ERROR_NOT_SUPPORTED);
+        return NULL;
+    }
+    size_t size = malloc_usable_size(mem);
+    int r;
+    char *path = format_path(fmt);
+    if (fmt == CF_UNICODETEXT) {
+        const WCHAR *w = mem;
+        size_t n = 0;
+        while (n * 2 + 1 < size && w[n]) n++;
+        char *u = w2u(w, n);
+        r = u ? write_file(path, u, strlen(u)) : -1;
+        free(u);
+    } else if (fmt == CF_TEXT || fmt == CF_OEMTEXT) {
+        /* Ditto's code page is UTF-8 */
+        r = write_file(path, mem, strnlen(mem, size));
+    } else {
+        r = write_file(path, mem, size);
+    }
+    free(path);
+    pthread_mutex_unlock(&clip_lock);
+    if (r < 0) {
+        fail_errno();
+        return NULL;
+    }
+    /* the block is the clipboard's now; Ditto keeps it rather than free
+     * it, since a program that frees it anyway would free it twice */
+    return mem;
+}
+
+WINAPI HANDLE user32_GetClipboardData(UINT fmt)
+{
+    pthread_mutex_lock(&clip_lock);
+    if (!is_open_here()) {
+        pthread_mutex_unlock(&clip_lock);
+        set_error(ERROR_CLIPBOARD_NOT_OPEN);
+        return NULL;
+    }
+    char *path = format_path(fmt);
+    size_t n = 0;
+    char *data = path ? read_file(path, &n) : NULL;
+    free(path);
+    void *out = NULL;
+    if (!data) {
+        set_error(ERROR_FILE_NOT_FOUND);
+    } else if (fmt == CF_UNICODETEXT) {
+        size_t wl;
+        out = u2w(data, n, &wl);
+        free(data);
+    } else if (fmt == CF_LOCALE) {
+        free(data);
+        DWORD *lcid = malloc(4);
+        *lcid = 0x412;
+        out = lcid;
+    } else {
+        out = data;     /* text keeps the NUL read_file put after it */
+    }
+    if (out) {
+        if (nhanded == 8) {
+            free(handed[0]);
+            memmove(handed, handed + 1, 7 * sizeof *handed);
+            nhanded--;
+        }
+        handed[nhanded++] = out;
+    }
+    pthread_mutex_unlock(&clip_lock);
+    return out;
+}
+
+WINAPI BOOL user32_IsClipboardFormatAvailable(UINT fmt)
+{
+    char *path = format_path(fmt);
+    struct stat st;
+    BOOL r = path && !stat(path, &st);
+    free(path);
+    return r;
+}
+
+WINAPI int user32_CountClipboardFormats(void)
+{
+    return user32_IsClipboardFormatAvailable(CF_TEXT) ? 3 : 0;
+}
+
+WINAPI UINT user32_EnumClipboardFormats(UINT prev)
+{
+    static const UINT text[] = {CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, 0};
+    if (!user32_IsClipboardFormatAvailable(CF_TEXT)) return 0;
+    if (!prev) return text[0];
+    for (int i = 0; text[i]; i++)
+        if (text[i] == prev) return text[i + 1];
+    return 0;
+}
+
+WINAPI DWORD user32_GetClipboardSequenceNumber(void)
+{
+    struct stat st;
+    if (stat(clip_path(), &st)) return 0;
+    return (DWORD)(st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000);
+}
+
+WINAPI HANDLE user32_GetClipboardOwner(void) { return NULL; }
+WINAPI HANDLE user32_GetOpenClipboardWindow(void) { return NULL; }
+
+static UINT next_format = 0xC000;
+WINAPI UINT user32_RegisterClipboardFormatW(const WCHAR *name)
+{
+    return __atomic_fetch_add(&next_format, 1, __ATOMIC_SEQ_CST);
+}
+WINAPI UINT user32_RegisterClipboardFormatA(const char *name)
+{
+    return __atomic_fetch_add(&next_format, 1, __ATOMIC_SEQ_CST);
+}
+
+/* ---- message boxes, on the console ---- */
+
+#define MB_TYPEMASK 0xf
+#define MB_OK 0
+#define MB_OKCANCEL 1
+#define MB_YESNOCANCEL 3
+#define MB_YESNO 4
+#define IDOK 1
+#define IDCANCEL 2
+#define IDYES 6
+#define IDNO 7
+
+static int korean(void)
+{
+    const char *l = getenv("LANG");
+    return !(l && !strncmp(l, "en", 2));
+}
+
+/* A program without a window still gets its message to the person:
+ * written to the console's error stream, with the answer read there
+ * when there is a terminal to ask. */
+static int message_box(const char *text, const char *caption, UINT type)
+{
+    char *m;
+    if (asprintf(&m, "\n[%s]\n%s\n", caption ? caption : (korean() ? "오류" : "Error"), text ? text : "") < 0)
+        return 0;
+    if (write(2, m, strlen(m)) < 0) {
+    }
+    free(m);
+    UINT t = type & MB_TYPEMASK;
+    if (t == MB_OK) return IDOK;
+    if (!isatty(0)) return t == MB_OKCANCEL ? IDOK : IDYES;
+    const char *ask = t == MB_OKCANCEL ? (korean() ? "확인(y) / 취소(n)? " : "OK (y) / Cancel (n)? ")
+                                       : (korean() ? "예(y) / 아니요(n)? " : "Yes (y) / No (n)? ");
+    if (write(2, ask, strlen(ask)) < 0) {
+    }
+    char c = 0, line[64];
+    ssize_t n = read(0, line, sizeof line);
+    if (n > 0) c = line[0];
+    int yes = c == 'y' || c == 'Y' || c == '\n';
+    if (t == MB_OKCANCEL) return yes ? IDOK : IDCANCEL;
+    return yes ? IDYES : t == MB_YESNOCANCEL && c != 'n' && c != 'N' ? IDCANCEL : IDNO;
+}
+
+WINAPI int user32_MessageBoxA(HANDLE w, const char *text, const char *caption, UINT type)
+{
+    return message_box(text, caption, type);
+}
+
+WINAPI int user32_MessageBoxW(HANDLE w, const WCHAR *text, const WCHAR *caption, UINT type)
+{
+    char *t = text ? w2u(text, -1) : NULL, *c = caption ? w2u(caption, -1) : NULL;
+    int r = message_box(t, c, type);
+    free(t);
+    free(c);
+    return r;
+}
+
+WINAPI int user32_MessageBoxExW(HANDLE w, const WCHAR *text, const WCHAR *caption, UINT type, WORD lang)
+{
+    return user32_MessageBoxW(w, text, caption, type);
+}
+
+WINAPI int user32_MessageBoxExA(HANDLE w, const char *text, const char *caption, UINT type, WORD lang)
+{
+    return message_box(text, caption, type);
+}
+
+WINAPI BOOL user32_MessageBeep(UINT type)
+{
+    if (write(2, "\a", 1) < 0) {
+    }
+    return TRUE;
+}
+
+WINAPI HANDLE user32_GetDesktopWindow(void) { return (HANDLE)0x10010; }
+WINAPI HANDLE user32_GetForegroundWindow(void) { return NULL; }
+WINAPI HANDLE user32_GetActiveWindow(void) { return NULL; }

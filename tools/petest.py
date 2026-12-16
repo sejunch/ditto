@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """petest: Windows programs on Ditto.
 
-    python3 tools/petest.py build/ditto.bin build/ditto-initramfs.cpio build/pe/pecheck.exe [rg.exe]
+    python3 tools/petest.py build/ditto.bin build/ditto-initramfs.cpio build/pe/pecheck.exe [rg.exe] [name=path ...]
 
 Puts the programs on an ext4 disk, boots Ditto with it and, from Ditto's
 own shell:
@@ -16,6 +16,28 @@ own shell:
   - with rg.exe (the unmodified Windows build of ripgrep), searches a
     copy of Ditto's own sources and compares the counts with ones
     computed here.
+
+With cxxcheck=build/pe/cxxcheck.exe (user/w64/test/cxxcheck.cpp, built
+by the Makefile with clang++ for the MSVC ABI) it also checks C++
+exceptions and RTTI through vcruntime140: its own checks must all pass,
+a throw out of a noexcept function must reach the set_terminate handler,
+and an exception nothing catches must be reported with its type and
+what() and exit with abort()'s status, 3.
+
+Other unmodified Windows programs, each optional (name=path), are run
+too when they are given (the Makefile looks for copies that come with
+tools on the build machine; none is shipped with Ditto):
+
+  - clipboard=  clipboardy's clipboard_x86_64.exe (Rust, MinGW, no
+                relocations, so it must load at 0x400000): copies text
+                and pastes it back through Ditto's clipboard file;
+  - fastlist=   pnpm's fastlist-x64.exe (C++, MSVC): lists the running
+                processes through the toolhelp API, itself among them;
+  - cli=        setuptools' cli.exe launcher: runs NAME-script.py with the
+                interpreter its #! line names, here Ditto's sh;
+  - t64=        distlib's t64.exe launcher: runs the #! command stored
+                after it in the same file, here sh.exe, which it finds as
+                Ditto's sh.
 
 The .exe files are run by name, as any program; the kernel hands them to
 /bin/winrun.
@@ -33,6 +55,8 @@ from dittovm import Ditto  # noqa: E402
 
 KERNEL, INITRD, PECHECK = sys.argv[1:4]
 RG = sys.argv[4] if len(sys.argv) > 4 and os.path.isfile(sys.argv[4]) else None
+EXTRA = dict(a.split("=", 1) for a in sys.argv[5:] if "=" in a)
+EXTRA = {k: v for k, v in EXTRA.items() if v and os.path.isfile(v)}
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 failures = 0
 
@@ -78,6 +102,25 @@ def main():
         if RG:
             shutil.copy(RG, os.path.join(root, "rg.exe"))
             os.chmod(os.path.join(root, "rg.exe"), 0o755)
+        for name, path in EXTRA.items():
+            exe = os.path.join(root, name + ".exe")
+            with open(path, "rb") as f:
+                data = f.read()
+            if name == "t64":
+                # t64 runs the #! line stored after it; a zip follows, as
+                # distlib writes it (the launcher looks for its end record)
+                import io
+                import zipfile
+                z = io.BytesIO()
+                with zipfile.ZipFile(z, "w") as zf:
+                    zf.writestr("__main__.py", "print('t64')\n")
+                data += b'#!sh.exe -c "echo t64: $2 $3; exit 6" x\n' + z.getvalue()
+            with open(exe, "wb") as f:
+                f.write(data)
+            os.chmod(exe, 0o755)
+        if "cli" in EXTRA:
+            with open(os.path.join(root, "cli-script.py"), "w") as f:
+                f.write('#!/bin/sh\necho "cli: $1 $2"\nexit 4\n')
         img = os.path.join(tmp, "pe.img")
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root, img, "64M"], check=True)
 
@@ -108,7 +151,7 @@ def main():
                 fail(f"the status after an unhandled exception: {st}")
 
             out, st = vm.run("/mnt/notpe.exe")
-            if st != 0 and "Windows" not in out:
+            if st != 0 and "Windows" not in out and "윈도우" not in out and "winrun" not in out:
                 ok("a file that only starts with MZ is not run")
             else:
                 fail("a file that only starts with MZ", out)
@@ -144,6 +187,55 @@ def main():
                     ok("rg.exe's error for a missing path is in Korean")
                 else:
                     fail("rg.exe on a missing path", out)
+            if "cxxcheck" in EXTRA:
+                out, st = vm.run("/mnt/cxxcheck.exe", 300)
+                last = out.strip().splitlines()[-1] if out.strip() else ""
+                passed = out.count("통과:")
+                if st == 0 and "실패 0개" in last and passed >= 39:
+                    ok(f"cxxcheck.exe (C++ exceptions, RTTI): {passed} checks passed")
+                else:
+                    fail(f"cxxcheck.exe (status {st})", out)
+                out, st = vm.run("/mnt/cxxcheck.exe terminate")
+                if st == 9 and "terminate 호출됨" in out:
+                    ok("a throw out of a noexcept function calls the set_terminate handler")
+                else:
+                    fail(f"cxxcheck.exe terminate (status {st})", out)
+                out, st = vm.run("/mnt/cxxcheck.exe unhandled")
+                if st == 3 and "처리되지 않은 C++ 예외 (class std::runtime_error: \"디스크가 꽉 찼어요\")" in out \
+                        and "cxxcheck.exe+0x" in out:
+                    ok("an uncaught C++ exception is reported with its type and what()")
+                else:
+                    fail(f"cxxcheck.exe unhandled (status {st})", out)
+            for name in ("clipboard", "fastlist", "cli", "t64"):
+                if name not in EXTRA:
+                    print(f"petest: {name}.exe not found; skipped")
+            if "clipboard" in EXTRA:
+                out, st = vm.run("echo '클립보드 한글 abc' | /mnt/clipboard.exe --copy && /mnt/clipboard.exe --paste")
+                if st == 0 and out.strip() == "클립보드 한글 abc":
+                    ok("clipboard.exe (Rust, loads at 0x400000) copies and pastes")
+                else:
+                    fail(f"clipboard.exe (status {st})", repr(out))
+            if "fastlist" in EXTRA:
+                out, st = vm.run("/mnt/fastlist.exe")
+                rows = [line.split("\t") for line in out.splitlines()]
+                # each line: pid, parent pid and name, with tabs between
+                me = [r for r in rows if len(r) == 3 and r[2] == "fastlist.exe" and r[0].isdigit() and r[1].isdigit()]
+                if st == 0 and me and len(rows) >= 3:
+                    ok(f"fastlist.exe (C++, toolhelp) lists {len(rows)} processes, itself among them")
+                else:
+                    fail(f"fastlist.exe (status {st})", out)
+            if "cli" in EXTRA:
+                out, st = vm.run("cd /mnt && ./cli.exe 하나 'b c'; echo \"status $?\"; cd /")
+                if out.strip().splitlines() == ["cli: 하나 b c", "status 4"]:
+                    ok("cli.exe runs cli-script.py with the #! interpreter, and passes on its status")
+                else:
+                    fail("cli.exe", out)
+            if "t64" in EXTRA:
+                out, st = vm.run("/mnt/t64.exe 하나 'b c'; echo \"status $?\"")
+                if out.strip().splitlines() == ["t64: 하나 b c", "status 6"]:
+                    ok("t64.exe runs the #! command stored after it (sh.exe is Ditto's sh)")
+                else:
+                    fail("t64.exe", out)
             vm.run("umount /mnt")
             vm.poweroff()
         finally:

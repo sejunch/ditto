@@ -14,7 +14,7 @@
  *     members in and resolve to 0 when nothing defines them;
  *   - lays out .init, .text and .fini; .rodata; then .tdata/.tbss (the
  *     thread-local template), .init_array, .fini_array, .data, the GOT
- *     and .bss in three page-aligned segments at 0x400000;
+ *     and .bss in three page-aligned segments at 0x400000 (or -Ttext-segment=);
  *   - applies the relocations compilers and assemblers produce for
  *     non-PIC code, including GOT-relative ones (the GOT is filled at link
  *     time, so the program needs no dynamic loader) and the local- and
@@ -556,7 +556,10 @@ static int needs_got(uint32_t type, int *kind)
     return 0;
 }
 
-#define BASE 0x400000ULL
+/* where the program goes: 0x400000 unless -Ttext-segment says otherwise
+ * (winrun moves itself up there, to leave 0x400000 to the Windows
+ * programs that must load at it) */
+static uint64_t BASE = 0x400000ULL;
 #define PAGE 0x1000ULL
 
 static uint64_t tls_start, tls_memsz, tls_align, tls_end;
@@ -1248,6 +1251,14 @@ int main(int argc, char **argv)
         const char *a = argv[i];
         if (!strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(a, "-e") && i + 1 < argc) entry = argv[++i];
+        else if (!strncmp(a, "-Ttext-segment=", 15) || !strncmp(a, "--image-base=", 13) ||
+                 ((!strcmp(a, "-Ttext-segment") || !strcmp(a, "--image-base")) && i + 1 < argc)) {
+            const char *v = strchr(a, '=') ? strchr(a, '=') + 1 : argv[++i];
+            char *end;
+            BASE = strtoull(v, &end, 0);
+            if (*end || !BASE || BASE % PAGE || BASE >= 0x800000000000ULL)
+                fatal("잘못된 시작 주소 '%s' (페이지 경계의 사용자 주소여야 함)", v);
+        }
         else if (!strcmp(a, "-L")) i++;
         else if (!strncmp(a, "-L", 2)) continue;
         else if (!strcmp(a, "--no-symbols") || !strcmp(a, "-s")) symbols = 0, keep_debug = 0;

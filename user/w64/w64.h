@@ -62,6 +62,7 @@ typedef int64_t LONG_PTR;
 #define ERROR_NO_MORE_FILES 18
 #define ERROR_WRITE_PROTECT 19
 #define ERROR_NOT_READY 21
+#define ERROR_BAD_LENGTH 24
 #define ERROR_SHARING_VIOLATION 32
 #define ERROR_HANDLE_EOF 38
 #define ERROR_NOT_SUPPORTED 50
@@ -195,13 +196,15 @@ void w64_thread_attach(struct teb *t);
 void w64_thread_detach(struct teb *t);
 struct teb *w64_teb(void);
 void w64_set_gs(struct teb *t);
-_Noreturn void w64_die(const char *fmt, ...);
+int w64_english(void);
+_Noreturn void w64_die(const char *ko, const char *en, ...) __attribute__((format(printf, 2, 3)));
 
 /* exports.c: the system DLLs' functions, by name */
 struct w64_export {
     const char *dll;                /* "kernel32", lower case, no ".dll" */
     const char *name;
     void *fn;
+    int data;                       /* a variable, not a function: never wrapped by --trace */
 };
 void *w64_lookup(const char *dll, const char *name);
 void *w64_missing_stub(const char *dll, const char *name);
@@ -211,7 +214,7 @@ void w64_dll_base(const char *dll, char *out, size_t n);
 /* handles (handle.c) */
 enum h_kind {
     H_FREE, H_FILE, H_DIR_SEARCH, H_THREAD, H_PROCESS, H_MUTEX, H_EVENT, H_SEMAPHORE,
-    H_MAPPING, H_TIMER, H_MODULE
+    H_MAPPING, H_TIMER, H_MODULE, H_SNAPSHOT, H_JOB
 };
 struct handle;
 HANDLE h_new(enum h_kind kind, void *obj, int fd);
@@ -248,5 +251,9 @@ char *unix_to_win(const char *upath);        /* "/a/b" -> "C:\a\b"; malloc'd */
 /* time (file.c) */
 #define FILETIME_UNIX_DIFF 116444736000000000ULL
 uint64_t unix_to_filetime(int64_t sec, long nsec);
+
+/* the C runtime (crt_*.c), as the rest of winrun sees it */
+void crt_flush_all(void);
+extern int crt_msvcrt;
 
 #endif

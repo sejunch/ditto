@@ -154,7 +154,8 @@ static void check_basics(void)
     static void (*const fp)(const char *) = put;
     check((ULONG_PTR)fp == (ULONG_PTR)&put, "재배치된 함수 포인터");
     HMODULE self = GetModuleHandleW(NULL);
-    check(self != NULL && (ULONG_PTR)self != 0x400000, "0x400000에서 다른 주소로 옮겨 실림");
+    /* linked to want winrun's own address, so it has to move */
+    check(self != NULL && (ULONG_PTR)self != 0x7e0000000000ULL, "winrun 자리(0x7e0000000000)를 피해 옮겨 실림");
     WCHAR path[512];
     DWORD n = GetModuleFileNameW(NULL, path, 512);
     check(n > 0 && wends(path, L"pecheck.exe"), "GetModuleFileNameW");

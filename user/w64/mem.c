@@ -134,6 +134,42 @@ WINAPI BOOL k32_GlobalUnlock(void *p)
     return TRUE;
 }
 
+/* a Global or Local handle is the block itself */
+WINAPI SIZE_T k32_GlobalSize(void *p)
+{
+    return p ? malloc_usable_size(p) : 0;
+}
+
+WINAPI SIZE_T k32_LocalSize(void *p)
+{
+    return p ? malloc_usable_size(p) : 0;
+}
+
+WINAPI void *k32_GlobalReAlloc(void *p, SIZE_T n, UINT flags)
+{
+    return k32_LocalReAlloc(p, n, flags);
+}
+
+WINAPI void *k32_GlobalHandle(const void *p)
+{
+    return (void *)p;
+}
+
+WINAPI void *k32_LocalLock(void *p)
+{
+    return p;
+}
+
+WINAPI BOOL k32_LocalUnlock(void *p)
+{
+    return TRUE;
+}
+
+WINAPI UINT k32_GlobalFlags(void *p)
+{
+    return 0;
+}
+
 /* ---- VirtualAlloc ---- */
 
 #define MEM_COMMIT 0x1000

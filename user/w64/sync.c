@@ -70,7 +70,10 @@ static uint64_t now_ns(void)
 /* ---- thread-local storage ---- */
 
 #define TLS_SLOTS (TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS)
-static uint8_t tls_used[TLS_SLOTS];
+/* Slot 0 starts taken: on Windows the system DLLs always hold the first
+ * slots, so programs never get index 0, and some (Rust's std among them)
+ * use 0 to mean "not allocated yet" and stop if TlsAlloc returns it. */
+static uint8_t tls_used[TLS_SLOTS] = { [0] = 1 };
 static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 
 WINAPI DWORD k32_TlsAlloc(void)
@@ -987,7 +990,7 @@ static void *thread_main(void *p)
         pthread_attr_destroy(&a);
     }
     struct teb *t = w64_new_teb(lo, (uint8_t *)lo + sz);
-    if (!t) w64_die("no memory for a thread's environment block");
+    if (!t) w64_die("스레드 환경 블록(TEB)에 쓸 메모리가 없습니다", "no memory for a thread's environment block");
     th->teb = t;
     th->tid = t->client_tid;
     TP(t)->thread = th;

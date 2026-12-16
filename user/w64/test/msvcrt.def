@@ -1,0 +1,9 @@
+LIBRARY msvcrt.dll
+EXPORTS
+printf
+puts
+strcmp
+exit
+__getmainargs
+__uncaught_exceptions
+?set_terminate@@YAP6AXXZP6AXXZ@Z

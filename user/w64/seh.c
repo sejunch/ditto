@@ -35,104 +35,7 @@
 #include "w64.h"
 #include "pe.h"
 
-struct m128 {
-    uint64_t lo, hi;
-};
-
-struct context {
-    uint64_t p1home, p2home, p3home, p4home, p5home, p6home;
-    DWORD context_flags;
-    DWORD mxcsr;
-    WORD seg_cs, seg_ds, seg_es, seg_fs, seg_gs, seg_ss;
-    DWORD eflags;
-    uint64_t dr0, dr1, dr2, dr3, dr6, dr7;
-    uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
-    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
-    uint64_t rip;
-    uint8_t fltsave[512];       /* the fxsave area; xmm0 is at 160 */
-    struct m128 vector_register[26];
-    uint64_t vector_control, debug_control;
-    uint64_t last_branch_to_rip, last_branch_from_rip, last_exception_to_rip, last_exception_from_rip;
-} __attribute__((aligned(16)));
-
-_Static_assert(sizeof(struct context) == 0x4d0, "CONTEXT is 1232 bytes");
-_Static_assert(offsetof(struct context, rip) == 0xf8, "CONTEXT.Rip");
-_Static_assert(offsetof(struct context, fltsave) == 0x100, "CONTEXT.FltSave");
-
-#define CTX_XMM(c, n) ((struct m128 *)((c)->fltsave + 160 + 16 * (n)))
-#define CONTEXT_FULL_FLAGS 0x10000f
-
-struct exception_record {
-    DWORD code;
-    DWORD flags;
-    struct exception_record *record;
-    void *address;
-    DWORD nparams;
-    DWORD pad;
-    ULONG_PTR info[15];
-};
-
-struct exception_pointers {
-    struct exception_record *rec;
-    struct context *ctx;
-};
-
-struct dispatcher_context {
-    uint64_t control_pc;
-    uint64_t image_base;
-    const struct pe_runtime_function *function_entry;
-    uint64_t establisher_frame;
-    uint64_t target_ip;
-    struct context *context_record;
-    void *language_handler;
-    void *handler_data;
-    void *history_table;
-    DWORD scope_index;
-    DWORD fill0;
-};
-
-struct nonvolatile_ptrs {
-    struct m128 *xmm[16];
-    uint64_t *gpr[16];
-};
-
-typedef int (WINAPI *exception_routine)(struct exception_record *, void *frame, struct context *,
-                                        struct dispatcher_context *);
-typedef LONG (WINAPI *veh_fn)(struct exception_pointers *);
-
-#define EH_NONCONTINUABLE 1
-#define EH_UNWINDING 2
-#define EH_EXIT_UNWIND 4
-#define EH_STACK_INVALID 8
-#define EH_NESTED_CALL 0x10
-#define EH_TARGET_UNWIND 0x20
-#define EH_COLLIDED_UNWIND 0x40
-
-#define UNW_FLAG_NHANDLER 0
-#define UNW_FLAG_EHANDLER 1
-#define UNW_FLAG_UHANDLER 2
-#define UNW_FLAG_CHAININFO 4
-
-enum { ExceptionContinueExecution, ExceptionContinueSearch, ExceptionNestedException, ExceptionCollidedUnwind };
-
-#define EXCEPTION_EXECUTE_HANDLER 1
-#define EXCEPTION_CONTINUE_SEARCH 0
-#define EXCEPTION_CONTINUE_EXECUTION (-1)
-
-#define STATUS_UNWIND 0xC0000027u
-#define STATUS_NONCONTINUABLE_EXCEPTION 0xC0000025u
-#define STATUS_INVALID_DISPOSITION 0xC0000026u
-#define STATUS_LONGJUMP 0x80000026u
-#define STATUS_UNWIND_CONSOLIDATE 0x80000029u
-#define STATUS_INTEGER_OVERFLOW 0xC0000095u
-#define STATUS_PRIVILEGED_INSTRUCTION 0xC0000096u
-#define STATUS_SINGLE_STEP 0x80000004u
-#define STATUS_CPP_EXCEPTION 0xE06D7363u
-
-WINAPI void k32_RtlCaptureContext(struct context *c);
-void w64_restore_regs(struct context *c) __attribute__((noreturn));
-void *w64_call_consolidate(struct context *c, void *cb, struct exception_record *rec);
-void w64_console_restore(void);
+#include "seh.h"
 
 /* ---- registers, in and out of CONTEXT ---- */
 
@@ -249,46 +152,6 @@ __asm__(
     "    pop %rbp\n"
     "    ret\n");
 
-/* Entry points Windows code calls that need the caller's registers:
- * capture them into a CONTEXT on the stack, as if the call had returned,
- * then call the C function with that and a pointer to the arguments
- * (the four register arguments, spilled to their home slots, then the
- * ones on the stack). */
-#define CAPTURE_STUB(name, cfunc)                                                                                  \
-    __asm__(".text\n"                                                                                              \
-            ".globl " #name "\n" #name ":\n"                                                                       \
-            "    sub $0x4d8,%rsp\n"                                                                                \
-            "    mov %rcx,0x4e0(%rsp)\n"                                                                           \
-            "    mov %rdx,0x4e8(%rsp)\n"                                                                           \
-            "    mov %r8,0x4f0(%rsp)\n"                                                                            \
-            "    mov %r9,0x4f8(%rsp)\n"                                                                            \
-            "    mov %rsp,%rcx\n"                                                                                  \
-            "    call k32_RtlCaptureContext\n"                                                                     \
-            "    mov 0x4e0(%rsp),%rax\n"                                                                           \
-            "    mov %rax,0x80(%rsp)\n"                                                                            \
-            "    lea 0x4e0(%rsp),%rax\n"                                                                           \
-            "    mov %rax,0x98(%rsp)\n"                                                                            \
-            "    mov 0x4d8(%rsp),%rax\n"                                                                           \
-            "    mov %rax,0xf8(%rsp)\n"                                                                            \
-            "    mov %rsp,%rdi\n"                                                                                  \
-            "    lea 0x4e0(%rsp),%rsi\n"                                                                           \
-            "    call " #cfunc "\n"                                                                                \
-            /* rsi, rdi and xmm6-15 belong to the Windows caller, and the C                                        \
-             * function (System V) may have used them: put them back */                                             \
-            "    mov 0xa8(%rsp),%rsi\n"                                                                            \
-            "    mov 0xb0(%rsp),%rdi\n"                                                                            \
-            "    movdqu 0x200(%rsp),%xmm6\n"                                                                     \
-            "    movdqu 0x210(%rsp),%xmm7\n"                                                                     \
-            "    movdqu 0x220(%rsp),%xmm8\n"                                                                     \
-            "    movdqu 0x230(%rsp),%xmm9\n"                                                                     \
-            "    movdqu 0x240(%rsp),%xmm10\n"                                                                    \
-            "    movdqu 0x250(%rsp),%xmm11\n"                                                                    \
-            "    movdqu 0x260(%rsp),%xmm12\n"                                                                    \
-            "    movdqu 0x270(%rsp),%xmm13\n"                                                                    \
-            "    movdqu 0x280(%rsp),%xmm14\n"                                                                    \
-            "    movdqu 0x290(%rsp),%xmm15\n"                                                                    \
-            "    add $0x4d8,%rsp\n"                                                                                \
-            "    ret\n")
 
 /* ---- the program's function table ---- */
 
@@ -297,9 +160,75 @@ static int in_image(uint64_t pc)
     return pc >= (uint64_t)w64_image.base && pc < (uint64_t)w64_image.base + w64_image.size;
 }
 
+/* tables added at run time with RtlAddFunctionTable: code a program
+ * makes or maps itself, or the whole image again (MinGW does that) */
+struct dyn_table {
+    const struct pe_runtime_function *t;
+    uint32_t count;
+    uint64_t base;
+};
+static struct dyn_table dyn[64];
+static int ndyn;
+static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const struct pe_runtime_function *dyn_lookup(uint64_t pc, uint64_t *base)
+{
+    const struct pe_runtime_function *r = NULL;
+    pthread_mutex_lock(&dyn_lock);
+    for (int i = 0; i < ndyn && !r; i++) {
+        if (pc < dyn[i].base) continue;
+        uint64_t rva = pc - dyn[i].base;
+        if (rva > 0xffffffffu) continue;
+        for (uint32_t k = 0; k < dyn[i].count; k++)
+            if (rva >= dyn[i].t[k].begin && rva < dyn[i].t[k].end) {
+                r = &dyn[i].t[k];
+                *base = dyn[i].base;
+                break;
+            }
+    }
+    pthread_mutex_unlock(&dyn_lock);
+    return r;
+}
+
+WINAPI BOOL nt_RtlAddFunctionTable(const struct pe_runtime_function *t, uint32_t count, uint64_t base)
+{
+    pthread_mutex_lock(&dyn_lock);
+    BOOL ok = ndyn < 64;
+    if (ok) dyn[ndyn++] = (struct dyn_table){t, count, base};
+    pthread_mutex_unlock(&dyn_lock);
+    return ok;
+}
+
+WINAPI BOOL nt_RtlDeleteFunctionTable(const struct pe_runtime_function *t)
+{
+    BOOL ok = FALSE;
+    pthread_mutex_lock(&dyn_lock);
+    for (int i = 0; i < ndyn; i++)
+        if (dyn[i].t == t) {
+            dyn[i] = dyn[--ndyn];
+            ok = TRUE;
+            break;
+        }
+    pthread_mutex_unlock(&dyn_lock);
+    return ok;
+}
+
+/* a callback that makes entries on demand: Ditto doesn't call it, and says so */
+WINAPI BOOL nt_RtlInstallFunctionTableCallback(uint64_t id, uint64_t base, uint32_t len, void *cb, void *ctx,
+                                               const WCHAR *dll)
+{
+    return FALSE;
+}
+
+static int known_code(uint64_t pc)
+{
+    uint64_t b;
+    return in_image(pc) || dyn_lookup(pc, &b);
+}
+
 static const struct pe_runtime_function *lookup(uint64_t pc, uint64_t *base)
 {
-    if (!in_image(pc)) return NULL;
+    if (!in_image(pc)) return dyn_lookup(pc, base);
     *base = (uint64_t)w64_image.base;
     const struct pe_runtime_function *t = w64_image.pdata;
     uint32_t rva = pc - *base;
@@ -310,7 +239,7 @@ static const struct pe_runtime_function *lookup(uint64_t pc, uint64_t *base)
         else if (rva >= t[mid].end) lo = mid + 1;
         else return &t[mid];
     }
-    return NULL;
+    return dyn_lookup(pc, base);
 }
 
 WINAPI const struct pe_runtime_function *nt_RtlLookupFunctionEntry(uint64_t pc, uint64_t *base, void *history)
@@ -615,7 +544,7 @@ static int virtual_unwind(ULONG type, struct dispatcher_context *d, struct conte
     d->control_pc = c->rip;
     d->language_handler = NULL;
     d->handler_data = NULL;
-    if (in_image(c->rip)) {
+    if (known_code(c->rip)) {
         d->function_entry = lookup(c->rip, &d->image_base);
         if (d->function_entry) {
             d->language_handler = nt_RtlVirtualUnwind(type, d->image_base, c->rip, d->function_entry, c,
@@ -630,7 +559,7 @@ static int virtual_unwind(ULONG type, struct dispatcher_context *d, struct conte
         return 1;
     }
     struct context *up = rec_above(c->rsp);
-    if (!up) return 0;
+    if (!up || up->rsp <= c->rsp) return 0;     /* the walk must go up */
     d->function_entry = NULL;
     d->establisher_frame = c->rsp;
     DWORD flags = c->context_flags;
@@ -734,8 +663,11 @@ static _Noreturn void unwind_ex(uint64_t end_frame, uint64_t target_ip, struct e
                 report(rec, c);
             }
             if (d.establisher_frame == end_frame) rec->flags |= EH_TARGET_UNWIND;
+            /* a copy: the handler may hand c to a nested RtlUnwindEx,
+             * which writes over it */
+            struct context here = *c;
             struct frame_rec fr;
-            push_rec(&fr, c);
+            push_rec(&fr, &here);
             int r = ((unwind_handler)d.language_handler)(rec, (void *)d.establisher_frame, d.context_record, &d);
             pop_rec(&fr);
             if (r == ExceptionCollidedUnwind) {
@@ -868,6 +800,7 @@ static const char *exception_name(DWORD code)
     case STATUS_BREAKPOINT: return en ? "breakpoint" : "중단점";
     case STATUS_STACK_BUFFER_OVERRUN: return en ? "the program stopped itself (fail fast)" : "프로그램이 스스로 멈춤";
     case STATUS_CPP_EXCEPTION: return en ? "C++ exception (or a Rust panic)" : "C++ 예외(또는 Rust 패닉)";
+    case 0xE1525354: return en ? "Rust panic" : "Rust 패닉";
     case STATUS_NONCONTINUABLE_EXCEPTION: return en ? "continued after a noncontinuable exception" : "계속할 수 없는 예외에서 계속함";
     default: return en ? "exception" : "예외";
     }
@@ -884,9 +817,23 @@ static void where(char *buf, size_t n, uint64_t a)
 }
 
 /* the last word on an exception nobody handled */
+int w64_cxx_type_name(const struct exception_record *rec, const char **mangled, void **object);
+int w64_cxx_is_std_exception(const struct exception_record *rec);
+const char *w64_cxx_demangle(const char *mangled, char *buf, size_t n);
+
+WINAPI void (*crt__get_terminate(void))(void);
+WINAPI _Noreturn void crt_terminate(void);
+
 static _Noreturn void report(struct exception_record *rec, struct context *c)
 {
     char msg[512], at[300];
+    const char *mangled;
+    void *object;
+    /* As vcruntime's own filter does, a C++ exception nothing caught goes
+     * to std::terminate: a handler the program set with set_terminate
+     * runs instead of this report.  Without one the report is printed and
+     * the exit status is abort()'s, 3. */
+    if (rec->code == STATUS_CPP_EXCEPTION && crt__get_terminate()) crt_terminate();
     where(at, sizeof at, (uint64_t)rec->address);
     int en = english();
     if (rec->code == STATUS_ACCESS_VIOLATION && rec->nparams >= 2) {
@@ -899,6 +846,19 @@ static _Noreturn void report(struct exception_record *rec, struct context *c)
         else
             snprintf(msg, sizeof msg, "winrun: 처리되지 않은 예외 0x%08X (%s: 0x%lx %s) 위치 %s\n", rec->code,
                      exception_name(rec->code), (unsigned long)rec->info[1], what, at);
+    } else if (rec->code == STATUS_CPP_EXCEPTION && w64_cxx_type_name(rec, &mangled, &object)) {
+        /* say what was thrown, and what() of a std::exception */
+        char type[200], what[200] = "";
+        w64_cxx_demangle(mangled, type, sizeof type);
+        if (w64_cxx_is_std_exception(rec) && object) {
+            void *const *vt = *(void *const *const *)object;
+            const char *(WINAPI *what_fn)(void *) = (const char *(WINAPI *)(void *))vt[1];
+            const char *w = what_fn(object);
+            if (w) snprintf(what, sizeof what, ": \"%.150s\"", w);
+        }
+        snprintf(msg, sizeof msg,
+                 en ? "winrun: unhandled C++ exception (%s%s) at %s\n" : "winrun: 처리되지 않은 C++ 예외 (%s%s) 위치 %s\n",
+                 type, what, at);
     } else if (rec->code == STATUS_STACK_BUFFER_OVERRUN && rec->nparams >= 1) {
         snprintf(msg, sizeof msg,
                  en ? "winrun: unhandled exception 0x%08X (%s, code %lu) at %s\n"
@@ -920,6 +880,7 @@ static _Noreturn void report(struct exception_record *rec, struct context *c)
     }
     w64_console_restore();
     DWORD code = rec->code;
+    if (code == STATUS_CPP_EXCEPTION) _exit(3);
     _exit(code & 0xff ? code & 0xff : 1);
 }
 
@@ -941,8 +902,12 @@ static void dispatch(struct exception_record *rec, struct context *c)
     struct context walk = *c;
     struct dispatcher_context d;
     memset(&d, 0, sizeof d);
+    /* the walk resumes from a copy of the raising context: handlers get c
+     * itself, and a handler that unwinds (C++, GCC, Rust) passes it to
+     * RtlUnwindEx, which uses it as its scratch space */
+    struct context raised = *c;
     struct frame_rec fr;
-    push_rec(&fr, c);
+    push_rec(&fr, &raised);
     while (virtual_unwind(UNW_FLAG_EHANDLER, &d, &walk)) {
         if (!frame_ok(d.establisher_frame)) {
             rec->flags |= EH_STACK_INVALID;
@@ -977,6 +942,11 @@ static void dispatch(struct exception_record *rec, struct context *c)
     _exit(rec->code & 0xff ? rec->code & 0xff : 1);
 handled:
     call_vehs(rec, c, 1);
+}
+
+void w64_dispatch(struct exception_record *rec, struct context *c)
+{
+    dispatch(rec, c);
 }
 
 void w64_raise_c(struct context *c, uint64_t *args)
@@ -1072,7 +1042,7 @@ void w64_backtrace_c(struct context *c, uint64_t *args)
             outp[got++] = (void *)w.rip;
             h += (ULONG)w.rip;
         }
-        if (!in_image(w.rip) || !virtual_unwind(UNW_FLAG_NHANDLER, &d, &w)) break;
+        if (!known_code(w.rip) || !virtual_unwind(UNW_FLAG_NHANDLER, &d, &w)) break;
     }
     if (hash) *hash = h;
     c->rax = got;

@@ -1,0 +1,18 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+__CxxFrameHandler3
+_CxxThrowException
+??_7type_info@@6B@
+__RTDynamicCast
+__RTtypeid
+__RTCastToVoid
+__std_terminate
+__std_exception_copy
+__std_exception_destroy
+__std_type_info_name
+__std_type_info_compare
+memset
+memcpy
+??2@YAPEAX_K@Z
+??3@YAXPEAX_K@Z
+??3@YAXPEAX@Z

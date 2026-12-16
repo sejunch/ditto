@@ -36,7 +36,7 @@ void w64_dll_base(const char *dll, char *out, size_t n)
     if (k > 4 && !strcmp(out + k - 4, ".dll")) out[k - 4] = 0;
 }
 
-static const char *const groups[][4] = {
+static const char *const groups[][5] = {
     {"kernel32", "kernel32", "ntdll", "advapi32"},
     {"kernelbase", "kernel32", "ntdll", "advapi32"},
     {"ntdll", "ntdll", "kernel32", NULL},
@@ -48,13 +48,24 @@ static const char *const groups[][4] = {
     {"user32", "user32", NULL, NULL},
     {"ws2_32", "ws2_32", NULL, NULL},
     {"ole32", "ole32", NULL, NULL},
-    {"vcruntime140", "vcruntime140", "ntdll", NULL},
+    {"shlwapi", "shlwapi", NULL, NULL},
+    {"vcruntime140", "vcruntime140", "crt", "ntdll"},
+    {"vcruntime140_1", "vcruntime140", "crt", "ntdll"},
+    {"msvcrt", "mscrt", "crt", "ntdll", "vcruntime140"},
+    {"ucrtbase", "crt", "ntdll", NULL},
+    {"ucrtbased", "crt", "ntdll", NULL},
+    {"msvcr100", "mscrt", "crt", "ntdll", "vcruntime140"},
+    {"msvcr110", "mscrt", "crt", "ntdll", "vcruntime140"},
+    {"msvcr120", "mscrt", "crt", "ntdll", "vcruntime140"},
+    {"msvcr90", "mscrt", "crt", "ntdll", "vcruntime140"},
+    {"msvcr80", "mscrt", "crt", "ntdll", "vcruntime140"},
 };
 
 static const char *const *group(const char *dll)
 {
-    static const char *const api_set[] = {"api-ms", "kernel32", "ntdll", "advapi32"};
-    if (!strncmp(dll, "api-ms-win-crt-", 15)) return NULL;     /* the C runtime: not provided */
+    static const char *const api_set[] = {"api-ms", "kernel32", "ntdll", "advapi32", NULL};
+    static const char *const crt[] = {"api-ms-win-crt", "crt", "ntdll", NULL, NULL};
+    if (!strncmp(dll, "api-ms-win-crt-", 15)) return crt;
     if (!strncmp(dll, "api-ms-win-", 11) || !strncmp(dll, "ext-ms-win-", 11)) return api_set;
     for (size_t i = 0; i < sizeof groups / sizeof *groups; i++)
         if (!strcmp(groups[i][0], dll)) return groups[i];
@@ -66,14 +77,14 @@ int w64_known_dll(const char *dll)
     return group(dll) != NULL;
 }
 
-static void *find(const char *dll, const char *name)
+static const struct w64_export *find(const char *dll, const char *name)
 {
     long lo = 0, hi = NEXPORTS - 1;
     while (lo <= hi) {
         long mid = (lo + hi) / 2;
         int c = strcmp(w64_exports[mid].dll, dll);
         if (!c) c = strcmp(w64_exports[mid].name, name);
-        if (!c) return w64_exports[mid].fn;
+        if (!c) return &w64_exports[mid];
         if (c < 0) lo = mid + 1;
         else hi = mid - 1;
     }
@@ -90,7 +101,7 @@ static uint8_t *code_alloc(size_t n)
     pthread_mutex_lock(&code_lock);
     if (!code_page || code_next + n > code_page + 65536) {
         code_page = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (code_page == MAP_FAILED) w64_die("no memory for call stubs");
+        if (code_page == MAP_FAILED) w64_die("호출 연결부를 만들 메모리가 없습니다", "no memory for call stubs");
         code_next = code_page;
     }
     uint8_t *p = code_next;
@@ -129,7 +140,7 @@ static _Noreturn void missing_called(const char *what)
 void *w64_missing_stub(const char *dll, const char *name)
 {
     char *what;
-    if (asprintf(&what, "%s.dll!%s", dll, name) < 0) w64_die("out of memory");
+    if (asprintf(&what, "%s.dll!%s", dll, name) < 0) w64_die("메모리가 부족합니다", "out of memory");
     uint8_t *code = code_alloc(32), *p = code;
     p = emit_imm64(p, MOV_RDI, (uint64_t)what);
     p = emit(p, "\x48\x83\xe4\xf0", 4);     /* and $-16,%rsp */
@@ -171,7 +182,7 @@ static uint8_t *xmm_all(uint8_t *p, uint8_t op)
 static void *trace_stub(const char *dll, const char *name, void *fn)
 {
     char *what;
-    if (asprintf(&what, "%s!%s", dll, name) < 0) w64_die("out of memory");
+    if (asprintf(&what, "%s!%s", dll, name) < 0) w64_die("메모리가 부족합니다", "out of memory");
     uint8_t *code = code_alloc(384), *p = code;
     /* save the argument registers, rax, rsi, rdi and every xmm register */
     static const uint8_t save[] = {
@@ -191,20 +202,56 @@ static void *trace_stub(const char *dll, const char *name, void *fn)
     p = emit(p, restore, sizeof restore);
     p = emit_imm64(p, MOV_R11, (uint64_t)fn);
     p = emit(p, "\x41\xff\xe3", 3);         /* jmp *%r11 */
-    if (p > code + 384) w64_die("trace stub too long");
+    if (p > code + 384) w64_die("추적 연결부가 너무 깁니다", "trace stub too long");
     return code;
 }
 
+/* C++ names (vcruntime's type_info members and the like), and the C
+ * names of the functions that stand for them */
+static const char *const cxx_names[][2] = {
+    {"??_7type_info@@6B@", "_type_info_vftable"},
+    {"??1type_info@@UEAA@XZ", "_type_info_dtor"},
+    {"?name@type_info@@QEBAPEBDPEAU__type_info_node@@@Z", "_type_info_name_node"},
+    {"?raw_name@type_info@@QEBAPEBDXZ", "_type_info_raw_name"},
+    {"?before@type_info@@QEBA_NAEBV1@@Z", "_type_info_before"},
+    {"?before@type_info@@QEBAHAEBV1@@Z", "_type_info_before"},
+    {"??8type_info@@QEBA_NAEBV0@@Z", "_type_info_eq"},
+    {"??8type_info@@QEBAHAEBV0@@Z", "_type_info_eq"},
+    {"??9type_info@@QEBA_NAEBV0@@Z", "_type_info_ne"},
+    {"??9type_info@@QEBAHAEBV0@@Z", "_type_info_ne"},
+    {"?_is_exception_typeof@@YAHAEBVtype_info@@PEAU_EXCEPTION_POINTERS@@@Z", "_is_exception_typeof"},
+    {"?terminate@@YAXXZ", "terminate"},
+    {"?unexpected@@YAXXZ", "unexpected"},
+    {"?set_terminate@@YAP6AXXZP6AXXZ@Z", "set_terminate"},
+    {"?set_unexpected@@YAP6AXXZP6AXXZ@Z", "set_unexpected"},
+    {"?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", "_set_se_translator"},
+    {"??2@YAPEAX_K@Z", "_cxx_new"},
+    {"??_U@YAPEAX_K@Z", "_cxx_new"},
+    {"??3@YAXPEAX@Z", "free"},
+    {"??_V@YAXPEAX@Z", "free"},
+    {"??3@YAXPEAX_K@Z", "free"},
+    {"??_V@YAXPEAX_K@Z", "free"},
+};
+
 void *w64_lookup(const char *dll, const char *name)
 {
+    if (name[0] == '?') {
+        for (size_t i = 0; i < sizeof cxx_names / sizeof *cxx_names; i++)
+            if (!strcmp(name, cxx_names[i][0])) {
+                name = cxx_names[i][1];
+                break;
+            }
+    }
     const char *const *g = group(dll);
     if (!g) return NULL;
-    void *fn = NULL;
+    if (!strcmp(g[1], "mscrt")) crt_msvcrt = 1;
+    const struct w64_export *e = NULL;
     const char *where = NULL;
-    for (int i = 1; i < 4 && g[i] && !fn; i++) {
-        fn = find(g[i], name);
+    for (int i = 1; i < 5 && g[i] && !e; i++) {
+        e = find(g[i], name);
         where = g[i];
     }
-    if (fn && w64_trace) return trace_stub(where, name, fn);
-    return fn;
+    if (!e) return NULL;
+    if (w64_trace && !e->data) return trace_stub(where, name, e->fn);
+    return e->fn;
 }

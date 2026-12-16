@@ -345,10 +345,13 @@ $(BUILD)/user/w64/%.o: user/w64/%.c $(W64_H)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) -I$(BUILD)/user/w64 -c $< -o $@
 
-$(WINRUN): $(W64_OBJS)
+# winrun loads far above 0x400000, which Windows programs built without
+# relocations (MinGW's default) must have for themselves.
+WINRUN_BASE := 0x7e0000000000
+$(WINRUN): $(W64_OBJS) $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
-	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) -o $@
 
 winrun: $(WINRUN)
 
@@ -502,6 +505,14 @@ PE_DIR     := $(BUILD)/pe
 PE_CHECK   := $(PE_DIR)/pecheck.exe
 PE_LIBS    := $(patsubst user/w64/test/%.def,$(PE_DIR)/%.lib,$(wildcard user/w64/test/*.def))
 RG_EXE     ?= $(firstword $(wildcard /opt/*/lib/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/x64-win32/rg.exe))
+# more unmodified Windows programs for check-pe, if the build machine has
+# them (they come with common Node and Python tools; none is shipped here)
+PE_FIND     = $(firstword $(wildcard $(1)))
+HOST_EXES  ?= \
+	clipboard=$(call PE_FIND,/opt/*/node_modules/clipboardy/fallbacks/windows/clipboard_x86_64.exe /usr/lib/node_modules/clipboardy/fallbacks/windows/clipboard_x86_64.exe) \
+	fastlist=$(call PE_FIND,/opt/*/node_modules/pnpm/dist/vendor/fastlist-*-x64.exe /usr/lib/node_modules/pnpm/dist/vendor/fastlist-*-x64.exe) \
+	cli=$(call PE_FIND,/usr/lib/python3*/site-packages/setuptools/cli-64.exe /usr/lib/python3/dist-packages/setuptools/cli-64.exe /opt/*/platform/*/lib/python3*/site-packages/setuptools/cli-64.exe) \
+	t64=$(call PE_FIND,/usr/lib/python3/dist-packages/pip/_vendor/distlib/t64.exe /root/.local/share/uv/tools/*/lib/python3*/site-packages/distlib/t64.exe /opt/*/platform/*/lib/python3*/site-packages/pip/_vendor/distlib/t64.exe)
 
 $(PE_DIR)/%.lib: user/w64/test/%.def
 	@mkdir -p $(dir $@)
@@ -514,14 +525,27 @@ $(PE_DIR)/pecheck.obj: user/w64/test/pecheck.c user/w64/test/win.h
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
 	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Werror -c $< -o $@
 
+# cxxcheck.exe: C++ exceptions and RTTI, compiled for the MSVC ABI
+PE_CXX      ?= clang++
+PE_CXXCHECK := $(PE_DIR)/cxxcheck.exe
+$(PE_DIR)/cxxcheck.obj: user/w64/test/cxxcheck.cpp
+	@mkdir -p $(dir $@)
+	$(call msg,PECXX,$<)
+	$(Q)$(PE_CXX) --target=x86_64-pc-windows-msvc -std=c++17 -O2 -fexceptions -fcxx-exceptions \
+	    -fno-stack-protector -Wall -Werror -c $< -o $@
+$(PE_CXXCHECK): $(PE_DIR)/cxxcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/vcruntime140.lib $(PE_DIR)/kernel32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ $^
+
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
-	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x400000 /out:$@ $^
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
 
 check-pe: kernel $(DITTO_CPIO)
-	@if command -v $(PE_CC) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) && \
-	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(RG_EXE); \
+	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) && \
+	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
+	        cxxcheck=$(PE_CXXCHECK) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

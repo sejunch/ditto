@@ -39,11 +39,20 @@ struct peb w64_peb;
 int w64_trace;
 static int quiet_ko;
 
-_Noreturn void w64_die(const char *fmt, ...)
+int w64_english(void)
+{
+    const char *l = getenv("LANG");
+    return l && !strncmp(l, "en", 2);
+}
+
+/* the message in Korean, or in English when LANG starts with "en";
+ * both formats take the same arguments */
+_Noreturn void w64_die(const char *ko, const char *en, ...)
 {
     char buf[1024];
+    const char *fmt = w64_english() ? en : ko;
     va_list ap;
-    va_start(ap, fmt);
+    va_start(ap, en);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     dprintf(2, "winrun: %s\n", buf);
@@ -85,7 +94,7 @@ static void tls_setup(struct teb *t)
     size_t n = im->tls_data_size + im->tls_zero_size;
     uint8_t *blk = calloc(1, n + 16);
     void **arr = calloc(*im->tls_index + 1, sizeof(void *));
-    if (!blk || !arr) w64_die("out of memory for thread-local storage");
+    if (!blk || !arr) w64_die("스레드 지역 저장소에 쓸 메모리가 부족합니다", "out of memory for thread-local storage");
     memcpy(blk, im->tls_start, im->tls_data_size);
     arr[*im->tls_index] = blk;
     t->thread_local_storage = arr;
@@ -140,19 +149,19 @@ static void relocate(const struct pe_dirent *d, int64_t delta)
     uint8_t *p = rva(d->rva), *end = p + d->size;
     while (p + 8 <= end) {
         uint32_t page = *(uint32_t *)p, bsize = *(uint32_t *)(p + 4);
-        if (bsize < 8 || p + bsize > end) w64_die("damaged base relocations");
+        if (bsize < 8 || p + bsize > end) w64_die("재배치 정보가 손상되었습니다", "damaged base relocations");
         for (uint16_t *e = (uint16_t *)(p + 8); (uint8_t *)e < p + bsize; e++) {
             int type = *e >> 12, off = *e & 0xfff;
             uint8_t *at = rva(page + off);
             if (at < w64_image.base || at + 8 > w64_image.base + w64_image.size) {
-                if (type) w64_die("a base relocation lies outside the image");
+                if (type) w64_die("재배치 위치가 이미지 밖에 있습니다", "a base relocation lies outside the image");
                 continue;
             }
             switch (type) {
             case 0: break;                                   /* padding */
             case 3: *(uint32_t *)at += (uint32_t)delta; break;   /* HIGHLOW */
             case 10: *(uint64_t *)at += delta; break;            /* DIR64 */
-            default: w64_die("base relocation type %d isn't supported", type);
+            default: w64_die("재배치 종류 %d는 지원하지 않습니다", "base relocation type %d isn't supported", type);
             }
         }
         p += bsize;
@@ -189,7 +198,7 @@ static void *bind(const char *dll, const struct pe_image *im, uint64_t thunk)
     void *fn = w64_lookup(key, name);
     if (fn) return fn;
     if (!w64_known_dll(key) && !getenv("WINRUN_LAX"))
-        w64_die("%s needs %s, which Ditto doesn't provide (function %s)", im->path, dll, name);
+        w64_die("%s에 필요한 %s를 Ditto가 제공하지 않습니다 (함수 %s)", "%s needs %s, which Ditto doesn't provide (function %s)", im->path, dll, name);
     missing_count++;
     size_t l = strlen(missing_list);
     if (l < sizeof missing_list - 80)
@@ -249,27 +258,27 @@ static void load(const char *path)
     uint8_t *f = NULL;
     size_t fsize = 0;
     int r = load_file(path, &f, &fsize);
-    if (r) w64_die("%s: %s", path, strerror(-r));
+    if (r) w64_die("%s: %s", "%s: %s", path, strerror(-r));
     snprintf(im->path, sizeof im->path, "%s", path);
-    if (fsize < 0x40 || f[0] != 'M' || f[1] != 'Z') w64_die("%s isn't a Windows program (no MZ header)", path);
+    if (fsize < 0x40 || f[0] != 'M' || f[1] != 'Z') w64_die("%s는 윈도우 프로그램이 아닙니다 (MZ 머리가 없음)", "%s isn't a Windows program (no MZ header)", path);
     uint32_t pe = *(uint32_t *)(f + 0x3c);
-    if (pe > fsize - 24 || memcmp(f + pe, "PE\0\0", 4)) w64_die("%s is an MS-DOS program; only 64-bit Windows programs run", path);
+    if (pe > fsize - 24 || memcmp(f + pe, "PE\0\0", 4)) w64_die("%s는 MS-DOS 프로그램입니다. 64비트 윈도우 프로그램만 실행됩니다", "%s is an MS-DOS program; only 64-bit Windows programs run", path);
     const struct pe_file *fh = (void *)(f + pe + 4);
-    if (fh->machine == 0x14c) w64_die("%s is a 32-bit Windows program; Ditto runs 64-bit (x64) ones", path);
-    if (fh->machine == 0xaa64) w64_die("%s is for ARM64 Windows; Ditto runs x64 ones", path);
-    if (fh->machine != 0x8664) w64_die("%s: machine type 0x%x isn't x64", path, fh->machine);
+    if (fh->machine == 0x14c) w64_die("%s는 32비트 윈도우 프로그램입니다. Ditto는 64비트(x64) 프로그램을 실행합니다", "%s is a 32-bit Windows program; Ditto runs 64-bit (x64) ones", path);
+    if (fh->machine == 0xaa64) w64_die("%s는 ARM64 윈도우용입니다. Ditto는 x64 프로그램을 실행합니다", "%s is for ARM64 Windows; Ditto runs x64 ones", path);
+    if (fh->machine != 0x8664) w64_die("%s: 기계 종류 0x%x는 x64가 아닙니다", "%s: machine type 0x%x isn't x64", path, fh->machine);
     const struct pe_opt *o = (void *)(fh + 1);
-    if (o->magic != 0x20b) w64_die("%s: not a PE32+ image", path);
-    if (fh->characteristics & 0x2000) w64_die("%s is a DLL, not a program", path);
+    if (o->magic != 0x20b) w64_die("%s: PE32+ 이미지가 아닙니다", "%s: not a PE32+ image", path);
+    if (fh->characteristics & 0x2000) w64_die("%s는 DLL이지 프로그램이 아닙니다", "%s is a DLL, not a program", path);
     if (o->subsystem != 3 && o->subsystem != 2)
-        w64_die("%s: subsystem %u isn't a Windows program", path, o->subsystem);
+        w64_die("%s: 하위 시스템 %u는 윈도우 프로그램이 아닙니다", "%s: subsystem %u isn't a Windows program", path, o->subsystem);
     const struct pe_section *sec = (void *)((uint8_t *)o + fh->size_of_optional_header);
-    if ((uint8_t *)(sec + fh->number_of_sections) > f + fsize) w64_die("%s: damaged section table", path);
+    if ((uint8_t *)(sec + fh->number_of_sections) > f + fsize) w64_die("%s: 섹션 표가 손상되었습니다", "%s: damaged section table", path);
 
     im->size = (o->size_of_image + 0xfff) & ~0xfffull;
     uint8_t *want = (uint8_t *)o->image_base;
     uint8_t *base = mmap(want, im->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED) w64_die("%s: no room for %lu KB", path, (unsigned long)(im->size >> 10));
+    if (base == MAP_FAILED) w64_die("%s: %lu KB를 올릴 자리가 없습니다", "%s: no room for %lu KB", path, (unsigned long)(im->size >> 10));
     im->base = base;
     memcpy(base, f, o->size_of_headers < fsize ? o->size_of_headers : fsize);
     for (int i = 0; i < fh->number_of_sections; i++) {
@@ -278,7 +287,7 @@ static void load(const char *path)
         if (s->virtual_size && n > s->virtual_size) n = s->virtual_size;
         if (!n) continue;
         if ((uint64_t)s->pointer_to_raw_data + n > fsize || (uint64_t)s->virtual_address + n > im->size)
-            w64_die("%s: section %.8s lies outside the file or the image", path, s->name);
+            w64_die("%s: 섹션 %.8s가 파일이나 이미지 밖에 있습니다", "%s: section %.8s lies outside the file or the image", path, s->name);
         memcpy(base + s->virtual_address, f + s->pointer_to_raw_data, n);
     }
     /* From here on, read the headers from the mapped copy. */
@@ -288,7 +297,7 @@ static void load(const char *path)
     sec = (void *)((uint8_t *)o + fh->size_of_optional_header);
     if (base != want) {
         if (!im_dir(im, PE_DIR_BASERELOC).size || (fh->characteristics & 1))
-            w64_die("%s must load at %p, which is taken, and has no relocations", path, want);
+            w64_die("%s는 %p에 실려야 하는데 그 자리가 이미 쓰이고 있고, 재배치 정보도 없습니다", "%s must load at %p, which is taken, and has no relocations", path, want);
         relocate(&im_dir(im, PE_DIR_BASERELOC), base - want);
         ((struct pe_opt *)o)->image_base = (uint64_t)base;
     }
@@ -393,10 +402,10 @@ int main(int argc, char **argv)
     if (ssize < (8u << 20)) ssize = 8u << 20;
     ssize = (ssize + 0xffff) & ~0xffffull;
     uint8_t *stk = mmap(NULL, ssize + 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stk == MAP_FAILED) w64_die("no memory for the main thread's stack");
+    if (stk == MAP_FAILED) w64_die("주 스레드의 스택에 쓸 메모리가 없습니다", "no memory for the main thread's stack");
     mprotect(stk, 0x1000, PROT_NONE);
     struct teb *t = w64_new_teb(stk + 0x1000, stk + 0x1000 + ssize);
-    if (!t) w64_die("no memory for the thread environment block");
+    if (!t) w64_die("스레드 환경 블록(TEB)에 쓸 메모리가 없습니다", "no memory for the thread environment block");
     w64_peb.image_base = w64_image.base;
     w64_peb.os_major = 10;
     w64_peb.os_minor = 0;
