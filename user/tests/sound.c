@@ -1,10 +1,10 @@
 /*
  * sound: /dev/dsp and /dev/mixer, the Open Sound System interface of the
- * AC'97 driver.
+ * sound cards (AC'97, HD Audio).
  *
  * Without a sound card (plain `make test`) the tests check that there is
- * none and pass.  `make check-sound` boots with QEMU's AC97 recording to
- * a WAV file: these tests then check the calls, and play seven tones the
+ * none and pass.  `make check-sound` boots with QEMU's AC97, and then its
+ * HD Audio, recording to a WAV file: these tests then check the calls, and play seven tones the
  * host finds in the recording and measures (tools/soundtest.py):
  *
  *   1. 440 Hz, 48000 Hz 16-bit stereo, written here
@@ -155,7 +155,7 @@ T(format_and_rate_are_kept)
     CHECK_EQ(bi.fragstotal, 8);
     v = 96000;
     CHECK(ioctl(fd, SNDCTL_DSP_SPEED, &v) == 0);
-    CHECK_EQ(v, 48000);         /* the most AC'97 plays */
+    CHECK_EQ(v, 48000);         /* the most Ditto plays */
     v = 2000;
     CHECK(ioctl(fd, SNDCTL_DSP_SPEED, &v) == 0);
     CHECK_EQ(v, 8000);
@@ -258,7 +258,7 @@ T(the_mixer_keeps_levels)
     CHECK(ioctl(fd, SOUND_MIXER_WRITE_PCM, &v) == 0);
     mixer_info mi;
     CHECK(ioctl(fd, SOUND_MIXER_INFO, &mi) == 0);
-    CHECK(!strcmp(mi.id, "AC97"));
+    CHECK(!strcmp(mi.id, "AC97") || !strcmp(mi.id, "HDA"));
     close(fd);
 }
 

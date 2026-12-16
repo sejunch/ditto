@@ -9,6 +9,7 @@
 
 #include <kernel/block.h>
 #include <kernel/pci.h>
+#include <kernel/sound.h>
 #include <kernel/errno.h>
 #include <kernel/multiboot.h>
 #include <kernel/pmm.h>
@@ -380,7 +381,7 @@ static int show_dittofs(struct pctx *c, struct sbuf *s)
 static int show_sound(struct pctx *c, struct sbuf *s)
 {
     (void)c;
-    ac97_describe(s);
+    snd_describe(s);
     return 0;
 }
 

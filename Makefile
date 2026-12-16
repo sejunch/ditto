@@ -570,10 +570,10 @@ run-serial: kernel $(DITTO_CPIO)
 check-boot: kernel $(DITTO_CPIO)
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
-# Sound: boot with an AC'97 card that records to a WAV file, run
+# Sound: boot with an AC'97 card, then HD Audio, recording to a WAV file, run
 # /test/sound, and measure the tones it played.  See tools/soundtest.py.
 check-sound: kernel $(BUILD)/test-initramfs.cpio
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 300 python3 tools/soundtest.py $(BUILD)/ditto.bin \
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 python3 tools/soundtest.py $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio
 
 # Type on the screen console through the QEMU monitor and read the screen

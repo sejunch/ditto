@@ -8,6 +8,7 @@
 #include <arch/trap.h>
 #include <kernel/block.h>
 #include <kernel/pci.h>
+#include <kernel/sound.h>
 #include <kernel/fbcon.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
@@ -79,7 +80,7 @@ static void kernel_init(void *arg)
     net_init();                     /* loopback and the stack's own thread */
     virtio_net_init();              /* network cards, if any */
     e1000_init();
-    ac97_init();                    /* a sound card, if any: /dev/dsp */
+    sound_init();                   /* a sound card, if any: /dev/dsp */
     if (boot_cmdline_has("ktest")) {
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);

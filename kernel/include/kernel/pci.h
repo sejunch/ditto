@@ -60,8 +60,4 @@ int pci_request_irq(struct pci_dev *d, pci_irq_fn fn, void *ctx);
 void pci_describe(struct sbuf *s);
 const char *pci_class_name(uint8_t class_code, uint8_t subclass);
 
-/* drivers/ac97.c: sound, /dev/dsp and /dev/mixer */
-void ac97_init(void);
-void ac97_describe(struct sbuf *s);
-
 #endif

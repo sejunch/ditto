@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """soundtest.py: Ditto's sound, heard from outside.
 
-QEMU gets an AC'97 card (-device AC97) whose output goes to a WAV file
-instead of speakers.  Ditto boots the test image and runs /test/sound,
+QEMU gets a sound card whose output goes to a WAV file instead of
+speakers: an AC'97 (-device AC97) or an HD Audio controller with an
+output codec (-device intel-hda -device hda-output).  Ditto boots the test image and runs /test/sound,
 which checks the /dev/dsp and /dev/mixer calls and plays seven tones,
 and two more from a Windows program through winmm when the image has
 wavecheck.exe (user/tests/sound.c says which).  Then this script reads the recording,
 cuts it at the silences and measures each tone: its length, the pitch
 of each channel (by counting zero crossings) and how loud it is.
 
-It runs twice: once as the card is (QEMU's AC'97 changes its sample
-rate, Variable Rate Audio), and once with ac97=novra, where the card
-stays at 48000 Hz and the driver converts every rate itself.
+It runs four times:
+  - AC'97 as it is: the card changes its sample rate (Variable Rate Audio)
+  - AC'97 with ac97=novra: the card stays at 48000 Hz and the driver
+    converts every rate itself
+  - HD Audio: the codec plays 16000-48000 Hz as they are, and 8000 and
+    11025 Hz are converted to 48000; the volume goes to its amplifiers
+  - HD Audio with a codec that has no amplifiers (mixer=off) and verbs
+    through the immediate command registers (hda=imm): the volume is
+    done on the samples
 
 A tone at the wrong pitch or length means a wrong sample rate or a
 format the driver turned into stereo wrongly; a gap inside a tone means
@@ -47,15 +54,15 @@ def check(name, ok, detail=""):
         print(f"  FAIL {name}{': ' + detail if detail else ''}")
 
 
-def run(mode):
-    name = "novra" if mode else "vra"
+def run(card, mode, title):
+    name = card + ("-" + mode.split("=")[1] if mode else "")
     wav_path = os.path.join(out_dir, f"sound-{name}.wav")
     log_path = os.path.join(out_dir, f"soundtest-{name}.log")
     if os.path.exists(wav_path):
         os.unlink(wav_path)
     cmd = [qemu, *flags, "-kernel", kernel, "-initrd", initrd,
            "-append", f"panic=exit console=ttyS0 initarg=sound {mode}",
-           "-audiodev", f"wav,id=snd0,path={wav_path}", "-device", "AC97,audiodev=snd0",
+           "-audiodev", f"wav,id=snd0,path={wav_path}", *DEVICES[card],
            "-display", "none", "-serial", f"file:{log_path}"]
     try:
         r = subprocess.run(cmd, timeout=240, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -66,13 +73,17 @@ def run(mode):
     except subprocess.TimeoutExpired:
         st = -1
     log = open(log_path, encoding="utf-8", errors="replace").read()
-    print(f"soundtest ({'가변 샘플레이트 없이, 드라이버가 48000 Hz로 맞춤' if mode else '카드가 샘플레이트를 바꿈'}): Ditto 안에서")
+    print(f"soundtest ({title}): Ditto 안에서")
     for line in log.splitlines():
         if line.startswith("  ok") or line.startswith("  FAIL") or line.startswith("    "):
             print("  " + line)
-    check("Ditto found the card", "ac97: 8086:2415" in log)
-    if mode:
+    check("Ditto found the card", FOUND[card] in log)
+    if mode == "ac97=novra":
         check("the driver plays at 48000 Hz", "가변 샘플레이트 없음" in log)
+    if mode == "hda=imm":
+        check("verbs go through the immediate registers", "명령 즉시" in log)
+    elif card.startswith("hda"):
+        check("verbs go through the command rings", "명령 링," in log)
     check("/test/sound passed", st == 1 and "FAIL" not in log.split("utest:", 1)[-1],
           f"QEMU exit {st}, see {log_path}")
 
@@ -149,7 +160,16 @@ def run(mode):
 
 
 
-run("")
-run("ac97=novra")
+DEVICES = {
+    "ac97": ["-device", "AC97,audiodev=snd0"],
+    "hda": ["-device", "intel-hda", "-device", "hda-output,audiodev=snd0"],
+    "hda-plain": ["-device", "intel-hda", "-device", "hda-output,audiodev=snd0,mixer=off"],
+}
+FOUND = {"ac97": "ac97: 8086:2415", "hda": "hda: 8086:2668 HD Audio", "hda-plain": "hda: 8086:2668 HD Audio"}
+
+run("ac97", "", "AC'97, 카드가 샘플레이트를 바꿈")
+run("ac97", "ac97=novra", "AC'97, 가변 샘플레이트 없이 드라이버가 48000 Hz로 맞춤")
+run("hda", "", "HD Audio")
+run("hda-plain", "hda=imm", "HD Audio, 증폭기 없는 코덱, 즉시 명령")
 print(f"check-sound: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
