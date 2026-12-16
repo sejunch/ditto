@@ -2001,12 +2001,18 @@ static void span_level(span_tex *o, const texture *t, int l, int linear, float s
 static int span_setup(span_tex *o, span_tex *o2, const texture *t, int top, float rho, float s0, float t0, float s1,
                       float t1, int n)
 {
-    if (rho <= 1.0f) {
+    /* !(rho > 1) also takes a NaN rho (a piece with no area) as magnified */
+    if (!(rho > 1.0f)) {
         span_level(o, t, 0, t->mag == GL_LINEAR, s0, t0, s1, t1, n);
     } else if (t->min == GL_NEAREST_MIPMAP_LINEAR || t->min == GL_LINEAR_MIPMAP_LINEAR) {
         /* between two levels, as the exact path: lod = log2(rho) */
         int lin = t->min == GL_LINEAR_MIPMAP_LINEAR;
         float lod = 0.5f * log2f(rho);
+        /* an infinite rho would make (int)lod INT_MIN: compare as floats first */
+        if (!(lod < (float)top)) {
+            span_level(o, t, top, lin, s0, t0, s1, t1, n);
+            return 0;
+        }
         int l0 = (int)lod;
         if (l0 >= top) {
             span_level(o, t, top, lin, s0, t0, s1, t1, n);

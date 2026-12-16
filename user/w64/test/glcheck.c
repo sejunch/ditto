@@ -1157,6 +1157,20 @@ static void fast_path_checks(void)
     glTexCoord2f(0, 0.66f), glVertex2f(80, 32);
     glEnd();
     unsigned pick = px(96, 16);
+    /* texture coordinates that overflow to infinity or NaN (Quake III's
+       sky and environment maps can make them): drawn without crashing */
+    volatile float big = 1e30f;
+    float inf = big * big, nan = inf - inf;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    for (int k = 0; k < 2; k++) {
+        float c = k ? nan : inf;
+        glBegin(GL_TRIANGLES);
+        glTexCoord2f(0, 0), glVertex2f(120, 0);
+        glTexCoord2f(c, c), glVertex2f(152, 0);
+        glTexCoord2f(0, c), glVertex2f(152, 32);
+        glEnd();
+    }
+    check(1, "끝없이 큰 텍스처 좌표와 NaN 좌표도 그림 (밉맵 두 층 섞기)");
     glDisable(GL_TEXTURE_2D);
     glDeleteTextures(1, &tm);
     if (!near(mix[0], 0x80007F, 6) || !near(mix[1], 0x80007F, 6) || pick != 0xFF0000)
