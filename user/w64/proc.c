@@ -569,13 +569,20 @@ WINAPI void k32_GetStartupInfoA(struct startupinfo *si)
 
 typedef void (WINAPI *atexit_fn)(void);
 
-WINAPI _Noreturn void k32_ExitProcess(UINT code)
+static _Noreturn void exit_now(UINT code)
 {
     crt_flush_all();
     w64_console_restore();
     fflush(NULL);
     /* Windows' exit codes are 32 bits; Ditto's are 8 */
     _exit(code > 255 ? (code & 0xff ? code & 0xff : 1) : code);
+}
+
+/* the DLLs hear of it (DLL_PROCESS_DETACH), then the process ends */
+WINAPI _Noreturn void k32_ExitProcess(UINT code)
+{
+    w64_process_detach();
+    exit_now(code);
 }
 
 /* ---- other processes ---- */
@@ -660,7 +667,7 @@ WINAPI BOOL k32_GetExitCodeProcess(HANDLE h, DWORD *code)
 
 WINAPI BOOL k32_TerminateProcess(HANDLE h, UINT code)
 {
-    if (h == PSEUDO_PROCESS) k32_ExitProcess(code);
+    if (h == PSEUDO_PROCESS) exit_now(code);       /* no DLL_PROCESS_DETACH, as on Windows */
     struct proc *p = h_obj(h, H_PROCESS);
     if (!p) {
         set_error(ERROR_INVALID_HANDLE);
@@ -1030,21 +1037,40 @@ static const char *fake_name(HMODULE m)
     return NULL;
 }
 
+/* a module already loaded: one of Ditto's system DLLs, the program
+ * itself or a DLL it brought (by file name; "x" is "x.dll") */
 static HMODULE module_by_name(const char *name)
 {
     char key[64];
     w64_dll_base(name, key, sizeof key);
-    if (!w64_known_dll(key)) {
-        /* the program itself, by its own file name */
-        const char *me = strrchr(w64_image.path, '/');
-        me = me ? me + 1 : w64_image.path;
-        char mk[64];
-        w64_dll_base(me, mk, sizeof mk);
-        if (!strcmp(mk, key)) return w64_image.base;
-        set_error(ERROR_MOD_NOT_FOUND);
-        return NULL;
+    if (w64_known_dll(key)) return fake_module(key);
+    struct pe_image *im = w64_module_by_key(key);
+    if (!im && !strchr(key, '.')) {
+        char k2[72];
+        snprintf(k2, sizeof k2, "%s.exe", key);
+        im = w64_module_by_key(k2);
     }
-    return fake_module(key);
+    if (im && !im->failed) return im->base;
+    set_error(ERROR_MOD_NOT_FOUND);
+    return NULL;
+}
+
+/* the module an address is in, including Ditto's own code (as kernel32) */
+HMODULE w64_module_of(const void *addr)
+{
+    struct pe_image *im = w64_module_at(addr);
+    if (im) return im->base;
+    for (int i = 0; i < nfakes; i++)
+        if ((const uint8_t *)addr >= fakes[i].base && (const uint8_t *)addr < fakes[i].base + 4096) return fakes[i].base;
+    extern char __executable_start[], etext[];
+    if ((const char *)addr >= __executable_start && (const char *)addr < etext) return fake_module("kernel32");
+    return NULL;
+}
+
+/* the system DLL a fake module stands for, or NULL */
+const char *w64_fake_module_name(HMODULE m)
+{
+    return fake_name(m);
 }
 
 WINAPI HMODULE k32_GetModuleHandleA(const char *name)
@@ -1067,24 +1093,8 @@ WINAPI HMODULE k32_GetModuleHandleW(const WCHAR *name)
 WINAPI BOOL k32_GetModuleHandleExW(DWORD flags, const WCHAR *name, HMODULE *out)
 {
     if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
-        const uint8_t *a = (const uint8_t *)name;
-        if (a >= w64_image.base && a < w64_image.base + w64_image.size) {
-            *out = w64_image.base;
-            return TRUE;
-        }
-        for (int i = 0; i < nfakes; i++) {
-            if (a >= fakes[i].base && a < fakes[i].base + 4096) {
-                *out = fakes[i].base;
-                return TRUE;
-            }
-        }
-        /* an address inside winrun itself: call it kernel32 */
-        extern char __executable_start[], etext[];
-        if ((const char *)a >= __executable_start && (const char *)a < etext) {
-            *out = fake_module("kernel32");
-            return TRUE;
-        }
-        *out = NULL;
+        *out = w64_module_of(name);
+        if (*out) return TRUE;
         set_error(ERROR_MOD_NOT_FOUND);
         return FALSE;
     }
@@ -1101,12 +1111,20 @@ WINAPI BOOL k32_GetModuleHandleExA(DWORD flags, const char *name, HMODULE *out)
 
 WINAPI HMODULE k32_LoadLibraryA(const char *name)
 {
-    HMODULE m = k32_GetModuleHandleA(name);
-    if (!m) {
-        set_error(ERROR_MOD_NOT_FOUND);
-        if (getenv("WINRUN_VERBOSE")) fprintf(stderr, "winrun: LoadLibrary(%s): not provided\n", name);
+    if (!name) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
     }
-    return m;
+    char key[64];
+    w64_dll_base(name, key, sizeof key);
+    if (w64_known_dll(key)) return fake_module(key);
+    struct pe_image *im = w64_load_library(name);
+    if (!im) {
+        set_error(ERROR_MOD_NOT_FOUND);
+        if (getenv("WINRUN_VERBOSE")) fprintf(stderr, "winrun: LoadLibrary(%s): %s\n", name, w64_load_error());
+        return NULL;
+    }
+    return im->base;
 }
 
 WINAPI HMODULE k32_LoadLibraryW(const WCHAR *name)
@@ -1129,35 +1147,18 @@ WINAPI HMODULE k32_LoadLibraryExA(const char *name, HANDLE file, DWORD flags)
 
 WINAPI BOOL k32_FreeLibrary(HMODULE m)
 {
-    return TRUE;
-}
-
-/* an export from the program's own export table */
-static void *own_export(const char *name)
-{
-    extern const struct pe_opt *w64_opt;
-    (void)w64_opt;
-    uint8_t *b = w64_image.base;
-    uint32_t pe = *(uint32_t *)(b + 0x3c);
-    uint32_t rva = *(uint32_t *)(b + pe + 24 + 112);
-    uint32_t sz = *(uint32_t *)(b + pe + 24 + 116);
-    if (!rva || !sz) return NULL;
-    uint32_t *d = (uint32_t *)(b + rva);
-    uint32_t nnames = d[6], *names = (uint32_t *)(b + d[8]), *funcs = (uint32_t *)(b + d[7]);
-    uint16_t *ords = (uint16_t *)(b + d[9]);
-    if ((uintptr_t)name < 0x10000) {
-        uint32_t i = (uintptr_t)name - d[4];
-        return i < d[5] ? b + funcs[i] : NULL;
-    }
-    for (uint32_t i = 0; i < nnames; i++)
-        if (!strcmp((char *)b + names[i], name)) return b + funcs[ords[i]];
-    return NULL;
+    struct pe_image *im = w64_module_at(m);
+    if (im && im->base == m) return w64_free_library(im);
+    if (fake_name(m)) return TRUE;
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
 }
 
 WINAPI void *k32_GetProcAddress(HMODULE m, const char *name)
 {
-    if (m == w64_image.base || !m) {
-        void *f = own_export(name);
+    struct pe_image *im = w64_module_at(m ? m : w64_image.base);
+    if (im && im->base == (m ? m : w64_image.base)) {
+        void *f = w64_module_export(im, name);
         if (!f) set_error(ERROR_PROC_NOT_FOUND);
         return f;
     }
@@ -1182,6 +1183,8 @@ WINAPI void *k32_GetProcAddress(HMODULE m, const char *name)
 
 WINAPI BOOL k32_DisableThreadLibraryCalls(HMODULE m)
 {
+    struct pe_image *im = w64_module_at(m);
+    if (im && im->base == m) im->thread_calls = 0;
     return TRUE;
 }
 

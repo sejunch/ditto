@@ -45,7 +45,11 @@ static inline const struct pe_dirent *pe_dir(int i)
 {
     return w64_opt && i < (int)w64_opt->number_of_rva_and_sizes ? &w64_opt->dir[i] : &pe_no_dir;
 }
-#define im_dir(im, i) (*pe_dir(i))
+static inline const struct pe_dirent *pe_dir_of(const struct pe_opt *o, int i)
+{
+    return o && i < (int)o->number_of_rva_and_sizes ? &o->dir[i] : &pe_no_dir;
+}
+#define im_dir(im, i) (*pe_dir_of((im)->opt, i))
 
 struct pe_section {
     char name[8];

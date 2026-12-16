@@ -26,6 +26,12 @@ what() and exit with abort()'s status, 3.  With cxxcheck4= (the same
 program after tools/fh4conv.py) the same is checked with the exception
 tables in FH4 form, read by __CxxFrameHandler4.
 
+With dlltest=build/pe/dll/dlltest.exe (user/w64/test/dll), the program
+and the DLLs beside it are put in a folder of their own and run from
+elsewhere: the loader must find them, bind them to each other, run their
+DllMain and TLS, and all of dlltest's checks must pass; then, with one
+DLL taken away, the program must not start and the message must name it.
+
 Other unmodified Windows programs, each optional (name=path), are run
 too when they are given (the Makefile looks for copies that come with
 tools on the build machine; none is shipped with Ditto):
@@ -105,6 +111,8 @@ def main():
             shutil.copy(RG, os.path.join(root, "rg.exe"))
             os.chmod(os.path.join(root, "rg.exe"), 0o755)
         for name, path in EXTRA.items():
+            if name == "dlltest":
+                continue            # copied with its DLLs below
             exe = os.path.join(root, name + ".exe")
             with open(path, "rb") as f:
                 data = f.read()
@@ -120,6 +128,14 @@ def main():
             with open(exe, "wb") as f:
                 f.write(data)
             os.chmod(exe, 0o755)
+        if "dlltest" in EXTRA:
+            d = os.path.dirname(EXTRA["dlltest"])
+            for sub, files in (("dll", ("dlltest.exe", "dlla.dll", "dllb.dll", "dllc.dll")),
+                               ("dll-missing", ("dlltest.exe", "dlla.dll"))):
+                os.makedirs(os.path.join(root, sub), exist_ok=True)
+                for f in files:
+                    shutil.copy(os.path.join(d, f), os.path.join(root, sub, f))
+                os.chmod(os.path.join(root, sub, "dlltest.exe"), 0o755)
         if "cli" in EXTRA:
             with open(os.path.join(root, "cli-script.py"), "w") as f:
                 f.write('#!/bin/sh\necho "cli: $1 $2"\nexit 4\n')
@@ -210,6 +226,21 @@ def main():
                     ok(f"{name}.exe: an uncaught C++ exception is reported with its type and what()")
                 else:
                     fail(f"{name}.exe unhandled (status {st})", out)
+            if "dlltest" in EXTRA:
+                out, st = vm.run("/mnt/dll/dlltest.exe", 300)
+                lines = out.strip().splitlines()
+                passed = out.count("통과:")
+                if st == 0 and passed >= 30 and lines[-3:] == ["통과 %d개, 실패 0개" % passed,
+                                                               "dlla: DLL_PROCESS_DETACH",
+                                                               "dllb: DLL_PROCESS_DETACH"]:
+                    ok(f"dlltest.exe and its DLLs: {passed} checks passed, DLL_PROCESS_DETACH in order")
+                else:
+                    fail(f"dlltest.exe (status {st})", out)
+                out, st = vm.run("/mnt/dll-missing/dlltest.exe")
+                if st == 127 and "dllb.dll" in out and "찾지 못했습니다" in out:
+                    ok("a program whose DLL is missing doesn't start, and the message names the DLL")
+                else:
+                    fail(f"dlltest.exe without dllb.dll (status {st})", out)
             for name in ("clipboard", "fastlist", "cli", "t64"):
                 if name not in EXTRA:
                     print(f"petest: {name}.exe not found; skipped")

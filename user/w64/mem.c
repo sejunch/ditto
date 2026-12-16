@@ -319,8 +319,7 @@ WINAPI BOOL k32_VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *ol
     if (old) {
         struct region *r = find_region(addr);
         *old = r ? r->protect : 0x04;
-        if (!r && (uint8_t *)addr >= w64_image.base && (uint8_t *)addr < w64_image.base + w64_image.size)
-            *old = 0x20;
+        if (!r && w64_module_at(addr)) *old = 0x20;
     }
     if (mprotect(start, end - start, prot) < 0) return fail_errno();
     return TRUE;
@@ -352,10 +351,11 @@ WINAPI SIZE_T k32_VirtualQuery(const void *addr, struct mbi *m, SIZE_T len)
         m->state = MEM_COMMIT;
         m->protect = r->protect;
         m->type = MEM_PRIVATE;
-    } else if ((uint8_t *)addr >= w64_image.base && (uint8_t *)addr < w64_image.base + w64_image.size) {
-        m->alloc_base = w64_image.base;
+    } else if (w64_module_at(addr)) {
+        struct pe_image *im = w64_module_at(addr);
+        m->alloc_base = im->base;
         m->alloc_protect = 0x80;
-        m->size = w64_image.base + w64_image.size - (uint8_t *)page;
+        m->size = im->base + im->size - (uint8_t *)page;
         m->state = MEM_COMMIT;
         m->protect = 0x20;
         m->type = MEM_IMAGE;

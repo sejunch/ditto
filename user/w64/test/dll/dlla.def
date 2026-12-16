@@ -1,0 +1,5 @@
+LIBRARY dlla
+EXPORTS
+    secret @5 NONAME
+    fwd_mul = dllb.mul
+    fwd_tick = kernel32.GetTickCount

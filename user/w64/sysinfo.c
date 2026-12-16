@@ -557,7 +557,8 @@ struct moduleentry32w {
     WCHAR path[260];
 };
 
-WINAPI BOOL k32_Module32FirstW(HANDLE h, struct moduleentry32w *e)
+/* the next of the program's modules: the program, then its DLLs */
+static BOOL next_module(HANDLE h, struct moduleentry32w *e, int first)
 {
     struct snapshot *s = h_obj(h, H_SNAPSHOT);
     if (!s) {
@@ -568,19 +569,20 @@ WINAPI BOOL k32_Module32FirstW(HANDLE h, struct moduleentry32w *e)
         set_error(ERROR_BAD_LENGTH);
         return FALSE;
     }
-    if (s->module_pid != (DWORD)getpid()) {
+    if (first) s->module_done = 0;
+    if (s->module_pid != (DWORD)getpid() || s->module_done >= w64_nmodules) {
         set_error(ERROR_NO_MORE_FILES);
         return FALSE;
     }
-    s->module_done = 1;
+    struct pe_image *im = w64_modules[s->module_done++];
     memset(&e->module_id, 0, sizeof *e - sizeof e->size);
     e->module_id = 1;
     e->pid = getpid();
     e->usage = e->proc_usage = 1;
-    e->base = w64_image.base;
-    e->base_size = w64_image.size;
-    e->module = (HMODULE)w64_image.base;
-    DWORD n = k32_GetModuleFileNameW(NULL, e->path, 259);
+    e->base = im->base;
+    e->base_size = im->size;
+    e->module = (HMODULE)im->base;
+    DWORD n = k32_GetModuleFileNameW(im->base, e->path, 259);
     e->path[n] = 0;
     const WCHAR *b = e->path;
     for (const WCHAR *p = e->path; *p; p++)
@@ -592,11 +594,14 @@ WINAPI BOOL k32_Module32FirstW(HANDLE h, struct moduleentry32w *e)
     return TRUE;
 }
 
+WINAPI BOOL k32_Module32FirstW(HANDLE h, struct moduleentry32w *e)
+{
+    return next_module(h, e, 1);
+}
+
 WINAPI BOOL k32_Module32NextW(HANDLE h, struct moduleentry32w *e)
 {
-    if (!h_obj(h, H_SNAPSHOT)) set_error(ERROR_INVALID_HANDLE);
-    else set_error(ERROR_NO_MORE_FILES);
-    return FALSE;
+    return next_module(h, e, 0);
 }
 
 /* ---- job objects ---- */

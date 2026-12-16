@@ -544,15 +544,43 @@ $(PE_CXXCHECK4): $(PE_CXXCHECK) tools/fh4conv.py
 	$(call msg,FH4,$@)
 	$(Q)python3 tools/fh4conv.py $< $@ >/dev/null
 
+# dlltest.exe and the DLLs it brings (user/w64/test/dll): a program
+# whose DLLs are loaded from its own folder
+PE_DLLDIR   := $(PE_DIR)/dll
+PE_DLLTEST  := $(PE_DLLDIR)/dlltest.exe
+PE_DLLCFLAGS = --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
+	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Werror
+$(PE_DLLDIR)/%.obj: user/w64/test/dll/%.c user/w64/test/dll/common.h user/w64/test/win.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) $(PE_DLLCFLAGS) -c $< -o $@
+# dllb.dll first: dlla.dll imports it
+$(PE_DLLDIR)/dllb.dll: $(PE_DLLDIR)/dllb.obj $(PE_DIR)/kernel32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /dll /entry:DllMain /nodefaultlib /out:$@ /implib:$(PE_DLLDIR)/dllb.lib $^
+$(PE_DLLDIR)/dlla.dll: $(PE_DLLDIR)/dlla.obj user/w64/test/dll/dlla.def $(PE_DLLDIR)/dllb.dll $(PE_DIR)/kernel32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /dll /entry:DllMain /nodefaultlib /def:user/w64/test/dll/dlla.def /out:$@ \
+	    /implib:$(PE_DLLDIR)/dlla.lib $(PE_DLLDIR)/dlla.obj $(PE_DLLDIR)/dllb.lib $(PE_DIR)/kernel32.lib
+$(PE_DLLDIR)/dllc.dll: $(PE_DLLDIR)/dllc.obj user/w64/test/dll/dllc.def $(PE_DIR)/kernel32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /dll /entry:DllMain /nodefaultlib /def:user/w64/test/dll/dllc.def /out:$@ \
+	    /implib:$(PE_DLLDIR)/dllc.lib $(PE_DLLDIR)/dllc.obj $(PE_DIR)/kernel32.lib
+$(PE_DLLTEST): $(PE_DLLDIR)/dlltest.obj $(PE_DLLDIR)/dlla.dll $(PE_DLLDIR)/dllb.dll $(PE_DLLDIR)/dllc.dll \
+	    $(PE_DIR)/kernel32.lib $(PE_DIR)/ntdll.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /delayload:dllb.dll /out:$@ \
+	    $(PE_DLLDIR)/dlltest.obj $(PE_DLLDIR)/dlla.lib $(PE_DLLDIR)/dllb.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ntdll.lib
+
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
 
 check-pe: kernel $(DITTO_CPIO)
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) && \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) && \
 	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

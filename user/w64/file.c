@@ -1238,8 +1238,22 @@ WINAPI UINT k32_GetSystemWindowsDirectoryW(WCHAR *buf, UINT cap)
 WINAPI DWORD k32_GetModuleFileNameW(HMODULE m, WCHAR *buf, DWORD cap)
 {
     char real[PATH_MAX];
-    if (!realpath(w64_image.path, real)) snprintf(real, sizeof real, "%s", w64_image.path);
-    char *w = unix_to_win(real);
+    struct pe_image *im = w64_module_at(m ? (void *)m : (void *)w64_image.base);
+    char *w;
+    if (im && (m == NULL || im->base == m)) {
+        if (!realpath(im->path, real)) snprintf(real, sizeof real, "%s", im->path);
+        w = unix_to_win(real);
+    } else {
+        /* one of Ditto's system DLLs: where Windows keeps it */
+        extern const char *w64_fake_module_name(HMODULE m);
+        const char *n = w64_fake_module_name(m);
+        if (!n) {
+            set_error(ERROR_MOD_NOT_FOUND);
+            return 0;
+        }
+        snprintf(real, sizeof real, "C:\\Windows\\System32\\%s.dll", n);
+        w = strdup(real);
+    }
     size_t n;
     WCHAR *ws = u2w(w, -1, &n);
     free(w);

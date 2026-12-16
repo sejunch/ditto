@@ -155,9 +155,16 @@ __asm__(
 
 /* ---- the program's function table ---- */
 
+/* the program or one of its DLLs */
 static int in_image(uint64_t pc)
 {
-    return pc >= (uint64_t)w64_image.base && pc < (uint64_t)w64_image.base + w64_image.size;
+    return w64_module_at((const void *)pc) != NULL;
+}
+
+static uint64_t image_base_of(uint64_t pc)
+{
+    struct pe_image *im = w64_module_at((const void *)pc);
+    return im ? (uint64_t)im->base : 0;
 }
 
 /* tables added at run time with RtlAddFunctionTable: code a program
@@ -228,11 +235,12 @@ static int known_code(uint64_t pc)
 
 static const struct pe_runtime_function *lookup(uint64_t pc, uint64_t *base)
 {
-    if (!in_image(pc)) return dyn_lookup(pc, base);
-    *base = (uint64_t)w64_image.base;
-    const struct pe_runtime_function *t = w64_image.pdata;
+    struct pe_image *im = w64_module_at((const void *)pc);
+    if (!im) return dyn_lookup(pc, base);
+    *base = (uint64_t)im->base;
+    const struct pe_runtime_function *t = im->pdata;
     uint32_t rva = pc - *base;
-    long lo = 0, hi = (long)w64_image.pdata_count - 1;
+    long lo = 0, hi = (long)im->pdata_count - 1;
     while (lo <= hi) {
         long mid = (lo + hi) / 2;
         if (rva < t[mid].begin) hi = mid - 1;
@@ -246,13 +254,13 @@ WINAPI const struct pe_runtime_function *nt_RtlLookupFunctionEntry(uint64_t pc, 
 {
     *base = 0;
     const struct pe_runtime_function *f = lookup(pc, base);
-    if (!f) *base = in_image(pc) ? (uint64_t)w64_image.base : 0;
+    if (!f) *base = image_base_of(pc);
     return f;
 }
 
 WINAPI void *nt_RtlPcToFileHeader(void *pc, void **base)
 {
-    *base = in_image((uint64_t)pc) ? w64_image.base : NULL;
+    *base = (void *)image_base_of((uint64_t)pc);
     return *base;
 }
 
@@ -552,7 +560,8 @@ static int virtual_unwind(ULONG type, struct dispatcher_context *d, struct conte
             return 1;
         }
         /* a leaf function: only the return address is on the stack */
-        d->image_base = (uint64_t)w64_image.base;
+        d->image_base = image_base_of(c->rip);
+        if (!d->image_base) d->image_base = (uint64_t)w64_image.base;
         d->establisher_frame = c->rsp;
         c->rip = *(uint64_t *)c->rsp;
         c->rsp += 8;
@@ -808,9 +817,10 @@ static const char *exception_name(DWORD code)
 
 static void where(char *buf, size_t n, uint64_t a)
 {
-    if (in_image(a)) {
-        const char *me = strrchr(w64_image.path, '/');
-        snprintf(buf, n, "%.200s+0x%lx", me ? me + 1 : w64_image.path, (unsigned long)(a - (uint64_t)w64_image.base));
+    struct pe_image *im = w64_module_at((const void *)a);
+    if (im) {
+        const char *me = strrchr(im->path, '/');
+        snprintf(buf, n, "%.200s+0x%lx", me ? me + 1 : im->path, (unsigned long)(a - (uint64_t)im->base));
     } else {
         snprintf(buf, n, "0x%lx", (unsigned long)a);
     }

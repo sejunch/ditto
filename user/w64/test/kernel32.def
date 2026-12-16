@@ -91,3 +91,11 @@ CompareStringOrdinal
 LocalFree
 GetACP
 RtlCaptureContext
+LoadLibraryA
+GetModuleHandleA
+GetModuleHandleExW
+FreeLibrary
+DisableThreadLibraryCalls
+CreateToolhelp32Snapshot
+Module32FirstW
+Module32NextW

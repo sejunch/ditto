@@ -167,7 +167,12 @@ struct peb {
     uint8_t pad2[0x7c8 - 0x128];
 };
 
-/* ---- the loaded program ---- */
+/* ---- the loaded program and its DLLs (module.c) ---- */
+struct pe_opt;
+struct pe_file;
+struct pe_section;
+#define W64_MAX_MODULES 64
+
 struct pe_image {
     uint8_t *base;
     uint64_t size;
@@ -183,6 +188,17 @@ struct pe_image {
     const void *pdata;
     uint32_t pdata_count;
     char path[4096];                /* where it was loaded from, as a Ditto path */
+    /* the mapped headers */
+    const struct pe_opt *opt;
+    const struct pe_file *file;
+    const struct pe_section *sections;
+    char key[64];                   /* "mylib" for MyLib.dll, "app.exe" for the program */
+    int is_dll;
+    int refs;                       /* LoadLibrary calls not yet freed */
+    int thread_calls;               /* DllMain hears of threads (DisableThreadLibraryCalls clears) */
+    int attached;                   /* DLL_PROCESS_ATTACH done */
+    int failed;                     /* its imports or DllMain failed: unusable */
+    uint32_t tls_slot;
 };
 
 extern struct pe_image w64_image;
@@ -190,10 +206,25 @@ extern struct peb w64_peb;
 extern int w64_trace;
 extern const char *w64_self;            /* the winrun program itself */               /* WINRUN_TRACE=1: log every call by name */
 
-/* loader.c */
-struct teb *w64_new_teb(void *stack_low, void *stack_high);
+extern struct pe_image *w64_modules[W64_MAX_MODULES];   /* [0] is the program */
+extern int w64_nmodules;
+
+/* module.c */
+void w64_load_main(const char *path);
+struct pe_image *w64_load_module(const char *name, struct pe_image *importer);
+struct pe_image *w64_load_library(const char *name);   /* LoadLibrary: also runs DllMain */
+int w64_free_library(struct pe_image *im);
+const char *w64_load_error(void);
+struct pe_image *w64_module_at(const void *addr);
+struct pe_image *w64_module_by_key(const char *key);
+void *w64_module_export(struct pe_image *im, const char *name);
+void w64_process_attach(struct teb *t);
+void w64_process_detach(void);
 void w64_thread_attach(struct teb *t);
 void w64_thread_detach(struct teb *t);
+
+/* loader.c */
+struct teb *w64_new_teb(void *stack_low, void *stack_high);
 struct teb *w64_teb(void);
 void w64_set_gs(struct teb *t);
 int w64_english(void);
