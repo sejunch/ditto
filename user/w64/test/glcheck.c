@@ -913,6 +913,227 @@ static void gl12_14(void)
           "확장 문자열, wglGetExtensionsStringARB, wglSwapIntervalEXT, 1.3 이름");
 }
 
+
+/* ---- GL_COMBINE (1.3: ARB_texture_env_combine, _dot3, _crossbar) ---- */
+#define X_COMBINE 0x8570
+#define X_COMBINE_RGB 0x8571
+#define X_COMBINE_ALPHA 0x8572
+#define X_RGB_SCALE 0x8573
+#define X_ADD_SIGNED 0x8574
+#define X_INTERPOLATE 0x8575
+#define X_CONSTANT 0x8576
+#define X_PRIMARY_COLOR 0x8577
+#define X_PREVIOUS 0x8578
+#define X_SOURCE0_RGB 0x8580
+#define X_SOURCE1_RGB 0x8581
+#define X_SOURCE2_RGB 0x8582
+#define X_SOURCE0_ALPHA 0x8588
+#define X_SOURCE1_ALPHA 0x8589
+#define X_OPERAND2_RGB 0x8592
+#define X_SUBTRACT 0x84E7
+#define X_DOT3_RGB 0x86AE
+#define X_TEXTURE0 0x84C0
+#define X_TEXTURE1 0x84C1
+
+static void env_default(void)
+{
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_ALPHA, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_RGB, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE1_RGB, X_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE2_RGB, X_CONSTANT);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_ALPHA, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE1_ALPHA, X_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, X_OPERAND2_RGB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, X_RGB_SCALE, 1);
+}
+
+static void combine_checks(void)
+{
+    /* INTERPOLATE: the texture's red and the vertex's blue mixed by the constant's alpha */
+    reset();
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    GLuint t = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    static const float k[4] = { 0, 0, 0, 0.25f };
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, k);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, X_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, X_INTERPOLATE);
+    glColor3f(0, 0, 1);
+    squad(0, 0, 10, 10, 0, 1);
+    GLint fn = 0, op2 = 0;
+    glGetTexEnviv(GL_TEXTURE_ENV, X_COMBINE_RGB, &fn);
+    glGetTexEnviv(GL_TEXTURE_ENV, X_OPERAND2_RGB, &op2);
+    check(near(px(5, 5), 0x4000BF, 1) && fn == X_INTERPOLATE && op2 == GL_SRC_ALPHA, "GL_COMBINE: INTERPOLATE");
+
+    /* ADD_SIGNED, doubled */
+    static const unsigned char mid[4] = { 128, 191, 64, 255 };
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, mid);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, X_ADD_SIGNED);
+    glTexEnvi(GL_TEXTURE_ENV, X_RGB_SCALE, 2);
+    glColor3f(0.5f, 0.5f, 0.5f);
+    squad(10, 0, 20, 10, 0, 1);
+    glTexEnvi(GL_TEXTURE_ENV, X_RGB_SCALE, 1);
+    check(near(px(15, 5), 0xFFFF81, 2), "GL_COMBINE: ADD_SIGNED와 RGB_SCALE 2");
+    if (!near(px(15, 5), 0xFFFF81, 2)) printf("    (%06X)\n", px(15, 5));
+
+    /* SUBTRACT on alpha: the constant's 1 less the texture's 0.25 */
+    static const unsigned char quarter[4] = { 0, 0, 0, 64 };
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, quarter);
+    static const float k1[4] = { 0, 0, 0, 1 };
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, k1);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, GL_REPLACE);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_ALPHA, X_SUBTRACT);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_ALPHA, X_CONSTANT);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE1_ALPHA, GL_TEXTURE);
+    squad(20, 0, 30, 10, 0, 1);
+    unsigned char rgba[4] = { 0, 0, 0, 0 };
+    glReadPixels(25, 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    check(rgba[3] >= 190 && rgba[3] <= 192, "GL_COMBINE: 알파의 SUBTRACT");
+
+    /* DOT3: a normal map's texel against a light direction in the colour */
+    static const unsigned char up[4] = { 128, 128, 255, 255 };   /* the normal (0, 0, 1) */
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, up);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_ALPHA, GL_MODULATE);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_ALPHA, GL_TEXTURE);
+    glTexEnvi(GL_TEXTURE_ENV, X_SOURCE1_ALPHA, X_PREVIOUS);
+    glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, X_DOT3_RGB);
+    glColor3ub(128, 128, 255);                          /* light along the normal: full */
+    squad(30, 0, 40, 10, 0, 1);
+    glColor3ub(255, 128, 128);                          /* light from the side: none */
+    squad(40, 0, 50, 10, 0, 1);
+    check(near(px(35, 5), 0xFFFFFF, 2) && near(px(45, 5), 0x000000, 3), "GL_COMBINE: DOT3_RGB (법선 지도 빛)");
+    env_default();
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &t);
+
+    /* the crossbar: unit 0 takes unit 1's texture, unit 1 passes it on */
+    PF1E active = (PF1E)gp("glActiveTexture");
+    typedef void(WINAPI * MTC2)(GLenum, GLfloat, GLfloat);
+    MTC2 mtc = (MTC2)gp("glMultiTexCoord2f");
+    if (active && mtc) {
+        reset();
+        static const unsigned char grn[4] = { 0, 255, 0, 255 };
+        GLuint a = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, red);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, X_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, GL_REPLACE);
+        glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_RGB, X_TEXTURE1);
+        active(X_TEXTURE1);
+        GLuint b = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, grn);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, X_COMBINE);
+        glTexEnvi(GL_TEXTURE_ENV, X_COMBINE_RGB, GL_REPLACE);
+        glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_RGB, X_PRIMARY_COLOR);
+        glColor3f(0, 0, 1);
+        glBegin(GL_QUADS);
+        mtc(X_TEXTURE1, 0, 0), glVertex2f(0, 0);
+        mtc(X_TEXTURE1, 1, 0), glVertex2f(10, 0);
+        mtc(X_TEXTURE1, 1, 1), glVertex2f(10, 10);
+        mtc(X_TEXTURE1, 0, 1), glVertex2f(0, 10);
+        glEnd();
+        unsigned prim = px(5, 5);                       /* unit 1 took the vertex colour */
+        glTexEnvi(GL_TEXTURE_ENV, X_SOURCE0_RGB, X_PREVIOUS);
+        squad(10, 0, 20, 10, 0, 1);
+        unsigned cross = px(15, 5);                     /* unit 0's result: unit 1's green */
+        env_default();
+        glDisable(GL_TEXTURE_2D);
+        active(X_TEXTURE0);
+        env_default();
+        glDisable(GL_TEXTURE_2D);
+        glDeleteTextures(1, &a);
+        glDeleteTextures(1, &b);
+        check(prim == 0x0000FF && cross == 0x00FF00, "텍스처 유닛 사이 가로지르기 (crossbar), PRIMARY_COLOR");
+        if (prim != 0x0000FF || cross != 0x00FF00) printf("    (%06X %06X)\n", prim, cross);
+    } else
+        check(0, "glActiveTexture");
+}
+
+
+/* ---- compressed textures (ARB_texture_compression, S3TC) ---- */
+typedef void(WINAPI *PFCTI)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
+typedef void(WINAPI *PFCTSI)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
+typedef void(WINAPI *PFGCTI)(GLenum, GLint, void *);
+
+/* texel (x, y) of the bound 2D texture's level 0, as 0xAARRGGBB */
+static unsigned texel_at(int w, int x, int y)
+{
+    static unsigned char buf[64 * 64 * 4];
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    const unsigned char *p = buf + ((size_t)y * w + x) * 4;
+    return (unsigned)p[3] << 24 | (unsigned)p[0] << 16 | (unsigned)p[1] << 8 | p[2];
+}
+
+static void s3tc_checks(void)
+{
+    PFCTI cti = (PFCTI)gp("glCompressedTexImage2D");
+    PFCTSI ctsi = (PFCTSI)gp("glCompressedTexSubImage2D");
+    PFGCTI gcti = (PFGCTI)gp("glGetCompressedTexImage");
+    const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+    GLint nfmt = 0;
+    glGetIntegerv(0x86A2, &nfmt);                       /* NUM_COMPRESSED_TEXTURE_FORMATS */
+    check(cti && ctsi && gcti && gp("glCompressedTexImage2DARB") && strstr(ext, "GL_EXT_texture_compression_s3tc") &&
+              nfmt == 4,
+          "압축 텍스처 함수와 형식 4가지");
+    if (!cti || !ctsi || !gcti) return;
+
+    /* DXT1: red and blue at the ends, the two thirds between on the first row */
+    reset();
+    static const unsigned char dxt1[8] = { 0x00, 0xF8, 0x1F, 0x00, 0xE4, 0, 0, 0 };
+    GLuint t = 0;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    cti(GL_TEXTURE_2D, 0, 0x83F0, 4, 4, 0, 8, dxt1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+    squad(0, 0, 40, 40, 0, 1);
+    unsigned char back[8] = { 0 };
+    gcti(GL_TEXTURE_2D, 0, back);
+    GLint comp = 0, size = 0, fmt = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x86A1, &comp);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x86A0, &size);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, 0x1003, &fmt);
+    check(px(5, 5) == 0xFF0000 && px(15, 5) == 0x0000FF && near(px(25, 5), 0xAA0055, 1) && near(px(35, 5), 0x5500AA, 1) &&
+              px(5, 15) == 0xFF0000 && !memcmp(back, dxt1, 8) && comp == 1 && size == 8 && fmt == 0x83F0,
+          "DXT1 풀기, glGetCompressedTexImage, 상태 읽기");
+
+    /* DXT1 with alpha: the fourth colour of the three-colour form is clear */
+    static const unsigned char dxt1a[8] = { 0x1F, 0x00, 0x00, 0xF8, 0xE4, 0, 0, 0 };
+    cti(GL_TEXTURE_2D, 0, 0x83F1, 4, 4, 0, 8, dxt1a);
+    unsigned a2 = texel_at(4, 2, 0), a3 = texel_at(4, 3, 0);
+    check(near(a2, 0xFF800080, 1) && a3 == 0, "DXT1 알파: 세 색과 투명");
+
+    /* DXT3: four bits of alpha */
+    static const unsigned char dxt3[16] = { 0x08, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0 };
+    cti(GL_TEXTURE_2D, 0, 0x83F2, 4, 4, 0, 16, dxt3);
+    unsigned d3a = texel_at(4, 0, 0), d3b = texel_at(4, 1, 0);
+    /* DXT5: alphas 255 and 0 with six steps between */
+    static const unsigned char dxt5[16] = { 255, 0, 0x88, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0 };
+    cti(GL_TEXTURE_2D, 0, 0x83F3, 4, 4, 0, 16, dxt5);
+    unsigned d5a = texel_at(4, 0, 0), d5b = texel_at(4, 1, 0), d5c = texel_at(4, 2, 0);
+    check(d3a == 0x88FF0000 && d3b == 0x00FF0000 && d5a == 0xFFFF0000 && d5b == 0x00FF0000 && d5c == 0xDBFF0000,
+          "DXT3과 DXT5의 알파");
+    if (d3a != 0x88FF0000 || d5c != 0xDBFF0000) printf("    (%08X %08X %08X %08X %08X)\n", d3a, d3b, d5a, d5b, d5c);
+
+    /* a block replaced in an 8x4 texture; a size that doesn't fit is refused */
+    static unsigned char two[16];
+    memcpy(two, dxt1, 8), memcpy(two + 8, dxt1, 8);
+    cti(GL_TEXTURE_2D, 0, 0x83F0, 8, 4, 0, 16, two);
+    static const unsigned char blue[8] = { 0x1F, 0x00, 0x1F, 0x00, 0, 0, 0, 0 };
+    while (glGetError()) {}
+    ctsi(GL_TEXTURE_2D, 0, 4, 0, 4, 4, 0x83F0, 8, blue);
+    unsigned char got[16] = { 0 };
+    gcti(GL_TEXTURE_2D, 0, got);
+    int ok = texel_at(8, 0, 1) == 0xFFFF0000 && texel_at(8, 5, 1) == 0xFF0000FF && !memcmp(got + 8, blue, 8) &&
+             glGetError() == GL_NO_ERROR;
+    cti(GL_TEXTURE_2D, 0, 0x83F0, 8, 4, 0, 9, two);
+    ok = ok && glGetError() == GL_INVALID_VALUE;
+    check(ok, "glCompressedTexSubImage2D, 크기 검사");
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &t);
+}
+
 static LRESULT WINAPI proc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
 
 static int run(void)
@@ -1650,6 +1871,8 @@ static int run(void)
 
     gl11_rest();
     gl12_14();
+    combine_checks();
+    s3tc_checks();
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();
