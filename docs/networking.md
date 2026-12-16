@@ -40,7 +40,8 @@ netstat -a                     # 열린 소켓
 | `dhcp [-q] [-n] [-t 초] [인터페이스]` | DHCP로 주소, 기본 경로, `/etc/resolv.conf` 설정 |
 | `ping [-c N] [-i 초] [-W 초] [-s 크기] 호스트` | ICMP 에코, 왕복 시간 |
 | `host 이름...` | 이름 찾기 (DNS와 `/etc/hosts`) |
-| `fetch [-qIO] [-o 파일] URL` | HTTP로 받기. 옮겨 간 주소 따라가기, chunked 전송 |
+| `fetch [-qIOkv] [-o 파일] [-c 루트] URL` | HTTP와 HTTPS로 받기. 옮겨 간 주소 따라가기, chunked 전송 ([tls.md](tls.md)) |
+| `tls [-kn2] [-c 루트] 호스트[:포트]` | TLS로 연결해 인증서 사슬 보기, 표준 입출력 잇기 ([tls.md](tls.md)) |
 | `nc [-uz] [-w 초] 호스트 포트`, `nc -l [-k] 포트` | TCP/UDP로 표준 입출력 잇기 |
 | `netstat [-tuxla]` | TCP, UDP, 유닉스 소켓 목록 |
 | `httpd [-p 포트] [디렉터리]` | 디렉터리를 HTTP로 내보내기 (연결마다 프로세스 하나) |
@@ -49,8 +50,9 @@ netstat -a                     # 열린 소켓
 영어로 말합니다. 이 명령들은 리눅스 인터페이스(소켓, `SIOC*` ioctl,
 `/proc/net`)만 쓰므로 리눅스에서도 똑같이 돌아갑니다.
 
-`fetch`는 아직 `https`를 받지 못합니다. TLS가 들어오기 전까지는 그렇다고
-알려 주고 멈춥니다.
+`https://`는 Ditto가 직접 만든 TLS 1.3/1.2로 받습니다. 서버의 인증서는
+`/etc/ssl/certs/ca-certificates.crt`(Mozilla 루트 112개)까지 이어지는지, 주소의
+이름과 맞는지 확인합니다. 자세한 것은 [tls.md](tls.md).
 
 ## 커널 안의 구조
 
@@ -127,4 +129,4 @@ HTTP 서버에서 1 MB 받기(Content-Length, chunked, 옮겨 간 주소, 404),
 
 ## 아직 없는 것
 
-IPv6, TLS, 방화벽, 라우터 역할(패킷 전달), 여러 카드 사이의 정책 경로.
+IPv6, 서버 쪽 TLS, 방화벽, 라우터 역할(패킷 전달), 여러 카드 사이의 정책 경로.

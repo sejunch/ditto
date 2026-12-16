@@ -6,7 +6,8 @@
  *   dhcp       ask the network for an address (DHCP), and set it up
  *   ping       is that host there, and how far away
  *   host       look a name up (DNS, or /etc/hosts)
- *   fetch      download over HTTP
+ *   fetch      download over HTTP or HTTPS
+ *   tls        connect with TLS, show the server's certificates, talk
  *   nc         connect to, or listen on, a port and pass data both ways
  *   netstat    the sockets that are open
  *   httpd      serve a directory over HTTP
@@ -18,6 +19,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "cmd.h"
+#include "../tls/tls.h"
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -729,6 +731,7 @@ static int host_main(int argc, char **argv)
 /* fetch                                                            */
 
 struct url {
+    bool tls;
     char host[256];
     int port;
     char path[2048];
@@ -736,17 +739,18 @@ struct url {
 
 static bool parse_url(const char *s, struct url *u)
 {
-    if (!strncmp(s, "https://", 8))
-        diex(1, TR("https는 아직 쓸 수 없습니다 (Ditto에 TLS가 아직 없습니다): %s",
-                   "https is not available yet (Ditto has no TLS yet): %s"), s);
-    if (!strncmp(s, "http://", 7)) s += 7;
+    u->tls = false;
+    if (!strncmp(s, "https://", 8)) {
+        u->tls = true;
+        s += 8;
+    } else if (!strncmp(s, "http://", 7)) s += 7;
     else if (strstr(s, "://")) return false;
     const char *slash = strchr(s, '/');
     size_t hl = slash ? (size_t)(slash - s) : strlen(s);
     if (!hl || hl >= sizeof u->host) return false;
     memcpy(u->host, s, hl);
     u->host[hl] = 0;
-    u->port = 80;
+    u->port = u->tls ? 443 : 80;
     char *colon = strchr(u->host, ':');
     if (colon) {
         *colon = 0;
@@ -780,9 +784,10 @@ static int tcp_connect_to(const char *host, int port, int timeout_s)
     return s;
 }
 
-/* A small buffered reader over a socket. */
+/* A small buffered reader over a socket, or over TLS on it. */
 struct rd {
     int fd;
+    struct tls *tls;
     char buf[16384];
     size_t pos, len;
 };
@@ -790,7 +795,8 @@ struct rd {
 static ssize_t rd_fill(struct rd *r)
 {
     if (r->pos < r->len) return (ssize_t)(r->len - r->pos);
-    ssize_t n = read(r->fd, r->buf, sizeof r->buf);
+    ssize_t n = r->tls ? tls_read(r->tls, r->buf, sizeof r->buf) : read(r->fd, r->buf, sizeof r->buf);
+    if (n < 0 && r->tls) warnx("%s", tls_error(r->tls));
     if (n <= 0) return n;
     r->pos = 0;
     r->len = (size_t)n;
@@ -839,12 +845,35 @@ static int write_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
+static const char *date_str(long long t)
+{
+    static char buf[2][32];
+    static int k;
+    k ^= 1;
+    time_t tt = (time_t)t;
+    struct tm tm;
+    gmtime_r(&tt, &tm);
+    strftime(buf[k], sizeof buf[k], "%Y-%m-%d", &tm);
+    return buf[k];
+}
+
+/* what the connection is, and whose certificates, to stderr */
+static void tls_show(struct tls *t, const char *host)
+{
+    fprintf(stderr, TR("%s: %s\n", "%s: %s\n"), host, tls_info(t));
+    struct tls_peer p;
+    for (int i = 0; tls_peer_cert(t, i, &p); i++)
+        fprintf(stderr, TR("  인증서 %d: %s (%s, %s ~ %s)\n", "  certificate %d: %s (%s, %s to %s)\n"), i, p.cn, p.key,
+                date_str(p.not_before), date_str(p.not_after));
+}
+
 static int fetch_main(int argc, char **argv)
 {
     struct opts o;
-    opts_init(&o, argc, argv, "o:OqIt:");
+    opts_init(&o, argc, argv, "o:OqIt:kc:v");
     const char *out = NULL;
-    bool remote_name = false, quiet = false, head = false;
+    bool remote_name = false, quiet = false, head = false, verbose = false;
+    struct tls_config tc = { 0 };
     int timeout = 30;
     int ch;
     while ((ch = next_opt(&o)) != -1) {
@@ -854,10 +883,15 @@ static int fetch_main(int argc, char **argv)
         case 'q': quiet = true; break;
         case 'I': head = true; break;
         case 't': timeout = (int)parse_long(o.val, "-t"); break;
+        case 'k': tc.insecure = true; break;
+        case 'c': tc.ca_file = o.val; break;
+        case 'v': verbose = true; break;
         default: usage();
         }
     }
     if (o.ind >= argc) usage();
+    signal(SIGPIPE, SIG_IGN);
+    tc.alpn = "http/1.1";
     struct url u;
     if (!parse_url(argv[o.ind], &u)) diex(2, TR("%s: 주소(URL)가 이상합니다", "%s: bad URL"), argv[o.ind]);
     char outname[256];
@@ -871,16 +905,29 @@ static int fetch_main(int argc, char **argv)
     for (int hops = 0; hops < 6; hops++) {
         int s = tcp_connect_to(u.host, u.port, timeout);
         if (s < 0) return 1;
+        struct tls *t = NULL;
+        if (u.tls) {
+            char err[300];
+            t = tls_connect(s, u.host, &tc, err, sizeof err);
+            if (!t) diex(1, TR("%s: 안전하게 연결하지 못했습니다: %s", "%s: TLS failed: %s"), u.host, err);
+            if (verbose) tls_show(t, u.host);
+            else if (tc.insecure && !quiet)
+                fprintf(stderr, TR("경고: %s의 인증서를 확인하지 않았습니다 (-k)\n", "warning: %s's certificate was not checked (-k)\n"), u.host);
+        }
         char req[3072];
         int rl;
-        if (u.port == 80) rl = snprintf(req, sizeof req, "%s %s HTTP/1.1\r\nHost: %s\r\n", head ? "HEAD" : "GET", u.path, u.host);
+        if (u.port == (u.tls ? 443 : 80)) rl = snprintf(req, sizeof req, "%s %s HTTP/1.1\r\nHost: %s\r\n", head ? "HEAD" : "GET", u.path, u.host);
         else rl = snprintf(req, sizeof req, "%s %s HTTP/1.1\r\nHost: %s:%d\r\n", head ? "HEAD" : "GET", u.path, u.host, u.port);
         rl += snprintf(req + rl, sizeof req - (size_t)rl,
                        "User-Agent: Ditto-fetch/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n");
-        if (write_all(s, req, (size_t)rl) < 0) diee(1, TR("요청 보내기", "sending the request"));
+        if (t ? tls_write(t, req, (size_t)rl) < 0 : write_all(s, req, (size_t)rl) < 0) {
+            if (t) diex(1, TR("요청 보내기: %s", "sending the request: %s"), tls_error(t));
+            diee(1, TR("요청 보내기", "sending the request"));
+        }
         static struct rd r;
         memset(&r, 0, sizeof r);
         r.fd = s;
+        r.tls = t;
         char line[4096];
         if (!rd_line(&r, line, sizeof line)) diex(1, TR("%s: 응답이 없습니다", "%s: no response"), u.host);
         int status = 0;
@@ -900,6 +947,7 @@ static int fetch_main(int argc, char **argv)
             }
         }
         if (status >= 300 && status < 400 && *location && !head) {
+            tls_close(t);
             close(s);
             if (location[0] == '/') snprintf(u.path, sizeof u.path, "%s", location);
             else if (!parse_url(location, &u)) diex(1, TR("옮겨 간 주소가 이상합니다: %s", "bad redirect: %s"), location);
@@ -907,10 +955,12 @@ static int fetch_main(int argc, char **argv)
             continue;
         }
         if (head) {
+            tls_close(t);
             close(s);
             return status < 400 ? 0 : 1;
         }
         if (status >= 400) {
+            tls_close(t);
             close(s);
             diex(1, TR("%s: 서버가 %d번으로 답했습니다", "%s: the server answered %d"), argv[o.ind], status);
         }
@@ -944,11 +994,19 @@ static int fetch_main(int argc, char **argv)
                 if (clen >= 0 && (unsigned long long)clen - total < want) want = (size_t)((unsigned long long)clen - total);
                 ssize_t k = rd_read(&r, buf, want);
                 if (k < 0) { ok = false; break; }
-                if (k == 0) { if (clen >= 0) ok = false; break; }
+                if (k == 0) {
+                    if (clen >= 0) ok = false;
+                    /* no length, and no close_notify: someone may have cut it short */
+                    else if (t && !tls_clean_end(t) && !quiet)
+                        warnx(TR("서버가 TLS를 끝맺지 않고 끊었습니다: 끝까지 받았는지 알 수 없습니다",
+                                 "the server closed without ending TLS: the data may be cut short"));
+                    break;
+                }
                 if (write_all(fd, buf, (size_t)k) < 0) diee(1, "%s", out ? out : TR("표준 출력", "stdout"));
                 total += (unsigned long long)k;
             }
         }
+        tls_close(t);
         close(s);
         if (fd != 1) close(fd);
         if (!ok) diex(1, TR("받다가 끊겼습니다 (%llu바이트 받음)", "the transfer was cut off (%llu bytes)"), total);
@@ -962,6 +1020,84 @@ static int fetch_main(int argc, char **argv)
         return 0;
     }
     diex(1, TR("너무 여러 번 옮겨 갔습니다", "too many redirects"));
+}
+
+/* ================================================================ */
+/* tls                                                              */
+
+static int tls_main(int argc, char **argv)
+{
+    struct opts o;
+    opts_init(&o, argc, argv, "kc:2a:nt:s:");
+    struct tls_config tc = { 0 };
+    bool only_show = false;
+    int timeout = 30;
+    const char *name = NULL;
+    int ch;
+    while ((ch = next_opt(&o)) != -1) {
+        switch (ch) {
+        case 'k': tc.insecure = true; break;
+        case 'c': tc.ca_file = o.val; break;
+        case '2': tc.max_version = 0x0303; break;
+        case 'a': tc.alpn = o.val; break;
+        case 'n': only_show = true; break;
+        case 't': timeout = (int)parse_long(o.val, "-t"); break;
+        case 's': name = o.val; break;
+        default: usage();
+        }
+    }
+    if (o.ind >= argc) usage();
+    signal(SIGPIPE, SIG_IGN);
+    char host[256];
+    snprintf(host, sizeof host, "%s", argv[o.ind]);
+    int port = 443;
+    char *colon = strrchr(host, ':');
+    if (colon) {
+        *colon = 0;
+        port = (int)parse_long(colon + 1, TR("포트", "port"));
+    }
+    if (o.ind + 1 < argc) port = (int)parse_long(argv[o.ind + 1], TR("포트", "port"));
+    if (port <= 0 || port > 65535) usage();
+    int s = tcp_connect_to(host, port, timeout);
+    if (s < 0) return 1;
+    char err[300];
+    double t0 = now_s();
+    struct tls *t = tls_connect(s, name ? name : host, &tc, err, sizeof err);
+    if (!t) diex(1, TR("%s: 안전하게 연결하지 못했습니다: %s", "%s: TLS failed: %s"), host, err);
+    tls_show(t, name ? name : host);
+    fprintf(stderr, TR("  핸드셰이크 %.0fms\n", "  handshake %.0f ms\n"), (now_s() - t0) * 1000);
+    if (only_show) {
+        tls_close(t);
+        close(s);
+        return 0;
+    }
+    /* no time limit once connected: wait as long as either side does */
+    struct timeval none = { 0, 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+    bool in_open = true;
+    static char buf[16384];
+    for (;;) {
+        if (!tls_pending(t)) {
+            struct pollfd p[2] = { { s, POLLIN, 0 }, { 0, POLLIN, 0 } };
+            if (poll(p, in_open ? 2 : 1, -1) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (in_open && p[1].revents) {
+                ssize_t n = read(0, buf, sizeof buf);
+                if (n <= 0) in_open = false;          /* keep reading the answer */
+                else if (tls_write(t, buf, (size_t)n) < 0) diex(1, "%s", tls_error(t));
+            }
+            if (!p[0].revents) continue;
+        }
+        ssize_t n = tls_read(t, buf, sizeof buf);
+        if (n < 0) diex(1, "%s", tls_error(t));
+        if (n == 0) break;
+        if (write_all(1, buf, (size_t)n) < 0) break;
+    }
+    tls_close(t);
+    close(s);
+    return 0;
 }
 
 /* ================================================================ */
@@ -1397,9 +1533,12 @@ const struct command net_commands[] = {
       "호스트에 ICMP 에코를 보내 살아 있는지와 왕복 시간을 봅니다. Ctrl-C로 멈춥니다.\n  -c  보낼 횟수    -i  간격(초)    -W  마지막 응답을 기다릴 시간    -s  데이터 크기",
       "Send ICMP echo requests.\n  -c count  -i interval  -W wait  -s size  -q quiet" },
     { "host", host_main, "이름...", "이름을 주소로 찾아 줍니다 (DNS와 /etc/hosts).", "Look up names (DNS and /etc/hosts)." },
-    { "fetch", fetch_main, "[-qIO] [-o 파일] [-t 초] URL",
-      "HTTP로 받아 표준 출력이나 파일에 씁니다. 옮겨 간 주소도 따라갑니다.\n  -o  파일로    -O  URL의 이름으로 저장    -I  머리글만    -q  조용히    -t  기다릴 시간",
-      "Download over HTTP (follows redirects).\n  -o file  -O name from the URL  -I headers only  -q quiet  -t timeout" },
+    { "fetch", fetch_main, "[-qIOkv] [-o 파일] [-t 초] [-c 루트파일] URL",
+      "HTTP나 HTTPS로 받아 표준 출력이나 파일에 씁니다. 옮겨 간 주소도 따라갑니다.\n  -o  파일로    -O  URL의 이름으로 저장    -I  머리글만    -q  조용히    -t  기다릴 시간\n  -v  TLS 연결과 인증서 보이기    -c  믿을 루트 인증서 파일 (기본 /etc/ssl/certs/ca-certificates.crt)\n  -k  인증서를 확인하지 않기 (위험: 시험용)",
+      "Download over HTTP or HTTPS (follows redirects).\n  -o file  -O name from the URL  -I headers only  -q quiet  -t timeout\n  -v show the TLS connection  -c root certificates file  -k do not check the certificate (unsafe)" },
+    { "tls", tls_main, "[-kn2] [-c 루트파일] [-a 프로토콜] [-s 이름] 호스트[:포트] [포트]",
+      "TLS로 연결해 버전, 암호 방식, 서버의 인증서를 보여 주고, 표준 입출력과 데이터를 주고받습니다 (기본 443번).\n  -n  보여 주기만 하고 끊기    -2  TLS 1.2까지만    -a  ALPN 프로토콜    -s  인증서에서 찾을 이름\n  -c  믿을 루트 인증서 파일    -k  인증서를 확인하지 않기",
+      "Connect with TLS, show the version, cipher and certificates, then copy data both ways (port 443 by default).\n  -n show only  -2 TLS 1.2 at most  -a ALPN protocol  -s name to check\n  -c root certificates  -k do not check" },
     { "nc", nc_main, "[-uvz] [-w 초] 호스트 포트 | -l [-ukv] [-p] 포트",
       "포트에 연결하거나 포트에서 기다리며 표준 입출력과 데이터를 주고받습니다.\n  -l  기다리기    -u  UDP    -z  열렸는지만 보기    -k  연결이 끝나도 계속 기다리기    -w  시간 제한",
       "Connect to or listen on a port and copy data both ways.\n  -l listen  -u UDP  -z scan  -k keep listening  -w timeout" },

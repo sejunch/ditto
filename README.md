@@ -43,6 +43,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **여러 CPU** | CPU를 여러 개 켜서 프로그램의 스레드를 나란히 돌림. 커널은 큰 잠금 하나로 지키고(녹화·재생의 "한 번에 하나" 가정을 그대로 둠), 다른 CPU의 TLB를 무효화 요청으로 맞추고, CPU마다 덱을 두고 노는 CPU가 훔쳐 옴. 녹화되는 프로그램은 CPU 0에서 돌아 CPU 수와 상관없이 같은 기록. OpenGL은 그리기를 나머지 CPU에 넘겨 Quake III가 CPU 넷에서 3.1배 빠름 (`make test CPUS=4`, `make check-q3 CPUS=4`, [docs/smp.md](docs/smp.md)) |
 | **소리** | 인텔 HD Audio(요즘 PC의 소리, QEMU `-device intel-hda`)와 AC'97 사운드 카드 드라이버와 OSS 방식의 `/dev/dsp`·`/dev/mixer`. 샘플레이트 변환, 지연을 고르는 조각 크기, 논블로킹과 `poll`. `play`(WAV, 8~32비트·실수·5.1), `tone`, `volume` 명령. 윈도우 프로그램의 `waveOut`도 카드로 나와서 GLQuake와 Quake III에서 소리가 남. 녹음한 소리로 음 높이·길이·끊김을 재는 시험 (`make check-sound`, [docs/sound.md](docs/sound.md)) |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net과 인텔 e1000 랜카드. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
+| **HTTPS** | 라이브러리 없이 직접 짠 TLS 1.3·1.2 클라이언트: X25519·P-256·P-384, AES-GCM·ChaCha20-Poly1305, RSA·ECDSA 서명 확인, X.509 인증서 사슬과 이름 확인, Mozilla 루트 인증서 112개. `fetch https://...`와 `tls` 명령. 실제 github.com과 연결되고, HTTPS로 받은 것도 녹화·재생됨 (`make check-crypto check-tls`, [docs/tls.md](docs/tls.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션. 디스크는 virtio-blk, 실제 PC의 SATA(AHCI) 디스크·CD 드라이브, NVMe SSD, USB 메모리 ([docs/filesystems.md](docs/filesystems.md)) |
 | **USB** | USB 3 컨트롤러(xHCI)와 허브, 키보드(한/영 키와 두벌식 그대로)·마우스·태블릿, USB 메모리·카드 리더·외장 디스크(`/dev/sdb`), 꽂고 빼기 (`make check-usb`, [docs/usb.md](docs/usb.md)) |
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
@@ -53,7 +54,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
 | **부팅** | 자체 BIOS 부트로더와 UEFI 부트로더, 둘 다 들어 있어 어느 PC든 켜지는 USB용 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
-| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 약 80개가 든 `ditto-cmd` |
+| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 약 90개가 든 `ditto-cmd` |
 
 ![Ditto의 창 시스템에서 도는 3D 게임 빛 동굴](docs/img/dcave-ditto.png)
 
@@ -114,6 +115,8 @@ make check-boot       # 부팅해서 사람처럼 명령을 쳐 보기
 make check-boot-disk  # BIOS와 자체 부트로더로 부팅해서 같은 시험
 make check-boot-uefi  # 같은 디스크를 UEFI 펌웨어(OVMF)로 부팅해서 같은 시험
 make check-net        # virtio·e1000·e1000e 카드로 DHCP, ping, HTTP 양방향, nc, UDP
+make check-crypto     # 암호 코드를 파이썬 cryptography와 대조, OpenSSL 서버와 TLS 48가지
+make check-tls        # Ditto 안에서 https 받기, 인증서 거절 4가지, 녹화·재생
 make check-ahci       # SATA 디스크와 CD 드라이브(AHCI): 읽기, 파티션, DittoFS 쓰기, q35 기계
 make check-nvme       # NVMe SSD: 512·4K 블록, 파티션, DittoFS 쓰기, 정상 종료, CPU 4개
 make check-usb        # USB(PS/2 없이): 키보드·마우스·태블릿, 허브, USB 메모리 읽기·쓰기, 꽂고 빼기
@@ -148,10 +151,12 @@ user/fs        mkfs/fsck         user/tests 사용자 공간 시험
 user/win       창 시스템 dwin과 프로그램들
 user/3d        3D 엔진 r3d와 게임 빛 동굴(dcave)
 user/w64       윈도우 프로그램 실행기 winrun (PE 로더, kernel32, C 런타임, C++ 예외, user32·gdi32)
+user/tls       TLS 1.3·1.2 클라이언트, X.509, 암호 (SHA-2, AES-GCM, ChaCha20, X25519, P-256, RSA)
 tools/         이미지 만들기와 시험 도구
+certs/         Mozilla 루트 인증서 묶음 (MPL-2.0)
 ```
 
-커널 약 5만 6천 줄, 사용자 공간 약 8만 3천 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 4만 줄(OpenGL 9천 줄 포함), 3D가 약 4천 5백 줄).
+커널 약 5만 6천 줄, 사용자 공간 약 9만 4천 줄입니다(C와 어셈블리, 그중 윈도우 호환 winrun이 약 4만 5천 줄(OpenGL 9천 줄 포함), TLS가 약 3천 6백 줄, 3D가 약 4천 5백 줄).
 
 ## 아직 없는 것
 
@@ -199,7 +204,9 @@ It mounts ext2/3/4, FAT and exFAT read-write and ISO 9660 and NTFS
 read-only, from virtio disks, a PC's SATA disks and CD drives (AHCI), NVMe SSDs
 or USB sticks. It drives USB 3 (xHCI) controllers, hubs, keyboards, mice and
 tablets. It also has a TCP/IP stack with the Linux socket API, virtio-net and
-Intel e1000 drivers, sound through Intel HD Audio and AC'97 as OSS `/dev/dsp`,
+Intel e1000 drivers, HTTPS through its own TLS 1.3/1.2 client (X25519,
+P-256/P-384, AES-GCM, ChaCha20-Poly1305, X.509 chains to the Mozilla roots;
+`fetch https://...` and a `tls` command, docs/tls.md), sound through Intel HD Audio and AC'97 as OSS `/dev/dsp`,
 the DittoFS journaling file system, a Hangul framebuffer console
 with Korean input, its own BIOS and UEFI boot loaders (one USB image boots
 either kind of PC), a self-hosting toolchain (`das`

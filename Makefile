@@ -34,7 +34,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -94,6 +94,14 @@ USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard u
 USER_LIB_H  := $(wildcard user/lib/*.h)
 # Code shared by dsh and ditto-cmd (echo, printf, test).
 USER_LIB_OBJS := $(patsubst user/lib/%.c,$(BUILD)/user/lib/%.o,$(sort $(wildcard user/lib/*.c)))
+
+# TLS (user/tls): the cryptography, X.509 and the TLS 1.3/1.2 client, for
+# fetch and tls in ditto-cmd.
+TLS_SRCS := $(sort $(wildcard user/tls/*.c))
+TLS_H    := $(wildcard user/tls/*.h)
+TLS_OBJS := $(patsubst user/tls/%.c,$(BUILD)/user/tls/%.o,$(TLS_SRCS))
+# The roots Ditto trusts: Mozilla's list (certs/README.md).
+CA_BUNDLE := certs/ca-certificates.crt
 
 # dsh, the Ditto shell (user/sh): /bin/dsh in the test image, /bin/sh in Ditto.
 DSH_SRCS := $(sort $(wildcard user/sh/*.c))
@@ -374,7 +382,14 @@ $(BUILD)/user/lib/%.o: user/lib/%.c $(USER_LIB_H)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
-$(DCMD): $(DCMD_OBJS) $(USER_LIB_OBJS)
+$(BUILD)/user/tls/%.o: user/tls/%.c $(TLS_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/cmd/net.o: $(TLS_H)
+
+$(DCMD): $(DCMD_OBJS) $(USER_LIB_OBJS) $(TLS_OBJS)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
@@ -451,7 +466,30 @@ $(BUILD)/host/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(DFS_TOOL_SRCS) -o $@
 
-host-tools: $(DFS_HOST)
+host-tools: $(DFS_HOST) $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
+
+# the TLS code on the build machine, for tools/tlstest.py
+$(BUILD)/host/cryptocheck: user/tls/test/cryptocheck.c user/tls/sha2.c user/tls/aead.c user/tls/x25519.c user/tls/pk.c $(TLS_H)
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(BUILD)/host/tlsclient: user/tls/test/tlsclient.c $(TLS_SRCS) $(TLS_H)
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+# The cryptography against Python's cryptography package, then the TLS
+# client against OpenSSL's server and broken fake servers, on the build
+# machine (tools/tlstest.py).
+check-crypto: $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
+	@timeout 900 python3 tools/tlstest.py crypto $(BUILD)/host/cryptocheck
+	@timeout 900 python3 tools/tlstest.py client $(BUILD)/host/tlsclient
+
+# fetch https:// and tls inside Ditto, against servers on the build
+# machine with a test root (tools/tlstest.py vm).
+check-tls: kernel $(BUILD)/ditto-initramfs.cpio
+	@QEMU="$(QEMU)" timeout 900 python3 tools/tlstest.py vm $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio
 
 # mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.py).
 check-fs: $(DFS_HOST)
@@ -528,11 +566,13 @@ $(FONT): $(FONT_SRC) tools/mkfont.py
 FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FONT) \
 	usr/share/fonts/README.md=fonts/README.md usr/share/fonts/COPYING.GPL-2=fonts/COPYING.GPL-2
 
+CA_CPIO := etc/ssl/ etc/ssl/certs/ etc/ssl/certs/ca-certificates.crt=$(CA_BUNDLE) etc/ssl/certs/README.md=certs/README.md
+
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -545,9 +585,9 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
+	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \

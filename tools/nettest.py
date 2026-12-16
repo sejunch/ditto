@@ -241,7 +241,6 @@ run(f"fetch -q -o /tmp/ch.txt http://{host}/chunked.txt", 60)
 ask("fetch_chunked", "wc -c < /tmp/ch.txt", "100000")
 ask("fetch_redirect", f"fetch -q http://{host}/moved", re.escape(SMALL.decode().strip()))
 ask("fetch_404", f"fetch -q http://{host}/nothing 2>&1 | grep -c 404", r"1")
-ask("fetch_https_refused", "fetch https://example.com 2>&1 | grep -c TLS", r"1")
 
 # TCP both ways with nc
 ask("nc_to_host", f"echo hello ditto | nc -w 3 10.0.2.2 {echo_port}", r"HOST SAYS HELLO DITTO")
