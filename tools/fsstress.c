@@ -370,6 +370,8 @@ static uint32_t crc32_buf(uint32_t c, const unsigned char *p, size_t n)
     return ~c;
 }
 
+static bool sum_full;          /* also modes, link counts, owners, symlink targets */
+
 static void sum_tree(const char *path, const char *rel)
 {
     DIR *d = opendir(path);
@@ -382,6 +384,17 @@ static void sum_tree(const char *path, const char *rel)
         snprintf(r, sizeof r, "%s/%s", rel, e->d_name);
         struct stat st;
         if (lstat(full, &st)) { fail("stat %s: %s", full, strerror(errno)); continue; }
+        if (S_ISLNK(st.st_mode)) {
+            char t[4096];
+            ssize_t n = readlink(full, t, sizeof t - 1);
+            if (n < 0) { fail("readlink %s: %s", full, strerror(errno)); continue; }
+            t[n] = 0;
+            printf("link %s -> %s\n", r, t);
+            continue;
+        }
+        if (sum_full)
+            printf("meta %s %o %lu %u %u\n", r, (unsigned)st.st_mode & 07777,
+                   (unsigned long)st.st_nlink, (unsigned)st.st_uid, (unsigned)st.st_gid);
         if (S_ISDIR(st.st_mode)) {
             printf("dir %s\n", r);
             sum_tree(full, r);
@@ -406,7 +419,8 @@ static void sum_tree(const char *path, const char *rel)
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && !strcmp(argv[1], "sum")) {
+    if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "full"))) && !strcmp(argv[1], "sum")) {
+        sum_full = argc == 4;
         setvbuf(stdout, NULL, _IOFBF, 1 << 16);
         sum_tree(argv[2], "");
         printf("fsstress: sum %s: %s\n", argv[2], failures ? "FAILED" : "ok");
@@ -414,7 +428,7 @@ int main(int argc, char **argv)
     }
     fat = argc == 4 && !strcmp(argv[3], "fat");
     if ((argc != 3 && !fat) || (strcmp(argv[1], "write") && strcmp(argv[1], "verify"))) {
-        fprintf(stderr, "usage: fsstress write|verify DIR [fat] | fsstress sum DIR\n");
+        fprintf(stderr, "usage: fsstress write|verify DIR [fat] | fsstress sum DIR [full]\n");
         return 2;
     }
     snprintf(dir, sizeof dir, "%s", argv[2]);

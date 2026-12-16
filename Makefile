@@ -25,11 +25,11 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
 KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
-	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/ext4/*.c kernel/fs/fat/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/ext4/*.c kernel/fs/fat/*.c kernel/fs/iso9660/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-linux host-tools test clean
+.PHONY: disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -373,6 +373,10 @@ check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS)
 # FAT12/16/32 against QEMU's vvfat, busybox mkdosfs and tools/fatcheck.py.
 check-fat: kernel $(DITTO_CPIO) $(FSSTRESS)
 	@timeout 900 python3 tools/fattest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+
+# ISO 9660 (Rock Ridge, Joliet, plain) from tools/mkiso.py, read-only.
+check-iso: kernel $(DITTO_CPIO) $(FSSTRESS)
+	@timeout 900 python3 tools/isotest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
 check-linux: kernel $(DITTO_CPIO)
