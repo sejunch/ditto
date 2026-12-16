@@ -342,6 +342,7 @@ static const struct menu_item menu[] = {
     { "시계", "/bin/dclock" },
     { "시스템 정보", "/bin/dmon" },
     { "그림판", "/bin/dpaint" },
+    { "빛 동굴 (3D 게임)", "/bin/dcave" },
     { NULL, NULL },                             /* a line */
     { "창 시스템 끝내기", NULL },
 };

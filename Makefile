@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: winrun check-pe disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: winrun check-pe check-3d disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -273,12 +273,35 @@ $(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(
 $(BUILD)/user/win/dmon: $(BUILD)/user/win/dmon.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dpaint: $(BUILD)/user/win/dpaint.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 
+# 3D drawn by the CPU (user/3d): the renderer r3d, its test, and the game
+# dcave ("빛 동굴"), which opens a window of the window system.
+G3D_H      := $(wildcard user/3d/*.h)
+G3D_BINS   := $(BUILD)/user/3d/dcave $(BUILD)/user/3d/r3dtest
+
+$(BUILD)/user/3d/%.o: user/3d/%.c $(G3D_H) $(WIN_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(WIN_CFLAGS) -Iuser/win -c $< -o $@
+
+$(BUILD)/user/3d/dcave: $(addprefix $(BUILD)/user/3d/,dcave.o cave.o art.o r3d.o) \
+	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+$(BUILD)/user/3d/r3dtest: $(BUILD)/user/3d/r3dtest.o $(BUILD)/user/3d/r3d.o
+
+WIN_BINS   += $(G3D_BINS)
+WIN_CPIO   += bin/dcave=$(BUILD)/user/3d/dcave bin/r3dtest=$(BUILD)/user/3d/r3dtest
+
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
 
 win: $(WIN_BINS)
+
+# The renderer's checks, and the game drawn on Ditto against the same
+# program on this machine (picture hashes), recorded and replayed, and
+# played in a window with the keyboard.  See tools/g3dtest.py.
+check-3d: kernel $(DITTO_CPIO)
+	@timeout 900 python3 tools/g3dtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)
