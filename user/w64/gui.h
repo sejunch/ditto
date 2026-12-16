@@ -72,6 +72,10 @@ void gui_damage(HANDLE hwnd, RECT r);
 /* The screen's size, as programs see it. */
 void gui_screen_size(int *w, int *h);
 
+/* gui.c, for user32.c: MessageBox in a window of its own; -1 when there
+ * is no way to show one (a console program without a window system) */
+int gui_message_box(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT type);
+
 /* gdi.c, for gui.c */
 HANDLE gdi_window_dc(HANDLE hwnd, int whole, const RECT *paint);    /* paint: clip to it (BeginPaint) */
 BOOL gdi_release_dc(HANDLE hdc);

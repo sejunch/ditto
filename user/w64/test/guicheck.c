@@ -508,6 +508,78 @@ static void memory_dc_checks(void)
     check(DeleteDC(mem), "DeleteDC");
 }
 
+/* MessageBox: a window of its own, with its own message loop.  A thread
+ * timer (it runs inside that loop) looks at the box and answers it. */
+static int box_step, box_seen, box_owner_off, box_icon_ok, box_title_ok;
+static HWND box_wnd;
+static void box_timer_body(ULONG_PTR id);
+
+static void WINAPI box_timer(HWND h, UINT msg, ULONG_PTR id, DWORD t)
+{
+    (void)h, (void)msg, (void)t;
+    box_timer_body(id);
+}
+
+static void box_timer_body(ULONG_PTR id)
+{
+    HWND b = GetActiveWindow();
+    WCHAR cls[16], title[16];
+    if (!b || b == main_wnd || !GetClassNameW(b, cls, 16) || !weq(cls, L"#32770")) return;  /* not up yet */
+    KillTimer(NULL, id);
+    box_seen++;
+    box_wnd = b;
+    box_owner_off = !IsWindowEnabled(main_wnd);
+    GetWindowTextW(b, title, 16);
+    switch (box_step) {
+    case 0:
+        box_title_ok = weq(title, L"질문");
+        box_icon_ok = pixel(b, 24, 34) == RGB(0x20, 0x70, 0xd0);    /* the question's blue circle */
+        key('N', 0);                                                /* 아니요(&N) */
+        key('N', 1);
+        break;
+    case 1:
+        key(VK_RETURN, 0);                                          /* the default: 취소 */
+        key(VK_RETURN, 1);
+        break;
+    case 2:
+        key(VK_ESCAPE, 0);
+        key(VK_ESCAPE, 1);
+        break;
+    case 3: {
+        HWND yes = GetDlgItem(b, IDYES);
+        box_title_ok = weq(title, L"한글 제목");
+        if (yes) click_at(yes, 10, 10);
+        break;
+    }
+    }
+}
+
+static void msgbox_checks(void)
+{
+    SetTimer(NULL, 0, 20, box_timer);
+    int r = MessageBoxW(main_wnd, L"바꾼 내용을 저장할까요?", L"질문", MB_YESNO | MB_ICONQUESTION);
+    check(box_seen == 1 && r == IDNO, "MessageBoxW: 창으로 떠서 N 키에 아니요(IDNO)");
+    check(box_title_ok, "MessageBox 창의 제목");
+    check(box_icon_ok, "MessageBox의 물음표 아이콘");
+    check(box_owner_off, "MessageBox가 떠 있는 동안 주인 창은 꺼짐");
+    check(IsWindowEnabled(main_wnd) && !IsWindow(box_wnd), "MessageBox가 닫히면 주인 창이 다시 켜지고 상자는 사라짐");
+
+    box_step = 1;
+    SetTimer(NULL, 0, 20, box_timer);
+    r = MessageBoxW(main_wnd, L"계속할까요?", NULL, MB_OKCANCEL | MB_DEFBUTTON2);
+    check(box_seen == 2 && r == IDCANCEL, "Enter는 기본 단추(MB_DEFBUTTON2: 취소)");
+
+    box_step = 2;
+    SetTimer(NULL, 0, 20, box_timer);
+    r = MessageBoxW(NULL, L"끝났습니다.\n두 번째 줄입니다.", L"알림", MB_OK | MB_ICONERROR);
+    check(box_seen == 3 && r == IDOK, "MB_OK 상자는 Esc에 IDOK");
+
+    box_step = 3;
+    SetTimer(NULL, 0, 20, box_timer);
+    r = MessageBoxA(main_wnd, "UTF-8 text", "\xed\x95\x9c\xea\xb8\x80 \xec\xa0\x9c\xeb\xaa\xa9", MB_YESNO);
+    check(box_seen == 4 && r == IDYES && box_title_ok, "MessageBoxA (UTF-8 제목), 예 단추를 마우스로 누름");
+}
+
 static void end_checks(void)
 {
     /* WM_CLOSE -> DefWindowProc -> DestroyWindow -> WM_DESTROY -> PostQuitMessage(42) */
@@ -563,6 +635,7 @@ void start(void)
     input_checks();
     memory_dc_checks();
     ansi_checks();
+    msgbox_checks();
     end_checks();
     put("  guicheck: 검사 ");
     putn(checks);

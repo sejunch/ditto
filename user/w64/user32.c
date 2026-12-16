@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "w64.h"
+#include "gui.h"
 
 #define CF_TEXT 1
 #define CF_OEMTEXT 7
@@ -355,15 +356,12 @@ static int message_box(const char *text, const char *caption, UINT type)
     return yes ? IDYES : t == MB_YESNOCANCEL && c != 'n' && c != 'N' ? IDCANCEL : IDNO;
 }
 
-WINAPI int user32_MessageBoxA(HANDLE w, const char *text, const char *caption, UINT type)
-{
-    return message_box(text, caption, type);
-}
-
 WINAPI int user32_MessageBoxW(HANDLE w, const WCHAR *text, const WCHAR *caption, UINT type)
 {
+    int r = gui_message_box(w, text, caption, type);
+    if (r >= 0) return r;
     char *t = text ? w2u(text, -1) : NULL, *c = caption ? w2u(caption, -1) : NULL;
-    int r = message_box(t, c, type);
+    r = message_box(t, c, type);
     free(t);
     free(c);
     return r;
@@ -374,9 +372,32 @@ WINAPI int user32_MessageBoxExW(HANDLE w, const WCHAR *text, const WCHAR *captio
     return user32_MessageBoxW(w, text, caption, type);
 }
 
+/* the A forms go through the W one, so the box is the same either way */
+static WCHAR *a2w_box(const char *s)
+{
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    WCHAR *w = calloc(n + 1, sizeof(WCHAR));
+    if (!w) return NULL;
+    int bad;
+    size_t k = utf8_to_utf16(s, n, w, n, &bad);
+    w[k] = 0;
+    return w;
+}
+
+WINAPI int user32_MessageBoxA(HANDLE w, const char *text, const char *caption, UINT type)
+{
+    static const WCHAR none[1] = { 0 };
+    WCHAR *t = a2w_box(text), *c = a2w_box(caption);
+    int r = user32_MessageBoxW(w, t ? t : text ? none : NULL, c, type);
+    free(t);
+    free(c);
+    return r;
+}
+
 WINAPI int user32_MessageBoxExA(HANDLE w, const char *text, const char *caption, UINT type, WORD lang)
 {
-    return message_box(text, caption, type);
+    return user32_MessageBoxA(w, text, caption, type);
 }
 
 WINAPI BOOL user32_MessageBeep(UINT type)

@@ -33,7 +33,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
-| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기 63가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox 71가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 시작 메뉴에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 
 ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
@@ -182,8 +182,11 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   .exe가 없으면 Ditto의 `python3`, `sh`를 찾아 줍니다.
 - **클립보드**: `/tmp/.ditto-clipboard`(또는 `DITTO_CLIPBOARD`가 가리키는 파일)에
   UTF-8로 둡니다. 다른 윈도우 프로그램과 Ditto 프로그램이 함께 씁니다.
-- **메시지 상자**: `MessageBox`는 아직 창을 띄우지 않고 오류 출력에 제목과
-  글을 쓰며, 터미널이면 예/아니요를 묻습니다.
+- **메시지 상자**: `MessageBox`는 창 시스템이 있으면 진짜 상자 창을 띄웁니다
+  (아이콘, 단추, Enter·Esc·화살표·밑줄 글자). 창 시스템이 없는 콘솔 프로그램이면
+  오류 출력에 제목과 글을 쓰고, 터미널이면 예/아니요를 묻습니다.
+
+  ![winrun이 띄운 MessageBox](img/msgbox.png)
 - **toolhelp와 작업 개체**: 프로세스·스레드 목록은 Ditto의 `/proc`에서
   읽습니다. 작업 개체(job object)에 넣은 자식은 함께 끝낼 수 있습니다.
 - **언어**: winrun의 메시지는 한국어이고, `LANG`이 `en`으로 시작하면 영어입니다.

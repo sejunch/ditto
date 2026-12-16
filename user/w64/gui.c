@@ -261,6 +261,7 @@ static LRESULT WINAPI button_proc(HANDLE, UINT, WPARAM, LPARAM);
 WINAPI BOOL user32_DestroyWindow(HANDLE hwnd);
 WINAPI BOOL user32_ShowWindow(HANDLE hwnd, int cmd);
 static LRESULT WINAPI static_proc(HANDLE, UINT, WPARAM, LPARAM);
+static LRESULT WINAPI msgbox_proc(HANDLE, UINT, WPARAM, LPARAM);
 
 static ATOM class_add(const WNDCLASSEXW *wc, int unicode)
 {
@@ -329,6 +330,7 @@ static void builtins(void)
     done = 1;
     builtin_class("BUTTON", button_proc, 15);   /* COLOR_BTNFACE */
     builtin_class("STATIC", static_proc, 15);
+    builtin_class("#32770", msgbox_proc, 15);   /* the dialog class: MessageBox */
 }
 
 WINAPI ATOM user32_RegisterClassExW(const WNDCLASSEXW *wc)
@@ -2931,6 +2933,8 @@ WINAPI LRESULT user32_DefWindowProcA(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp
 /* ---- the built-in controls: BUTTON and STATIC ---- */
 
 extern WINAPI int gdi32_SetBkMode(HANDLE, int);
+extern WINAPI BOOL gdi32_GetTextExtentPoint32W(HANDLE, const WCHAR *, int, SIZE *);
+int crt_korean(void);
 extern WINAPI COLORREF gdi32_SetTextColor(HANDLE, COLORREF);
 extern WINAPI HANDLE gdi32_SelectObject(HANDLE, HANDLE);
 extern WINAPI int user32_DrawTextW(HANDLE, const WCHAR *, int, RECT *, UINT);
@@ -3365,4 +3369,288 @@ WINAPI BOOL user32_SubtractRect(RECT *d, const RECT *a, const RECT *b)
     if (rect_empty_r(&r)) r = (RECT){ 0, 0, 0, 0 };
     *d = r;
     return !rect_empty_r(d);
+}
+
+/* ---- MessageBox as a window ----
+ *
+ * A box of its own class ("#32770", the dialog class) with the text, an
+ * icon drawn with GDI and one button per answer.  MessageBox runs its own
+ * message loop until an answer is chosen, as Windows does: other windows
+ * of the program keep getting their messages, the owner is disabled
+ * meanwhile.  Enter picks the default button, Esc cancels when there is
+ * a way to, the arrow keys and Tab move between buttons, and a button's
+ * underlined letter picks it. */
+
+extern WINAPI HANDLE gdi32_SelectObject(HANDLE, HANDLE);
+extern WINAPI HANDLE gdi32_CreatePen(int, int, COLORREF);
+extern WINAPI BOOL gdi32_Ellipse(HANDLE, int, int, int, int);
+extern WINAPI BOOL gdi32_Polygon(HANDLE, const POINT *, int);
+extern WINAPI COLORREF gdi32_SetTextColor(HANDLE, COLORREF);
+extern WINAPI int gdi32_SetBkMode(HANDLE, int);
+
+#define MB_TYPEMASK 0x0F
+#define MB_ICONMASK 0xF0
+#define MB_DEFMASK 0xF00
+#define IDOK 1
+#define IDCANCEL 2
+#define IDABORT 3
+#define IDRETRY 4
+#define IDIGNORE 5
+#define IDYES 6
+#define IDNO 7
+#define IDTRYAGAIN 10
+#define IDCONTINUE 11
+#define DT_WORDBREAK 0x10
+#define DT_CALCRECT_ 0x400
+#define DT_NOPREFIX 0x800
+#define MSGBOX_TEXT_MAX 420                     /* widest line of text, pixels */
+
+typedef struct {
+    int ids[3], n, focus, cancel;           /* cancel: the id Esc and the close box give, 0 none */
+    int result, icon;
+    const WCHAR *text;
+    RECT text_rc, btn[3];
+} msgbox;
+
+static __thread msgbox *box_now;
+
+static const char *button_label(int id, int ko)
+{
+    switch (id) {
+    case IDOK: return ko ? "확인" : "OK";
+    case IDCANCEL: return ko ? "취소" : "Cancel";
+    case IDABORT: return ko ? "중단(&A)" : "&Abort";
+    case IDRETRY: return ko ? "다시 시도(&R)" : "&Retry";
+    case IDIGNORE: return ko ? "무시(&I)" : "&Ignore";
+    case IDYES: return ko ? "예(&Y)" : "&Yes";
+    case IDNO: return ko ? "아니요(&N)" : "&No";
+    case IDTRYAGAIN: return ko ? "다시 시도(&T)" : "&Try Again";
+    case IDCONTINUE: return ko ? "계속(&C)" : "&Continue";
+    }
+    return "?";
+}
+
+/* the letter after '&' in a label, upper case, 0 for none */
+static int mnemonic(const char *label)
+{
+    const char *p = strchr(label, '&');
+    if (!p || !p[1]) return 0;
+    int c = (unsigned char)p[1];
+    return c >= 'a' && c <= 'z' ? c - 32 : c;
+}
+
+static void box_icon(HANDLE dc, int kind, int x, int y)
+{
+    int s = 32;
+    if (!kind) return;
+    HANDLE pen = gdi32_CreatePen(0, 1, kind == 1 ? 0x0000a0 : kind == 3 ? 0x0090c0 : 0xa04000);
+    HANDLE br = gdi32_CreateSolidBrush(kind == 1 ? 0x2020d0 : kind == 3 ? 0x20d0f0 : 0xd07020);
+    HANDLE op = gdi32_SelectObject(dc, pen), ob = gdi32_SelectObject(dc, br);
+    if (kind == 3) {
+        POINT tri[3] = { { x + s / 2, y }, { x + s, y + s - 2 }, { x, y + s - 2 } };
+        gdi32_Polygon(dc, tri, 3);
+    } else {
+        gdi32_Ellipse(dc, x, y, x + s, y + s);
+    }
+    gdi32_SelectObject(dc, op);
+    gdi32_SelectObject(dc, ob);
+    gdi32_DeleteObject(pen);
+    gdi32_DeleteObject(br);
+    /* the sign in it, in the font: x, ?, ! or i */
+    static const WCHAR signs[5][2] = { { 0 }, { 'X', 0 }, { '?', 0 }, { '!', 0 }, { 'i', 0 } };
+    gdi32_SetBkMode(dc, 1);
+    gdi32_SetTextColor(dc, kind == 3 ? 0x000000 : 0xffffff);
+    RECT r = { x, y + (kind == 3 ? 6 : 0), x + s, y + s };
+    user32_DrawTextW(dc, signs[kind], 1, &r, 0x25 | DT_NOPREFIX);
+}
+
+static LRESULT WINAPI msgbox_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    msgbox *b = box_now;
+    wnd *w = W(hwnd);
+    if (!b || !w) return user32_DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HANDLE dc = user32_BeginPaint(hwnd, &ps);
+        /* a white band for the text above the buttons' grey, like Windows */
+        RECT band = { 0, 0, w->cw, b->btn[0].top - 12 };
+        gdi_fill_rect(dc, &band, gdi_stock_brush(0));
+        box_icon(dc, b->icon, 20, 18);
+        gdi32_SetBkMode(dc, 1);
+        gdi32_SetTextColor(dc, 0);
+        RECT tr = b->text_rc;
+        user32_DrawTextW(dc, b->text, -1, &tr, DT_WORDBREAK | DT_NOPREFIX);
+        /* the focused button gets a dark frame around it */
+        RECT f = b->btn[b->focus];
+        frame3d(dc, (RECT){ f.left - 2, f.top - 2, f.right + 2, f.bottom + 2 }, 0x202020, 0x202020);
+        user32_EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = (int)(wp & 0xffff);
+        for (int i = 0; i < b->n; i++)
+            if (b->ids[i] == id) b->result = id;
+        return 0;
+    }
+    case WM_KEYDOWN: {
+        int ko = crt_korean();
+        if (wp == VK_RETURN || wp == ' ') {
+            b->result = b->ids[b->focus];
+        } else if (wp == VK_ESCAPE) {
+            if (b->cancel) b->result = b->cancel;
+        } else if (wp == 0x09 || wp == 0x27 || wp == 0x28) {          /* Tab, right, down */
+            b->focus = (b->focus + 1) % b->n;
+            user32_InvalidateRect(hwnd, NULL, FALSE);
+        } else if (wp == 0x25 || wp == 0x26) {                          /* left, up */
+            b->focus = (b->focus + b->n - 1) % b->n;
+            user32_InvalidateRect(hwnd, NULL, FALSE);
+        } else {
+            for (int i = 0; i < b->n; i++)
+                if ((int)wp == mnemonic(button_label(b->ids[i], ko))) b->result = b->ids[i];
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (b->cancel) b->result = b->cancel;
+        return 0;
+    }
+    return user32_DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* Show a message box and wait for the answer.  -1: no box to show here
+ * (a console program without a window system), so the caller asks on
+ * the console instead. */
+int gui_message_box(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT type)
+{
+    gui_lock();
+    int have = dw_ok();
+    gui_unlock();
+    if (!have && w64_image.subsystem != 2) return -1;
+    if (box_now) return -1;                         /* one at a time per thread */
+    builtins();
+    msgbox b;
+    memset(&b, 0, sizeof b);
+    static const WCHAR empty[1] = { 0 };
+    b.text = text ? text : empty;
+    switch (type & MB_TYPEMASK) {
+    case 1: b.ids[0] = IDOK, b.ids[1] = IDCANCEL, b.n = 2, b.cancel = IDCANCEL; break;
+    case 2: b.ids[0] = IDABORT, b.ids[1] = IDRETRY, b.ids[2] = IDIGNORE, b.n = 3; break;
+    case 3: b.ids[0] = IDYES, b.ids[1] = IDNO, b.ids[2] = IDCANCEL, b.n = 3, b.cancel = IDCANCEL; break;
+    case 4: b.ids[0] = IDYES, b.ids[1] = IDNO, b.n = 2; break;
+    case 5: b.ids[0] = IDRETRY, b.ids[1] = IDCANCEL, b.n = 2, b.cancel = IDCANCEL; break;
+    case 6: b.ids[0] = IDCANCEL, b.ids[1] = IDTRYAGAIN, b.ids[2] = IDCONTINUE, b.n = 3, b.cancel = IDCANCEL; break;
+    default: b.ids[0] = IDOK, b.n = 1, b.cancel = IDOK; break;
+    }
+    int def = (int)(type & MB_DEFMASK) >> 8;
+    b.focus = def < b.n ? def : 0;
+    switch (type & MB_ICONMASK) {
+    case 0x10: b.icon = 1; break;                   /* MB_ICONERROR */
+    case 0x20: b.icon = 2; break;                   /* MB_ICONQUESTION */
+    case 0x30: b.icon = 3; break;                   /* MB_ICONWARNING */
+    case 0x40: b.icon = 4; break;                   /* MB_ICONINFORMATION */
+    }
+    int ko = crt_korean();
+
+    /* measure the text with the font a window's DC starts with */
+    HANDLE sdc = gdi_window_dc(NULL, 0, NULL);
+    RECT tr = { 0, 0, MSGBOX_TEXT_MAX, 0 };
+    user32_DrawTextW(sdc, b.text, -1, &tr, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT_);
+    int bw = 88, bh = 26, gap = 10;
+    for (int i = 0; i < b.n; i++) {
+        WCHAR lw[40];
+        const char *l = button_label(b.ids[i], ko);
+        int k = 0;
+        for (const unsigned char *p = (const unsigned char *)l; *p && k < 39;) {
+            uint32_t c = *p++;
+            if (c >= 0xe0 && p[0] && p[1]) c = (c & 15) << 12 | (p[0] & 63) << 6 | (p[1] & 63), p += 2;
+            else if (c >= 0xc0 && p[0]) c = (c & 31) << 6 | (p[0] & 63), p += 1;
+            if (c != '&') lw[k++] = (WCHAR)c;
+        }
+        SIZE sz;
+        if (gdi32_GetTextExtentPoint32W(sdc, lw, k, &sz) && sz.cx + 24 > bw) bw = sz.cx + 24;
+    }
+    gdi_release_dc(sdc);
+    int icon_w = b.icon ? 32 + 16 : 0;
+    int text_w = tr.right - tr.left, text_h = tr.bottom - tr.top;
+    if (text_h < 16) text_h = 16;
+    int band_h = (text_h > 32 ? text_h : 32) + 2 * 20;
+    int buttons_w = b.n * bw + (b.n - 1) * gap;
+    int cw = 20 + icon_w + text_w + 24;
+    if (cw < buttons_w + 2 * 16) cw = buttons_w + 2 * 16;
+    if (cw < 240) cw = 240;
+    int ch = band_h + 12 + bh + 12;
+    b.text_rc = (RECT){ 20 + icon_w, 20 + (text_h < 32 && b.icon ? (32 - text_h) / 2 : 0), 20 + icon_w + text_w + 4,
+                        20 + text_h + 32 };
+    int x0 = cw - 16 - buttons_w;
+    for (int i = 0; i < b.n; i++)
+        b.btn[i] = (RECT){ x0 + i * (bw + gap), band_h + 12, x0 + i * (bw + gap) + bw, band_h + 12 + bh };
+
+    /* the window: caption and close box, not resizable */
+    static const WCHAR cls[] = { '#', '3', '2', '7', '7', '0', 0 };
+    static const WCHAR err_ko[] = { 0xc624, 0xb958, 0 }, err_en[] = { 'E', 'r', 'r', 'o', 'r', 0 };
+    const WCHAR *title = caption ? caption : ko ? err_ko : err_en;
+    DWORD style = WS_POPUP | WS_CAPTION | 0x00080000u;     /* WS_SYSMENU */
+    RECT wr = { 0, 0, cw, ch };
+    user32_AdjustWindowRectEx(&wr, style, FALSE, 0);
+    int sw, sh;
+    gui_screen_size(&sw, &sh);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    box_now = &b;
+    HANDLE hwnd = create_window(0, cls, title, style, (sw - ww) / 2, (sh - wh) / 2, ww, wh, owner, NULL, NULL, NULL);
+    if (!hwnd) {
+        box_now = NULL;
+        return -1;
+    }
+    static const WCHAR btn_cls[] = { 'B', 'U', 'T', 'T', 'O', 'N', 0 };
+    for (int i = 0; i < b.n; i++) {
+        WCHAR lw[40];
+        const char *l = button_label(b.ids[i], ko);
+        int k = 0;
+        for (const unsigned char *p = (const unsigned char *)l; *p && k < 39;) {
+            uint32_t c = *p++;
+            if (c >= 0xe0 && p[0] && p[1]) c = (c & 15) << 12 | (p[0] & 63) << 6 | (p[1] & 63), p += 2;
+            else if (c >= 0xc0 && p[0]) c = (c & 31) << 6 | (p[0] & 63), p += 1;
+            lw[k++] = (WCHAR)c;
+        }
+        lw[k] = 0;
+        create_window(0, btn_cls, lw, WS_CHILD | WS_VISIBLE, b.btn[i].left, b.btn[i].top, bw, bh, hwnd,
+                      (HANDLE)(uintptr_t)b.ids[i], NULL, NULL);
+    }
+    int owner_on = owner && user32_IsWindowEnabled(owner);
+    if (owner_on) user32_EnableWindow(owner, FALSE);
+    user32_ShowWindow(hwnd, 5);                     /* SW_SHOW */
+    user32_SetFocus(hwnd);
+
+    MSG m;
+    int quit = 0, quit_code = 0;
+    while (!b.result) {
+        BOOL r = user32_GetMessageW(&m, NULL, 0, 0);
+        if (r == 0) {                               /* WM_QUIT: answer as cancel and pass it on */
+            quit = 1;
+            quit_code = (int)m.wParam;
+            b.result = b.cancel ? b.cancel : b.ids[b.focus];
+            break;
+        }
+        if (r < 0) break;
+        /* keys typed into the box's buttons are the box's */
+        if (m.message == WM_KEYDOWN && m.hwnd != hwnd && user32_GetParent(m.hwnd) == hwnd) m.hwnd = hwnd;
+        user32_TranslateMessage(&m);
+        user32_DispatchMessageW(&m);
+    }
+    if (owner_on) user32_EnableWindow(owner, TRUE);
+    user32_DestroyWindow(hwnd);
+    box_now = NULL;
+    if (owner && user32_IsWindow(owner)) user32_SetFocus(owner);
+    if (quit) user32_PostQuitMessage(quit_code);
+    return b.result ? b.result : b.cancel ? b.cancel : IDOK;
+}
+
+/* WaitForInputIdle: Windows waits until a new GUI program first waits
+ * for input.  A launcher calls it before waiting for its child; here the
+ * child's first window has no such moment to wait for, and a console
+ * child returns at once on Windows too, so this doesn't wait. */
+WINAPI DWORD user32_WaitForInputIdle(HANDLE process, DWORD ms)
+{
+    return 0;
 }

@@ -548,7 +548,8 @@ HOST_EXES  ?= \
 	clipboard=$(call PE_FIND,/opt/*/node_modules/clipboardy/fallbacks/windows/clipboard_x86_64.exe /usr/lib/node_modules/clipboardy/fallbacks/windows/clipboard_x86_64.exe) \
 	fastlist=$(call PE_FIND,/opt/*/node_modules/pnpm/dist/vendor/fastlist-*-x64.exe /usr/lib/node_modules/pnpm/dist/vendor/fastlist-*-x64.exe) \
 	cli=$(call PE_FIND,/usr/lib/python3*/site-packages/setuptools/cli-64.exe /usr/lib/python3/dist-packages/setuptools/cli-64.exe /opt/*/platform/*/lib/python3*/site-packages/setuptools/cli-64.exe) \
-	t64=$(call PE_FIND,/usr/lib/python3/dist-packages/pip/_vendor/distlib/t64.exe /root/.local/share/uv/tools/*/lib/python3*/site-packages/distlib/t64.exe /opt/*/platform/*/lib/python3*/site-packages/pip/_vendor/distlib/t64.exe)
+	t64=$(call PE_FIND,/usr/lib/python3/dist-packages/pip/_vendor/distlib/t64.exe /root/.local/share/uv/tools/*/lib/python3*/site-packages/distlib/t64.exe /opt/*/platform/*/lib/python3*/site-packages/pip/_vendor/distlib/t64.exe) \
+	w64=$(call PE_FIND,/usr/lib/python3/dist-packages/pip/_vendor/distlib/w64.exe /root/.local/share/uv/tools/*/lib/python3*/site-packages/distlib/w64.exe /opt/*/platform/*/lib/python3*/site-packages/pip/_vendor/distlib/w64.exe)
 
 $(PE_DIR)/%.lib: user/w64/test/%.def
 	@mkdir -p $(dir $@)

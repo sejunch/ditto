@@ -52,6 +52,8 @@ tools on the build machine; none is shipped with Ditto):
   - t64=        distlib's t64.exe launcher: runs the #! command stored
                 after it in the same file, here sh.exe, which it finds as
                 Ditto's sh.
+  - w64=        the same launcher without a console (a GUI-subsystem
+                program): its child writes a file, the status comes back.
 
 The .exe files are run by name, as any program; the kernel hands them to
 /bin/winrun.
@@ -122,7 +124,7 @@ def main():
             exe = os.path.join(root, name + ".exe")
             with open(path, "rb") as f:
                 data = f.read()
-            if name == "t64":
+            if name in ("t64", "w64"):
                 # t64 runs the #! line stored after it; a zip follows, as
                 # distlib writes it (the launcher looks for its end record)
                 import io
@@ -130,7 +132,11 @@ def main():
                 z = io.BytesIO()
                 with zipfile.ZipFile(z, "w") as zf:
                     zf.writestr("__main__.py", "print('t64')\n")
-                data += b'#!sh.exe -c "echo t64: $2 $3; exit 6" x\n' + z.getvalue()
+                if name == "t64":
+                    data += b'#!sh.exe -c "echo t64: $2 $3; exit 6" x\n' + z.getvalue()
+                else:
+                    # the windowless launcher: its child writes a file
+                    data += b'#!sh.exe -c "echo w64: $2 $3 > /tmp/w64.out; exit 9" x\n' + z.getvalue()
             with open(exe, "wb") as f:
                 f.write(data)
             os.chmod(exe, 0o755)
@@ -251,11 +257,11 @@ def main():
                 out, st = vm.run("/mnt/guicheck.exe", 300)
                 last = out.strip().splitlines()[-1] if out.strip() else ""
                 passed = out.count("통과:")
-                if st == 0 and "실패 0개" in last and passed >= 60:
-                    ok(f"guicheck.exe (windows, messages, SendInput, timers, GDI drawing read back): {passed} checks passed")
+                if st == 0 and "실패 0개" in last and passed >= 71:
+                    ok(f"guicheck.exe (windows, messages, SendInput, timers, GDI drawing read back, MessageBox): {passed} checks passed")
                 else:
                     fail(f"guicheck.exe (status {st})", out)
-            for name in ("clipboard", "fastlist", "cli", "t64"):
+            for name in ("clipboard", "fastlist", "cli", "t64", "w64"):
                 if name not in EXTRA:
                     print(f"petest: {name}.exe not found; skipped")
             if "clipboard" in EXTRA:
@@ -279,6 +285,12 @@ def main():
                     ok("cli.exe runs cli-script.py with the #! interpreter, and passes on its status")
                 else:
                     fail("cli.exe", out)
+            if "w64" in EXTRA:
+                out, st = vm.run("rm -f /tmp/w64.out; /mnt/w64.exe 둘 'd e'; echo \"status $?\"; cat /tmp/w64.out")
+                if out.strip().splitlines() == ["status 9", "w64: 둘 d e"]:
+                    ok("w64.exe (windowless launcher, a GUI-subsystem program) runs the #! command after it")
+                else:
+                    fail("w64.exe", out)
             if "t64" in EXTRA:
                 out, st = vm.run("/mnt/t64.exe 하나 'b c'; echo \"status $?\"")
                 if out.strip().splitlines() == ["t64: 하나 b c", "status 6"]:

@@ -67,3 +67,6 @@ IsDlgButtonChecked
 OffsetRect
 IntersectRect
 MsgWaitForMultipleObjects
+MessageBoxA
+GetClassNameW
+IsWindowEnabled

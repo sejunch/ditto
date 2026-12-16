@@ -222,6 +222,17 @@ typedef struct {
 #define VK_CONTROL 0x11
 #define VK_MENU 0x12
 #define VK_ESCAPE 0x1B
+
+#define MB_OK 0x00
+#define MB_OKCANCEL 0x01
+#define MB_YESNO 0x04
+#define MB_ICONERROR 0x10
+#define MB_ICONQUESTION 0x20
+#define MB_DEFBUTTON2 0x100
+#define IDOK 1
+#define IDCANCEL 2
+#define IDYES 6
+#define IDNO 7
 #define VK_SPACE 0x20
 #define VK_LEFT 0x25
 #define VK_UP 0x26
@@ -325,6 +336,9 @@ IMP int WINAPI GetSystemMetrics(int);
 IMP DWORD WINAPI GetSysColor(int);
 IMP HBRUSH WINAPI GetSysColorBrush(int);
 IMP int WINAPI MessageBoxW(HWND, LPCWSTR, LPCWSTR, UINT);
+IMP int WINAPI MessageBoxA(HWND, const char *, const char *, UINT);
+IMP int WINAPI GetClassNameW(HWND, LPWSTR, int);
+IMP BOOL WINAPI IsWindowEnabled(HWND);
 IMP BOOL WINAPI IsDlgButtonChecked(HWND, int);
 IMP DWORD WINAPI MsgWaitForMultipleObjects(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
 IMP BOOL WINAPI OffsetRect(RECT *, int, int);
