@@ -392,6 +392,7 @@ typedef struct glctx {
     /* textures */
     texture *tex;
     int ntex;
+    int *tex_slot, ntex_slot;           /* name -> index + 1 for small names, checked on use */
     GLuint bound;                       /* 0: the default texture */
     texture tex0;
     int tex1d;                          /* GL_TEXTURE_1D: on (GL_TEXTURE_2D comes first) */
@@ -751,12 +752,35 @@ static void fit(void)
 
 /* ---- textures ---- */
 
+static void tex_slot_set(glctx *g, GLuint name, int i)
+{
+    if (name >= 65536) return;
+    if (name >= (GLuint)g->ntex_slot) {
+        int n = g->ntex_slot ? g->ntex_slot : 256;
+        while ((GLuint)n <= name) n *= 2;
+        int *s = realloc(g->tex_slot, (size_t)n * sizeof *s);
+        if (!s) return;
+        memset(s + g->ntex_slot, 0, (size_t)(n - g->ntex_slot) * sizeof *s);
+        g->tex_slot = s, g->ntex_slot = n;
+    }
+    g->tex_slot[name] = i + 1;
+}
+
 static texture *tex_find(GLuint name, int make)
 {
     glctx *g = C->share ? C->share : C;
     if (!name) return &C->tex0;
+    /* GLQuake binds a texture thousands of times a frame: look the name up
+     * directly, the table only a hint that the scan below fills */
+    if (name < (GLuint)g->ntex_slot) {
+        int k = g->tex_slot[name] - 1;
+        if (k >= 0 && k < g->ntex && g->tex[k].used && g->tex[k].name == name) return &g->tex[k];
+    }
     for (int i = 0; i < g->ntex; i++)
-        if (g->tex[i].used && g->tex[i].name == name) return &g->tex[i];
+        if (g->tex[i].used && g->tex[i].name == name) {
+            tex_slot_set(g, name, i);
+            return &g->tex[i];
+        }
     if (!make) return NULL;
     int k = -1;
     for (int i = 0; i < g->ntex; i++)
@@ -774,6 +798,7 @@ static texture *tex_find(GLuint name, int make)
     t->used = 1;
     t->name = name;
     tex_defaults(t);
+    tex_slot_set(g, name, k);
     return t;
 }
 
@@ -1832,6 +1857,15 @@ enum { SPAN = 16 };
 
 static int exact_only = -1;             /* DITTO_GL_EXACT=1: every pixel on the exact path */
 
+/* whether a unit's texture and environment can be read on the fast road */
+static int fast_unit(const texture *t, GLenum mode, float lod_bias, int second)
+{
+    if (mode != GL_MODULATE && mode != GL_REPLACE && !(second && (mode == GL_BLEND || mode == GL_ADD))) return 0;
+    if (!plain_sampling(t) || lod_bias != 0) return 0;
+    int w = t->lv[0].w, h = t->lv[0].h;
+    return !(w & (w - 1) || h & (h - 1));
+}
+
 static int fast_ok(const texture *t)
 {
     if (exact_only < 0) {
@@ -1840,22 +1874,18 @@ static int fast_ok(const texture *t)
     }
     if (exact_only) return 0;
     if (color_sum()) return 0;
-    if (C->stencil_test || C->t1 || C->poly_stipple_on || C->logic_on) return 0;
-    if (C->alpha_test || !(C->color_mask[0] & C->color_mask[1] & C->color_mask[2] & C->color_mask[3])) return 0;
-    if (C->depth_test && C->depth_func != GL_LESS && C->depth_func != GL_LEQUAL && C->depth_func != GL_ALWAYS) return 0;
+    if (C->stencil_test || C->poly_stipple_on || C->logic_on) return 0;
+    if (!(C->color_mask[0] & C->color_mask[1] & C->color_mask[2] & C->color_mask[3])) return 0;
     if (C->blend && (C->blend_eq != 0x8006 || C->blend_eq_a != 0x8006 || C->blend_src_a != C->blend_src ||
                      C->blend_dst_a != C->blend_dst))
         return 0;
     if (C->blend && !(C->blend_src == GL_ONE && C->blend_dst == GL_ONE) &&
         !(C->blend_src == GL_SRC_ALPHA && C->blend_dst == GL_ONE_MINUS_SRC_ALPHA))
         return 0;
-    if (!t) return 1;
-    if (C->env_mode != GL_MODULATE && C->env_mode != GL_REPLACE) return 0;
-    if (!plain_sampling(t) || C->env_lod_bias != 0) return 0;
-    if (t->min == GL_LINEAR_MIPMAP_LINEAR || t->min == GL_NEAREST_MIPMAP_LINEAR) return 0;
-    int w = t->lv[0].w, h = t->lv[0].h;
-    if (w & (w - 1) || h & (h - 1)) return 0;
-    return 1;
+    if (!t) return !C->t1;
+    if (!fast_unit(t, C->env_mode, C->env_lod_bias, 0)) return 0;
+    /* a second unit (GLQuake's light maps): MODULATE, REPLACE, BLEND or ADD */
+    return !C->t1 || fast_unit(C->t1, C->other.env_mode, C->other.env_lod_bias, 1);
 }
 
 /* four texels mixed by fx, fy (0..255), two channels at a time */
@@ -1881,11 +1911,14 @@ typedef struct {
     const texture *t;
     float tw, th, S_x, S_y, T_x, T_y, W_x, W_y;
     int top;                            /* the texture's smallest level */
+    const texture *t1;                  /* unit 1, or NULL */
+    float tw1, th1, S1_x, S1_y, T1_x, T1_y;
+    int top1;
 } tri_setup;
 
 /* the attributes at a pixel whose edge values are e (rho: only if asked) */
 typedef struct {
-    float z, c[4], fog, s, t, rho;
+    float z, c[4], fog, s, t, rho, s1, t1, rho1;
 } attrs;
 
 static void attrs_at(const tri_setup *ts, const int64_t e[3], attrs *a, int want_rho)
@@ -1914,6 +1947,19 @@ static void attrs_at(const tri_setup *ts, const int64_t e[3], attrs *a, int want
             a->rho = ax > ay ? ax : ay;     /* squared */
         }
     }
+    a->s1 = a->t1 = a->rho1 = 0;
+    if (ts->t1) {
+        float S = l0 * v[0]->s1 * ts->iw[0] + l1 * v[1]->s1 * ts->iw[1] + l2 * v[2]->s1 * ts->iw[2];
+        float T = l0 * v[0]->t1 * ts->iw[0] + l1 * v[1]->t1 * ts->iw[1] + l2 * v[2]->t1 * ts->iw[2];
+        a->s1 = S * r, a->t1 = T * r;
+        if (want_rho) {
+            float r2 = r * r;
+            float dsx = (ts->S1_x * W - S * ts->W_x) * r2 * ts->tw1, dtx = (ts->T1_x * W - T * ts->W_x) * r2 * ts->th1;
+            float dsy = (ts->S1_y * W - S * ts->W_y) * r2 * ts->tw1, dty = (ts->T1_y * W - T * ts->W_y) * r2 * ts->th1;
+            float ax = dsx * dsx + dtx * dtx, ay = dsy * dsy + dty * dty;
+            a->rho1 = ax > ay ? ax : ay;
+        }
+    }
 }
 
 static int fix16(float v, int max)
@@ -1932,6 +1978,99 @@ static int level_of(float rho2, int top)
     return l;
 }
 
+/* how one unit reads its texture along a piece of n pixels */
+typedef struct {
+    const level *lv;
+    int linear, mw, mh, rep_s, rep_t;
+    int64_t u, du, v, dv;
+} span_tex;
+
+static void span_level(span_tex *o, const texture *t, int l, int linear, float s0, float t0, float s1, float t1, int n)
+{
+    o->linear = linear;
+    o->lv = &t->lv[l];
+    o->mw = o->lv->w - 1, o->mh = o->lv->h - 1;
+    o->rep_s = t->wrap_s == GL_REPEAT, o->rep_t = t->wrap_t == GL_REPEAT;
+    float fw = (float)o->lv->w * 65536.0f, fh = (float)o->lv->h * 65536.0f;
+    o->u = llrintf(s0 * fw), o->v = llrintf(t0 * fh);
+    o->du = (llrintf(s1 * fw) - o->u) / n, o->dv = (llrintf(t1 * fh) - o->v) / n;
+    if (o->linear) o->u -= 32768, o->v -= 32768;
+}
+
+/* sets o (and o2 when two levels are mixed); answers o2's weight, 0..256 */
+static int span_setup(span_tex *o, span_tex *o2, const texture *t, int top, float rho, float s0, float t0, float s1,
+                      float t1, int n)
+{
+    if (rho <= 1.0f) {
+        span_level(o, t, 0, t->mag == GL_LINEAR, s0, t0, s1, t1, n);
+    } else if (t->min == GL_NEAREST_MIPMAP_LINEAR || t->min == GL_LINEAR_MIPMAP_LINEAR) {
+        /* between two levels, as the exact path: lod = log2(rho) */
+        int lin = t->min == GL_LINEAR_MIPMAP_LINEAR;
+        float lod = 0.5f * log2f(rho);
+        int l0 = (int)lod;
+        if (l0 >= top) {
+            span_level(o, t, top, lin, s0, t0, s1, t1, n);
+            return 0;
+        }
+        int w = (int)((lod - l0) * 256.0f + 0.5f);
+        span_level(o, t, l0, lin, s0, t0, s1, t1, n);
+        if (w <= 0) return 0;
+        span_level(o2, t, l0 + 1, lin, s0, t0, s1, t1, n);
+        return w;
+    } else if (mipmapped(t->min)) {
+        span_level(o, t, level_of(rho, top), t->min == GL_LINEAR_MIPMAP_NEAREST, s0, t0, s1, t1, n);
+    } else {
+        span_level(o, t, 0, t->min == GL_LINEAR, s0, t0, s1, t1, n);
+    }
+    return 0;
+}
+
+/* a + (b - a) * w / 256 per channel */
+static inline uint32_t lerp4(uint32_t a, uint32_t b, int w)
+{
+    uint32_t rb = a & 0x00FF00FF, ag = a >> 8 & 0x00FF00FF;
+    uint32_t rb2 = b & 0x00FF00FF, ag2 = b >> 8 & 0x00FF00FF;
+    rb = (rb * (uint32_t)(256 - w) + rb2 * (uint32_t)w + 0x00800080) >> 8 & 0x00FF00FF;
+    ag = (ag * (uint32_t)(256 - w) + ag2 * (uint32_t)w + 0x00800080) & 0xFF00FF00;
+    return rb | ag;
+}
+
+/* the texel at the piece's current point */
+static inline uint32_t span_fetch(const span_tex *o)
+{
+    int ix = (int)(o->u >> 16), iy = (int)(o->v >> 16), mw = o->mw, mh = o->mh;
+    const level *lv = o->lv;
+    if (o->linear) {
+        int ix1 = ix + 1, iy1 = iy + 1;
+        if (o->rep_s)
+            ix &= mw, ix1 &= mw;
+        else
+            ix = ix < 0 ? 0 : ix > mw ? mw : ix, ix1 = ix1 < 0 ? 0 : ix1 > mw ? mw : ix1;
+        if (o->rep_t)
+            iy &= mh, iy1 &= mh;
+        else
+            iy = iy < 0 ? 0 : iy > mh ? mh : iy, iy1 = iy1 < 0 ? 0 : iy1 > mh ? mh : iy1;
+        const uint32_t *r0 = lv->px + (size_t)iy * lv->w, *r1 = lv->px + (size_t)iy1 * lv->w;
+        return bilerp(r0[ix], r0[ix1], r1[ix], r1[ix1], (uint32_t)(o->u >> 8) & 255, (uint32_t)(o->v >> 8) & 255);
+    }
+    if (o->rep_s)
+        ix &= mw;
+    else
+        ix = ix < 0 ? 0 : ix > mw ? mw : ix;
+    if (o->rep_t)
+        iy &= mh;
+    else
+        iy = iy < 0 ? 0 : iy > mh ? mh : iy;
+    return lv->px[(size_t)iy * lv->w + ix];
+}
+
+/* a * b / 255, rounded, for a and b in 0..255 */
+static inline int mul255(int a, int b)
+{
+    int p = a * b + 128;
+    return (p + (p >> 8)) >> 8;
+}
+
 /* one run of a row, pixels x0 .. x1 - 1, its edge values at x0 being e:
  * pieces of up to SPAN pixels from one exact point to the next, the end
  * of a piece being the start of the next */
@@ -1940,13 +2079,20 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
     const texture *t = ts->t;
     uint32_t *crow = C->color + (size_t)y * C->w;
     uint32_t *drow = C->depth + (size_t)y * C->w;
-    int ztest = C->depth_test && C->depth_func != GL_ALWAYS, zless = C->depth_func == GL_LESS;
+    int ztest = C->depth_test && C->depth_func != GL_ALWAYS;
+    GLenum zf = C->depth_func;
     int zwrite = C->depth_test && C->depth_write;
     int blend = !C->blend ? 0 : C->blend_src == GL_ONE ? 1 : 2;
     int fog = C->fog, replace = t && C->env_mode == GL_REPLACE;
+    const texture *t1 = ts->t1;
+    GLenum mode1 = t1 ? C->other.env_mode : 0;
+    int E[3];                           /* unit 1's environment colour, for BLEND */
+    for (int j = 0; j < 3; j++) E[j] = (int)(clamp01(C->other.env_color[j]) * 255 + 0.5f);
+    int atest = C->alpha_test && C->alpha_func != GL_ALWAYS;
+    GLenum afunc = C->alpha_func;
+    float aref = C->alpha_ref * 255.0f;
     int FR = (int)(clamp01(C->fog_color[0]) * 255 + 0.5f), FG = (int)(clamp01(C->fog_color[1]) * 255 + 0.5f);
     int FB = (int)(clamp01(C->fog_color[2]) * 255 + 0.5f);
-    int rep_s = t && t->wrap_s == GL_REPEAT, rep_t = t && t->wrap_t == GL_REPEAT;
     int64_t e[3] = { e_in[0], e_in[1], e_in[2] };
     uint64_t passed = 0;
     attrs a, b;
@@ -1955,66 +2101,45 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
         int n = x1 - x > SPAN ? SPAN : x1 - x;
         for (int i = 0; i < 3; i++) e[i] += ts->ex[i] * n;
         attrs_at(ts, e, &b, x + n < x1);
-        /* the level, and how it is read */
-        const level *lv = NULL;
-        int linear = 0, mw = 0, mh = 0;
-        int64_t u = 0, du = 0, vv = 0, dv = 0;
-        if (t) {
-            int l = 0;
-            if (a.rho <= 1.0f) {
-                linear = t->mag == GL_LINEAR;
-            } else if (mipmapped(t->min)) {
-                l = level_of(a.rho, ts->top);
-                linear = t->min == GL_LINEAR_MIPMAP_NEAREST;
-            } else {
-                linear = t->min == GL_LINEAR;
-            }
-            lv = &t->lv[l];
-            mw = lv->w - 1, mh = lv->h - 1;
-            float fw = (float)lv->w * 65536.0f, fh = (float)lv->h * 65536.0f;
-            u = llrintf(a.s * fw), vv = llrintf(a.t * fh);
-            du = (llrintf(b.s * fw) - u) / n, dv = (llrintf(b.t * fh) - vv) / n;
-            if (linear) u -= 32768, vv -= 32768;
-        }
+        /* the levels, and how they are read */
+        span_tex s0, s1, s0b, s1b;
+        int w0 = 0, w1 = 0;
+        if (t) w0 = span_setup(&s0, &s0b, t, ts->top, a.rho, a.s, a.t, b.s, b.t, n);
+        if (t1) w1 = span_setup(&s1, &s1b, t1, ts->top1, a.rho1, a.s1, a.t1, b.s1, b.t1, n);
         int cr = fix16(a.c[0], 65536), cg = fix16(a.c[1], 65536), cb = fix16(a.c[2], 65536), ca = fix16(a.c[3], 65536);
         int dcr = (fix16(b.c[0], 65536) - cr) / n, dcg = (fix16(b.c[1], 65536) - cg) / n;
         int dcb = (fix16(b.c[2], 65536) - cb) / n, dca = (fix16(b.c[3], 65536) - ca) / n;
         int f = fix16(a.fog, 65536), df = (fix16(b.fog, 65536) - f) / n;
         /* depth, 24 bits and 8 more below */
         int64_t z = llrintf(a.z * (float)DEPTH_MAX * 256.0f), dz = (llrintf(b.z * (float)DEPTH_MAX * 256.0f) - z) / n;
-        for (int k = 0; k < n; k++, z += dz, u += du, vv += dv, cr += dcr, cg += dcg, cb += dcb, ca += dca, f += df) {
+        for (int k = 0; k < n; k++, z += dz, cr += dcr, cg += dcg, cb += dcb, ca += dca, f += df) {
+            if (k) {
+                if (t) s0.u += s0.du, s0.v += s0.dv;
+                if (w0) s0b.u += s0b.du, s0b.v += s0b.dv;
+                if (t1) s1.u += s1.du, s1.v += s1.dv;
+                if (w1) s1b.u += s1b.du, s1b.v += s1b.dv;
+            }
             int px = x + k;
             int64_t zr = (z + 128) >> 8;
             uint32_t zz = zr < 0 ? 0 : zr > DEPTH_MAX ? DEPTH_MAX : (uint32_t)zr;
-            if (ztest && (zless ? zz >= drow[px] : zz > drow[px])) continue;
-            passed++;
+            if (ztest) {
+                uint32_t d = drow[px];
+                int ok;
+                switch (zf) {
+                case GL_LESS: ok = zz < d; break;
+                case GL_LEQUAL: ok = zz <= d; break;
+                case GL_GREATER: ok = zz > d; break;
+                case GL_GEQUAL: ok = zz >= d; break;
+                case GL_EQUAL: ok = zz == d; break;
+                case GL_NOTEQUAL: ok = zz != d; break;
+                default: ok = 0; break;
+                }
+                if (!ok) continue;
+            }
             int R, G, B, A;
             if (t) {
-                uint32_t tx;
-                int ix = (int)(u >> 16), iy = (int)(vv >> 16);
-                if (linear) {
-                    int ix1 = ix + 1, iy1 = iy + 1;
-                    if (rep_s)
-                        ix &= mw, ix1 &= mw;
-                    else
-                        ix = ix < 0 ? 0 : ix > mw ? mw : ix, ix1 = ix1 < 0 ? 0 : ix1 > mw ? mw : ix1;
-                    if (rep_t)
-                        iy &= mh, iy1 &= mh;
-                    else
-                        iy = iy < 0 ? 0 : iy > mh ? mh : iy, iy1 = iy1 < 0 ? 0 : iy1 > mh ? mh : iy1;
-                    const uint32_t *r0 = lv->px + (size_t)iy * lv->w, *r1 = lv->px + (size_t)iy1 * lv->w;
-                    tx = bilerp(r0[ix], r0[ix1], r1[ix], r1[ix1], (uint32_t)(u >> 8) & 255, (uint32_t)(vv >> 8) & 255);
-                } else {
-                    if (rep_s)
-                        ix &= mw;
-                    else
-                        ix = ix < 0 ? 0 : ix > mw ? mw : ix;
-                    if (rep_t)
-                        iy &= mh;
-                    else
-                        iy = iy < 0 ? 0 : iy > mh ? mh : iy;
-                    tx = lv->px[(size_t)iy * lv->w + ix];
-                }
+                uint32_t tx = span_fetch(&s0);
+                if (w0) tx = lerp4(tx, span_fetch(&s0b), w0);
                 if (replace) {
                     R = tx >> 16 & 255, G = tx >> 8 & 255, B = tx & 255, A = tx >> 24;
                 } else {
@@ -2027,12 +2152,31 @@ static void fast_run(const tri_setup *ts, int y, int x0, int x1, const int64_t e
                 R = (cr * 255 + 32768) >> 16, G = (cg * 255 + 32768) >> 16, B = (cb * 255 + 32768) >> 16;
                 A = (ca * 255 + 32768) >> 16;
             }
+            if (t1) {
+                uint32_t k1 = span_fetch(&s1);
+                if (w1) k1 = lerp4(k1, span_fetch(&s1b), w1);
+                int kR = k1 >> 16 & 255, kG = k1 >> 8 & 255, kB = k1 & 255, kA = k1 >> 24;
+                switch (mode1) {
+                case GL_REPLACE: R = kR, G = kG, B = kB, A = kA; break;
+                case GL_BLEND:
+                    R = mul255(R, 255 - kR) + mul255(E[0], kR), G = mul255(G, 255 - kG) + mul255(E[1], kG);
+                    B = mul255(B, 255 - kB) + mul255(E[2], kB), A = mul255(A, kA);
+                    break;
+                case GL_ADD:
+                    R += kR, G += kG, B += kB, A = mul255(A, kA);
+                    R = R > 255 ? 255 : R, G = G > 255 ? 255 : G, B = B > 255 ? 255 : B;
+                    break;
+                default: R = mul255(R, kR), G = mul255(G, kG), B = mul255(B, kB), A = mul255(A, kA); break;
+                }
+            }
             if (fog) {
                 int g = f < 0 ? 0 : f > 65536 ? 65536 : f;
                 R = (R * g + FR * (65536 - g) + 32768) >> 16;
                 G = (G * g + FG * (65536 - g) + 32768) >> 16;
                 B = (B * g + FB * (65536 - g) + 32768) >> 16;
             }
+            if (atest && !compare(afunc, (float)A, aref)) continue;
+            passed++;
             if (zwrite) drow[px] = zz;
             if (blend) {
                 uint32_t o = crow[px];
@@ -2135,11 +2279,14 @@ static void raster_tri(const vtx *a, const vtx *b, const vtx *c, int flat_col, c
     float tw = 0, th = 0, td = 0;
     if (t) tex_dims(t, &tw, &th, &td);
     int sum = color_sum();
-    if (fast_ok(t) && !proj) {
+    if (fast_ok(t) && !proj && !(t1 && proj1)) {
         tri_setup ts = { { v[0], v[1], v[2] }, { iw[0], iw[1], iw[2] }, inv, { ex[0], ex[1], ex[2] }, zoff, flat_col, fc,
-                         t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0 };
+                         t, tw, th, S_x, S_y, T_x, T_y, W_x, W_y, 0,
+                         t1, tw1, th1, S1_x, S1_y, T1_x, T1_y, 0 };
         if (t)
             while (ts.top + 1 < MAX_LEVELS && t->lv[ts.top + 1].px) ts.top++;
+        if (t1)
+            while (ts.top1 + 1 < MAX_LEVELS && t1->lv[ts.top1 + 1].px) ts.top1++;
         for (int y = by0; y < by1; y++) {
             int64_t e[3];
             int xs = bx0, xe = bx1;
@@ -2371,8 +2518,10 @@ static void report_raster(GLenum token)
 /* a triangle as given (clip coordinates), culled, clipped and filled */
 static unsigned outcode(const vtx *v)
 {
-    unsigned o = 0;
-    for (int p = 0; p < 6 + C->nuplane; p++)
+    float w = v->c[3];
+    unsigned o = (w + v->c[0] < 0) | (w - v->c[0] < 0) << 1 | (w + v->c[1] < 0) << 2 | (w - v->c[1] < 0) << 3 |
+                 (w + v->c[2] < 0) << 4 | (w - v->c[2] < 0) << 5;
+    for (int p = 6; p < 6 + C->nuplane; p++)
         if (plane(v, p) < 0) o |= 1u << p;
     return o;
 }
@@ -4263,11 +4412,25 @@ static uint32_t *unpack_image(int w, int h, GLenum format, GLenum type, const vo
         free(v);
         return out;
     }
-    int quick = format == GL_BGRA && type == GL_UNSIGNED_BYTE && !color_transfer_on();
+    int xfer = color_transfer_on();
+    int quick = format == GL_BGRA && type == GL_UNSIGNED_BYTE && !xfer;
+    int bytes = type == GL_UNSIGNED_BYTE && !xfer && (format == GL_RGBA || format == GL_RGB || format == GL_LUMINANCE);
     uint8_t tmp[16];
     for (int y = 0; y < h; y++) {
         if (quick) {                    /* already 0xAARRGGBB in memory */
             memcpy(out + (size_t)y * w, unpack_src(pixels, w, nc, ts, 0, y, tmp), (size_t)w * 4);
+            continue;
+        }
+        if (bytes) {                    /* a row of bytes, as GLQuake's light maps each frame */
+            const uint8_t *p = unpack_src(pixels, w, nc, ts, 0, y, tmp);
+            uint32_t *o = out + (size_t)y * w;
+            if (format == GL_RGBA)
+                for (int x = 0; x < w; x++, p += 4)
+                    o[x] = (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+            else if (format == GL_RGB)
+                for (int x = 0; x < w; x++, p += 3) o[x] = 0xff000000u | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+            else
+                for (int x = 0; x < w; x++) o[x] = 0xff000000u | (uint32_t)p[x] * 0x010101u;
             continue;
         }
         for (int x = 0; x < w; x++) out[(size_t)y * w + x] = to_argb(unpack_src(pixels, w, nc, ts, x, y, tmp), format, type);
@@ -7769,6 +7932,7 @@ WINAPI BOOL opengl32_wglDeleteContext(HANDLE ctx)
     for (int i = 0; i < g->nlists; i++) list_free(&g->lists[i]);
     list_free(&g->build);
     free(g->tex);
+    free(g->tex_slot);
     free(g->lists);
     free(g->color);
     free(g->front);

@@ -1048,6 +1048,155 @@ static void combine_checks(void)
 }
 
 
+/* ---- the fast rasterizer's cases: two units, alpha test, mipmaps mixed,
+ * every depth function (DITTO_GL_EXACT=1 gives the same answers) ---- */
+typedef void(WINAPI *PFMTC2F)(GLenum, GLfloat, GLfloat);
+
+/* a quad with both units' coordinates from 0 to 1 */
+static void mquad(PFMTC2F mtc, float x0, float y0, float x1, float y1)
+{
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0), mtc(X_TEXTURE1, 0, 0), glVertex2f(x0, y0);
+    glTexCoord2f(1, 0), mtc(X_TEXTURE1, 1, 0), glVertex2f(x1, y0);
+    glTexCoord2f(1, 1), mtc(X_TEXTURE1, 1, 1), glVertex2f(x1, y1);
+    glTexCoord2f(0, 1), mtc(X_TEXTURE1, 0, 1), glVertex2f(x0, y1);
+    glEnd();
+}
+
+static void fast_path_checks(void)
+{
+    PF1E active = (PF1E)gp("glActiveTexture");
+    PFMTC2F mtc = (PFMTC2F)gp("glMultiTexCoord2f");
+    if (!active || !mtc) {
+        check(0, "빠른 길: glActiveTexture, glMultiTexCoord2f");
+        return;
+    }
+
+    /* unit 0 a colour by REPLACE, unit 1 a grey light map by MODULATE, BLEND and ADD */
+    reset();
+    static const unsigned char base[4] = { 200, 100, 50, 255 }, grey[4] = { 128, 128, 128, 255 };
+    GLuint t0 = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, base);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    active(X_TEXTURE1);
+    GLuint t1 = tex2(1, 1, GL_RGBA, GL_UNSIGNED_BYTE, grey);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    mquad(mtc, 0, 0, 40, 20);
+    unsigned mod = px(20, 10);
+    static const float green[4] = { 0, 1, 0, 1 };
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, green);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_BLEND);
+    mquad(mtc, 40, 0, 80, 20);
+    unsigned bl = px(60, 10);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, 0x0104);   /* GL_ADD */
+    mquad(mtc, 80, 0, 120, 20);
+    unsigned add = px(100, 10);
+    report("modulate", mod, 0x643219);
+    report("blend", bl, 0x64B219);
+    report("add", add, 0xFFE4B2);
+    check(near(mod, 0x643219, 2) && near(bl, 0x64B219, 2) && near(add, 0xFFE4B2, 2),
+          "두 텍스처 유닛: 색 REPLACE 위에 빛 지도 MODULATE, BLEND, ADD");
+
+    /* alpha test with both units on: the clear half keeps the background */
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    active(X_TEXTURE0);
+    static const unsigned char half[8] = { 255, 0, 0, 0, 255, 0, 0, 255 };
+    GLuint ta = tex2(2, 1, GL_RGBA, GL_UNSIGNED_BYTE, half);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glClearColor(0, 0, 1, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    mquad(mtc, 0, 30, 40, 50);
+    unsigned clear_half = px(10, 40), solid_half = px(30, 40);
+    glAlphaFunc(GL_LESS, 0.5f);
+    mquad(mtc, 50, 30, 90, 50);
+    unsigned less_clear = px(60, 40), less_solid = px(80, 40);
+    glDisable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_ALWAYS, 0);
+    glClearColor(0, 0, 0, 0);
+    report("alpha", clear_half, 0x0000FF);
+    report("alpha", solid_half, 0x800000);
+    check(clear_half == 0x0000FF && near(solid_half, 0x800000, 1) && near(less_clear, 0x800000, 1) &&
+              less_solid == 0x0000FF,
+          "알파 검사와 두 번째 유닛 함께 (GREATER, LESS)");
+    active(X_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    active(X_TEXTURE0);
+    glDeleteTextures(1, &ta);
+    glDeleteTextures(1, &t1);
+    glDeleteTextures(1, &t0);
+
+    /* half way between a red level 0 and blue level 1: lod 0.5 */
+    reset();
+    static unsigned char lvl[64 * 64 * 4];
+    GLuint tm = 0;
+    glGenTextures(1, &tm);
+    glBindTexture(GL_TEXTURE_2D, tm);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    for (int l = 0, n = 64; n >= 1; l++, n /= 2) {
+        for (int i = 0; i < n * n; i++) lvl[4 * i] = l ? 0 : 255, lvl[4 * i + 1] = 0, lvl[4 * i + 2] = l ? 255 : 0, lvl[4 * i + 3] = 255;
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE, lvl);
+    }
+    glEnable(GL_TEXTURE_2D);
+    unsigned mix[2];
+    for (int k = 0; k < 2; k++) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, k ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR);
+        glBegin(GL_QUADS);                          /* 64 x 0.7071 texels over 32 pixels: rho = sqrt 2 */
+        glTexCoord2f(0, 0), glVertex2f(40 * k, 0);
+        glTexCoord2f(0.70711f, 0), glVertex2f(40 * k + 32, 0);
+        glTexCoord2f(0.70711f, 0.70711f), glVertex2f(40 * k + 32, 32);
+        glTexCoord2f(0, 0.70711f), glVertex2f(40 * k, 32);
+        glEnd();
+        mix[k] = px(40 * k + 16, 16);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glBegin(GL_QUADS);                              /* the same at lod 0.4 picks level 0 alone */
+    glTexCoord2f(0, 0), glVertex2f(80, 0);
+    glTexCoord2f(0.66f, 0), glVertex2f(112, 0);
+    glTexCoord2f(0.66f, 0.66f), glVertex2f(112, 32);
+    glTexCoord2f(0, 0.66f), glVertex2f(80, 32);
+    glEnd();
+    unsigned pick = px(96, 16);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tm);
+    if (!near(mix[0], 0x80007F, 6) || !near(mix[1], 0x80007F, 6) || pick != 0xFF0000)
+        printf("    (%06X %06X %06X)\n", mix[0], mix[1], pick);
+    check(near(mix[0], 0x80007F, 6) && near(mix[1], 0x80007F, 6) && pick == 0xFF0000,
+          "밉맵 두 층 섞기 (NEAREST_MIPMAP_LINEAR, LINEAR_MIPMAP_LINEAR)");
+
+    /* every depth function, cleared to 0 with GEQUAL as GLQuake's z trick does */
+    reset();
+    glClearDepth(0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    static const struct { GLenum f; float z; unsigned want; } zs[] = {
+        { GL_GEQUAL, 0, 0xFF0000 },    /* 0.5 >= 0: drawn, depth 0.5 */
+        { GL_GEQUAL, 0.4f, 0xFF0000 }, /* 0.3 < 0.5: not */
+        { GL_GREATER, 0, 0xFF0000 },   /* equal: not */
+        { GL_EQUAL, 0, 0x00FF00 },     /* equal: drawn */
+        { GL_NOTEQUAL, 0, 0x00FF00 },  /* not */
+        { GL_GREATER, -0.4f, 0x0000FF }, /* 0.7 > 0.5: drawn */
+        { GL_LEQUAL, 0.4f, 0xFFFF00 },   /* 0.3 <= 0.7: drawn */
+        { GL_NEVER, 0, 0xFFFF00 },
+    };
+    static const float cols[][3] = { { 1, 0, 0 }, { 0, 1, 1 }, { 1, 1, 1 }, { 0, 1, 0 }, { 1, 0, 1 }, { 0, 0, 1 },
+                                     { 1, 1, 0 }, { 1, 1, 1 } };
+    int zok = 1;
+    for (int i = 0; i < 8; i++) {
+        glDepthFunc(zs[i].f);
+        glColor3fv(cols[i]);
+        quad(0, 0, 20, 20, zs[i].z);
+        unsigned got = px(10, 10);
+        if (got != zs[i].want) printf("    (깊이 함수 %d: %06X, 기대 %06X)\n", i, got, zs[i].want), zok = 0;
+    }
+    glDepthFunc(GL_LESS);
+    glClearDepth(1);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+    glColor3f(1, 1, 1);
+    check(zok, "깊이 비교 여덟 가지 (GLQuake의 GEQUAL 깊이 반 나누기 포함)");
+}
+
 /* ---- compressed textures (ARB_texture_compression, S3TC) ---- */
 typedef void(WINAPI *PFCTI)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
 typedef void(WINAPI *PFCTSI)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *);
@@ -2417,6 +2566,7 @@ static int run(void)
     s3tc_checks();
     gl15_checks();
     tex_target_checks();
+    fast_path_checks();
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();
