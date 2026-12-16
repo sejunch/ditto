@@ -6,6 +6,9 @@
 #   FAST=1      하드웨어 가상화(리눅스 KVM, 인텔 맥 HVF)를 씁니다. 아직 시험하지
 #               못한 길이라, 이상하면 FAST 없이 켜 주세요.
 #   QEMU=...    qemu-system-x86_64가 다른 곳에 있으면
+#   UEFI=1      BIOS 대신 UEFI 펌웨어(OVMF)로 켭니다. 요즘 PC처럼 EFI 파티션의
+#               Ditto UEFI 로더로 부팅합니다. OVMF.fd가 다른 곳에 있으면
+#               UEFI=/경로/OVMF.fd (우분투: sudo apt install ovmf)
 #
 # 디스크는 snapshot=on이라 Ditto 안에서 무엇을 바꿔도 파일은 그대로입니다.
 # SPDX-License-Identifier: MIT
@@ -28,6 +31,21 @@ case "$(uname -s)" in
 Darwin) set -- "$@" -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 ;;
 *) set -- "$@" -device AC97 ;;
 esac
+if [ -n "$UEFI" ]; then
+    fw=$UEFI
+    if [ "$fw" = 1 ]; then
+        fw=
+        for f in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/edk2/ovmf/OVMF.fd \
+                 /usr/share/edk2-ovmf/x64/OVMF.fd /usr/share/OVMF/OVMF.fd; do
+            if [ -f "$f" ]; then fw=$f; break; fi
+        done
+    fi
+    if [ -z "$fw" ] || [ ! -f "$fw" ]; then
+        echo "UEFI 펌웨어(OVMF.fd)를 찾지 못했습니다. UEFI=/경로/OVMF.fd 로 알려 주세요." >&2
+        exit 1
+    fi
+    set -- "$@" -bios "$fw"
+fi
 if [ -n "$FAST" ]; then
     case "$(uname -s)" in
     Darwin) set -- "$@" -accel hvf -accel tcg ;;
