@@ -54,11 +54,19 @@ LBA 1..64      2단계 로더 (boot/loader.S, 32 KiB 안)
    (보호 모드에 잠깐 들어가 4 GiB 세그먼트 한계를 남겨 둔 실제 모드)로
    1 MiB 위로 복사합니다. BIOS 호출이 이 상태를 지울 수 있어서 복사할
    때마다 다시 들어갑니다. 커널의 bss는 0으로 채웁니다.
-7. Multiboot 정보(메모리 지도, 명령줄, 모듈, 로더 이름, 부팅 장치)를 만들고
+7. 그래픽 카드의 VESA BIOS(VBE 2.0 이상)에 화면 모드 목록을 받아, 선형
+   프레임버퍼를 가진 직접 색 모드 가운데 하나를 켭니다. 명령줄의 `fb=가로x세로`
+   (기본 1024x768) 크기에 32비트가 1순위, 같은 크기 24비트가 그다음, 없으면
+   그 안에 들어가는 가장 큰 모드입니다. 고른 모드는 직렬 포트에
+   `Screen: 1024x768, 32 bits a pixel`처럼 남고, Multiboot 정보의 프레임버퍼
+   항목으로 커널에 넘어갑니다. `fb=off`이거나 VESA가 없으면 텍스트 모드
+   그대로입니다. 그래서 QEMU의 표준 VGA가 없는 실제 PC에서도 한글 콘솔과
+   창 시스템이 뜹니다.
+8. Multiboot 정보(메모리 지도, 명령줄, 모듈, 로더 이름, 부팅 장치, 화면)를 만들고
    32비트 보호 모드로 바꿔 `EAX=0x2BADB002`, `EBX=정보`로 커널에 뛰어갑니다.
    GRUB이나 QEMU가 하는 것과 똑같습니다.
 
-로더 전체가 2 KiB 남짓입니다. 커널은 부팅 기록에 로더 이름을 남깁니다.
+로더 전체가 3 KiB 남짓입니다. 커널은 부팅 기록에 로더 이름을 남깁니다.
 
 ```
 boot: loader "Ditto boot loader", command line "console=ttyS0"
@@ -70,6 +78,7 @@ boot: loader "Ditto boot loader", command line "console=ttyS0"
 |------|----|
 | `console=ttyS0` | 로그인 셸을 화면 대신 직렬 포트에 |
 | `fb=off` | 그래픽 화면을 쓰지 않고 VGA 텍스트 모드 |
+| `fb=1280x720` | 화면 크기 (로더의 VESA 모드, 또는 커널이 표준 VGA에 요청) |
 | `init=경로` | PID 1로 돌릴 프로그램 (기본 `/sbin/init`) |
 | `ktest` | 커널 단위 시험을 돌리고 끄기 |
 
@@ -81,8 +90,12 @@ boot: loader "Ditto boot loader", command line "console=ttyS0"
 ```sh
 make check-boot        # QEMU -kernel로 부팅해서 셸을 써 봄 (21가지)
 make check-boot-disk   # BIOS와 Ditto 부트로더로 부팅, 로더 편집기로 명령줄을
-                       # 바꾼 뒤 같은 시험 (26가지)
+                       # 바꾼 뒤 같은 시험 (28가지, VESA 화면 포함)
 ```
+
+VESA 모드 고르기는 QEMU의 네 가지 그래픽 카드(`-vga std`, `cirrus`, `virtio`,
+`vmware`)에서 확인했습니다. cirrus는 1024x768에서 24비트 모드만 주기 때문에
+24비트 화면이 되고, 콘솔과 창 시스템(dwin) 모두 그대로 그립니다.
 
 `check-boot-disk`는 이미지를 virtio 디스크로 달기 때문에, 커널이 자기가
 부팅한 디스크와 파티션(`/dev/vda`, `/dev/vda1`)을 보는지도 기록에 남습니다.

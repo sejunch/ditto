@@ -72,8 +72,14 @@
 
 static int W, H;
 static uint32_t *fb;            /* /dev/fb0, mapped */
-static int fb_stride;           /* pixels */
+static int fb_stride;           /* pixels (32-bit screens) */
 static size_t fb_len;
+/* Screens that are not 0x00RRGGBB in 32 bits (a VESA BIOS may only offer
+ * 24 or 16 bits a pixel) get each pixel converted on the way out. */
+static bool fb_native;
+static uint8_t *fb_bytes;       /* the same mapping, byte-addressed */
+static int fb_line, fb_bpp;     /* bytes a line, bytes a pixel */
+static struct fb_bitfield fb_r, fb_g, fb_b;
 static surface back;            /* the picture being put together */
 static surface wallpaper;
 
@@ -469,6 +475,42 @@ static const char *const arrow[] = {
 
 static rect pointer_rect(void) { return mkrect(px_, py_, ARROW_W, ARROW_H); }
 
+/* 0x00RRGGBB in the screen's own layout. */
+static uint32_t to_screen(uint32_t c)
+{
+    uint32_t r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+    return (r >> (8 - fb_r.length)) << fb_r.offset | (g >> (8 - fb_g.length)) << fb_g.offset |
+           (b >> (8 - fb_b.length)) << fb_b.offset;
+}
+
+static void put_pixel(int x, int y, uint32_t c)
+{
+    if (fb_native) {
+        fb[(long)y * fb_stride + x] = c;
+        return;
+    }
+    uint32_t v = to_screen(c);
+    uint8_t *d = fb_bytes + (long)y * fb_line + (long)x * fb_bpp;
+    for (int i = 0; i < fb_bpp; i++) d[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* Copy r of the back picture to a screen of another format. */
+static void convert_rect(rect r)
+{
+    r = rect_and(r, surface_rect(&back));
+    for (int y = r.y; y < r.y + r.h; y++) {
+        const uint32_t *s = back.px + (long)y * back.stride + r.x;
+        uint8_t *d = fb_bytes + (long)y * fb_line + (long)r.x * fb_bpp;
+        for (int x = 0; x < r.w; x++, d += fb_bpp) {
+            uint32_t v = to_screen(s[x]);
+            d[0] = (uint8_t)v;
+            d[1] = (uint8_t)(v >> 8);
+            if (fb_bpp > 2) d[2] = (uint8_t)(v >> 16);
+            if (fb_bpp > 3) d[3] = (uint8_t)(v >> 24);
+        }
+    }
+}
+
 /* Draw the pointer straight onto the screen, within r. */
 static void draw_pointer(rect r)
 {
@@ -476,8 +518,8 @@ static void draw_pointer(rect r)
     for (int y = p.y; y < p.y + p.h; y++)
         for (int x = p.x; x < p.x + p.w; x++) {
             char c = arrow[y - py_][x - px_];
-            if (c == 'X') fb[(long)y * fb_stride + x] = 0x000000;
-            else if (c == '.') fb[(long)y * fb_stride + x] = 0xffffff;
+            if (c == 'X') put_pixel(x, y, 0x000000);
+            else if (c == '.') put_pixel(x, y, 0xffffff);
         }
 }
 
@@ -503,7 +545,8 @@ static void flush_screen(void)
     for (int i = 0; i < ndamage; i++) {
         rect r = damage[i];
         compose(r);
-        copy_rect(fb, fb_stride, &back, r);
+        if (fb_native) copy_rect(fb, fb_stride, &back, r);
+        else convert_rect(r);
         draw_pointer(r);
     }
     ndamage = 0;
@@ -1199,16 +1242,27 @@ static void open_screen(void)
     struct fb_var_screeninfo v;
     struct fb_fix_screeninfo x;
     if (ioctl(fd, FBIOGET_VSCREENINFO, &v) < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &x) < 0) die("/dev/fb0");
-    if (v.bits_per_pixel != 32) {
+    if (v.bits_per_pixel != 32 && v.bits_per_pixel != 24 && v.bits_per_pixel != 16) {
         errno = ENOTSUP;
-        die("32비트 화면만 됩니다");
+        die("16, 24, 32비트 화면만 됩니다");
     }
     W = (int)v.xres;
     H = (int)v.yres;
-    fb_stride = (int)(x.line_length / 4);
+    fb_line = (int)x.line_length;
+    fb_bpp = (int)v.bits_per_pixel / 8;
+    fb_stride = fb_line / 4;
+    fb_r = v.red;
+    fb_g = v.green;
+    fb_b = v.blue;
+    if (fb_r.length == 0 || fb_r.length > 8) fb_r = (struct fb_bitfield){ .offset = 16, .length = 8 };
+    if (fb_g.length == 0 || fb_g.length > 8) fb_g = (struct fb_bitfield){ .offset = 8, .length = 8 };
+    if (fb_b.length == 0 || fb_b.length > 8) fb_b = (struct fb_bitfield){ .offset = 0, .length = 8 };
+    fb_native = fb_bpp == 4 && fb_r.offset == 16 && fb_g.offset == 8 && fb_b.offset == 0 &&
+                fb_r.length == 8 && fb_g.length == 8 && fb_b.length == 8;
     fb_len = x.smem_len;
     fb = mmap(NULL, fb_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fb == MAP_FAILED) die("mmap /dev/fb0");
+    fb_bytes = (uint8_t *)fb;
     /* The mapping keeps the device open; when dwin ends in any way the
      * kernel gives the screen back to the text console. */
     close(fd);

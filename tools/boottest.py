@@ -123,7 +123,11 @@ if disk:
     time.sleep(0.2)
     send("console=ttyS0 hello=disk")
     check("loader_loads", wait_for(rb"Starting Ditto", 60) is not None)
+    # It asks the VESA BIOS for a graphics screen (1024x768 by default) ...
+    check("loader_vesa_mode", wait_for(rb"Screen: 1024x768, 32 bits a pixel", 10) is not None)
     check("loader_cmdline", wait_for(rb'command line "console=ttyS0 hello=disk"', 30) is not None)
+    # ... and the kernel's console takes that screen as it is.
+    check("kernel_uses_loader_screen", wait_for(re.escape("1024x768, 32비트 (부트 로더 VESA)".encode()), 90) is not None)
 check("banner", wait_for("천세준이 설계한 OS".encode(), 90) is not None)
 check("motd", wait_for("ditto-cmd --list".encode(), 30) is not None)
 check("prompt", prompt(60) is not None)

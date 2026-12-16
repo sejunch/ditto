@@ -9,7 +9,8 @@
  * Korean text needs, at 8x16 pixels a cell and 16x16 for a syllable.
  *
  * Where the framebuffer comes from:
- *   - the boot loader (GRUB, when asked for a graphics mode), or
+ *   - the boot loader: Ditto's own, which sets a VESA mode (boot/loader.S),
+ *     or GRUB when asked for a graphics mode; 24 or 32 bits a pixel, or
  *   - the Bochs/QEMU "std" VGA (PCI 1234:1111, also VirtualBox's 80ee:beef),
  *     which the kernel switches into a mode itself through its VBE
  *     registers (ports 0x1CE/0x1CF).  This is what QEMU gives by default.
@@ -360,9 +361,13 @@ struct screen *fbcon_init(void)
     pci_register_driver(&bochs_driver);
     pci_register_driver(&vbox_driver);
     if (!font_load()) return NULL;
-    if (!boot_fb() && !std_vga_mode()) {
-        printk("fbcon: 그래픽 화면을 찾지 못해 글자 화면을 그대로 씁니다\n");
-        return NULL;
+    const char *from = "부트 로더 VESA";
+    if (!boot_fb()) {
+        from = "표준 VGA";
+        if (!std_vga_mode()) {
+            printk("fbcon: 그래픽 화면을 찾지 못해 글자 화면을 그대로 씁니다\n");
+            return NULL;
+        }
     }
     int cols = (int)(fb.width / CELL_W), rows = (int)(fb.height / CELL_H);
     if (cols > FBCON_MAX_COLS) cols = FBCON_MAX_COLS;
@@ -377,7 +382,7 @@ struct screen *fbcon_init(void)
     fb_screen.cols = cols;
     fb_screen.rows = rows;
     fb_ready = true;
-    printk("fbcon: %ux%u, %u비트, 글자 %dx%d칸, 글꼴 %u구간\n", fb.width, fb.height, fb.bpp,
-           cols, rows, font.nranges);
+    printk("fbcon: %ux%u, %u비트 (%s), 글자 %dx%d칸, 글꼴 %u구간\n", fb.width, fb.height, fb.bpp,
+           from, cols, rows, font.nranges);
     return &fb_screen;
 }
