@@ -159,6 +159,7 @@ typedef struct {
 #define SM_CYSCREEN 1
 #define PM_NOREMOVE 0
 #define PM_REMOVE 1
+#define QS_ALLINPUT 0x04FF
 #define HWND_TOP ((HWND)0)
 #define SWP_NOSIZE 1
 #define SWP_NOMOVE 2
@@ -325,6 +326,7 @@ IMP DWORD WINAPI GetSysColor(int);
 IMP HBRUSH WINAPI GetSysColorBrush(int);
 IMP int WINAPI MessageBoxW(HWND, LPCWSTR, LPCWSTR, UINT);
 IMP BOOL WINAPI IsDlgButtonChecked(HWND, int);
+IMP DWORD WINAPI MsgWaitForMultipleObjects(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
 IMP BOOL WINAPI OffsetRect(RECT *, int, int);
 IMP BOOL WINAPI IntersectRect(RECT *, const RECT *, const RECT *);
 

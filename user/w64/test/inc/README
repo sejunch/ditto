@@ -1,0 +1,6 @@
+The few C library headers the Windows build of the light cave game
+(user/3d/dcave_win.c) needs, written out here because the build machine
+has no Windows SDK.  The functions come from msvcrt.dll at run time
+(winrun's C runtime, user/w64/crt*.c); msvcrt.def beside this folder lists
+them for the import library.  clang's own stdint.h, stddef.h and stdarg.h
+are used as they are.

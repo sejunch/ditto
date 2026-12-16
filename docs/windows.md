@@ -1,7 +1,8 @@
 # 윈도우 프로그램
 
-Ditto는 64비트 윈도우 콘솔 프로그램(.exe)을 고치지 않고 그대로 실행합니다.
-셸에서 리눅스 프로그램처럼 이름만 치면 됩니다.
+Ditto는 64비트 윈도우 프로그램(.exe)을 고치지 않고 그대로 실행합니다. 콘솔
+프로그램은 터미널에서, 창을 여는 프로그램은 Ditto의 창 시스템(dwin) 안에 자기
+창을 띄워서 돕니다. 셸에서 리눅스 프로그램처럼 이름만 치면 됩니다.
 
 ```sh
 $ rg.exe -n 천세준 /src        # 윈도우용 ripgrep 그대로
@@ -32,6 +33,8 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기 63가지 |
+| `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 시작 메뉴에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 
 ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
 도구에 딸려 온 것을 찾아서 씁니다. Ditto 저장소에는 들어 있지 않습니다.
@@ -56,6 +59,58 @@ ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Py
 가져다 쓰는 프로그램도 실행은 됩니다. 그 함수를 실제로 부르는 순간 이름을
 밝히고 멈춥니다(`WINRUN_VERBOSE=1`이면 시작할 때 목록을 보여 줍니다).
 `WINRUN_TRACE=1`(또는 `winrun --trace`)이면 모든 호출을 이름과 함께 적습니다.
+
+## 창이 있는 프로그램 (user32, gdi32)
+
+`CreateWindowEx`, 메시지 루프, GDI 그리기를 Ditto가 직접 짰습니다
+(`user/w64/gui.c`, `user/w64/gdi.c`; user32와 gdi32 함수 약 330개).
+
+- **창과 메시지**: 창 클래스, 창 만들기·옮기기·크기 바꾸기·숨기기, 스레드마다
+  메시지 큐, `GetMessage`/`PeekMessage`/`DispatchMessage`/`SendMessage`,
+  `WM_PAINT`와 `WM_TIMER`를 윈도우처럼 큐가 빌 때 만들기, 타이머, 포커스와
+  캡처, 버튼·글상자(STATIC) 같은 기본 컨트롤.
+- **입력**: dwin이 보낸 키보드·마우스 입력을 그 창을 가진 스레드의 큐에 넣고,
+  `TranslateMessage`가 글자를 만듭니다. `GetKeyState`는 윈도우처럼 지금까지
+  꺼낸 메시지 기준의 키 상태입니다. `SendInput`도 됩니다.
+- **그리기**: 화면, 창, 메모리 DC. 펜·브러시·무늬, 선, 사각형, 타원, 다각형
+  (교대·감김 채우기), 1·4·8·16·24·32비트 DIB를 `StretchDIBits`와
+  `SetDIBitsToDevice`로 그리기, 32비트 `CreateDIBSection`, `BitBlt`,
+  `StretchBlt`, `TransparentBlt`, `AlphaBlend`, 래스터 연산, 사각형 영역.
+- **글자**: 프로그램이 어떤 글꼴을 달라고 해도 Ditto의 비트맵 글꼴(한글 포함)을
+  요청한 크기에 가까운 정수 배로 그립니다. `TextOut`, `DrawText`(줄 바꿈,
+  `&` 밑줄), `GetTextExtentPoint32`.
+- **창 시스템과의 연결**: 최상위 창 하나가 dwin 창 하나입니다. 그림은 dwin과
+  나눠 쓰는 메모리에 바로 그리고 바뀐 곳만 알립니다. dwin이 없으면(호스트에서
+  `WINRUN_HEADLESS=1`) 창 그림을 winrun 안의 메모리에만 그려서, 시험
+  프로그램이 그린 것을 다시 읽어 맞춰 볼 수 있습니다.
+
+### 윈도우판 "빛 동굴"
+
+![윈도우판 빛 동굴이 Ditto의 창 시스템 안에서 도는 모습](img/dcave-windows.png)
+
+(`make check-3d`가 QEMU 안의 Ditto에서 시작 메뉴로 켜고 W를 눌러 걸은 뒤 찍은
+실제 화면입니다. 창의 틀과 제목은 dwin이, 안의 그림과 글자는 dcave.exe가
+user32·gdi32를 불러 그린 것입니다.)
+
+`user/3d/dcave_win.c`는 같은 게임(`game.c`, `cave.c`, `art.c`, `r3d.c`)의
+윈도우용 바깥 부분입니다. 창을 만들고, 32비트 DIB 섹션에 3D 그림을 그려
+`BitBlt`으로 창에 옮기고, 점수 같은 글자는 `TextOutW`로 씁니다. clang으로
+`x86_64-pc-windows-msvc`용으로 빌드하고 Ditto의 msvcrt에 이어서, 리눅스판과
+같은 시드로 걸으면 마지막 그림의 해시가 똑같습니다(320x240에서 `f05bcb58`,
+640x480에서 `813b69a6`). 윈도우 함수를 거쳐도 게임이 결정적이라는 뜻입니다.
+
+속도: 호스트에서는 두 판이 거의 같고(320x240 한 장에 약 2.4 ms), QEMU(TCG,
+하드웨어 가속 없음) 안의 Ditto에서는 리눅스판이 한 장에 약 37 ms, 윈도우판이
+약 54 ms입니다. 대부분은 컴파일러 차이입니다. 리눅스판은 gcc로 빌드하는데,
+같은 리눅스판을 clang으로 빌드해 Ditto에서 재면 약 47 ms가 나옵니다(QEMU가
+명령을 흉내 내는 비용이 명령마다 달라서, 호스트에서 빠른 clang 코드가 QEMU
+안에서는 느립니다). 남은 약 7 ms는 윈도우 호출 규약(xmm6~15를 부른 쪽이
+지켜야 함)과 수학 함수가 winrun의 C 런타임을 거치는 데서 오는 것으로 보입니다.
+
+```sh
+$ dcave.exe                    # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (Windows 판)"
+$ dcave.exe --bench 120 --seed 3   # 창 없이 걷고 그림 해시만
+```
 
 ## DLL
 
@@ -127,8 +182,8 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   .exe가 없으면 Ditto의 `python3`, `sh`를 찾아 줍니다.
 - **클립보드**: `/tmp/.ditto-clipboard`(또는 `DITTO_CLIPBOARD`가 가리키는 파일)에
   UTF-8로 둡니다. 다른 윈도우 프로그램과 Ditto 프로그램이 함께 씁니다.
-- **메시지 상자**: 창이 없으므로 `MessageBox`는 오류 출력에 제목과 글을 쓰고,
-  터미널이면 예/아니요를 묻습니다.
+- **메시지 상자**: `MessageBox`는 아직 창을 띄우지 않고 오류 출력에 제목과
+  글을 쓰며, 터미널이면 예/아니요를 묻습니다.
 - **toolhelp와 작업 개체**: 프로세스·스레드 목록은 Ditto의 `/proc`에서
   읽습니다. 작업 개체(job object)에 넣은 자식은 함께 끝낼 수 있습니다.
 - **언어**: winrun의 메시지는 한국어이고, `LANG`이 `en`으로 시작하면 영어입니다.
@@ -137,10 +192,14 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 
 솔직하게 적습니다.
 
-- **창이 있는 프로그램**: `CreateWindow`, 메시지 루프, GDI가 없습니다. 콘솔
-  프로그램만 됩니다.
-- **DirectX, OpenGL, Vulkan**: 없습니다. 그래서 윈도우 게임은 돌아가지
-  않습니다.
+- **DirectX, OpenGL, Vulkan**: 없습니다. GDI로 그리는 게임(위의 "빛 동굴"처럼
+  스스로 3D를 계산해 비트맵으로 그리는 것)은 되지만, 그래픽 카드 API를 쓰는
+  상용 윈도우 게임은 시작하지 못합니다. `ChoosePixelFormat` 같은 OpenGL 준비
+  함수는 실패를 돌려줘서 프로그램이 스스로 포기하게 합니다.
+- **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
+  기울어진 글자, 사각형이 아닌 영역,
+  32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
+  막대, 대화상자 리소스(`DialogBox`)가 없습니다.
 - **C++ 표준 라이브러리 DLL(msvcp140.dll)**: 없습니다. iostream이나 `std::string`을
   DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
   프로그램은 됩니다).
@@ -162,7 +221,16 @@ make check-pe
 ```
 
 빌드한 컴퓨터의 clang, lld-link, llvm-dlltool로 `pecheck.exe`, `cxxcheck.exe`,
-`dlltest.exe`와 DLL들을 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
+`dlltest.exe`와 DLL들, `guicheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
 `user/w64/test/win.h`에 직접 적었습니다), ext4 디스크에 담아 Ditto를 부팅한 뒤
 Ditto의 셸에서 실행합니다. winrun은 정적 링크된 ELF이므로 리눅스 호스트에서도
 `build/user/w64/winrun 프로그램.exe`로 바로 돌려 볼 수 있습니다.
+
+`guicheck.exe`도 호스트에서 돌려 볼 수 있습니다. 창 시스템이 없으니
+`WINRUN_HEADLESS=1`을 주고, 글자를 그리려면 Ditto 글꼴을 알려 줍니다.
+
+```sh
+WINRUN_HEADLESS=1 WINRUN_FONT=build/ditto-16.font build/user/w64/winrun build/pe/guicheck.exe
+```
+
+윈도우판 "빛 동굴"은 `make check-3d`가 리눅스판과 함께 시험합니다.

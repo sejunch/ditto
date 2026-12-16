@@ -27,7 +27,9 @@ unsigned long __cdecl _exception_code(void);
 #define IMP __declspec(dllimport)
 #define TRUE 1
 #define FALSE 0
+#ifndef NULL
 #define NULL ((void *)0)
+#endif
 #define INVALID_HANDLE_VALUE ((HANDLE)(LONG_PTR)-1)
 #define STD_INPUT_HANDLE ((DWORD)-10)
 #define STD_OUTPUT_HANDLE ((DWORD)-11)

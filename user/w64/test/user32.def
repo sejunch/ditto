@@ -66,3 +66,4 @@ MessageBoxW
 IsDlgButtonChecked
 OffsetRect
 IntersectRect
+MsgWaitForMultipleObjects

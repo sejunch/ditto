@@ -2,7 +2,7 @@
 """g3dtest: Ditto's software 3D renderer and the game "빛 동굴" (dcave).
 
     python3 tools/g3dtest.py build/ditto.bin build/ditto-initramfs.cpio \\
-        build/user/3d/r3dtest build/user/3d/dcave
+        build/user/3d/r3dtest build/user/3d/dcave [build/pe/dcave.exe build/user/w64/winrun]
 
 1. The same static programs run on this machine first: r3dtest's checks
    and the hash of its scene, and the hash of the last picture of a
@@ -14,6 +14,12 @@
 3. Ditto's screen: the game is started from the start menu of the window
    system, walks forward when W is held, shows its map on M, and leaves
    on Esc, telling the serial line how many pictures it drew.
+
+With dcave.exe and winrun, the same game built as a Windows program
+(user/3d/dcave_win.c, Win32 user32 and gdi32) is checked as well: on this
+machine through winrun, on Ditto from the shell, both ending on the very
+same picture as the Ditto build, and from the start menu's sixth row in a
+window of its own.
 
 SPDX-License-Identifier: MIT
 """
@@ -47,17 +53,26 @@ def field(text, pattern):
     return m.group(1) if m else None
 
 
-def host_runs(r3dtest, dcave):
+def host_runs(r3dtest, dcave, exe=None, winrun=None):
     print("이 컴퓨터에서:")
     t = subprocess.run([r3dtest], capture_output=True, text=True, timeout=120)
     check("host_r3dtest_passes", t.returncode == 0 and "실패 0개" in t.stdout, t.stdout.splitlines()[-4:])
     d = subprocess.run([dcave] + BENCH, capture_output=True, text=True, timeout=120)
     check("host_dcave_bench_runs", d.returncode == 0 and "그림 해시" in d.stdout, d.stdout.splitlines() + [d.stderr])
     print("      " + "\n      ".join(d.stdout.splitlines()[:2]))
-    return field(t.stdout, r"그림 해시: ([0-9a-f]{8})"), field(d.stdout, r"그림 해시: ([0-9a-f]{8})")
+    cave_hash = field(d.stdout, r"그림 해시: ([0-9a-f]{8})")
+    if exe:
+        font = os.path.join(os.path.dirname(os.path.abspath(winrun)), "..", "..", "ditto-16.font")
+        env = dict(os.environ, WINRUN_HEADLESS="1", WINRUN_FONT=os.path.normpath(font))
+        w = subprocess.run([winrun, exe] + BENCH, capture_output=True, text=True, timeout=120, env=env)
+        h = field(w.stdout, r"그림 해시: ([0-9a-f]{8})")
+        check("host_dcave_exe_same_picture_as_dcave", w.returncode == 0 and h == cave_hash,
+              w.stdout.splitlines() + [w.stderr, cave_hash])
+        print("      " + "\n      ".join(w.stdout.splitlines()[:2]))
+    return field(t.stdout, r"그림 해시: ([0-9a-f]{8})"), cave_hash
 
 
-def serial_runs(kernel, initrd, r3d_hash, cave_hash):
+def serial_runs(kernel, initrd, r3d_hash, cave_hash, exe=None):
     print("Ditto (직렬 콘솔):")
     m = dittovm.Ditto(kernel, initrd)
     try:
@@ -81,6 +96,13 @@ def serial_runs(kernel, initrd, r3d_hash, cave_hash):
 
         def game_lines(text):
             return [line for line in text.splitlines() if line.startswith(("dcave", "한 장", "동굴", "그림"))]
+
+        if exe:
+            out, status = m.run("/bin/dcave.exe " + " ".join(BENCH), 600)
+            h = field(out, r"그림 해시: ([0-9a-f]{8})")
+            check("ditto_dcave_exe_same_picture_as_host", status == 0 and h == cave_hash,
+                  out.splitlines() + [cave_hash])
+            print("      " + "\n      ".join(out.splitlines()[:2]))
 
         check("ditto_rr_replays_the_walk_exactly", s1 == 0 and s2 == 0 and len(game_lines(rec)) == 4 and
               game_lines(rec) == game_lines(rep), game_lines(rec) + ["--"] + game_lines(rep) + [rep[-300:]])
@@ -118,13 +140,74 @@ def changed_share(a, b, box, step=4, thr=16):
     return n / max(tot, 1)
 
 
-def screen_runs(kernel, initrd):
-    print("Ditto (화면):")
+def play(m, p, desk, row, name, tag):
+    """Start a game from the given start-menu row, walk, open the map and
+    leave; the serial line then tells how far the player walked."""
     W, H = wintest.W, wintest.H
+    p.click(*wintest.START)
+    p.click(100, wintest.MENU_TOP + 30 + row * 28 + 14)
+    # the game paints its textures, then its first pictures
+    box = None
+    for _ in range(90):
+        time.sleep(1)
+        px = wintest.pixels(m)
+        xs, ys = [], []
+        for y in range(0, H - 40, 8):
+            for x in range(0, W, 8):
+                if px(x, y) != desk(x, y):
+                    xs.append(x)
+                    ys.append(y)
+        if len(xs) > 2000:
+            box = (min(xs) + 8, min(ys) + 32, max(xs) - 8, max(ys) - 8)
+            break
+    check(tag + "window_opens_from_the_start_menu", box is not None and box[2] - box[0] > 500, [box])
+    if not box:
+        return
+    time.sleep(3)
+    before = wintest.pixels(m)
+    keep(m, tag + "before")
+    check(tag + "no_map_at_first", map_pixels(before, box) < 40, [map_pixels(before, box)])
+    m.cmd("sendkey w 1500")
+    time.sleep(2.5)
+    after = wintest.pixels(m)
+    keep(m, tag + "after")
+    share = changed_share(before, after, box)
+    check(tag + "holding_w_walks_forward", share > 0.25, ["%.2f of the picture changed" % share])
+    m.press("m")
+    time.sleep(1.5)
+    px = wintest.pixels(m)
+    keep(m, tag + "map")
+    n = map_pixels(px, box)
+    check(tag + "m_shows_the_map", n > 150, [n])
+    m.press("esc")
+    gone = False
+    for _ in range(20):
+        time.sleep(0.5)
+        px = wintest.pixels(m)
+        if changed_share(px, desk, box, 8, 40) < 0.05:
+            gone = True
+            break
+    check(tag + "esc_leaves_the_game", gone, [])
+    time.sleep(1)
+    text = open(LOG[0], "rb").read().decode("utf-8", "replace")
+    line = field(text, r"(%s: \d+장[^\n]*)" % re.escape(name))
+    frames = int(field(text, r"%s: (\d+)장" % re.escape(name)) or 0)
+    check(tag + "reports_its_pictures", frames > 20, [line])
+    walked = float(field(line or "", r"걸은 거리 ([0-9.]+)") or 0)
+    check(tag + "w_moved_the_player", walked > 2.0, [line])
+    if line:
+        print("      " + line)
+
+
+LOG = [None]
+
+
+def screen_runs(kernel, initrd, exe):
+    print("Ditto (화면):")
     with tempfile.TemporaryDirectory(prefix="g3dtest.") as tmp:
         m = st.Machine(kernel, initrd, tmp)
         p = wintest.Pointer(m)
-        log = os.path.join(tmp, "serial.log")
+        log = LOG[0] = os.path.join(tmp, "serial.log")
         try:
             end = time.time() + 60
             while time.time() < end and not os.path.exists(log):
@@ -133,71 +216,28 @@ def screen_runs(kernel, initrd):
             m.type("DWIN_DEBUG=/dev/ttyS0 DCAVE_LOG=/dev/ttyS0 dwin\n")
             time.sleep(6)
             desk = wintest.pixels(m)
-            # the start menu's fifth row
-            p.click(*wintest.START)
-            p.click(100, wintest.MENU_TOP + 30 + 4 * 28 + 14)
-            # the game paints its textures, then its first pictures
-            box = None
-            for _ in range(60):
-                time.sleep(1)
-                px = wintest.pixels(m)
-                xs, ys = [], []
-                for y in range(0, H - 40, 8):
-                    for x in range(0, W, 8):
-                        if px(x, y) != desk(x, y):
-                            xs.append(x)
-                            ys.append(y)
-                if len(xs) > 2000:
-                    box = (min(xs) + 8, min(ys) + 32, max(xs) - 8, max(ys) - 8)
-                    break
-            check("game_window_opens_from_the_start_menu", box is not None and box[2] - box[0] > 500,
-                  [box])
-            if not box:
-                return
-            time.sleep(3)
-            before = wintest.pixels(m)
-            keep(m, "before")
-            check("no_map_at_first", map_pixels(before, box) < 40, [map_pixels(before, box)])
-            m.cmd("sendkey w 1500")
-            time.sleep(2.5)
-            after = wintest.pixels(m)
-            keep(m, "after")
-            share = changed_share(before, after, box)
-            check("holding_w_walks_forward", share > 0.25, ["%.2f of the picture changed" % share])
-            m.press("m")
-            time.sleep(1.5)
-            px = wintest.pixels(m)
-            n = map_pixels(px, box)
-            check("m_shows_the_map", n > 150, [n])
-            m.press("esc")
-            gone = False
-            for _ in range(20):
-                time.sleep(0.5)
-                px = wintest.pixels(m)
-                if changed_share(px, desk, box, 8, 40) < 0.05:
-                    gone = True
-                    break
-            check("esc_leaves_the_game", gone, [])
-            text = open(log, "rb").read().decode("utf-8", "replace")
-            line = field(text, r"(dcave: \d+장[^\n]*)")
-            frames = int(field(text, r"dcave: (\d+)장") or 0)
-            check("game_reports_its_pictures", frames > 20, [line])
-            walked = float(field(text, r"걸은 거리 ([0-9.]+)") or 0)
-            check("w_moved_the_player", walked > 2.0, [line])
-            if line:
-                print("      " + line)
+            # the start menu's fifth row: the game built for Ditto
+            play(m, p, desk, 4, "dcave", "game_")
+            if exe:
+                # the sixth row: the same game built as a Windows program,
+                # in a window of its own through winrun's user32 and gdi32
+                time.sleep(2)
+                play(m, p, desk, 5, "dcave.exe", "windows_game_")
         finally:
             m.stop()
 
 
 def main():
-    if len(sys.argv) != 5:
+    if len(sys.argv) not in (5, 7):
         print(__doc__)
         return 2
-    kernel, initrd, r3dtest, dcave = sys.argv[1:]
-    r3d_hash, cave_hash = host_runs(r3dtest, dcave)
-    serial_runs(kernel, initrd, r3d_hash, cave_hash)
-    screen_runs(kernel, initrd)
+    kernel, initrd, r3dtest, dcave = sys.argv[1:5]
+    exe = winrun = None
+    if len(sys.argv) == 7:
+        exe, winrun = sys.argv[5:]
+    r3d_hash, cave_hash = host_runs(r3dtest, dcave, exe, winrun)
+    serial_runs(kernel, initrd, r3d_hash, cave_hash, exe)
+    screen_runs(kernel, initrd, exe)
     bad = results.count(False)
     print("g3dtest: %d개 중 %d개 통과" % (len(results), len(results) - bad))
     return 1 if bad else 0

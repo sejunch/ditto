@@ -39,11 +39,11 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 |---|---|
 | **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
 | **리눅스 호환** | 리눅스 시스템 호출, ELF 실행(동적 링크 포함), `/proc`, `chroot`. 우분투 24.04의 bash, coreutils, python3, perl, git, gcc, make, vim이 고치지 않고 돌아감 (`make check-linux`) |
-| **윈도우 호환** | 64비트 윈도우 콘솔 프로그램(.exe)을 이름만 쳐서 실행. Wine 없이 kernel32·ntdll·C 런타임 등 함수 약 1,680개를 직접 짬. 프로그램이 가져온 DLL 불러오기, 구조적 예외, C++ 예외(FH3·FH4)와 RTTI. 윈도우용 ripgrep 등이 고치지 않고 돌아감 (`make check-pe`, [docs/windows.md](docs/windows.md)) |
+| **윈도우 호환** | 64비트 윈도우 프로그램(.exe)을 이름만 쳐서 실행. Wine 없이 kernel32·ntdll·C 런타임·user32·gdi32 등 함수 약 2,000개를 직접 짬. 창을 여는 프로그램은 Ditto 창 시스템 안에 자기 창으로 뜸. 프로그램이 가져온 DLL 불러오기, 구조적 예외, C++ 예외(FH3·FH4)와 RTTI. 윈도우용 ripgrep 등이 고치지 않고 돌아감 (`make check-pe`, [docs/windows.md](docs/windows.md)) |
 | **네트워크** | 커널 TCP/IP (RFC 9293, NewReno 혼잡 제어, RFC 6298 재전송), UDP, ICMP ping 소켓, 유닉스 소켓(fd 넘기기 포함), virtio-net. `dhcp`, `ping`, `fetch`, `nc`, `httpd` 등 ([docs/networking.md](docs/networking.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션, virtio-blk ([docs/filesystems.md](docs/filesystems.md)) |
 | **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
-| **3D와 게임** | CPU로 그리는 3D 엔진 r3d(원근 보정 텍스처, 밉맵, 빛, 안개, 틈 없는 래스터화)와 1인칭 동굴 게임 "빛 동굴". 호스트와 Ditto에서 같은 그림이 비트 단위로 나오고, 한 판을 녹화해 그대로 재생 (`make check-3d`, [docs/graphics.md](docs/graphics.md)) |
+| **3D와 게임** | CPU로 그리는 3D 엔진 r3d(원근 보정 텍스처, 밉맵, 빛, 안개, 틈 없는 래스터화)와 1인칭 동굴 게임 "빛 동굴". 같은 게임을 윈도우 .exe로도 빌드해 Ditto의 Win32 계층으로 창에 띄움. 호스트, Ditto, 윈도우판에서 같은 그림이 비트 단위로 나오고, 한 판을 녹화해 그대로 재생 (`make check-3d`, [docs/graphics.md](docs/graphics.md)) |
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
@@ -99,7 +99,7 @@ make check-net        # 네트워크 카드로 DHCP, ping, HTTP 양방향, nc, U
 make check-screen     # 화면에 한글을 쳐서 화면 픽셀을 글꼴과 맞춰 읽기
 make check-ext4 check-fat check-exfat check-iso check-ntfs  # 다른 OS의 파일 시스템
 make check-linux      # 우분투의 진짜 프로그램들 (bash, python3, gcc, git...)
-make check-pe         # 윈도우 프로그램 (ripgrep, C++ 예외, DLL)
+make check-pe         # 윈도우 프로그램 (ripgrep, C++ 예외, DLL, 창과 GDI)
 make check-win        # 창 시스템을 키보드와 마우스로 써 보기
 make check-3d         # 3D 엔진과 게임: 호스트와 같은 그림인지, 녹화·재생, 화면에서 걷기
 make check-fs check-disk check-das check-dld check-hanlang
@@ -122,7 +122,7 @@ user/rr        ditto-rr          user/tc    das, dld, ditto-link, han
 user/fs        mkfs/fsck         user/tests 사용자 공간 시험
 user/win       창 시스템 dwin과 프로그램들
 user/3d        3D 엔진 r3d와 게임 빛 동굴(dcave)
-user/w64       윈도우 프로그램 실행기 winrun (PE 로더, kernel32, C 런타임, C++ 예외)
+user/w64       윈도우 프로그램 실행기 winrun (PE 로더, kernel32, C 런타임, C++ 예외, user32·gdi32)
 tools/         이미지 만들기와 시험 도구
 ```
 
@@ -131,7 +131,7 @@ tools/         이미지 만들기와 시험 도구
 ## 아직 없는 것
 
 SMP(여러 CPU), UEFI 부트로더, IPv6, 커널 TLS, 사운드, NTFS·ISO 쓰기.
-창이 있는 윈도우 프로그램과 DirectX, OpenGL·Vulkan(그래서 시중의 3D 게임),
+윈도우의 DirectX, OpenGL·Vulkan(그래서 그래픽 카드를 쓰는 시중의 3D 게임),
 GPU 가속은 아직 없습니다. 3D는 CPU로만 그립니다([docs/graphics.md](docs/graphics.md),
 [docs/windows.md](docs/windows.md)의 "아직 안 되는 것").
 
@@ -145,11 +145,14 @@ Designed by Sejun Cheon (천세준).
 Written from scratch (boot loader, kernel, shell, commands, assembler and
 linker), Ditto runs unmodified Linux binaries (Ubuntu 24.04's bash,
 python3, perl, git, gcc, vim, dynamically linked) through a
-Linux-compatible system call layer, runs unmodified 64-bit Windows console
-programs (ripgrep and others, with their own DLLs, SEH and C++ exceptions)
-through its own PE loader and Win32 layer written without Wine, and has its
+Linux-compatible system call layer, runs unmodified 64-bit Windows programs
+(ripgrep and others, with their own DLLs, SEH and C++ exceptions; GUI
+programs open their windows in Ditto's window system through its own
+user32 and gdi32) through its own PE loader and Win32 layer written
+without Wine, and has its
 own window system and a software 3D engine with a first-person cave game
-that draws bit-identical frames on the host and in Ditto. Its distinctive
+that draws bit-identical frames on the host, in Ditto, and as a Windows
+.exe running in a Ditto window. Its distinctive
 feature is deterministic record and replay built into the kernel: record
 any process tree once, replay it exactly (time, randomness, file contents,
 signals, thread interleaving, network input), and step backwards through it

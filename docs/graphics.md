@@ -95,8 +95,24 @@ QEMU TCG는 CPU를 소프트웨어로 흉내 내므로 호스트보다 열 배 �
 
 - 한 코어로만 그립니다. Ditto가 아직 여러 CPU를 쓰지 않습니다.
 - 그림자 맵, 법선 맵, 픽셀 단위 빛은 없습니다. 빛은 꼭짓점마다 계산합니다.
-- OpenGL, Vulkan, DirectX는 없습니다. 그래서 시중의 3D 게임은 아직 돌지 않습니다.
-  r3d는 그 길의 첫걸음이며, 다음 목표는 윈도우의 창 프로그램(user32·gdi32)입니다.
+- OpenGL, Vulkan, DirectX는 없습니다. 그래서 그래픽 카드 API를 쓰는 시중의 3D
+  게임은 아직 돌지 않습니다.
+
+## 윈도우판
+
+같은 게임을 윈도우 프로그램으로도 빌드합니다(`build/pe/dcave.exe`,
+`user/3d/dcave_win.c`). 게임 부분(`game.c`, `cave.c`, `art.c`, `r3d.c`)은
+그대로이고 창, 입력, 시계, 화면에 옮기기만 Win32(user32·gdi32)로 했습니다.
+Ditto 안에서는 시작 메뉴의 "빛 동굴 (Windows 판)"으로 켜고, winrun이 자기 창을
+dwin에 띄웁니다. 같은 씨앗이면 마지막 그림의 해시가 리눅스판과 같습니다.
+
+```
+$ WINRUN_HEADLESS=1 build/user/w64/winrun build/pe/dcave.exe --bench 120 --seed 3
+...
+그림 해시: f05bcb58
+```
+
+자세한 것은 [windows.md](windows.md)의 "창이 있는 프로그램"을 보세요.
 
 ## 시험
 
@@ -111,6 +127,10 @@ make check-3d
    640×480 속도, `ditto-rr`로 녹화한 걷기가 똑같이 재생되는지.
 3. Ditto 화면에서 시작 메뉴로 게임을 켜고 W를 눌러 걷고, M으로 지도를 보고,
    Esc로 나가기.
+4. 윈도우판이 빌드되면(clang, lld-link, llvm-dlltool이 있으면): 호스트에서
+   winrun으로, Ditto 셸에서 `dcave.exe --bench`로 리눅스판과 같은 그림 해시가
+   나오는지, 시작 메뉴의 "빛 동굴 (Windows 판)"이 창으로 열려 걷고 지도를
+   보이고 Esc로 끝나는지.
 
 ## 소스
 
@@ -119,6 +139,8 @@ user/3d/r3d.c, r3d.h   3D 엔진
 user/3d/r3dtest.c      엔진 시험
 user/3d/cave.c, cave.h 동굴 만들기, 삼각형, 빛, 걷기와 충돌
 user/3d/art.c, art.h   절차적 텍스처 (바위, 바닥, 천장, 수정, 그림자, 빛)
-user/3d/dcave.c        게임
+user/3d/game.c, game.h 게임 (화면과 상관없는 부분)
+user/3d/dcave.c        Ditto(dwin)판 바깥 부분
+user/3d/dcave_win.c    윈도우(Win32)판 바깥 부분
 tools/g3dtest.py       make check-3d
 ```

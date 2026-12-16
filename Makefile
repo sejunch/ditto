@@ -290,6 +290,18 @@ $(BUILD)/user/3d/r3dtest: $(BUILD)/user/3d/r3dtest.o $(BUILD)/user/3d/r3d.o
 WIN_BINS   += $(G3D_BINS)
 WIN_CPIO   += bin/dcave=$(BUILD)/user/3d/dcave bin/r3dtest=$(BUILD)/user/3d/r3dtest
 
+# The same game built as a Windows program (dcave.exe, see PE_DCAVE
+# below), on Ditto as /bin/dcave.exe, when this machine has clang,
+# lld-link and llvm-dlltool to build Windows programs.
+PE_CC      ?= clang
+PE_LINK    ?= lld-link
+PE_DLLTOOL ?= llvm-dlltool
+HAVE_PE    := $(and $(shell command -v $(PE_CC)),$(shell command -v $(PE_LINK)),$(shell command -v $(PE_DLLTOOL)))
+ifneq ($(HAVE_PE),)
+IMAGE_EXES := $(BUILD)/pe/dcave.exe
+WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe
+endif
+
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
@@ -301,7 +313,8 @@ win: $(WIN_BINS)
 # program on this machine (picture hashes), recorded and replayed, and
 # played in a window with the keyboard.  See tools/g3dtest.py.
 check-3d: kernel $(DITTO_CPIO)
-	@timeout 900 python3 tools/g3dtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave
+	@timeout 1500 python3 tools/g3dtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave \
+	    $(if $(HAVE_PE),$(IMAGE_EXES) $(WINRUN))
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
 	@mkdir -p $(dir $@)
@@ -465,7 +478,7 @@ FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FO
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
@@ -481,7 +494,7 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
 DITTO_CPIO := $(BUILD)/ditto-initramfs.cpio
-$(DITTO_CPIO): $(WIN_BINS) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) \
 	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
@@ -603,6 +616,22 @@ $(PE_DIR)/guicheck.obj: user/w64/test/guicheck.c user/w64/test/win.h user/w64/te
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
 	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Werror -c $< -o $@
 $(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# dcave.exe: the light cave game (user/3d) as a Windows program: the
+# game's core compiled unchanged for Windows, with the user32/gdi32
+# front end dcave_win.c, against msvcrt.dll (headers: user/w64/test/inc)
+PE_DCAVE    := $(PE_DIR)/dcave.exe
+PE_3D_SRCS  := user/3d/dcave_win.c user/3d/game.c user/3d/cave.c user/3d/art.c user/3d/r3d.c
+PE_3D_OBJS  := $(patsubst user/3d/%.c,$(PE_DIR)/3d/%.obj,$(PE_3D_SRCS))
+$(PE_DIR)/3d/%.obj: user/3d/%.c $(wildcard user/3d/*.h) $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Iuser/3d -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers -Werror -c $< -o $@
+$(PE_DCAVE): $(PE_3D_OBJS) $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
