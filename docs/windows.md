@@ -1,0 +1,168 @@
+# 윈도우 프로그램
+
+Ditto는 64비트 윈도우 콘솔 프로그램(.exe)을 고치지 않고 그대로 실행합니다.
+셸에서 리눅스 프로그램처럼 이름만 치면 됩니다.
+
+```sh
+$ rg.exe -n 천세준 /src        # 윈도우용 ripgrep 그대로
+$ ./app.exe 인자 "띄어 쓴 인자"
+```
+
+커널이 실행할 파일의 머리를 보고 진짜 PE 머리가 있으면 `/bin/winrun`에게
+넘깁니다(`#!/bin/winrun`으로 시작하는 스크립트처럼). 머리만 "MZ"로 시작하는
+평범한 파일은 윈도우 프로그램으로 여기지 않습니다.
+
+winrun은 Wine을 쓰지 않고, 윈도우의 DLL도 한 줄도 쓰지 않습니다. 프로그램이
+kernel32.dll, ntdll.dll, C 런타임 같은 시스템 DLL에서 가져다 쓰는 함수를
+Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함께 가져온 DLL은
+윈도우 로더처럼 찾아서 불러옵니다.
+
+## 돌려 본 프로그램
+
+모두 `make check-pe`가 Ditto 안에서 실제로 실행해서 결과를 맞춰 봅니다.
+
+| 프로그램 | 만든 도구 | 확인하는 것 |
+|---|---|---|
+| ripgrep 14.1.1 (`rg.exe`) | Rust, MSVC | Ditto 소스에서 세 낱말을 찾아 줄 수를 호스트에서 센 값과 비교, 파이프 입력, 한국어 오류 |
+| clipboardy의 `clipboard_x86_64.exe` | Rust, MinGW | 0x400000에 고정(재배치 정보 없음). 복사하고 다시 붙여넣기 |
+| pnpm의 `fastlist-x64.exe` | C++, MSVC | toolhelp API로 프로세스 목록, 자기 자신 포함 |
+| setuptools의 `cli-64.exe` | C, MSVC | 옆의 `-script.py`를 `#!` 줄의 해석기로 실행하고 종료 상태 전달 |
+| distlib의 `t64.exe` | C, MSVC | 자기 뒤에 붙은 `#!` 명령 실행 |
+| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프 등 64가지 |
+| `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
+| `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
+| `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
+
+ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
+도구에 딸려 온 것을 찾아서 씁니다. Ditto 저장소에는 들어 있지 않습니다.
+
+## 어떻게 동작하나
+
+1. **불러오기** (`user/w64/module.c`): .exe를 원하는 기준 주소에 올리고, 자리가
+   없으면 다른 곳에 올려 재배치합니다. 가져오는 함수를 이름이나 서수로 묶고,
+   지연 로드(delay-load) 가져오기도 처음에 한꺼번에 묶습니다.
+2. **시스템 DLL** (`exports.c`): kernel32, kernelbase, ntdll, advapi32,
+   bcrypt, userenv, shell32, user32, shlwapi, ws2_32, ole32, 그리고 C 런타임
+   (ucrtbase와 `api-ms-win-crt-*`, msvcrt, vcruntime140)을 Ditto가 제공합니다.
+   `api-ms-win-*` 같은 이름은 실제로 함수가 있는 DLL로 이어 줍니다.
+3. **프로그램이 가져온 DLL**: 시스템 DLL이 아닌 것은 진짜 PE 파일로 찾아서
+   불러옵니다. 아래 "DLL" 절을 보세요.
+4. **스레드와 TEB**: 윈도우 코드는 GS 레지스터로 자기 스레드의 TEB를 찾고,
+   Ditto의 C 라이브러리는 FS를 씁니다. 둘이 나란히 있습니다.
+5. **시작**: 프로그램 스택(SizeOfStackReserve, 적어도 8 MB)으로 옮겨서
+   DLL들의 DllMain과 TLS 콜백을 부르고 진입점을 부릅니다.
+
+함수는 모두 윈도우 호출 규약(ms_abi)으로 짰습니다. Ditto에 아직 없는 함수를
+가져다 쓰는 프로그램도 실행은 됩니다. 그 함수를 실제로 부르는 순간 이름을
+밝히고 멈춥니다(`WINRUN_VERBOSE=1`이면 시작할 때 목록을 보여 줍니다).
+`WINRUN_TRACE=1`(또는 `winrun --trace`)이면 모든 호출을 이름과 함께 적습니다.
+
+## DLL
+
+대부분의 윈도우 프로그램은 자기 DLL을 함께 가져옵니다. winrun은 윈도우
+로더처럼 이것을 불러옵니다.
+
+- **찾는 곳**: 프로그램 폴더, (DLL이 DLL을 부를 때) 그 DLL의 폴더, 현재 폴더,
+  `PATH` 순서. 이름의 대소문자는 가리지 않고, `.dll`이 없으면 붙입니다.
+- **올리기**: 두 DLL이 같은 기준 주소를 원하면 하나를 옮기고 재배치합니다.
+- **묶기**: DLL끼리 서로 가져와도(순환) 됩니다. 이름, 서수, 전달
+  내보내기(`dllb.mul`, `kernel32.GetTickCount`처럼 다른 DLL로 넘기는 것)를
+  모두 따라갑니다.
+- **DllMain과 TLS**: 프로세스 시작(DLL_PROCESS_ATTACH)은 의존하는 DLL부터,
+  끝(DLL_PROCESS_DETACH, `ExitProcess` 때)은 거꾸로 알립니다. 스레드가
+  생기고 끝날 때도 알리며, `DisableThreadLibraryCalls`를 부른 DLL에는
+  알리지 않습니다. `__declspec(thread)` 변수는 모듈마다 자기 칸을 받습니다.
+- **함수들**: `LoadLibrary`, `GetProcAddress`(이름·서수·전달),
+  `GetModuleHandle(Ex)`, `GetModuleFileName`, `FreeLibrary`,
+  `VirtualQuery`, 예외 되감기(`RtlLookupFunctionEntry`), toolhelp 모듈 목록이
+  모든 모듈을 압니다. 시스템 DLL은 `C:\Windows\System32\kernel32.dll`처럼
+  보입니다.
+- **없을 때**: 필요한 DLL이 없으면 프로그램은 시작하지 않고, 어느 모듈이 무엇을
+  찾지 못했는지 말한 뒤 상태 127로 끝납니다. `LoadLibrary`는 NULL과 오류
+  126을 돌려줍니다.
+
+## C 런타임
+
+ucrtbase, msvcrt, vcruntime140의 함수 1,200여 개를 Ditto가 짰습니다.
+printf 계열(`%ls`, `%I64d`, `%zu` 등 윈도우 형식 포함), 파일과 스트림, 문자열,
+수학, 시간, 로캘, `_beginthreadex`, `atexit`, `_onexit` 표, `signal`, `spawn`
+계열이 있습니다. 윈도우와 맞춘 점:
+
+- `long`은 32비트, `wchar_t`는 16비트(UTF-16)입니다.
+- 텍스트 모드 파일은 쓸 때 `\n`을 `\r\n`으로, 읽을 때 거꾸로 바꿉니다.
+- ANSI 코드 페이지와 OEM 코드 페이지가 모두 65001(UTF-8)입니다. 윈도우의
+  "세계 언어 지원을 위해 유니코드 UTF-8 사용"을 켠 것과 같아서, 한글이
+  그대로 오갑니다.
+
+## C++ 예외와 RTTI
+
+Visual C++ ABI의 C++ 예외를 Ditto가 직접 처리합니다(`cxx.c`).
+
+- `_CxxThrowException`, `__CxxFrameHandler3`(clang과 옛 MSVC의 표),
+  `__CxxFrameHandler4`(Visual C++ 2019 이후의 압축 표). 두 형식을 같은 내부
+  모양으로 읽고 함수마다 캐시해 둡니다.
+- catch 블록, 다시 던지기, 소멸자 정리, 예외 객체 복사 생성자,
+  `std::uncaught_exceptions`, `set_terminate`, `noexcept` 위반 시 terminate.
+- RTTI: `dynamic_cast`, `typeid`, `type_info::name()`.
+- 아무도 잡지 않은 예외는 형식과 `what()`, 던진 곳을 한국어로 보고하고
+  `abort()`처럼 상태 3으로 끝납니다.
+
+```
+winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 꽉 찼어요") 위치 cxxcheck.exe+0x1a2b
+```
+
+## 구조적 예외
+
+`__try`/`__except`, 벡터 예외 처리기, `RaiseException`, 하드웨어 예외(잘못된
+메모리 접근, 0으로 나누기, 스택 넘침)를 윈도우처럼 두 단계(찾기, 되감기)로
+처리합니다. 아무도 처리하지 않은 예외는 종류와 위치(`프로그램.exe+0x...` 또는
+`어느.dll+0x...`)를 보고하고 끝납니다.
+
+## Ditto와 이어지는 곳
+
+- **경로**: 윈도우 프로그램에게 `/home/a`는 `C:\home\a`로 보입니다. 윈도우
+  프로그램이 Ditto 프로그램을 실행할 때 인자 중 `C:\...` 경로는 Ditto 경로로
+  바꿔 줍니다.
+- **프로그램 이름**: 윈도우 프로그램이 `python3.exe`나 `sh.exe`를 찾을 때 그런
+  .exe가 없으면 Ditto의 `python3`, `sh`를 찾아 줍니다.
+- **클립보드**: `/tmp/.ditto-clipboard`(또는 `DITTO_CLIPBOARD`가 가리키는 파일)에
+  UTF-8로 둡니다. 다른 윈도우 프로그램과 Ditto 프로그램이 함께 씁니다.
+- **메시지 상자**: 창이 없으므로 `MessageBox`는 오류 출력에 제목과 글을 쓰고,
+  터미널이면 예/아니요를 묻습니다.
+- **toolhelp와 작업 개체**: 프로세스·스레드 목록은 Ditto의 `/proc`에서
+  읽습니다. 작업 개체(job object)에 넣은 자식은 함께 끝낼 수 있습니다.
+- **언어**: winrun의 메시지는 한국어이고, `LANG`이 `en`으로 시작하면 영어입니다.
+
+## 아직 안 되는 것
+
+솔직하게 적습니다.
+
+- **창이 있는 프로그램**: `CreateWindow`, 메시지 루프, GDI가 없습니다. 콘솔
+  프로그램만 됩니다.
+- **DirectX, OpenGL, Vulkan**: 없습니다. 그래서 윈도우 게임은 돌아가지
+  않습니다.
+- **C++ 표준 라이브러리 DLL(msvcp140.dll)**: 없습니다. iostream이나 `std::string`을
+  DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
+  프로그램은 됩니다).
+- **소켓(ws2_32), COM(ole32), 레지스트리**: 함수가 거의 없습니다.
+- **32비트(x86)와 ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다.
+- **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
+  변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).
+- **FreeLibrary**: 횟수만 세고 메모리에서 내리지는 않습니다.
+- **FH4 표**: 진짜 Visual C++ 2019+ 바이너리로는 시험하지 못했습니다. 빌드한
+  컴퓨터에 MSVC가 없어서, clang이 만든 FH3 표를 명세대로 FH4로 바꾸는 도구
+  (`tools/fh4conv.py`)로 만든 프로그램으로 시험했습니다. 소멸자 정리와 catch는
+  확인했지만, FH4의 여러 연속 주소(continuation) 같은 일부 경우는 그 도구가
+  만들지 않아서 시험되지 않았습니다.
+
+## 시험
+
+```sh
+make check-pe
+```
+
+빌드한 컴퓨터의 clang, lld-link, llvm-dlltool로 `pecheck.exe`, `cxxcheck.exe`,
+`dlltest.exe`와 DLL들을 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
+`user/w64/test/win.h`에 직접 적었습니다), ext4 디스크에 담아 Ditto를 부팅한 뒤
+Ditto의 셸에서 실행합니다. winrun은 정적 링크된 ELF이므로 리눅스 호스트에서도
+`build/user/w64/winrun 프로그램.exe`로 바로 돌려 볼 수 있습니다.
