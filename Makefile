@@ -537,15 +537,22 @@ $(PE_CXXCHECK): $(PE_DIR)/cxxcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/vcruntime1
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ $^
 
+# the same program with its exception tables rewritten to FH4, the form
+# Visual C++ 2019 and later write (clang writes only FH3)
+PE_CXXCHECK4 := $(PE_DIR)/cxxcheck4.exe
+$(PE_CXXCHECK4): $(PE_CXXCHECK) tools/fh4conv.py
+	$(call msg,FH4,$@)
+	$(Q)python3 tools/fh4conv.py $< $@ >/dev/null
+
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
 
 check-pe: kernel $(DITTO_CPIO)
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) && \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) && \
 	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

@@ -22,7 +22,9 @@ by the Makefile with clang++ for the MSVC ABI) it also checks C++
 exceptions and RTTI through vcruntime140: its own checks must all pass,
 a throw out of a noexcept function must reach the set_terminate handler,
 and an exception nothing catches must be reported with its type and
-what() and exit with abort()'s status, 3.
+what() and exit with abort()'s status, 3.  With cxxcheck4= (the same
+program after tools/fh4conv.py) the same is checked with the exception
+tables in FH4 form, read by __CxxFrameHandler4.
 
 Other unmodified Windows programs, each optional (name=path), are run
 too when they are given (the Makefile looks for copies that come with
@@ -187,25 +189,27 @@ def main():
                     ok("rg.exe's error for a missing path is in Korean")
                 else:
                     fail("rg.exe on a missing path", out)
-            if "cxxcheck" in EXTRA:
-                out, st = vm.run("/mnt/cxxcheck.exe", 300)
+            for name, form in (("cxxcheck", "FH3"), ("cxxcheck4", "FH4")):
+                if name not in EXTRA:
+                    continue
+                out, st = vm.run(f"/mnt/{name}.exe", 300)
                 last = out.strip().splitlines()[-1] if out.strip() else ""
                 passed = out.count("통과:")
                 if st == 0 and "실패 0개" in last and passed >= 39:
-                    ok(f"cxxcheck.exe (C++ exceptions, RTTI): {passed} checks passed")
+                    ok(f"{name}.exe (C++ exceptions with {form} tables, RTTI): {passed} checks passed")
                 else:
-                    fail(f"cxxcheck.exe (status {st})", out)
-                out, st = vm.run("/mnt/cxxcheck.exe terminate")
+                    fail(f"{name}.exe (status {st})", out)
+                out, st = vm.run(f"/mnt/{name}.exe terminate")
                 if st == 9 and "terminate 호출됨" in out:
-                    ok("a throw out of a noexcept function calls the set_terminate handler")
+                    ok(f"{name}.exe: a throw out of a noexcept function calls the set_terminate handler")
                 else:
-                    fail(f"cxxcheck.exe terminate (status {st})", out)
-                out, st = vm.run("/mnt/cxxcheck.exe unhandled")
+                    fail(f"{name}.exe terminate (status {st})", out)
+                out, st = vm.run(f"/mnt/{name}.exe unhandled")
                 if st == 3 and "처리되지 않은 C++ 예외 (class std::runtime_error: \"디스크가 꽉 찼어요\")" in out \
-                        and "cxxcheck.exe+0x" in out:
-                    ok("an uncaught C++ exception is reported with its type and what()")
+                        and f"{name}.exe+0x" in out:
+                    ok(f"{name}.exe: an uncaught C++ exception is reported with its type and what()")
                 else:
-                    fail(f"cxxcheck.exe unhandled (status {st})", out)
+                    fail(f"{name}.exe unhandled (status {st})", out)
             for name in ("clipboard", "fastlist", "cli", "t64"):
                 if name not in EXTRA:
                     print(f"petest: {name}.exe not found; skipped")

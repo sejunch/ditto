@@ -5,7 +5,7 @@
  * A throw (_CxxThrowException) raises the structured exception
  * 0xE06D7363 with the object and its ThrowInfo, which lists the types a
  * catch may take it as.  Each function with try blocks or objects to
- * destroy has __CxxFrameHandler3 (or 4, cxx4.c) as its language handler
+ * destroy has __CxxFrameHandler3 (or 4, from vcruntime140_1) as its language handler
  * and a FuncInfo that maps code addresses to states: the unwind map says
  * what to destroy when leaving a state, the try block map which states a
  * try covers and its catch blocks.
@@ -238,18 +238,380 @@ static void end_catch(uint64_t frame, const void *in_flight)
     if (r->is_cxx && r->exc.object != in_flight) destroy_object(&r->exc);
 }
 
+/* ---- the tables, read into one form ---- */
+
+/*
+ * Visual C++ 2019 and later write the same information packed (FH4,
+ * handled by __CxxFrameHandler4 from vcruntime140_1.dll): variable-length
+ * numbers, unwind entries that may name a destructor to call with an
+ * object in the frame instead of a funclet, the address-to-state map in
+ * deltas and, when the function's code is split into the function and
+ * its funclets, one map for each piece.  Both forms are read into the one
+ * below, once for each function (and, for FH4, each piece), and kept.
+ */
+
+enum { UW_NONE, UW_DTOR_OBJ, UW_DTOR_PTR, UW_FUNCLET };
+
+struct eh_unwind {
+    int32_t prev;
+    uint8_t kind;               /* UW_ */
+    int32_t object;             /* UW_DTOR_OBJ, UW_DTOR_PTR: where in the frame */
+    void *action;
+};
+
+struct eh_catch {
+    uint32_t flags;             /* TYPE_FLAG_ */
+    const struct type_info *type;
+    int32_t object;
+    void *handler;
+    uint32_t handler_rva;
+    int32_t frame;              /* FH3: where the funclet keeps the parent's frame */
+    uint32_t ncont;             /* FH4: where the function goes on after it */
+    uint64_t cont[3];
+};
+
+struct eh_try {
+    int32_t start, end, catch_high;
+    uint32_t count;
+    struct eh_catch *catches;
+};
+
+struct eh_ip {
+    uint32_t rva;
+    int32_t state;
+};
+
+#define EHF_SYNC 1              /* /EHs: only C++ exceptions are caught */
+#define EHF_NOEXCEPT 2
+
+struct eh_func {
+    const void *key;
+    uint32_t begin;
+    struct eh_func *next;
+    uint32_t flags;
+    int32_t unwind_help;        /* FH3: where the frame keeps its state while a catch runs */
+    int is_catch;               /* FH4: this piece is a catch funclet, */
+    int32_t frame_disp;         /* and its frame keeps the parent's frame here */
+    uint32_t unwind_count, try_count, ip_count;
+    struct eh_unwind *unwind;
+    struct eh_try *tries;
+    struct eh_ip *ips;
+};
+
+static _Noreturn void no_memory(void)
+{
+    fprintf(stderr, "winrun: C++ 예외 표를 읽을 메모리가 없습니다\n");
+    crt_terminate();
+}
+
+static void *xcalloc(size_t n, size_t size)
+{
+    void *p = calloc(n ? n : 1, size);
+    if (!p) no_memory();
+    return p;
+}
+
+static struct eh_func *load_fh3(const struct func_descr *d, uint64_t base)
+{
+    if (d->magic < CXX_MAGIC_VC6 || d->magic > CXX_MAGIC_VC8) return NULL;
+    struct eh_func *f = xcalloc(1, sizeof *f);
+    if (d->magic >= CXX_MAGIC_VC8) {
+        if (d->flags & FUNC_DESCR_SYNCHRONOUS) f->flags |= EHF_SYNC;
+        if (d->flags & FUNC_DESCR_NOEXCEPT) f->flags |= EHF_NOEXCEPT;
+    }
+    f->unwind_help = d->unwind_help;
+
+    const struct unwind_entry *um = at(base, d->unwind_map);
+    f->unwind_count = um ? d->unwind_count : 0;
+    f->unwind = xcalloc(f->unwind_count, sizeof *f->unwind);
+    for (uint32_t i = 0; i < f->unwind_count; i++) {
+        f->unwind[i].prev = um[i].prev;
+        f->unwind[i].action = at(base, um[i].action);
+        f->unwind[i].kind = f->unwind[i].action ? UW_FUNCLET : UW_NONE;
+    }
+
+    const struct try_block *tb = at(base, d->try_map);
+    f->try_count = tb ? d->try_count : 0;
+    f->tries = xcalloc(f->try_count, sizeof *f->tries);
+    for (uint32_t i = 0; i < f->try_count; i++) {
+        struct eh_try *t = &f->tries[i];
+        t->start = tb[i].start;
+        t->end = tb[i].end;
+        t->catch_high = tb[i].catch_high;
+        const struct catch_block *cb = at(base, tb[i].catches);
+        t->count = cb ? tb[i].catch_count : 0;
+        t->catches = xcalloc(t->count, sizeof *t->catches);
+        for (uint32_t j = 0; j < t->count; j++) {
+            t->catches[j].flags = cb[j].flags;
+            t->catches[j].type = at(base, cb[j].type);
+            t->catches[j].object = cb[j].object;
+            t->catches[j].handler = at(base, cb[j].handler);
+            t->catches[j].handler_rva = (uint32_t)cb[j].handler;
+            t->catches[j].frame = cb[j].frame;
+        }
+    }
+
+    const struct ip_state *m = at(base, d->ip_map);
+    f->ip_count = m ? d->ip_count : 0;
+    f->ips = xcalloc(f->ip_count, sizeof *f->ips);
+    for (uint32_t i = 0; i < f->ip_count; i++) {
+        f->ips[i].rva = (uint32_t)m[i].ip;
+        f->ips[i].state = m[i].state;
+    }
+    return f;
+}
+
+/* FH4's numbers: the low bits of the first byte say how many bytes */
+static uint32_t fh4_uint(const uint8_t **pp)
+{
+    const uint8_t *p = *pp;
+    uint32_t v;
+    if (!(p[0] & 1)) {
+        v = p[0] >> 1;
+        p += 1;
+    } else if ((p[0] & 3) == 1) {
+        v = (p[0] >> 2) | (uint32_t)p[1] << 6;
+        p += 2;
+    } else if ((p[0] & 7) == 3) {
+        v = (p[0] >> 3) | (uint32_t)p[1] << 5 | (uint32_t)p[2] << 13;
+        p += 3;
+    } else if ((p[0] & 15) == 7) {
+        v = (p[0] >> 4) | (uint32_t)p[1] << 4 | (uint32_t)p[2] << 12 | (uint32_t)p[3] << 20;
+        p += 4;
+    } else {
+        memcpy(&v, p + 1, 4);
+        p += 5;
+    }
+    *pp = p;
+    return v;
+}
+
+static int32_t fh4_rva(const uint8_t **pp)
+{
+    int32_t v;
+    memcpy(&v, *pp, 4);
+    *pp += 4;
+    return v;
+}
+
+#define FH4_IS_CATCH 0x01
+#define FH4_IS_SEPARATED 0x02
+#define FH4_BBT 0x04
+#define FH4_UNWIND_MAP 0x08
+#define FH4_TRY_MAP 0x10
+#define FH4_EHS 0x20
+#define FH4_NOEXCEPT 0x40
+
+#define FH4_HANDLER_ADJECTIVES 0x01
+#define FH4_HANDLER_TYPE 0x02
+#define FH4_HANDLER_OBJECT 0x04
+#define FH4_HANDLER_CONT_RVA 0x08
+
+static void fh4_add_ips(struct eh_func *f, uint32_t *cap, uint64_t base, int32_t map, uint32_t start)
+{
+    const uint8_t *p = at(base, map);
+    if (!p) return;
+    uint32_t n = fh4_uint(&p), ip = start;
+    if (f->ip_count + n + 1 > *cap) {
+        *cap = (f->ip_count + n + 1) * 2;
+        f->ips = realloc(f->ips, *cap * sizeof *f->ips);
+        if (!f->ips) no_memory();
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        ip += fh4_uint(&p);
+        int32_t state = (int32_t)fh4_uint(&p) - 1;
+        /* before the first entry the piece is in no state */
+        if (!i && ip != start) f->ips[f->ip_count++] = (struct eh_ip){ start, -1 };
+        f->ips[f->ip_count++] = (struct eh_ip){ ip, state };
+    }
+}
+
+/* the pieces' maps, one after another: by address, keeping the order of
+ * entries for the same address */
+static void sort_ips(struct eh_func *f)
+{
+    for (uint32_t i = 1; i < f->ip_count; i++) {
+        struct eh_ip x = f->ips[i];
+        uint32_t j = i;
+        while (j > 0 && f->ips[j - 1].rva > x.rva) {
+            f->ips[j] = f->ips[j - 1];
+            j--;
+        }
+        f->ips[j] = x;
+    }
+}
+
+/* the FH4 descriptor p, for the piece of code that starts at begin */
+static struct eh_func *load_fh4(const uint8_t *p, uint64_t base, uint32_t begin)
+{
+    struct eh_func *f = xcalloc(1, sizeof *f);
+    uint8_t h = *p++;
+    if (h & FH4_BBT) fh4_uint(&p);
+    int32_t unwind_map = (h & FH4_UNWIND_MAP) ? fh4_rva(&p) : 0;
+    int32_t try_map = (h & FH4_TRY_MAP) ? fh4_rva(&p) : 0;
+    int32_t ip_map = fh4_rva(&p);
+    if (h & FH4_IS_CATCH) {
+        f->is_catch = 1;
+        f->frame_disp = (int32_t)fh4_uint(&p);
+    }
+    if (h & FH4_EHS) f->flags |= EHF_SYNC;
+    if (h & FH4_NOEXCEPT) f->flags |= EHF_NOEXCEPT;
+
+    /* address-to-state maps first: catch continuations count from the
+     * function's start, which a split function's first map gives */
+    uint32_t cap = 0, func_start = begin;
+    if (h & FH4_IS_SEPARATED) {
+        const uint8_t *q = at(base, ip_map);
+        uint32_t n = q ? fh4_uint(&q) : 0;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t start = (uint32_t)fh4_rva(&q);
+            int32_t map = fh4_rva(&q);
+            if (!i) func_start = start;
+            fh4_add_ips(f, &cap, base, map, start);
+        }
+        sort_ips(f);
+    } else {
+        fh4_add_ips(f, &cap, base, ip_map, begin);
+    }
+
+    /* each entry names the one after it by how far back it starts */
+    const uint8_t *q = at(base, unwind_map);
+    if (q) {
+        const uint8_t *m = q;
+        f->unwind_count = fh4_uint(&q);
+        f->unwind = xcalloc(f->unwind_count, sizeof *f->unwind);
+        uint32_t *off = xcalloc(f->unwind_count, sizeof *off), *back = xcalloc(f->unwind_count, sizeof *back);
+        for (uint32_t i = 0; i < f->unwind_count; i++) {
+            off[i] = (uint32_t)(q - m);
+            uint32_t t = fh4_uint(&q);
+            back[i] = t >> 2;
+            f->unwind[i].kind = t & 3;
+            if (f->unwind[i].kind != UW_NONE) f->unwind[i].action = at(base, fh4_rva(&q));
+            if (f->unwind[i].kind == UW_DTOR_OBJ || f->unwind[i].kind == UW_DTOR_PTR)
+                f->unwind[i].object = (int32_t)fh4_uint(&q);
+        }
+        for (uint32_t i = 0; i < f->unwind_count; i++) {
+            f->unwind[i].prev = -1;
+            if (!back[i] || back[i] > off[i]) continue;
+            for (uint32_t j = i; j-- > 0;)
+                if (off[j] == off[i] - back[i]) {
+                    f->unwind[i].prev = (int32_t)j;
+                    break;
+                }
+        }
+        free(off);
+        free(back);
+    }
+
+    q = at(base, try_map);
+    if (q) {
+        f->try_count = fh4_uint(&q);
+        f->tries = xcalloc(f->try_count, sizeof *f->tries);
+        for (uint32_t i = 0; i < f->try_count; i++) {
+            struct eh_try *t = &f->tries[i];
+            t->start = (int32_t)fh4_uint(&q);
+            t->end = (int32_t)fh4_uint(&q);
+            t->catch_high = (int32_t)fh4_uint(&q);
+            const uint8_t *c = at(base, fh4_rva(&q));
+            t->count = c ? fh4_uint(&c) : 0;
+            t->catches = xcalloc(t->count, sizeof *t->catches);
+            for (uint32_t j = 0; j < t->count; j++) {
+                struct eh_catch *cb = &t->catches[j];
+                uint8_t ch = *c++;
+                if (ch & FH4_HANDLER_ADJECTIVES) cb->flags = fh4_uint(&c);
+                if (ch & FH4_HANDLER_TYPE) cb->type = at(base, fh4_rva(&c));
+                if (ch & FH4_HANDLER_OBJECT) cb->object = (int32_t)fh4_uint(&c);
+                cb->handler_rva = (uint32_t)fh4_rva(&c);
+                cb->handler = at(base, (int32_t)cb->handler_rva);
+                cb->ncont = (ch >> 4) & 3;
+                for (uint32_t k = 0; k < cb->ncont; k++)
+                    cb->cont[k] = (ch & FH4_HANDLER_CONT_RVA) ? base + (uint32_t)fh4_rva(&c)
+                                                              : base + func_start + fh4_uint(&c);
+            }
+        }
+    }
+    return f;
+}
+
+/* the tables for a function, read once */
+static pthread_mutex_t funcs_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct eh_func *funcs[256];
+
+static struct eh_func *get_func(const void *key, uint32_t begin, uint64_t base, int fh4)
+{
+    if (!key) return NULL;
+    unsigned h = (unsigned)(((uintptr_t)key >> 3) ^ begin) & 255;
+    pthread_mutex_lock(&funcs_lock);
+    struct eh_func *f = funcs[h];
+    while (f && (f->key != key || f->begin != begin)) f = f->next;
+    if (!f) {
+        f = fh4 ? load_fh4(key, base, begin) : load_fh3(key, base);
+        if (f) {
+            f->key = key;
+            f->begin = begin;
+            f->next = funcs[h];
+            funcs[h] = f;
+        }
+    }
+    pthread_mutex_unlock(&funcs_lock);
+    return f;
+}
+
 /* ---- states ---- */
 
-static int ip_to_state(const struct func_descr *d, uint64_t base, uint64_t pc)
+static int ip_to_state(const struct eh_func *f, uint64_t base, uint64_t pc)
 {
-    const struct ip_state *m = at(base, d->ip_map);
     uint32_t ip = (uint32_t)(pc - base);
     int state = -1;
-    for (uint32_t i = 0; i < d->ip_count; i++) {
-        if (ip < (uint32_t)m[i].ip) break;
-        state = m[i].state;
+    for (uint32_t i = 0; i < f->ip_count; i++) {
+        if (ip < f->ips[i].rva) break;
+        state = f->ips[i].state;
     }
     return state;
+}
+
+/*
+ * While a catch block runs, the function's own frame is in the state of
+ * the try block's start, whatever its address says: FH3 keeps that state
+ * in the frame (UnwindHelp), FH4 has no place for it there, so it is kept
+ * here, for each such frame of the thread.
+ */
+struct help4_slot {
+    uint64_t frame;
+    int32_t state;
+};
+static __thread struct help4_slot help4[32];
+
+static struct help4_slot *help4_find(uint64_t frame, int create)
+{
+    for (int i = 0; i < 32; i++)
+        if (help4[i].frame == frame) return &help4[i];
+    if (create)
+        for (int i = 0; i < 32; i++)
+            if (!help4[i].frame) {
+                help4[i].frame = frame;
+                help4[i].state = -2;
+                return &help4[i];
+            }
+    return NULL;
+}
+
+static int32_t *help_slot(const struct eh_func *f, uint64_t frame, int create)
+{
+    if (f->unwind_help) return (int32_t *)(frame + f->unwind_help);
+    struct help4_slot *s = help4_find(frame, create);
+    return s ? &s->state : NULL;
+}
+
+/* the catch block is over: the state is the address's again */
+static void help_done(const struct eh_func *f, uint64_t frame)
+{
+    if (f->unwind_help) {
+        *(int32_t *)(frame + f->unwind_help) = -2;
+        return;
+    }
+    struct help4_slot *s = help4_find(frame, 0);
+    if (s) s->frame = 0;
 }
 
 static void call_funclet(void *f, uint64_t frame)
@@ -258,52 +620,54 @@ static void call_funclet(void *f, uint64_t frame)
 }
 
 /* destroy what the states from `from` down to (not including) `to` made */
-static int local_unwind(const struct func_descr *d, uint64_t base, uint64_t frame, int from, int to)
+static int local_unwind(const struct eh_func *f, uint64_t frame, int from, int to)
 {
-    const struct unwind_entry *map = at(base, d->unwind_map);
     int state = from;
     while (state > to) {
-        if (state < 0 || (uint32_t)state >= d->unwind_count) {
+        if (state < 0 || (uint32_t)state >= f->unwind_count) {
             fprintf(stderr, "winrun: C++ 예외 표가 손상되었습니다 (상태 %d)\n", state);
             crt_terminate();
         }
-        int next = map[state].prev;
-        void *action = at(base, map[state].action);
-        if (action) call_funclet(action, frame);
-        state = next;
+        const struct eh_unwind *u = &f->unwind[state];
+        state = u->prev;
+        switch (u->kind) {
+        case UW_FUNCLET:
+            call_funclet(u->action, frame);
+            break;
+        case UW_DTOR_OBJ:
+            ((void(WINAPI *)(void *))u->action)((void *)(frame + u->object));
+            break;
+        case UW_DTOR_PTR:
+            ((void(WINAPI *)(void *))u->action)(*(void **)(frame + u->object));
+            break;
+        }
     }
     return state;
 }
 
 /* the try block and catch block whose funclet starts at rva */
-static const struct catch_block *catch_funclet(const struct func_descr *d, uint64_t base, uint32_t rva,
-                                               const struct try_block **tb_out)
+static const struct eh_catch *catch_funclet(const struct eh_func *f, uint32_t rva, const struct eh_try **tb_out)
 {
-    const struct try_block *tb = at(base, d->try_map);
-    for (uint32_t i = 0; i < d->try_count; i++) {
-        const struct catch_block *cb = at(base, tb[i].catches);
-        for (uint32_t j = 0; j < tb[i].catch_count; j++) {
-            if ((uint32_t)cb[j].handler == rva) {
-                *tb_out = &tb[i];
-                return &cb[j];
+    for (uint32_t i = 0; i < f->try_count; i++)
+        for (uint32_t j = 0; j < f->tries[i].count; j++)
+            if (f->tries[i].catches[j].handler_rva == rva) {
+                *tb_out = &f->tries[i];
+                return &f->tries[i].catches[j];
             }
-        }
-    }
     return NULL;
 }
 
 /* ---- matching a thrown object to a catch ---- */
 
-static int catches_all(uint64_t base, const struct catch_block *cb)
+static int catches_all(const struct eh_catch *cb)
 {
-    const struct type_info *ti = at(base, cb->type);
-    return !ti || !ti->mangled[0];
+    return !cb->type || !cb->type->mangled[0];
 }
 
 /* the form of the thrown object a catch takes, or NULL */
-static const struct catchable_type *match(const struct cxx_exc *e, uint64_t base, const struct catch_block *cb)
+static const struct catchable_type *match(const struct cxx_exc *e, const struct eh_catch *cb)
 {
-    const struct type_info *want = at(base, cb->type);
+    const struct type_info *want = cb->type;
     const struct catchable_types *t = at(e->base, e->info->catchable_types);
     for (uint32_t i = 0; t && i < t->count; i++) {
         const struct catchable_type *ct = at(e->base, t->types[i]);
@@ -319,10 +683,10 @@ static const struct catchable_type *match(const struct cxx_exc *e, uint64_t base
 }
 
 /* put the object into the catch's variable */
-static void copy_to_catch(const struct cxx_exc *e, const struct catchable_type *ct, uint64_t base,
-                          const struct catch_block *cb, uint64_t frame)
+static void copy_to_catch(const struct cxx_exc *e, const struct catchable_type *ct, const struct eh_catch *cb,
+                          uint64_t frame)
 {
-    if (catches_all(base, cb) || !cb->object) return;
+    if (catches_all(cb) || !cb->object) return;
     void **dest = (void **)(frame + cb->object);
     if (cb->flags & TYPE_FLAG_REFERENCE) {
         *dest = adjust(&ct->offsets, e->object);
@@ -346,10 +710,10 @@ static void copy_to_catch(const struct cxx_exc *e, const struct catchable_type *
 enum {
     CC_CALLBACK,        /* call_catch_block */
     CC_FRAME,           /* the frame of the function the catch is in */
-    CC_DESCR,
+    CC_FUNC,            /* its tables */
     CC_TRY_START,       /* unwind the target frame down to this state */
     CC_RECORD,          /* the exception caught */
-    CC_HANDLER,         /* the catch funclet */
+    CC_CATCH,           /* the catch block */
     CC_IN_PARENT,       /* the catch is in the function itself, not in another catch */
     CC_BASE,
     CC_COUNT
@@ -358,7 +722,8 @@ enum {
 static WINAPI void *call_catch_block(struct exception_record *cons)
 {
     uint64_t frame = cons->info[CC_FRAME];
-    const struct func_descr *d = (const struct func_descr *)cons->info[CC_DESCR];
+    const struct eh_func *f = (const struct eh_func *)cons->info[CC_FUNC];
+    const struct eh_catch *cb = (const struct eh_catch *)cons->info[CC_CATCH];
     const struct exception_record *rec = (const struct exception_record *)cons->info[CC_RECORD];
     struct running_catch r;
     memset(&r, 0, sizeof r);
@@ -373,25 +738,25 @@ static WINAPI void *call_catch_block(struct exception_record *cons)
     running = &r;
     if (r.is_cxx && *crt___processing_throw() > 0) --*crt___processing_throw();
 
-    void *go_on = ((void *(WINAPI *)(uint64_t, uint64_t))cons->info[CC_HANDLER])(0, frame);
+    void *go_on = ((void *(WINAPI *)(uint64_t, uint64_t))cb->handler)(0, frame);
+    /* FH4 may keep the places to go on in the table; the funclet then
+     * says which */
+    if (cb->ncont && (uintptr_t)go_on < cb->ncont) go_on = (void *)cb->cont[(uintptr_t)go_on];
 
     end_catch(frame, NULL);
-    if (cons->info[CC_IN_PARENT] && d->unwind_help) {
-        /* back in the function: its state is again where its code is */
-        int32_t *help = (int32_t *)(frame + d->unwind_help);
-        help[0] = -2;
-    }
+    /* back in the function: its state is again where its code is */
+    if (cons->info[CC_IN_PARENT]) help_done(f, frame);
     return go_on;
 }
 
-/* the catch block cb of try block tb, found in the frame d describes:
+/* the catch block cb of try block tb, found in the frame f describes:
  * unwind to it and run it */
 static _Noreturn void begin_catch(struct exception_record *rec, const struct cxx_exc *e,
                                   const struct catchable_type *ct, struct dispatcher_context *dc,
-                                  const struct func_descr *d, const struct try_block *tb,
-                                  const struct catch_block *cb, uint64_t frame, uint64_t target, int in_parent)
+                                  const struct eh_func *f, const struct eh_try *tb, const struct eh_catch *cb,
+                                  uint64_t frame, uint64_t target, int in_parent)
 {
-    if (e && ct) copy_to_catch(e, ct, dc->image_base, cb, frame);
+    if (e && ct) copy_to_catch(e, ct, cb, frame);
     struct exception_record cons;
     memset(&cons, 0, sizeof cons);
     cons.code = STATUS_UNWIND_CONSOLIDATE;
@@ -399,10 +764,10 @@ static _Noreturn void begin_catch(struct exception_record *rec, const struct cxx
     cons.nparams = CC_COUNT;
     cons.info[CC_CALLBACK] = (ULONG_PTR)call_catch_block;
     cons.info[CC_FRAME] = frame;
-    cons.info[CC_DESCR] = (ULONG_PTR)d;
+    cons.info[CC_FUNC] = (ULONG_PTR)f;
     cons.info[CC_TRY_START] = (ULONG_PTR)(intptr_t)tb->start;
     cons.info[CC_RECORD] = (ULONG_PTR)rec;
-    cons.info[CC_HANDLER] = (ULONG_PTR)at(dc->image_base, cb->handler);
+    cons.info[CC_CATCH] = (ULONG_PTR)cb;
     cons.info[CC_IN_PARENT] = in_parent;
     cons.info[CC_BASE] = dc->image_base;
     nt_RtlUnwindEx(target, dc->control_pc, &cons, 0, dc->context_record, dc->history_table);
@@ -427,37 +792,43 @@ static const void *in_flight(const struct exception_record *rec)
 /* ---- the frame handler ---- */
 
 static int frame_handler(struct exception_record *rec, uint64_t frame, struct dispatcher_context *dc,
-                         const struct func_descr *d)
+                         const struct eh_func *f)
 {
     uint64_t base = dc->image_base;
-    if (d->magic < CXX_MAGIC_VC6 || d->magic > CXX_MAGIC_VC8) return ExceptionContinueSearch;
-    if (d->magic >= CXX_MAGIC_VC8 && (d->flags & FUNC_DESCR_SYNCHRONOUS) && rec->code != CXX_EXCEPTION &&
-        !is_catch_consolidate(rec) && rec->code != STATUS_LONGJUMP)
+    if ((f->flags & EHF_SYNC) && rec->code != CXX_EXCEPTION && !is_catch_consolidate(rec) &&
+        rec->code != STATUS_LONGJUMP)
         return ExceptionContinueSearch;
 
     /* in a catch funclet?  then the data is in the parent's frame */
-    const struct try_block *own_try = NULL;
-    const struct catch_block *own =
-        dc->function_entry ? catch_funclet(d, base, dc->function_entry->begin, &own_try) : NULL;
-    uint64_t parent = own ? *(uint64_t *)(frame + own->frame) : frame;
-    int state = ip_to_state(d, base, dc->control_pc);
+    const struct eh_try *own_try = NULL;
+    const struct eh_catch *own = dc->function_entry ? catch_funclet(f, dc->function_entry->begin, &own_try) : NULL;
+    uint64_t parent = frame;
+    if (own) parent = *(uint64_t *)(frame + (f->is_catch ? f->frame_disp : own->frame));
+    int state = ip_to_state(f, base, dc->control_pc);
 
     if (rec->flags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
-        int to;
-        if (rec->flags & EH_TARGET_UNWIND)
+        int to, target = rec->flags & EH_TARGET_UNWIND;
+        if (target)
             to = is_catch_consolidate(rec) ? (int)(intptr_t)rec->info[CC_TRY_START]
-                                           : ip_to_state(d, base, dc->target_ip);
+                                           : ip_to_state(f, base, dc->target_ip);
         else
             to = own ? own_try->end : -1;
         if (own) {
             /* the catch block's own objects; the function's are its frame's */
-            local_unwind(d, base, parent, state, to);
-            if (!(rec->flags & EH_TARGET_UNWIND)) end_catch(parent, in_flight(rec));
-        } else if (d->unwind_count) {
-            int32_t *help = d->unwind_help ? (int32_t *)(frame + d->unwind_help) : NULL;
-            if (help && help[0] != -2) state = help[0];
-            state = local_unwind(d, base, frame, state, to);
-            if (help) help[0] = state;
+            local_unwind(f, parent, state, to);
+            if (!target) end_catch(parent, in_flight(rec));
+        } else if (f->unwind_count) {
+            int32_t *help = help_slot(f, frame, 0);
+            if (help && *help != -2) state = *help;
+            state = local_unwind(f, frame, state, to);
+            if (target && is_catch_consolidate(rec)) {
+                help = help_slot(f, frame, 1);
+                if (help) *help = state;
+            } else if (f->unwind_help) {
+                *help_slot(f, frame, 0) = state;
+            } else if (help) {
+                help_done(f, frame);
+            }
         }
         return ExceptionContinueSearch;
     }
@@ -468,28 +839,27 @@ static int frame_handler(struct exception_record *rec, uint64_t frame, struct di
 
     struct cxx_exc e;
     int is_cxx = cxx_exc_of(rec, &e);
-    const struct try_block *tb = at(base, d->try_map);
-    for (uint32_t i = 0; i < d->try_count; i++) {
-        if (state < tb[i].start || state > tb[i].end) continue;
+    for (uint32_t i = 0; i < f->try_count; i++) {
+        const struct eh_try *tb = &f->tries[i];
+        if (state < tb->start || state > tb->end) continue;
         /* where the try block's code is, and so where its catch goes on:
          * in this catch funclet if the try is inside the catch, else in
          * the function itself */
-        int inside = own && tb[i].start > own_try->end && tb[i].end <= own_try->catch_high;
+        int inside = own && tb->start > own_try->end && tb->end <= own_try->catch_high;
         uint64_t target = inside ? frame : parent;
-        const struct catch_block *cb = at(base, tb[i].catches);
-        for (uint32_t j = 0; j < tb[i].catch_count; j++) {
+        for (uint32_t j = 0; j < tb->count; j++) {
+            const struct eh_catch *cb = &tb->catches[j];
             if (is_cxx) {
-                if (catches_all(base, &cb[j]))
-                    begin_catch(rec, &e, NULL, dc, d, &tb[i], &cb[j], parent, target, !inside);
-                const struct catchable_type *ct = match(&e, base, &cb[j]);
-                if (ct) begin_catch(rec, &e, ct, dc, d, &tb[i], &cb[j], parent, target, !inside);
-            } else if (catches_all(base, &cb[j])) {
+                if (catches_all(cb)) begin_catch(rec, &e, NULL, dc, f, tb, cb, parent, target, !inside);
+                const struct catchable_type *ct = match(&e, cb);
+                if (ct) begin_catch(rec, &e, ct, dc, f, tb, cb, parent, target, !inside);
+            } else if (catches_all(cb)) {
                 /* /EHa: catch (...) takes structured exceptions too */
-                begin_catch(rec, NULL, NULL, dc, d, &tb[i], &cb[j], parent, target, !inside);
+                begin_catch(rec, NULL, NULL, dc, f, tb, cb, parent, target, !inside);
             }
         }
     }
-    if (is_cxx && d->magic >= CXX_MAGIC_VC8 && (d->flags & FUNC_DESCR_NOEXCEPT)) {
+    if (is_cxx && (f->flags & EHF_NOEXCEPT)) {
         fprintf(stderr, "winrun: noexcept 함수에서 C++ 예외가 나가려 해서 끝냅니다\n");
         crt_terminate();
     }
@@ -499,8 +869,9 @@ static int frame_handler(struct exception_record *rec, uint64_t frame, struct di
 WINAPI int vcr___CxxFrameHandler3(struct exception_record *rec, uint64_t frame, struct context *ctx,
                                   struct dispatcher_context *dc)
 {
-    const struct func_descr *d = at(dc->image_base, *(const int32_t *)dc->handler_data);
-    return d ? frame_handler(rec, frame, dc, d) : ExceptionContinueSearch;
+    const void *d = at(dc->image_base, *(const int32_t *)dc->handler_data);
+    const struct eh_func *f = get_func(d, 0, dc->image_base, 0);
+    return f ? frame_handler(rec, frame, dc, f) : ExceptionContinueSearch;
 }
 
 WINAPI int vcr___CxxFrameHandler2(struct exception_record *rec, uint64_t frame, struct context *ctx,
@@ -514,6 +885,20 @@ WINAPI int vcr___CxxFrameHandler(struct exception_record *rec, uint64_t frame, s
 {
     return vcr___CxxFrameHandler3(rec, frame, ctx, dc);
 }
+
+/* vcruntime140_1.dll */
+WINAPI int vcr___CxxFrameHandler4(struct exception_record *rec, uint64_t frame, struct context *ctx,
+                                  struct dispatcher_context *dc)
+{
+    const void *d = at(dc->image_base, *(const int32_t *)dc->handler_data);
+    uint32_t begin = dc->function_entry ? dc->function_entry->begin : 0;
+    const struct eh_func *f = get_func(d, begin, dc->image_base, 1);
+    return f ? frame_handler(rec, frame, dc, f) : ExceptionContinueSearch;
+}
+
+/* hooks for debuggers, which Visual C++'s catch code calls */
+WINAPI void vcr___NLG_Dispatch2(void) {}
+WINAPI void vcr___NLG_Return2(void) {}
 
 /* ---- throwing ---- */
 
