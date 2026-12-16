@@ -20,6 +20,7 @@ PREFIX = {
     "advapi32": "advapi32",
     "shell32": "shell32",
     "user32": "user32",
+    "gdi32": "gdi32",
     "ws2": "ws2_32",
     "ole32": "ole32",
     "shlwapi": "shlwapi",

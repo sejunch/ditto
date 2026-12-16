@@ -201,6 +201,7 @@ IMP void WINAPI GetSystemInfo(SYSTEM_INFO *);
 IMP BOOL WINAPI QueryPerformanceCounter(LONGLONG *);
 IMP BOOL WINAPI QueryPerformanceFrequency(LONGLONG *);
 IMP ULONGLONG WINAPI GetTickCount64(void);
+IMP DWORD WINAPI GetTickCount(void);
 IMP void *WINAPI AddVectoredExceptionHandler(ULONG, VEH_FN);
 IMP ULONG WINAPI RemoveVectoredExceptionHandler(void *);
 IMP void WINAPI RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);

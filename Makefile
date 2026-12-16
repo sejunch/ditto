@@ -366,15 +366,15 @@ $(BUILD)/user/w64/exports.o: $(BUILD)/user/w64/exports.inc
 $(BUILD)/user/w64/%.o: user/w64/%.c $(W64_H)
 	@mkdir -p $(dir $@)
 	$(call msg,UCC,$<)
-	$(Q)$(USER_CC) $(USER_CFLAGS) -I$(BUILD)/user/w64 -c $< -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) -I$(BUILD)/user/w64 -Iuser/win -c $< -o $@
 
 # winrun loads far above 0x400000, which Windows programs built without
 # relocations (MinGW's default) must have for themselves.
 WINRUN_BASE := 0x7e0000000000
-$(WINRUN): $(W64_OBJS) $(USER_PROGRAMS_LINK_DEP)
+$(WINRUN): $(W64_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
-	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
 
 winrun: $(WINRUN)
 
@@ -595,15 +595,26 @@ $(PE_DLLTEST): $(PE_DLLDIR)/dlltest.obj $(PE_DLLDIR)/dlla.dll $(PE_DLLDIR)/dllb.
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /delayload:dllb.dll /out:$@ \
 	    $(PE_DLLDIR)/dlltest.obj $(PE_DLLDIR)/dlla.lib $(PE_DLLDIR)/dllb.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ntdll.lib
 
+# guicheck.exe: windows, messages, input and drawing (user32, gdi32)
+PE_GUICHECK := $(PE_DIR)/guicheck.exe
+$(PE_DIR)/guicheck.obj: user/w64/test/guicheck.c user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
+	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Werror -c $< -o $@
+$(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
 
 check-pe: kernel $(DITTO_CPIO)
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) && \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) && \
 	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

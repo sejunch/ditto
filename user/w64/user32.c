@@ -386,6 +386,3 @@ WINAPI BOOL user32_MessageBeep(UINT type)
     return TRUE;
 }
 
-WINAPI HANDLE user32_GetDesktopWindow(void) { return (HANDLE)0x10010; }
-WINAPI HANDLE user32_GetForegroundWindow(void) { return NULL; }
-WINAPI HANDLE user32_GetActiveWindow(void) { return NULL; }

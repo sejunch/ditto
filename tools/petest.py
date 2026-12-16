@@ -32,6 +32,12 @@ elsewhere: the loader must find them, bind them to each other, run their
 DllMain and TLS, and all of dlltest's checks must pass; then, with one
 DLL taken away, the program must not start and the message must name it.
 
+With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
+program checks user32 and gdi32 with no window system running: classes,
+windows and child buttons, messages and timers, keys and clicks made with
+SendInput, painting and text, read back pixel by pixel; all its checks
+must pass.
+
 Other unmodified Windows programs, each optional (name=path), are run
 too when they are given (the Makefile looks for copies that come with
 tools on the build machine; none is shipped with Ditto):
@@ -241,6 +247,14 @@ def main():
                     ok("a program whose DLL is missing doesn't start, and the message names the DLL")
                 else:
                     fail(f"dlltest.exe without dllb.dll (status {st})", out)
+            if "guicheck" in EXTRA:
+                out, st = vm.run("/mnt/guicheck.exe", 300)
+                last = out.strip().splitlines()[-1] if out.strip() else ""
+                passed = out.count("통과:")
+                if st == 0 and "실패 0개" in last and passed >= 60:
+                    ok(f"guicheck.exe (windows, messages, SendInput, timers, GDI drawing read back): {passed} checks passed")
+                else:
+                    fail(f"guicheck.exe (status {st})", out)
             for name in ("clipboard", "fastlist", "cli", "t64"):
                 if name not in EXTRA:
                     print(f"petest: {name}.exe not found; skipped")
