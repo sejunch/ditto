@@ -19,6 +19,9 @@ make run-disk                   # QEMU가 PC처럼 BIOS로 부팅
 sudo dd if=build/ditto.img of=/dev/sdX bs=4M conv=fsync   # USB 메모리에 쓰기
 ```
 
+`make dist`는 이 이미지와 QEMU 실행 스크립트를 `dist/`에 모읍니다
+([quickstart.md](quickstart.md)).
+
 USB 메모리에 쓰면 BIOS로, 또는 UEFI의 레거시(CSM) 모드로 켜는 PC에서
 부팅됩니다. `dd`는 대상 장치를 통째로 덮어쓰므로 장치 이름을 꼭 확인하세요.
 UEFI만 되는 기계에서 부팅하는 로더는 아직 없습니다.

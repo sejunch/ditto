@@ -29,7 +29,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -797,6 +797,13 @@ disk: $(DISK_IMG)
 $(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/mkdisk.py
 	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) -o $@
+
+# A folder to boot Ditto from without building it (docs/quickstart.md):
+# the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
+dist: kernel $(DITTO_CPIO) $(DISK_IMG)
+	@python3 tools/mkdist.py dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
+	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
+	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME))
 
 # Boot the disk image the way a PC would: BIOS, MBR, Ditto's loader.
 run-disk: $(DISK_IMG)

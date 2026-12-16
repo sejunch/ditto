@@ -1,0 +1,32 @@
+#!/bin/sh
+# Ditto를 QEMU로 켭니다 (리눅스, macOS).   ./run.sh
+#
+#   CPUS=4      CPU 수 (기본 4)
+#   MEM=2048M   메모리 (기본 2048M, 게임을 하려면 2048M 넘게)
+#   FAST=1      하드웨어 가상화(리눅스 KVM, 인텔 맥 HVF)를 씁니다. 아직 시험하지
+#               못한 길이라, 이상하면 FAST 없이 켜 주세요.
+#   QEMU=...    qemu-system-x86_64가 다른 곳에 있으면
+#
+# 디스크는 snapshot=on이라 Ditto 안에서 무엇을 바꿔도 파일은 그대로입니다.
+# SPDX-License-Identifier: MIT
+cd "$(dirname "$0")" || exit 1
+QEMU=${QEMU:-qemu-system-x86_64}
+if ! command -v "$QEMU" >/dev/null 2>&1; then
+    echo "QEMU가 없습니다. 맥: brew install qemu   우분투: sudo apt install qemu-system-x86" >&2
+    exit 1
+fi
+set -- -m "${MEM:-2048M}" -smp "${CPUS:-4}" -no-reboot \
+    -drive file=ditto.img,format=raw,if=virtio,snapshot=on
+[ -f games.img ] && set -- "$@" -drive file=games.img,format=raw,if=virtio,snapshot=on
+set -- "$@" -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0
+case "$(uname -s)" in
+Darwin) set -- "$@" -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 ;;
+*) set -- "$@" -device AC97 ;;
+esac
+if [ -n "$FAST" ]; then
+    case "$(uname -s)" in
+    Darwin) set -- "$@" -accel hvf -accel tcg ;;
+    *) set -- "$@" -accel kvm -accel tcg ;;
+    esac
+fi
+exec "$QEMU" "$@" -serial stdio

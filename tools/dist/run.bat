@@ -1,0 +1,22 @@
+@echo off
+rem Ditto를 QEMU로 켭니다 (윈도우).  run.bat 을 두 번 누르거나 명령 창에서 실행
+rem   set CPUS=4      CPU 수 (기본 4)
+rem   set MEM=2048M   메모리
+rem   set FAST=1      하드웨어 가상화(WHPX)를 씁니다. 아직 시험하지 못한 길입니다.
+rem QEMU는 https://qemu.weilnetz.de/w64/ 에서 받아 설치합니다(기본 폴더면 그대로 찾음).
+rem SPDX-License-Identifier: MIT
+chcp 65001 >nul
+setlocal
+cd /d "%~dp0"
+set Q=qemu-system-x86_64.exe
+where %Q% >nul 2>nul || set Q="C:\Program Files\qemu\qemu-system-x86_64.exe"
+if "%CPUS%"=="" set CPUS=4
+if "%MEM%"=="" set MEM=2048M
+set GAMES=
+if exist games.img set GAMES=-drive file=games.img,format=raw,if=virtio,snapshot=on
+set ACCEL=
+if not "%FAST%"=="" set ACCEL=-accel whpx -accel tcg
+%Q% -m %MEM% -smp %CPUS% -no-reboot -drive file=ditto.img,format=raw,if=virtio,snapshot=on %GAMES% ^
+  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0 ^
+  -audiodev dsound,id=snd0 -device AC97,audiodev=snd0 %ACCEL% -serial stdio
+if errorlevel 1 pause

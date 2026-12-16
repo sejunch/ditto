@@ -77,6 +77,9 @@ make run-serial # 이 터미널에서 부팅
 make disk       # build/ditto.img: USB에 쓰면 PC에서 부팅
 ```
 
+빌드하지 않고 켜 보려면 `make dist`가 만드는 `dist/` 폴더(이미지, 윈도우·맥·리눅스용
+실행 스크립트, 게임 디스크)와 [docs/quickstart.md](docs/quickstart.md)를 보세요.
+
 부팅하면 한국어 로그인 셸이 뜹니다. `ditto-cmd --list`가 명령어 목록이고,
 모든 명령은 `--help`로 한국어 도움말을 보여 줍니다. `LANG`을 영어로 두면
 영어로 말합니다.
