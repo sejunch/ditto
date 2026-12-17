@@ -72,6 +72,8 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 
 *우분투 24.04의 Xvfb와 GTK 3 프로그램을 고치지 않고 Ditto에서 실행하고, `dxview`가 그 X 화면을 Ditto 창에 보여 줍니다. 마우스와 키 입력도 X로 전달됩니다 (`sh /linux/ditto/x.sh 프로그램`, [docs/quickstart.md](docs/quickstart.md)).*
 
+앞으로의 계획(가상 GPU 드라이버, Vulkan, 스팀 게임)은 [docs/roadmap.md](docs/roadmap.md)에 있습니다.
+
 ## 빠르게 해 보기
 
 필요한 것: `clang`, `ld.lld`, `musl-gcc`, `python3`, `qemu-system-x86_64`.
