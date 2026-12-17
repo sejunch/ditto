@@ -7,8 +7,9 @@ it the way a person would: typing in the terminal (Hangul too), opening
 the start menu, starting the clock from it, dragging a window by its
 title bar, switching with Alt+Tab, resizing the terminal by its corner
 (bigger, then smaller), closing a window with its X, and leaving with
-Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by matching cells against the font
-(tools/screentest.py), the rest by the colours of the pixels.
+Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by
+matching cells against the font (tools/screentest.py), the rest by the
+colours of the pixels.
 
     python3 tools/wintest.py build/ditto.bin build/ditto-initramfs.cpio fonts/*.hex
 
