@@ -47,15 +47,18 @@ echo "  HANC     runtime.s for musl"
 (cd "$W" && sed -e '/\.note\.GNU-stack/d' -e 's/\.L/.Lth/g' runtime/thread.s.raw > runtime/thread.s.tmp)
 (cd "$W" && cat runtime/helpers.s runtime/기본.s.tmp runtime/thread.s.tmp > runtime/runtime.s)
 
-# The optional parts that need no other library: the debugger link (for
-# hanc --디버그) and the stand-ins for sound and the GPU.  Windows need
-# X11 and are left out.
-for part in debug:debug.c:db sound:sound_none.c:sn gpu:gpu_none.c:gp; do
+# The optional parts: the debugger link (for hanc --디버그), the stand-in
+# for sound, windows on Ditto's window system (window-dwin.c, with
+# user/win's dwin.c and gfx.c compiled in) and the GPU part, which runs
+# the shaders on the processor (gpu-cpu.c).  None needs another library.
+cp "$HERE/window-dwin.c" "$HERE/gpu-cpu.c" "$W/runtime/"
+WIN_INC="-I$HERE/../../user/win -I$HERE/../../kernel/include/uapi"
+for part in debug:debug.c:db sound:sound_none.c:sn gpu:gpu-cpu.c:gp window:window-dwin.c:wn; do
     name=${part%%:*}; rest=${part#*:}; file=${rest%%:*}; tag=${rest#*:}
-    (cd "$W" && $MUSL_GCC -O2 -S -fno-asynchronous-unwind-tables -o runtime/$name.s.raw runtime/$file)
+    (cd "$W" && $MUSL_GCC -O2 -S -std=gnu11 -D_GNU_SOURCE -fno-asynchronous-unwind-tables $WIN_INC \
+        -o runtime/$name.s.raw runtime/$file)
     (cd "$W" && sed -e '/\.note\.GNU-stack/d' -e "s/\.L/.L$tag/g" runtime/$name.s.raw > runtime/runtime-$name.s)
 done
-rm -f "$W/runtime/runtime-window.s"
 
 echo "  HANC     hanc for Ditto"
 (cd "$W" && ./hanc compiler/한랭.han > hanc-ditto.s)
@@ -68,5 +71,5 @@ cmp "$W/hanc-ditto.s" "$W/hanc-ditto2.s"
 mkdir -p "$OUT/bin" "$OUT/lib/hanlang"
 cp "$W/hanc-ditto" "$OUT/bin/hanc"
 cp "$W/runtime/runtime.s" "$W/runtime/runtime-debug.s" "$W/runtime/runtime-sound.s" \
-    "$W/runtime/runtime-gpu.s" "$W"/lib/*.han "$OUT/lib/hanlang/"
+    "$W/runtime/runtime-gpu.s" "$W/runtime/runtime-window.s" "$W"/lib/*.han "$OUT/lib/hanlang/"
 echo "  HANC     $OUT/bin/hanc ($(wc -c < "$OUT/bin/hanc") bytes)"

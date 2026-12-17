@@ -49,11 +49,30 @@ musl has no adaptive mutexes, so `thread.c` is compiled with
   `han`, Korean error messages, 18 of hanlang's own example and test
   programs against the output its suite expects, and the compiler
   rebuilding itself inside Ditto to the same assembly.
-- `make check-hanlang` runs hanlang's whole suite (393 checks) on the build
+- `make check-hanlang` runs hanlang's whole suite (396 checks) on the build
   machine with Ditto's toolchain.  Six results differ for the reasons in
   `known-differences` (musl's `rand()` and `regerror()` text, no static
   libcurl or ALSA, and the patched compiler no longer matching upstream's
   bootstrap); anything else fails the check.
 
-Windows (`창`, X11) and GPU programs don't run in Ditto yet: the window
-runtime is left out, and the GPU part is the "no device" stand-in.
+- `make test T=hangpu` draws hanlang's ray tracer (`examples/GPU/광선추적.han`,
+  installed as `/bin/hanray`) in Ditto with 1, 3 and 4 threads, in 64-bit
+  and 32-bit float mode, and checks the picture against the build
+  machine's bit for bit.
+
+## Windows and GPU programs
+
+- `창` programs open a Ditto window (`window-dwin.c` puts hanlang's window
+  calls on the dwin compositor: shapes, text in Ditto's font, images,
+  keys, mouse, resizing).  `HAN_SCREENSHOT=file.ppm` saves the first frame
+  instead of opening a window, and `HAN_FRAMES=n` stops after n frames.
+- GPU programs (`돌리다`, `그림으로그리다`) run their compiled SPIR-V shaders
+  on the processor (`gpu-cpu.c`): the shader is decoded once into a small
+  register program, and the work is split across every CPU core
+  (`HAN_GPU_THREADS=n` to change it).  Answers are the same as a real GPU's
+  for hanlang's GPU tests.  It is an interpreter, so the 800x450 ray tracer
+  takes a few seconds a frame; a real Vulkan driver comes with Ditto's GPU
+  work (docs/roadmap.md).
+- Try it: `hanray`, the 광선추적 tile in the launcher, or
+  `han /usr/share/hanlang/examples/GPU/광선추적.han`.  The other examples
+  are in `/usr/share/hanlang/examples`.

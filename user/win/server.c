@@ -404,6 +404,7 @@ static const struct app apps[] = {
     { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave" },
     { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe" },
     { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe" },
+    { "광선추적", "한랭 hanlang 레이 트레이싱 ray tracer GPU 광선 추적 3D", "광", 0x0d9488, "/bin/hanray" },
 };
 #define NAPPS ((int)(sizeof apps / sizeof apps[0]))
 

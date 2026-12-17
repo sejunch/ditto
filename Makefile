@@ -195,10 +195,22 @@ check-hanlang: $(HANC) $(DLINK_HOST)
 HAN_TESTS := $(addprefix $(HANLANG)/,examples/demo.han examples/demo2.han examples/demo3.han \
 	tests/t_list.han tests/t_str.han tests/t_struct.han tests/t_dict.han tests/t_tree.han \
 	tests/t_lib.han tests/t_sortlib.han tests/t_thread2.han tests/t_relib.han tests/t_file.han \
-	tests/t_float.han tests/t_args.han tests/t_div0.han tests/t_try.han tests/t_gc.han)
+	tests/t_float.han tests/t_args.han tests/t_div0.han tests/t_try.han tests/t_gc.han \
+	tests/t_gpu.han tests/t_gpu2.han tests/t_gpu3.han)
 HAN_TESTS := $(wildcard $(HAN_TESTS))
-HAN_FILES := $(HANC) $(HAN)
-HAN_CPIO  := bin/hanc=$(HANC) bin/han=$(HAN) lib/ lib/hanlang/=$(HANC_OUT)/lib/hanlang/
+# hanlang's GPU ray tracer, compiled ahead (it runs on the CPU in Ditto: ports/hanlang/gpu-cpu.c)
+# for the launcher, and hanlang's examples in /usr/share/hanlang/examples.
+HANRAY    := $(BUILD)/user/bin/hanray
+$(HANRAY): $(HANC) $(DLINK_HOST)
+	@mkdir -p $(dir $@)
+	$(call msg,HANC,$@)
+	$(Q)HANC_LINK=$(abspath $(DLINK_HOST)) DITTO_LIBC=$(MUSL_LIB) $(HANC_OUT)/work/hanc \
+	    $(HANLANG)/examples/GPU/광선추적.han -o $@
+HAN_FILES := $(HANC) $(HAN) $(HANRAY)
+HAN_CPIO  := bin/hanc=$(HANC) bin/han=$(HAN) bin/hanray=$(HANRAY) lib/ lib/hanlang/=$(HANC_OUT)/lib/hanlang/ \
+	usr/share/hanlang/ usr/share/hanlang/examples/=$(HANLANG)/examples/ \
+	usr/share/hanlang/examples/GPU/=$(HANLANG)/examples/GPU/ \
+	usr/share/hanlang/examples/게임/=$(HANLANG)/examples/게임/
 HAN_TEST_CPIO := test/hanc/ test/hanc/한랭.han=$(HANC_OUT)/work/compiler/한랭.han test/han/ \
 	$(foreach t,$(HAN_TESTS),test/han/$(notdir $(t))=$(t) \
 	    test/han/$(basename $(notdir $(t))).out=$(HANLANG)/tests/expected/$(subst /,_,$(patsubst $(HANLANG)/%,%,$(dir $(t))))$(basename $(notdir $(t))).out)
