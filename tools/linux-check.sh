@@ -60,6 +60,23 @@ print(urllib.request.urlopen("http://127.0.0.1:%d/" % srv.server_port).status)'
 t "python3 ssl/ctypes/decimal" python3 -c 'import ssl, ctypes, decimal, curses, hashlib; print(ssl.OPENSSL_VERSION.split()[1], ctypes.CDLL(None).getpid() > 0, decimal.Decimal(1)/7, hashlib.sha3_256(b"").hexdigest()[:6])'
 t "python3 compileall" sh -c 'python3 -m compileall -q /usr/lib/python3.12/json && echo compiled'
 t "perl JSON::PP" perl -MJSON::PP -e 'print JSON::PP->new->canonical->encode({b=>[1,2],a=>"x"}), "\n"'
+t "System V shm" python3 -c '
+import ctypes, os
+c = ctypes.CDLL(None, use_errno=True)
+c.shmat.restype = ctypes.c_void_p; c.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+c.shmdt.argtypes = [ctypes.c_void_p]
+i = c.shmget(0, 100000, 0o1600); assert i >= 0, ctypes.get_errno()
+a = c.shmat(i, None, 0); ctypes.memset(a, 0, 16)
+st = (ctypes.c_ubyte * 112)(); c.shmctl(i, 2, st)
+nat = lambda: int.from_bytes(bytes(st[88:96]), "little")
+n1 = nat()
+if os.fork() == 0:
+    b = c.shmat(i, None, 0); ctypes.memmove(b, b"from child", 10); os._exit(0)
+os.wait()
+c.shmctl(i, 0, None)
+b = c.shmat(i, None, 0)
+c.shmctl(i, 2, st)
+print(ctypes.string_at(b, 10).decode(), n1, nat(), c.shmdt(a), c.shmdt(b), c.shmget(0x5eed, 4096, 0) < 0)'
 t "git clone" sh -c 'rm -rf clone && git clone -q repo clone && git -C clone log --oneline | wc -l'
 mj() { rm -rf mj && mkdir mj && cd mj || return 1
   for i in 1 2 3 4 5 6 7 8; do echo "int f$i(void){return $i;}" > f$i.c; done

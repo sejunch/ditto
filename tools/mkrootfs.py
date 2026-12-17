@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mkrootfs: an ext4 disk image holding a small Ubuntu, taken from this machine.
 
-    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc]
+    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc] [--with-x]
 
 The build host's own Debian or Ubuntu packages are copied, file by file
 (as `dpkg -L` lists them, without manuals and translations), together
@@ -47,6 +47,11 @@ GCC = ["gcc", "gcc-13", "gcc-13-x86-64-linux-gnu", "cpp", "cpp-13", "cpp-13-x86-
        "binutils", "binutils-x86-64-linux-gnu", "binutils-common", "libbinutils", "libsframe1",
        "libctf0", "libctf-nobfd0", "libgprofng0", "libc6-dev", "libc-dev-bin", "libgcc-13-dev",
        "linux-libc-dev", "libcrypt-dev", "libisl23", "libmpc3", "libmpfr6", "libgmp10", "libzstd1"]
+# An X server with no screen of its own (Xvfb draws into memory, or into a
+# file with -fbdir) and a few X programs to try on it.
+X11 = ["xvfb", "xserver-common", "x11-xkb-utils", "xkb-data", "xauth", "xfonts-encodings",
+       "xfonts-utils", "xfonts-scalable", "imagemagick", "imagemagick-6.q16", "imagemagick-6-common",
+       "libmagickcore-6.q16-7t64", "libmagickwand-6.q16-7t64"]
 SKIP = ("/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/locale/",
         "/usr/share/lintian/", "/usr/share/bug/", "/usr/share/menu/")
 KEEP_DOC = "/copyright"
@@ -147,7 +152,7 @@ def main():
         return 2
     out = args[0]
     size_mb = int(args[1]) if len(args) > 1 else 1024
-    pkgs = PACKAGES + (GCC if "--with-gcc" in sys.argv else [])
+    pkgs = PACKAGES + (GCC if "--with-gcc" in sys.argv else []) + (X11 if "--with-x" in sys.argv else [])
     with tempfile.TemporaryDirectory() as tmp:
         st = Stage(os.path.join(tmp, "root"))
         missing = []
