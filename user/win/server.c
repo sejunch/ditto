@@ -401,6 +401,8 @@ static const struct app apps[] = {
     { "시계", "clock time dclock 시간", "시", 0xf59e0b, "/bin/dclock" },
     { "시스템 정보", "system monitor info dmon cpu 메모리", "정", 0x10b981, "/bin/dmon" },
     { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint" },
+    { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles" },
+    { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit" },
     { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave" },
     { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe" },
     { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe" },
@@ -748,7 +750,9 @@ static void send_key(uint32_t code, bool down, const char *text)
 {
     struct window *w = focused();
     if (!w) return;
-    struct dw_ev_key k = { { DW_EV_KEY, w->id }, code, mods(), down, {0} };
+    /* Committed text (code 0) is plain text, whatever keys are held:
+     * the syllable a Ctrl+S finishes must not read as a shortcut. */
+    struct dw_ev_key k = { { DW_EV_KEY, w->id }, code, code ? mods() : 0, down, {0} };
     if (text) strncpy(k.text, text, sizeof k.text - 1);
     send_to(w->c, &k, sizeof k);
 }
@@ -851,6 +855,9 @@ static void key(uint8_t byte)
     if (code >= 71 && code <= 83) ch = keypad[code - 71];
     if (code == 98) ch = '/';                   /* keypad / */
 
+    /* A shortcut (Ctrl+S, Alt+F...) first finishes the syllable being
+     * typed, so what the program does next includes it. */
+    if (hangul_on && (m & (DW_MOD_CTRL | DW_MOD_ALT))) commit_preedit();
     /* Hangul: letters go through the input method. */
     if (hangul_on && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) {
         char k = 0;
@@ -1318,6 +1325,11 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
             next_x += 32;
             next_y += 28;
             if (next_x + w->w > W || next_y + w->h > H - BAR_H) { next_x = 60; next_y = 60; }
+            /* A window wider or taller than what is left of the screen
+             * moves in so that all of it shows, as far as it fits. */
+            if (w->x + w->w + BORDER > W) w->x = W - w->w - BORDER;
+            if (w->x < BORDER) w->x = BORDER;
+            if (w->y + w->h + BORDER > H - BAR_H) w->y = H - BAR_H - w->h - BORDER;
         }
         if (w->y < TITLE_H + BORDER) w->y = TITLE_H + BORDER;
         deck_node_init(&w->node);

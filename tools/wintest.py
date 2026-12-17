@@ -7,8 +7,9 @@ it the way a person would: typing in the terminal (Hangul too), opening
 the app launcher, starting the clock from it, finding the paint program
 by typing its name in Hangul, dragging a window by its
 title bar, switching with Alt+Tab, resizing the terminal by its corner
-(bigger, then smaller), closing a window with its X, and leaving with
-Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by
+(bigger, then smaller), closing a window with its X, writing a file in the
+text editor and putting it in the trash with the file manager, and
+leaving with Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by
 matching cells against the font (tools/screentest.py), the rest by the
 colours of the pixels.
 
@@ -149,6 +150,15 @@ def term_lines(m, glyphs, x0=TERM[0] + 4, y0=TERM[1] + 4, cols=80, rows=25):
     return st.screen_text(crop, glyphs)
 
 
+def snap(m, name):
+    """With WINTEST_SNAP set, keep a picture of the screen at this step."""
+    out = os.environ.get("WINTEST_SNAP")
+    if not out:
+        return
+    os.makedirs(out, exist_ok=True)
+    m.cmd("screendump " + os.path.join(os.path.abspath(out), name + ".ppm"))
+
+
 def nonblank(lines):
     return [l for l in lines if l.strip()]
 
@@ -275,6 +285,45 @@ def run(kernel, initrd, fonts):
             dark = sum(1 for x in range(PAINT[0] + 120, PAINT[0] + 380, 10) if max(px(x, canvas_y + 150)) < 60)
             check("dragging_in_a_window_draws", dark >= 24, [dark, px(PAINT[0] + 200, canvas_y + 150)])
 
+            # The text editor, found by 편집 (typed in Hangul): a line of
+            # Latin, a line of Hangul, Ctrl+S, and Enter for the name it
+            # offers (~/새 문서.txt); Alt+F4 closes it.
+            p.click(*START)
+            m.press("alt_r")
+            m.type("vuswlq")
+            m.press("alt_r")
+            m.type("\n")
+            time.sleep(3)
+            snap(m, "editor-open")
+            m.type("abc 123\n")
+            m.press("alt_r")
+            m.type("dkssud")
+            m.press("ctrl-s")                   # finishes 녕 on its way
+            time.sleep(1)
+            snap(m, "editor-saveas")
+            m.press("alt_r")
+            m.type("\n")
+            time.sleep(1.5)
+            snap(m, "editor-saved")
+            m.press("alt-f4")
+            time.sleep(1)
+            # The file manager, found by 파일: it opens the home folder;
+            # typing 새 jumps to the new file, Delete puts it in the trash.
+            p.click(*START)
+            m.press("alt_r")
+            m.type("vkdlf")
+            m.press("alt_r")
+            m.type("\n")
+            time.sleep(3)
+            m.press("alt_r")
+            m.type("tp")
+            m.press("alt_r")                    # finishes 새: the jump
+            time.sleep(0.5)
+            snap(m, "files-jump")
+            m.press("delete")
+            time.sleep(1.5)
+            snap(m, "files-deleted")
+
             m.press("ctrl-alt-backspace")
             lines = m.wait_for(glyphs, lambda ls: ls and ls[0].startswith("ttyS0") is False and
                                sum(1 for l in ls if l.startswith(st.PROMPT)) >= 2, 15)
@@ -284,6 +333,12 @@ def run(kernel, initrd, fonts):
             m.type("echo back\n")
             lines = m.wait_for(glyphs, lambda ls: "back" in ls, 10)
             check("console_works_again", "back" in lines, [l for l in lines if l.strip()][-3:])
+            m.type("cat ~/.local/share/Trash/files/*.txt; ls ~/*.txt; echo done\n")
+            lines = m.wait_for(glyphs, lambda ls: "done" in ls, 10)
+            shown = [l for l in lines if l.strip()]
+            check("the_editor_saves_what_was_typed", "abc 123" in lines and "안녕" in lines, shown[-6:])
+            check("the_file_manager_puts_files_in_the_trash",
+                  "abc 123" in lines and any("~/*.txt" in l or "없" in l for l in shown[-4:]), shown[-6:])
         finally:
             m.stop()
 
