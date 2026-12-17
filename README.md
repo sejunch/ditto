@@ -68,6 +68,10 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 
 *Ditto의 터미널에서 `winrun ioquake3.exe`로 띄운 Quake III 엔진(ioquake3)과 OpenArena. 역시 윈도우용 .exe 그대로입니다.*
 
+![Ditto의 창 안에 뜬 우분투 GTK 3 프로그램](docs/img/gtk3-on-ditto.png)
+
+*우분투 24.04의 Xvfb와 GTK 3 프로그램을 고치지 않고 Ditto에서 실행하고, `dxview`가 그 X 화면을 Ditto 창에 보여 줍니다. 마우스와 키 입력도 X로 전달됩니다 (`sh /linux/ditto/x.sh 프로그램`, [docs/quickstart.md](docs/quickstart.md)).*
+
 ## 빠르게 해 보기
 
 필요한 것: `clang`, `ld.lld`, `musl-gcc`, `python3`, `qemu-system-x86_64`.
