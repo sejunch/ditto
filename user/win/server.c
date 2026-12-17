@@ -277,8 +277,6 @@ static void make_wallpaper(void)
     rect all = surface_rect(&wallpaper);
     draw_text_scaled(&wallpaper, (W - tw) / 2 + 3, H / 2 - 110 + 3, name, 0x0a1622, 6, all);
     draw_text_scaled(&wallpaper, (W - tw) / 2, H / 2 - 110, name, 0xdbe7f3, 6, all);
-    const char *by = "천세준이 설계한 운영체제";
-    draw_text_scaled(&wallpaper, (W - text_width(by) * 2) / 2, H / 2 - 4, by, 0x9fb8d0, 2, all);
     const char *hint = "시작 메뉴: 왼쪽 아래 · 창 바꾸기: Alt+Tab · 한/영: 오른쪽 Alt";
     draw_text(&wallpaper, (W - text_width(hint)) / 2, H / 2 + 40, hint, 0x7f98b0, all);
 }

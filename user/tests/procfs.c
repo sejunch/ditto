@@ -490,7 +490,7 @@ T(system_files)
     CHECK(slurp("/proc/cmdline", buf, sizeof buf) > 0);
     CHECK(strstr(buf, "console=ttyS0") != NULL);
     CHECK(slurp("/proc/ditto/version", buf, sizeof buf) > 0);
-    CHECK(strstr(buf, "천세준") != NULL);
+    CHECK(strstr(buf, "Ditto") != NULL);
 }
 
 T(sys_kernel)

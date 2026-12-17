@@ -235,8 +235,8 @@ char *read_line(FILE *f, size_t *len)
 
 static void list_commands(void)
 {
-    printf(TR("Ditto 명령어 (천세준이 설계한 Ditto OS). 각 명령의 설명: 명령 --help\n\n",
-              "Ditto commands (Ditto OS, designed by 천세준).  For each: COMMAND --help\n\n"));
+    printf(TR("Ditto 명령어. 각 명령의 설명: 명령 --help\n\n",
+              "Ditto commands.  For each: COMMAND --help\n\n"));
     for (size_t t = 0; t < sizeof tables / sizeof tables[0]; t++) {
         for (const struct command *c = tables[t]; c->name; c++) {
             const char *h = TR(c->help_ko, c->help_en);

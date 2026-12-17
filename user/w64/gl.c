@@ -7922,7 +7922,7 @@ WINAPI void opengl32_glGetPointerv(GLenum p, void **v)
     }
 }
 
-static const char vendor[] = "천세준 (Ditto)";
+static const char vendor[] = "Ditto";
 static const char renderer[] = "Ditto 소프트웨어 렌더러 (CPU, OpenGL 1.5)";
 static const char version[] = "1.5.0 Ditto";
 /* each name ends in a space, as programs of the time search for "name " */

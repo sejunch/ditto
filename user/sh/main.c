@@ -229,7 +229,7 @@ int main(int argc, char **argv)
             return 0;
         }
         if (strcmp(a, "--version") == 0) {
-            printf(TR("dsh %s, 디토 셸 (천세준이 설계한 Ditto OS)\n", "dsh %s, the Ditto shell (Ditto OS, designed by 천세준)\n"),
+            printf(TR("dsh %s, 디토 셸 (Ditto OS)\n", "dsh %s, the Ditto shell (Ditto OS)\n"),
                    DSH_VERSION);
             return 0;
         }

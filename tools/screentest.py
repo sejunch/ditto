@@ -224,7 +224,7 @@ def run(kernel, initrd, fonts):
         m = Machine(kernel, initrd, tmp)
         try:
             lines = m.wait_for(glyphs, lambda ls: any(l.startswith(PROMPT) for l in ls), 60)
-            check("boot_banner_in_hangul", any("천세준이 설계한 OS" in l for l in lines), last_nonblank(lines, 6))
+            check("boot_banner_in_hangul", any("모든 실행을 다시 돌릴 수 있는 운영체제" in l for l in lines), last_nonblank(lines, 6))
             check("prompt_appears", any(l.startswith(PROMPT) for l in lines), last_nonblank(lines, 3))
 
             def command(latin, hangul_keys, want_echo, want_out, name):

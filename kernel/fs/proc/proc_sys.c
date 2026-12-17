@@ -357,7 +357,7 @@ static int show_smp(struct pctx *c, struct sbuf *s)
 static int show_ditto_version(struct pctx *c, struct sbuf *s)
 {
     (void)c;
-    sb_printf(s, "%s %s\n%s\n%s\n", DITTO_NAME, DITTO_VERSION, DITTO_TAGLINE, DITTO_CREDIT);
+    sb_printf(s, "%s %s\n%s\n", DITTO_NAME, DITTO_VERSION, DITTO_TAGLINE);
     return 0;
 }
 

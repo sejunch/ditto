@@ -1263,9 +1263,9 @@ static int b_help(int argc, char **argv)
         }
         return st;
     }
-    printf(TR("dsh, 디토 셸. 천세준이 설계한 Ditto OS의 기본 셸입니다.\n"
+    printf(TR("dsh, 디토 셸. Ditto OS의 기본 셸입니다.\n"
               "내장 명령 (자세한 설명: help 이름 또는 도움말 이름):\n\n",
-              "dsh, the Ditto shell (Ditto OS, designed by 천세준).\n"
+              "dsh, the Ditto shell of Ditto OS.\n"
               "Builtins (details: help NAME):\n\n"));
     for (int i = 0; i < n; i++) {
         const struct builtin *b = &table[i];

@@ -16,7 +16,7 @@ out=$(LANG= $DSH -c 'cd /no/such/dir' 2>&1)
 check cd_error_ko "dsh: cd: /no/such/dir: 그런 파일이나 디렉터리가 없습니다" "$out"
 out=$(LANG= $DSH -c 'echo "abc' 2>&1); rc=$?
 check syntax_rc 2 "$rc"
-check version_credit 1 "$($DSH --version | grep -c 천세준)"
+check version_credit 1 "$($DSH --version | grep -c Ditto)"
 
 # ---- help ----
 check help_lists "$(help | grep -c '^  cd ')" 1

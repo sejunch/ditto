@@ -50,8 +50,7 @@ static struct console serial_console = { .name = "serial", .write = serial_conso
 
 static void banner(void)
 {
-    printk("\033[1;36m" DITTO_NAME " " DITTO_VERSION "\033[0m  " DITTO_TAGLINE "\n");
-    printk(DITTO_CREDIT "\n\n");
+    printk("\033[1;36m" DITTO_NAME " " DITTO_VERSION "\033[0m  " DITTO_TAGLINE "\n\n");
 }
 
 /* The rest of boot runs as a thread, so it may sleep. */

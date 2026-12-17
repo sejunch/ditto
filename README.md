@@ -1,6 +1,6 @@
 # Ditto
 
-**모든 실행을 다시 돌릴 수 있는 운영체제.** 천세준이 설계한 OS.
+**모든 실행을 다시 돌릴 수 있는 운영체제.**
 
 Ditto는 x86-64용 운영체제입니다. 부트로더부터 커널, 셸, 명령어, 어셈블러와
 링커까지 처음부터 새로 만들었고, 리눅스 프로그램을 고치지 않고 그대로
@@ -178,7 +178,6 @@ GPU 가속은 아직 없습니다. OpenGL 1.1부터 1.5까지는 CPU로 그리�
 ## English
 
 **Ditto is an x86-64 operating system where every run can be replayed.**
-Designed by Sejun Cheon (천세준).
 
 Written from scratch (boot loader, kernel, shell, commands, assembler and
 linker), Ditto runs unmodified Linux binaries (Ubuntu 24.04's bash,

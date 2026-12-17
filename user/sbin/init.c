@@ -100,7 +100,7 @@ static void set_hostname(void)
 
 static void banner(void)
 {
-    say("\n\033[1mDitto OS\033[0m — %s\n\n", TR("천세준이 설계한 OS", "an OS designed by 천세준"));
+    say("\n\033[1mDitto OS\033[0m — %s\n\n", TR("모든 실행을 다시 돌릴 수 있는 운영체제", "an OS where every run can be replayed"));
     cat_to_console("/etc/motd");
 }
 
