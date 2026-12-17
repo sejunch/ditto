@@ -34,7 +34,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -237,6 +237,18 @@ $(BUILD)/tc-tests/%.expected: user/tc/tests/dld/%.c
 # musl's start files and C library, for linking inside Ditto.
 MUSL_LIB  := /usr/lib/x86_64-linux-musl
 MUSL_CPIO := usr/ usr/lib/ usr/lib/musl/ $(foreach f,crt1.o crti.o crtn.o libc.a,usr/lib/musl/$(f)=$(MUSL_LIB)/$(f))
+
+# gl.c's GLSL compiler against Mesa: the same programs drawn by both, every
+# pixel compared (tools/glsltest.py).  Needs Xvfb and Mesa on the host.
+GLSL_HOST := $(BUILD)/host/glslrun
+GLSL_SRCS := $(addprefix user/w64/glsl_,pp.c parse.c gen.c link.c exec.c)
+$(GLSL_HOST): $(GLSL_SRCS) user/w64/test/glsl/glslrun.c $(wildcard user/w64/glsl*.h)
+	@mkdir -p $(dir $@)
+	$(Q)$(HOST_CC) -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter \
+		-Wno-sign-compare -Iuser/w64 -Iuser/win -o $@ user/w64/test/glsl/glslrun.c $(GLSL_SRCS) -lm
+check-glsl: $(GLSL_HOST)
+	@if command -v xvfb-run >/dev/null; then LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=0 \
+		xvfb-run -a python3 tools/glsltest.py $(GLSL_HOST); else echo "check-glsl: skipped (needs xvfb-run)"; fi
 
 # dld against GNU ld: link C programs both ways and compare what they do.
 check-dld: $(DLD_HOST)
