@@ -319,7 +319,10 @@ static void draw_window(surface *v, struct window *w, int ox, int oy)
         draw_button(v, button_of(w, b), b, on && hover_button == b, ox, oy);
     }
     if (w->pic.px) {
-        blit(v, w->x - ox, w->y - oy, &w->pic, surface_rect(&w->pic), all);
+        /* Never past the window: after a shrink the old, larger picture
+           stays until the program sends a new one. */
+        rect src = mkrect(0, 0, w->pic.w < w->w ? w->pic.w : w->w, w->pic.h < w->h ? w->pic.h : w->h);
+        blit(v, w->x - ox, w->y - oy, &w->pic, src, all);
         /* A program slow to answer a resize: the rest stays plain. */
         if (w->pic.w < w->w) fill(v, mkrect(w->x + w->pic.w - ox, w->y - oy, w->w - w->pic.w, w->h), 0xdde2e8);
         if (w->pic.h < w->h) fill(v, mkrect(w->x - ox, w->y + w->pic.h - oy, w->w, w->h - w->pic.h), 0xdde2e8);

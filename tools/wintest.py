@@ -5,9 +5,9 @@ Boots the Ditto image in QEMU (standard VGA, PS/2 keyboard and mouse),
 starts the window system from the console with a terminal, and then uses
 it the way a person would: typing in the terminal (Hangul too), opening
 the start menu, starting the clock from it, dragging a window by its
-title bar, switching with Alt+Tab, resizing the terminal by its corner,
-closing a window with its X, and leaving with Ctrl+Alt+Backspace.  Each
-step is checked on screen dumps: text by matching cells against the font
+title bar, switching with Alt+Tab, resizing the terminal by its corner
+(bigger, then smaller), closing a window with its X, and leaving with
+Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by matching cells against the font
 (tools/screentest.py), the rest by the colours of the pixels.
 
     python3 tools/wintest.py build/ditto.bin build/ditto-initramfs.cpio fonts/*.hex
@@ -231,6 +231,16 @@ def run(kernel, initrd, fonts):
                 nonblank(term_lines(m, glyphs, cols=88, rows=27))))
             check("resizing_the_terminal_widens_its_lines", bool(lines),
                   nonblank(term_lines(m, glyphs, cols=88, rows=27))[-3:])
+
+            # Shrink it again: the part it no longer covers shows the desktop,
+            # not what the larger picture left there.
+            p.drag(gx + 72, gy + 40, gx - 200, gy - 150)
+            time.sleep(1.5)
+            px = pixels(m)
+            inside = px(TERM[0] + 300, TERM[1] + 150)
+            vacated = [px(gx - 100, gy + 20), px(gx - 20, gy - 60), px(gx + 40, gy + 30)]
+            check("shrinking_a_window_repaints_what_it_left",
+                  all(c != inside for c in vacated), [inside] + vacated)
 
             # The clock's X closes it; the terminal stays.
             p.click(nx + CLOCK[2] - 15, ny - 12)
