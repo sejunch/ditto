@@ -273,3 +273,167 @@ void text_fit(const char *s, int maxw, char *out, int outlen)
     }
     memcpy(out + o, "\xe2\x80\xa6", 4);
 }
+
+/* ---- rounded shapes ---- */
+
+static uint32_t blend_cov(uint32_t dst, uint32_t argb, int cov)       /* cov of 16 */
+{
+    uint32_t a = ((argb >> 24) * (uint32_t)cov) >> 4;
+    return blend(dst, a << 24 | (argb & 0xFFFFFF));
+}
+
+/* How much of pixel (x, y), of 16 samples, is inside r with its chosen
+ * corners rounded by rad.  Pixels outside r: 0. */
+static int coverage(rect r, int rad, int corners, int x, int y)
+{
+    if (!rect_has(r, x, y)) return 0;
+    int cx, cy;
+    if (x < r.x + rad && y < r.y + rad && (corners & CORNER_TL)) cx = r.x + rad, cy = r.y + rad;
+    else if (x >= r.x + r.w - rad && y < r.y + rad && (corners & CORNER_TR)) cx = r.x + r.w - rad, cy = r.y + rad;
+    else if (x < r.x + rad && y >= r.y + r.h - rad && (corners & CORNER_BL)) cx = r.x + rad, cy = r.y + r.h - rad;
+    else if (x >= r.x + r.w - rad && y >= r.y + r.h - rad && (corners & CORNER_BR))
+        cx = r.x + r.w - rad, cy = r.y + r.h - rad;
+    else return 16;
+    /* Sample on a 4x4 grid, in eighths of a pixel, against the circle
+     * around the corner's centre. */
+    int n = 0, rr = 64 * rad * rad;
+    for (int j = 0; j < 4; j++) {
+        int dy = 8 * (y - cy) + 2 * j + 1;
+        for (int i = 0; i < 4; i++) {
+            int dx = 8 * (x - cx) + 2 * i + 1;
+            n += dx * dx + dy * dy <= rr;
+        }
+    }
+    return n;
+}
+
+/* Which columns of row y fall in a rounded corner: [x0, x0 + rad) and
+ * [x1, x1 + rad); the rest of the row is plain.  False if none. */
+static bool round_row(rect r, int rad, int corners, int y, bool *left, bool *right)
+{
+    bool top = y < r.y + rad, bottom = y >= r.y + r.h - rad;
+    *left = (top && (corners & CORNER_TL)) || (bottom && (corners & CORNER_BL));
+    *right = (top && (corners & CORNER_TR)) || (bottom && (corners & CORNER_BR));
+    return *left || *right;
+}
+
+void fill_round(surface *s, rect r, int rad, uint32_t argb, int corners)
+{
+    if (rad * 2 > r.w) rad = r.w / 2;
+    if (rad * 2 > r.h) rad = r.h / 2;
+    rect c = rect_and(r, surface_rect(s));
+    bool solid = (argb >> 24) == 0xFF;
+    for (int y = c.y; y < c.y + c.h; y++) {
+        uint32_t *p = s->px + (long)y * s->stride;
+        bool l, rt;
+        bool edge = rad > 0 && round_row(r, rad, corners, y, &l, &rt);
+        for (int x = c.x; x < c.x + c.w; x++) {
+            int cov = 16;
+            if (edge && ((l && x < r.x + rad) || (rt && x >= r.x + r.w - rad)))
+                cov = coverage(r, rad, corners, x, y);
+            if (cov == 16 && solid) p[x] = argb & 0xFFFFFF;
+            else if (cov) p[x] = blend_cov(p[x], argb, cov);
+        }
+    }
+}
+
+void frame_round(surface *s, rect r, int rad, uint32_t argb, int corners)
+{
+    if (rad * 2 > r.w) rad = r.w / 2;
+    if (rad * 2 > r.h) rad = r.h / 2;
+    rect in = mkrect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+    int irad = rad > 1 ? rad - 1 : 0;
+    rect c = rect_and(r, surface_rect(s));
+    for (int y = c.y; y < c.y + c.h; y++) {
+        uint32_t *p = s->px + (long)y * s->stride;
+        bool band = y < r.y + rad + 1 || y >= r.y + r.h - rad - 1;
+        for (int x = c.x; x < c.x + c.w; x++) {
+            if (!band && x > r.x + rad && x < r.x + r.w - rad - 1) { x = r.x + r.w - rad - 2; continue; }
+            int cov = coverage(r, rad, corners, x, y) - coverage(in, irad, corners, x, y);
+            if (cov > 0) p[x] = blend_cov(p[x], argb, cov);
+        }
+    }
+}
+
+void blit_round(surface *dst, int x, int y, const surface *src, rect from, rect clip, int rad,
+                int corners)
+{
+    from = rect_and(from, surface_rect(src));
+    rect shape = mkrect(x, y, from.w, from.h);
+    rect to = rect_and(rect_and(shape, clip), surface_rect(dst));
+    if (rect_empty(to)) return;
+    if (rad * 2 > shape.w) rad = shape.w / 2;
+    if (rad * 2 > shape.h) rad = shape.h / 2;
+    int sx = from.x + (to.x - x), sy = from.y + (to.y - y);
+    for (int row = 0; row < to.h; row++) {
+        int yy = to.y + row;
+        uint32_t *d = dst->px + (long)yy * dst->stride;
+        const uint32_t *sp = src->px + (long)(sy + row) * src->stride + sx - to.x;
+        bool l, rt;
+        if (rad <= 0 || !round_row(shape, rad, corners, yy, &l, &rt)) {
+            memcpy(d + to.x, sp + to.x, (size_t)to.w * 4);
+            continue;
+        }
+        for (int xx = to.x; xx < to.x + to.w; xx++) {
+            int cov = 16;
+            if ((l && xx < shape.x + rad) || (rt && xx >= shape.x + shape.w - rad))
+                cov = coverage(shape, rad, corners, xx, yy);
+            if (cov == 16) d[xx] = sp[xx];
+            else if (cov) d[xx] = blend_cov(d[xx], 0xFF000000 | sp[xx], cov);
+        }
+    }
+}
+
+/* The shadow's darkness by squared distance (in half pixels) from the
+ * rounded rect's inner box, worked out once for each shape of shadow. */
+static struct { int rad, size, a; uint8_t *t; int n; } shade;
+
+static const uint8_t *shade_table(int rad, int size, int a)
+{
+    if (shade.t && shade.rad == rad && shade.size == size && shade.a == a) return shade.t;
+    int maxq = 2 * (rad + size) + 2;
+    int n = maxq * maxq + 1;
+    uint8_t *t = realloc(shade.t, (size_t)n);
+    if (!t) return NULL;
+    for (int q2 = 0; q2 < n; q2++) {
+        int q = 0;                              /* half pixels: floor(sqrt(q2)) */
+        while ((q + 1) * (q + 1) <= q2) q++;
+        int d = q - 2 * rad;                    /* past the edge, in half pixels */
+        int v;
+        if (d <= 0) v = a;
+        else if (d >= 2 * size) v = 0;
+        else {
+            int f = 2 * size - d;               /* fades as the square of the way left */
+            v = a * f * f / (4 * size * size);
+        }
+        t[q2] = (uint8_t)v;
+    }
+    shade.t = t, shade.n = n, shade.rad = rad, shade.size = size, shade.a = a;
+    return t;
+}
+
+void shadow_round(surface *s, rect r, int rad, int size, uint8_t a)
+{
+    const uint8_t *t = shade_table(rad, size, a);
+    if (!t) return;
+    rect out = mkrect(r.x - size, r.y - size, r.w + 2 * size, r.h + 2 * size);
+    rect c = rect_and(out, surface_rect(s));
+    /* The inner box: corners' centres.  Inside it, r covers everything. */
+    int bx0 = r.x + rad, by0 = r.y + rad, bx1 = r.x + r.w - rad, by1 = r.y + r.h - rad;
+    for (int y = c.y; y < c.y + c.h; y++) {
+        uint32_t *p = s->px + (long)y * s->stride;
+        int qy = 0, cy2 = 2 * y + 1;
+        if (cy2 < 2 * by0) qy = 2 * by0 - cy2;
+        else if (cy2 > 2 * by1) qy = cy2 - 2 * by1;
+        for (int x = c.x; x < c.x + c.w; x++) {
+            int cx2 = 2 * x + 1, qx = 0;
+            if (cx2 < 2 * bx0) qx = 2 * bx0 - cx2;
+            else if (cx2 > 2 * bx1) qx = cx2 - 2 * bx1;
+            else if (qy == 0) { x = bx1 - 1; continue; }        /* under r */
+            int q2 = qx * qx + qy * qy;
+            if (q2 >= shade.n) continue;
+            uint32_t v = t[q2];
+            if (v) p[x] = blend(p[x], v << 24);
+        }
+    }
+}

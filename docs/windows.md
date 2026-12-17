@@ -34,7 +34,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
 | `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox 71가지 |
-| `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 시작 메뉴에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
+| `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 앱 런처에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
 
@@ -90,7 +90,7 @@ ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Py
 
 ![윈도우판 빛 동굴이 Ditto의 창 시스템 안에서 도는 모습](img/dcave-windows.png)
 
-(`make check-3d`가 QEMU 안의 Ditto에서 시작 메뉴로 켜고 W를 눌러 걸은 뒤 찍은
+(`make check-3d`가 QEMU 안의 Ditto에서 앱 런처로 켜고 W를 눌러 걸은 뒤 찍은
 실제 화면입니다. 창의 틀과 제목은 dwin이, 안의 그림과 글자는 dcave.exe가
 user32·gdi32를 불러 그린 것입니다.)
 
@@ -110,7 +110,7 @@ user32·gdi32를 불러 그린 것입니다.)
 지켜야 함)과 수학 함수가 winrun의 C 런타임을 거치는 데서 오는 것으로 보입니다.
 
 ```sh
-$ dcave.exe                    # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (Windows 판)"
+$ dcave.exe                    # 창 시스템 안에서: 앱 런처의 "동굴 .exe"
 $ dcave.exe --bench 120 --seed 3   # 창 없이 걷고 그림 해시만
 ```
 
@@ -118,7 +118,7 @@ $ dcave.exe --bench 120 --seed 3   # 창 없이 걷고 그림 해시만
 
 ![OpenGL판 빛 동굴이 Ditto의 창 시스템 안에서 도는 모습](img/dcave-gl.png)
 
-(`make check-3d`가 QEMU 안의 Ditto에서 시작 메뉴의 "빛 동굴 (OpenGL 판)"을 켜고
+(`make check-3d`가 QEMU 안의 Ditto에서 앱 런처의 "동굴 OpenGL"을 켜고
 W를 눌러 걸은 뒤 찍은 실제 화면입니다.)
 
 Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램의 OpenGL 호출은 winrun 안의
@@ -272,7 +272,7 @@ QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터
 여러 코어나 JIT 같은 다음 단계가 필요합니다.
 
 ```sh
-$ dcave_gl.exe                         # 창 시스템 안에서: 시작 메뉴의 "빛 동굴 (OpenGL 판)"
+$ dcave_gl.exe                         # 창 시스템 안에서: 앱 런처의 "동굴 OpenGL"
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
 $ glcheck.exe                          # OpenGL 검사 150가지
 $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만

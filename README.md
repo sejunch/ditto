@@ -46,7 +46,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **HTTPS** | 라이브러리 없이 직접 짠 TLS 1.3·1.2 클라이언트: X25519·P-256·P-384, AES-GCM·ChaCha20-Poly1305, RSA·ECDSA 서명 확인, X.509 인증서 사슬과 이름 확인, Mozilla 루트 인증서 112개. `fetch https://...`와 `tls` 명령. 실제 github.com과 연결되고, HTTPS로 받은 것도 녹화·재생됨 (`make check-crypto check-tls`, [docs/tls.md](docs/tls.md)) |
 | **파일 시스템** | 저널링 디스크 파일 시스템 DittoFS(`mkfs.dittofs`, `fsck.dittofs`). 다른 OS의 디스크도 그대로: ext2/3/4·FAT32·exFAT 읽기·쓰기, ISO 9660·NTFS 읽기. ramfs, tmpfs, devfs, procfs. MBR/GPT 파티션. 디스크는 virtio-blk, 실제 PC의 SATA(AHCI) 디스크·CD 드라이브, NVMe SSD, USB 메모리 ([docs/filesystems.md](docs/filesystems.md)) |
 | **USB** | USB 3 컨트롤러(xHCI)와 허브, 키보드(한/영 키와 두벌식 그대로)·마우스·태블릿, USB 메모리·카드 리더·외장 디스크(`/dev/sdb`), 꽂고 빼기 (`make check-usb`, [docs/usb.md](docs/usb.md)) |
-| **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 마우스로 끌기·크기 바꾸기, Alt+Tab, 시작 메뉴. 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
+| **창 시스템** | 디스플레이 서버 dwin과 창 관리자: 둥근 창과 부드러운 그림자, 마우스로 끌기·크기 바꾸기, Alt+Tab, 작업 표시줄. 앱 런처에서 이름이나 초성으로 찾기(`ㄱㄹㅍ` → 그림판). 터미널(한글 입력), 시계, 시스템 모니터, 그림판 (`make check-win`) |
 | **3D와 게임** | CPU로 그리는 3D 엔진 r3d(원근 보정 텍스처, 밉맵, 빛, 안개, 틈 없는 래스터화)와 1인칭 동굴 게임 "빛 동굴". 같은 게임을 윈도우 .exe로도, OpenGL로 그리는 .exe로도 빌드해 Ditto의 Win32 계층으로 창에 띄움. 호스트, Ditto, 윈도우판에서 같은 그림이 비트 단위로 나오고, 한 판을 녹화해 그대로 재생 (`make check-3d`, [docs/graphics.md](docs/graphics.md)) |
 | **GLQuake** | id Software의 GLQuake(1997, GPL 소스)를 윈도우 .exe 그대로 빌드해 Ditto 창 안에서 실행. 게임 데이터는 자유 데이터 LibreQuake를 소스에서 빌드. 데모 세 개를 끝까지 재생 (`make check-quake`, [ports/quake](ports/quake/README.md)) |
 | **Quake III 엔진** | Quake III Arena의 엔진(ioquake3, GPL)을 윈도우 .exe와 DLL로 빌드하고, SDL 대신 Win32 위에 새로 쓴 작은 층으로 돌림. 자유 게임 OpenArena로 봇과 대전, 데모 녹화·재생, Ditto 창 안에서 실행 (`make check-q3`, [ports/ioq3](ports/ioq3/README.md)) |
@@ -55,6 +55,14 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음 ([ports/hanlang](ports/hanlang/README.md)) |
 | **부팅** | 자체 BIOS 부트로더와 UEFI 부트로더, 둘 다 들어 있어 어느 PC든 켜지는 USB용 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
 | **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 약 90개가 든 `ditto-cmd` |
+
+![Ditto의 바탕화면: 터미널과 시계](docs/img/desktop.png)
+
+*Ditto의 창 시스템 dwin. 터미널과 시계가 떠 있습니다.*
+
+![앱 런처에서 한글로 찾기](docs/img/launcher.png)
+
+*왼쪽 아래 단추나 Windows 키로 여는 앱 런처. 한글 초성이나 쓰는 중인 글자로도 찾습니다.*
 
 ![Ditto의 창 시스템에서 도는 3D 게임 빛 동굴](docs/img/dcave-ditto.png)
 

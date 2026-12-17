@@ -193,14 +193,14 @@ def play(m, p, desk, row, name, tag):
     leave; the serial line then tells how far the player walked."""
     W, H = wintest.W, wintest.H
     p.click(*wintest.START)
-    p.click(100, wintest.MENU_TOP + 30 + row * 28 + 14)
+    p.click(*wintest.tile(row))
     # the game paints its textures, then its first pictures
     box = None
     for _ in range(90):
         time.sleep(1)
         px = wintest.pixels(m)
         xs, ys = [], []
-        for y in range(0, H - 40, 8):
+        for y in range(0, H - wintest.BAR_H - 4, 8):
             for x in range(0, W, 8):
                 if px(x, y) != desk(x, y):
                     xs.append(x)

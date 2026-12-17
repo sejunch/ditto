@@ -31,7 +31,7 @@ T(uname)
     CHECK_EQ(uname(&u), 0);
     CHECK_EQ(strcmp(u.sysname, "Ditto"), 0);
     CHECK_EQ(strcmp(u.machine, "x86_64"), 0);
-    CHECK(strstr(u.version, "Sejun Cheon") != NULL);
+    CHECK(strstr(u.version, "Ditto") != NULL);
 }
 
 T(write_stdout)

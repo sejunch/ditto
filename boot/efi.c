@@ -646,7 +646,7 @@ efi_status EFIAPI efi_main(efi_handle image, struct system_table *st)
     ST = st;
     BS = st->boot;
     BS->set_watchdog_timer(0, 0, 0, NULL);
-    print("\nDitto UEFI boot loader (Ditto: an OS designed by Cheon Sejun)\n");
+    print("\nDitto UEFI boot loader\n");
 
     struct loaded_image *li;
     struct simple_fs *fs;

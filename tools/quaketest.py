@@ -191,7 +191,7 @@ def screen_runs(kernel, initrd, img, keep):
             m.type("DWIN_DEBUG=/dev/ttyS0 dwin\n")
             time.sleep(8)
             p.click(*wintest.START)
-            p.click(100, wintest.MENU_TOP + 30 + 0 * 28 + 14)      # 터미널
+            p.click(*wintest.tile(0))                            # 터미널
             time.sleep(5)
             m.type("cd /mnt/quake\n")
             time.sleep(3)
@@ -208,7 +208,7 @@ def screen_runs(kernel, initrd, img, keep):
                 time.sleep(10)
                 px = wintest.pixels(m)
                 if box is None:
-                    pts = [(x, y) for y in range(0, wintest.H - 40, 4) for x in range(0, wintest.W, 4)
+                    pts = [(x, y) for y in range(0, wintest.H - wintest.BAR_H - 4, 4) for x in range(0, wintest.W, 4)
                            if px(x, y) != before(x, y)]
                     if len(pts) > 12000 and len({px(x, y) for x, y in pts}) > 150:     # the console is up
                         xs = [x for x, _ in pts]

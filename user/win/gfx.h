@@ -44,6 +44,25 @@ void fill_circle(surface *s, int cx, int cy, int r, uint32_t c);
 void fill_gradient(surface *s, rect r, uint32_t top, uint32_t bottom);
 /* Copy src's rect `from` to (x, y) in dst, clipped to `clip` and dst. */
 void blit(surface *dst, int x, int y, const surface *src, rect from, rect clip);
+/* Rounded rectangles, with smoothed edges.  `corners` says which corners
+ * are round; the others stay square.  Colours here are 0xAARRGGBB
+ * (0xFF...... for solid). */
+#define CORNER_TL 1
+#define CORNER_TR 2
+#define CORNER_BL 4
+#define CORNER_BR 8
+#define CORNERS_ALL 15
+void fill_round(surface *s, rect r, int rad, uint32_t argb, int corners);
+/* The 1-pixel outline of the same shape. */
+void frame_round(surface *s, rect r, int rad, uint32_t argb, int corners);
+/* blit(), with the copied rect's corners rounded off: what is under them
+ * shows through. */
+void blit_round(surface *dst, int x, int y, const surface *src, rect from, rect clip, int rad,
+                int corners);
+/* A soft shadow around the rounded rect r: darkest (alpha `a`) at its
+ * edge, fading out over `size` pixels.  Only what is outside r, less its
+ * rounding, is drawn: r itself is for the thing that casts it. */
+void shadow_round(surface *s, rect r, int rad, int size, uint8_t a);
 /* Copy a rect from a surface into raw memory of another stride (to the
  * screen, whose rows may be longer than its width). */
 void copy_rect(uint32_t *dst, int dst_stride, const surface *src, rect r);

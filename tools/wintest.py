@@ -4,7 +4,8 @@
 Boots the Ditto image in QEMU (standard VGA, PS/2 keyboard and mouse),
 starts the window system from the console with a terminal, and then uses
 it the way a person would: typing in the terminal (Hangul too), opening
-the start menu, starting the clock from it, dragging a window by its
+the app launcher, starting the clock from it, finding the paint program
+by typing its name in Hangul, dragging a window by its
 title bar, switching with Alt+Tab, resizing the terminal by its corner
 (bigger, then smaller), closing a window with its X, and leaving with
 Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by
@@ -25,14 +26,27 @@ import screentest as st  # noqa: E402
 
 W, H = 1024, 768
 # Where things are on a 1024x768 screen (see user/win/server.c).
-START = (36, 753)                       # the 시작 button
-MENU_TOP = 450                          # 9 rows: H - 30 - 8 - 9 * 28 - 28
-MENU_CLOCK = (100, MENU_TOP + 30 + 1 * 28 + 14)
-MENU_PAINT = (100, MENU_TOP + 30 + 3 * 28 + 14)
+BAR_H = 44
+START = (26, H - BAR_H + 22)            # the launcher button, left on the task bar
+LAUNCHER = ((W - 600) // 2, (H - BAR_H - 440) // 2)    # its panel's top left
+SEARCH = (LAUNCHER[0] + 300, LAUNCHER[1] + 40)          # inside the search box
+SEARCH_BG = (0x26, 0x2a, 0x33)
+TITLE_ON = (0x2b, 0x2f, 0x37)           # title bar of the window with the keyboard
+TITLE_OFF = (0x1f, 0x22, 0x27)
 PAINT = (124, 116)                      # the third window: where its picture starts
 TERM = (60, 60, 648, 408)               # the first window's picture: x, y, w, h
 CLOCK = (92, 88, 240, 300)              # the second window (cascaded)
 STEP = 5                                # below the server's acceleration threshold
+
+
+def tile(i):
+    """The middle of the i-th app shown in the launcher (0 is the
+    terminal, 1 the clock, then 시스템 정보, 그림판 and the caves)."""
+    return (LAUNCHER[0] + 20 + (i % 5) * 112 + 56, LAUNCHER[1] + 80 + (i // 5) * 104 + 38)
+
+
+def near(c, want, tol=6):
+    return all(abs(a - b) <= tol for a, b in zip(c, want))
 
 
 class Pointer:
@@ -102,9 +116,8 @@ def pixels(m):
     return px
 
 
-def is_blue_title(c):
-    r, g, b = c
-    return b - r > 40
+def is_focused_title(c):
+    return near(c, TITLE_ON, 3)
 
 
 def is_white(c):
@@ -177,9 +190,9 @@ def run(kernel, initrd, fonts):
                 nonblank(term_lines(m, glyphs))), 20) or []
             px = pixels(m)
             check("terminal_window_opens_with_a_shell", bool(lines), nonblank(term_lines(m, glyphs))[:3])
-            check("focused_title_bar_is_blue", is_blue_title(px(200, TERM[1] - 12)), [px(200, TERM[1] - 12)])
-            check("task_bar_at_the_bottom", px(500, H - 10)[2] < 80 and px(36, 753)[2] > 120,
-                  [px(500, H - 10), px(36, 753)])
+            check("focused_title_bar_stands_out", is_focused_title(px(200, TERM[1] - 29)), [px(200, TERM[1] - 29)])
+            check("task_bar_at_the_bottom", max(px(500, H - 10)) < 60 and px(START[0] - 12, START[1] - 12)[2] > 200,
+                  [px(500, H - 10), px(START[0] - 12, START[1] - 12)])
 
             m.type("echo hello\n")
             lines = wait(lambda: (lambda ls: ls if "hello" in ls else None)(nonblank(term_lines(m, glyphs))))
@@ -198,17 +211,16 @@ def run(kernel, initrd, fonts):
 
             p.click(*START)
             px = pixels(m)
-            check("start_menu_opens", is_white(px(100, MENU_CLOCK[1])) or px(100, MENU_CLOCK[1])[0] > 230,
-                  [px(100, MENU_CLOCK[1])])
-            p.click(*MENU_CLOCK)
+            check("launcher_opens", near(px(*SEARCH), SEARCH_BG), [px(*SEARCH)])
+            p.click(*tile(1))
             cx, cy = CLOCK[0] + CLOCK[2] // 2, CLOCK[1] + 120
             ok = wait(lambda: white_share(pixels(m), cx - 40, cy + 40, 15) > 0.6)
             px = pixels(m)
-            check("menu_starts_the_clock", ok, [white_share(px, cx - 40, cy + 40, 15)])
-            check("menu_closes_after_a_pick", not is_white(px(100, MENU_PAINT[1])), [px(100, MENU_PAINT[1])])
+            check("launcher_starts_the_clock", ok, [white_share(px, cx - 40, cy + 40, 15)])
+            check("launcher_closes_after_a_pick", not near(px(*SEARCH), SEARCH_BG), [px(*SEARCH)])
             check("new_window_gets_focus",
-                  is_blue_title(px(CLOCK[0] + 40, CLOCK[1] - 12)) and not is_blue_title(px(400, TERM[1] - 12)),
-                  [px(CLOCK[0] + 40, CLOCK[1] - 12), px(400, TERM[1] - 12)])
+                  is_focused_title(px(CLOCK[0] + 40, CLOCK[1] - 29)) and not is_focused_title(px(400, TERM[1] - 29)),
+                  [px(CLOCK[0] + 40, CLOCK[1] - 29), px(400, TERM[1] - 29)])
 
             p.drag(CLOCK[0] + 60, CLOCK[1] - 12, CLOCK[0] + 260, CLOCK[1] + 88)
             nx, ny = CLOCK[0] + 200, CLOCK[1] + 100
@@ -220,8 +232,8 @@ def run(kernel, initrd, fonts):
             time.sleep(0.5)
             px = pixels(m)
             check("alt_tab_brings_up_the_next_window",
-                  is_blue_title(px(200, TERM[1] - 12)) and not is_blue_title(px(nx + 40, ny - 12)),
-                  [px(200, TERM[1] - 12), px(nx + 40, ny - 12)])
+                  is_focused_title(px(200, TERM[1] - 29)) and not is_focused_title(px(nx + 40, ny - 29)),
+                  [px(200, TERM[1] - 29), px(nx + 40, ny - 29)])
 
             # Resize the terminal by its corner: 80x25 becomes 88x27.
             gx, gy = TERM[0] + TERM[2] - 6, TERM[1] + TERM[3] - 6
@@ -244,16 +256,19 @@ def run(kernel, initrd, fonts):
                   all(c != inside for c in vacated), [inside] + vacated)
 
             # The clock's X closes it; the terminal stays.
-            p.click(nx + CLOCK[2] - 15, ny - 12)
+            p.click(nx + CLOCK[2] - 15, ny - 16)
             ok = wait(lambda: white_share(pixels(m), nx + 120 - 40, ny + 120 + 40, 15) < 0.2)
             check("close_button_closes_the_window", ok, [white_share(pixels(m), nx + 80, ny + 160, 15)])
 
-            # Drawing: the paint program gets the drag and shows the stroke.
+            # Searching: 그림 typed in Hangul finds 그림판, and Enter starts it.
             p.click(*START)
-            p.click(*MENU_PAINT)
+            m.press("alt_r")
+            m.type("rmfla")
+            m.press("alt_r")
+            m.type("\n")
             canvas_y = PAINT[1] + 34
             ok = wait(lambda: is_white(pixels(m)(PAINT[0] + 300, canvas_y + 200)))
-            check("menu_starts_the_paint_program", ok, [pixels(m)(PAINT[0] + 300, canvas_y + 200)])
+            check("launcher_search_starts_the_paint_program", ok, [pixels(m)(PAINT[0] + 300, canvas_y + 200)])
             p.drag(PAINT[0] + 100, canvas_y + 150, PAINT[0] + 400, canvas_y + 150)
             time.sleep(0.5)
             px = pixels(m)

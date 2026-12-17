@@ -5,9 +5,12 @@
  * keyboard (/dev/tty1 as key codes) and the mouse (/dev/input/mice), and
  * shares them between programs that connect to its socket (proto.h).
  * Every window is a picture in shared memory that its program draws;
- * dwin puts the pictures together with their frames, a task bar, a start
- * menu and the pointer, and only redraws the parts of the screen that
- * changed.
+ * dwin puts the pictures together with their frames (round corners, soft
+ * shadows), a task bar, the app launcher and the pointer, and only
+ * redraws the parts of the screen that changed.
+ *
+ * The launcher finds apps as their name is typed, Hangul initials too
+ * (appsearch.h): the input method types into it while it is open.
  *
  * The windows are a deck (user/lib/deck.h): the front is the window on
  * top, which also has the keyboard.  Clicking a window moves it to the
@@ -16,7 +19,7 @@
  *
  * Keys:   Alt+Tab        next window          Alt+F4   close the window
  *         한/영, Right Alt, Shift+Space: Hangul (2-set) on/off
- *         Windows key    start menu           Ctrl+Alt+Backspace  quit
+ *         Windows key    app launcher         Ctrl+Alt+Backspace  quit
  *
  * usage: dwin [-e PROGRAM]...      PROGRAM is started once the screen is up
  *
@@ -25,6 +28,7 @@
 #include "gfx.h"
 #include "proto.h"
 #include "../lib/deck.h"
+#include "appsearch.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -48,25 +52,36 @@
 
 /* ---- looks ---- */
 
-#define TITLE_H   24            /* title bar, below the 1-pixel border */
+#define TITLE_H   32            /* title bar, below the 1-pixel border */
 #define BORDER    1
-#define SHADOW    5
-#define BAR_H     30            /* task bar */
+#define RADIUS    10            /* window corners */
+#define SHADOW    16            /* how far a window's shadow reaches */
+#define SHADOW_DY 4             /* ... and how far below it falls */
+#define BAR_H     44            /* task bar */
 #define GRIP      14            /* resize corner */
-#define MENU_W    200
-#define MENU_ROW  28
 
-#define C_TITLE_TOP    0x4a7fc0
-#define C_TITLE_BOT    0x2f5f99
-#define C_TITLE_OFF_T  0x8a929c
-#define C_TITLE_OFF_B  0x6d757f
-#define C_BORDER       0x1d2a38
-#define C_BAR          0x1b2430
-#define C_BAR_HI       0x34465c
-#define C_BAR_TEXT     0xe8edf2
-#define C_MENU         0xf4f6f8
-#define C_MENU_HI      0x3f78c0
-#define C_MENU_TEXT    0x1b2430
+#define C_ACCENT       0x3b82f6
+#define C_ACCENT_HI    0x5b9bff
+#define C_TITLE        0x2b2f37
+#define C_TITLE_OFF    0x1f2227
+#define C_TITLE_TEXT   0xe6e9ef
+#define C_TEXT_DIM     0x8a909a
+#define C_OUTLINE      0x454b56
+#define C_OUTLINE_OFF  0x30343b
+#define C_BODY         0x1e2127     /* where a program has not drawn yet */
+#define C_BUTTON_HI    0x3a3f48
+#define C_CLOSE_HI     0xe5484d
+#define C_BAR_TEXT     0xe6e9ef
+
+static int put_utf8(char *o, uint32_t cp)
+{
+    if (cp < 0x80) { o[0] = (char)cp; return 1; }
+    if (cp < 0x800) { o[0] = (char)(0xC0 | cp >> 6); o[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    o[0] = (char)(0xE0 | cp >> 12);
+    o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    o[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
 
 /* ---- the screen ---- */
 
@@ -153,7 +168,7 @@ static rect frame_of(const struct window *w)
 static rect extent_of(const struct window *w)          /* frame and shadow */
 {
     rect f = frame_of(w);
-    return mkrect(f.x, f.y, f.w + SHADOW, f.h + SHADOW);
+    return mkrect(f.x - SHADOW, f.y - SHADOW, f.w + 2 * SHADOW, f.h + 2 * SHADOW + SHADOW_DY);
 }
 
 static rect title_of(const struct window *w)
@@ -165,7 +180,7 @@ enum { B_CLOSE, B_MAX, B_MIN, NBUTTONS };
 
 static rect button_of(const struct window *w, int which)
 {
-    return mkrect(w->x + w->w - 26 * (which + 1), w->y - TITLE_H + 3, 22, TITLE_H - 6);
+    return mkrect(w->x + w->w - 36 - 32 * which, w->y - TITLE_H + 4, 30, TITLE_H - 8);
 }
 
 static rect grip_of(const struct window *w)
@@ -255,114 +270,191 @@ static surface view_of(rect r)
     return (surface){ back.px + (long)r.y * back.stride + r.x, r.w, r.h, back.stride };
 }
 
+static rect shift(rect r, int ox, int oy) { return mkrect(r.x - ox, r.y - oy, r.w, r.h); }
+
+/* The desktop: a dark diagonal gradient with soft glows of colour, worked
+ * out once, dithered so the slow changes of shade show no bands. */
 static void make_wallpaper(void)
 {
     wallpaper = (surface){ calloc((size_t)W * H, 4), W, H, W };
     if (!wallpaper.px) { perror("dwin"); exit(1); }
-    fill_gradient(&wallpaper, mkrect(0, 0, W, H), 0x24476b, 0x0e1a28);
-    /* Soft circles, like light on water. */
-    for (int i = 0; i < 6; i++) {
-        int cx = W * (2 * i + 1) / 12, cy = H / 3 + (i % 3) * H / 7, r = 60 + 25 * (i % 4);
-        for (int k = r; k > 0; k -= 6) {
-            surface *s = &wallpaper;
-            for (int y = -k; y <= k; y += 2) {
-                int w = 0;
-                while ((w + 1) * (w + 1) + y * y <= k * k) w++;
-                fill_blend(s, mkrect(cx - w, cy + y, 2 * w + 1, 2), 0x05ffffff);
+    static const struct { float x, y, r; uint32_t c; float k; } glow[] = {
+        { 0.16f, 0.20f, 0.60f, 0x5b3fd9, 0.42f },     /* violet, top left */
+        { 0.90f, 0.88f, 0.62f, 0x0fa3a3, 0.32f },     /* teal, bottom right */
+        { 0.74f, 0.08f, 0.42f, 0x2f6fed, 0.30f },     /* blue, top right */
+        { 0.42f, 1.00f, 0.46f, 0x8a2f9e, 0.20f },     /* plum, bottom */
+    };
+    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    const float top[3] = { 0x16, 0x1a, 0x30 }, bottom[3] = { 0x0a, 0x1c, 0x26 };
+    float scale = (float)(W > H ? W : H);
+    for (int y = 0; y < H; y++) {
+        uint32_t *row = wallpaper.px + (long)y * W;
+        for (int x = 0; x < W; x++) {
+            float t = 0.55f * x / W + 0.45f * y / H, c[3];
+            for (int i = 0; i < 3; i++) c[i] = top[i] + (bottom[i] - top[i]) * t;
+            for (unsigned g = 0; g < sizeof glow / sizeof glow[0]; g++) {
+                float dx = (x - glow[g].x * W) / scale, dy = (y - glow[g].y * H) / scale;
+                float d = (dx * dx + dy * dy) / (glow[g].r * glow[g].r);
+                if (d >= 1) continue;
+                float k = (1 - d) * (1 - d) * glow[g].k;
+                for (int i = 0; i < 3; i++) {
+                    float to = (float)((glow[g].c >> (16 - 8 * i)) & 255);
+                    c[i] += (to - c[i]) * k;
+                }
             }
+            float off = (bayer[y & 3][x & 3] + 0.5f) / 16.0f;
+            uint32_t px = 0;
+            for (int i = 0; i < 3; i++) {
+                int v = (int)(c[i] + off);
+                px |= (uint32_t)(v > 255 ? 255 : v < 0 ? 0 : v) << (16 - 8 * i);
+            }
+            row[x] = px;
         }
     }
-    const char *name = "Ditto";
-    int tw = text_width(name) * 6;
-    rect all = surface_rect(&wallpaper);
-    draw_text_scaled(&wallpaper, (W - tw) / 2 + 3, H / 2 - 110 + 3, name, 0x0a1622, 6, all);
-    draw_text_scaled(&wallpaper, (W - tw) / 2, H / 2 - 110, name, 0xdbe7f3, 6, all);
-    const char *hint = "시작 메뉴: 왼쪽 아래 · 창 바꾸기: Alt+Tab · 한/영: 오른쪽 Alt";
-    draw_text(&wallpaper, (W - text_width(hint)) / 2, H / 2 + 40, hint, 0x7f98b0, all);
-}
-
-static void draw_button(surface *v, rect r, int which, bool on, int ox, int oy)
-{
-    r.x -= ox;
-    r.y -= oy;
-    uint32_t bg = which == B_CLOSE ? (on ? 0xd8504a : 0xc0433e) : (on ? 0x5a8fd0 : 0x3d6aa3);
-    if (!on && which != B_CLOSE) bg = 0x00000000;
-    if (bg) fill(v, r, bg);
-    const char *g = which == B_CLOSE ? "\xe2\x9c\x95" : which == B_MAX ? "\xe2\x96\xa1" : "_";
-    int gw = text_width(g);
-    draw_text(v, r.x + (r.w - gw) / 2, r.y + (r.h - FONT_H) / 2, g, 0xffffff, surface_rect(v));
 }
 
 static int hover_button = -1;   /* title-bar button under the pointer, of the top window */
 
+static void draw_button(surface *v, const struct window *w, int which, bool on, int ox, int oy)
+{
+    rect r = shift(button_of(w, which), ox, oy);
+    bool hot = on && hover_button == which;
+    if (hot) fill_round(v, r, 6, 0xFF000000 | (which == B_CLOSE ? C_CLOSE_HI : C_BUTTON_HI), CORNERS_ALL);
+    uint32_t c = hot && which == B_CLOSE ? 0xffffff : on ? 0xd0d4da : 0x6f757e;
+    int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    switch (which) {
+    case B_CLOSE:
+        line(v, cx - 4, cy - 4, cx + 4, cy + 4, c, 1);
+        line(v, cx - 4, cy + 4, cx + 4, cy - 4, c, 1);
+        line(v, cx - 3, cy - 4, cx + 4, cy + 3, c, 1);      /* a little bolder */
+        line(v, cx - 4, cy + 3, cx + 3, cy - 4, c, 1);
+        break;
+    case B_MAX:
+        if (w->maximized) {                                 /* two windows: restore */
+            frame(v, mkrect(cx - 5, cy - 2, 8, 8), c);
+            hline(v, cx - 2, cy - 5, 8, c);
+            vline(v, cx + 5, cy - 5, 8, c);
+        } else {
+            frame(v, mkrect(cx - 5, cy - 5, 10, 10), c);
+        }
+        break;
+    default:
+        hline(v, cx - 5, cy, 10, c);
+        break;
+    }
+}
+
 static void draw_window(surface *v, struct window *w, int ox, int oy)
 {
     bool on = focused() == w;
-    rect f = frame_of(w);
+    rect f = shift(frame_of(w), ox, oy);
     rect all = surface_rect(v);
-    /* Shadow below and to the right. */
-    fill_blend(v, mkrect(f.x + SHADOW - ox, f.y + f.h - oy, f.w, SHADOW), 0x50000000);
-    fill_blend(v, mkrect(f.x + f.w - ox, f.y + SHADOW - oy, SHADOW, f.h - SHADOW), 0x50000000);
-    frame(v, mkrect(f.x - ox, f.y - oy, f.w, f.h), C_BORDER);
-    rect t = title_of(w);
-    fill_gradient(v, mkrect(t.x - ox, t.y - oy, t.w, t.h), on ? C_TITLE_TOP : C_TITLE_OFF_T,
-                  on ? C_TITLE_BOT : C_TITLE_OFF_B);
+    int rad = w->maximized ? 0 : RADIUS;
+    if (!w->maximized)
+        shadow_round(v, mkrect(f.x, f.y + SHADOW_DY, f.w, f.h), rad, SHADOW, on ? 0x78 : 0x50);
+
+    /* The title bar, rounded on top. */
+    fill_round(v, mkrect(f.x, f.y, f.w, TITLE_H + BORDER), rad, 0xFF000000 | (on ? C_TITLE : C_TITLE_OFF),
+               CORNER_TL | CORNER_TR);
+    rect t = shift(title_of(w), ox, oy);
+    int nb = (w->flags & DW_NORESIZE) ? 1 : NBUTTONS;
     char title[DW_TITLE_MAX + 4];
-    int room = w->w - 3 * 26 - 16;
+    int room = w->w - nb * 32 - 30;
     text_fit(w->title, room > 0 ? room : 0, title, sizeof title);
-    draw_text(v, t.x + 9 - ox, t.y + 5 - oy, title, 0x10202e, all);        /* engraved */
-    draw_text(v, t.x + 8 - ox, t.y + 4 - oy, title, 0xffffff, all);
-    for (int b = 0; b < NBUTTONS; b++) {
-        if (b != B_CLOSE && (w->flags & DW_NORESIZE)) continue;
-        draw_button(v, button_of(w, b), b, on && hover_button == b, ox, oy);
-    }
+    draw_text(v, t.x + 13, t.y + (TITLE_H - FONT_H) / 2, title, on ? C_TITLE_TEXT : C_TEXT_DIM, all);
+    for (int b = 0; b < nb; b++) draw_button(v, w, b, on, ox, oy);
+
+    /* The picture, rounded below; plain where the program has not drawn. */
+    rect body = shift(mkrect(w->x, w->y, w->w, w->h), ox, oy);
+    int brad = rad ? rad - BORDER : 0;
+    bool full = w->pic.px && w->pic.w >= w->w && w->pic.h >= w->h;
+    if (!full) fill_round(v, body, brad, 0xFF000000 | C_BODY, CORNER_BL | CORNER_BR);
     if (w->pic.px) {
         /* Never past the window: after a shrink the old, larger picture
            stays until the program sends a new one. */
         rect src = mkrect(0, 0, w->pic.w < w->w ? w->pic.w : w->w, w->pic.h < w->h ? w->pic.h : w->h);
-        blit(v, w->x - ox, w->y - oy, &w->pic, src, all);
-        /* A program slow to answer a resize: the rest stays plain. */
-        if (w->pic.w < w->w) fill(v, mkrect(w->x + w->pic.w - ox, w->y - oy, w->w - w->pic.w, w->h), 0xdde2e8);
-        if (w->pic.h < w->h) fill(v, mkrect(w->x - ox, w->y + w->pic.h - oy, w->w, w->h - w->pic.h), 0xdde2e8);
+        int corners = w->pic.h >= w->h ? (w->pic.w >= w->w ? CORNER_BL | CORNER_BR : CORNER_BL) : 0;
+        blit_round(v, body.x, body.y, &w->pic, src, all, brad, corners);
     }
-    if (!(w->flags & DW_NORESIZE) && !w->maximized) {
-        rect g = grip_of(w);
-        for (int i = 3; i < GRIP; i += 4)
-            line(v, g.x + i - ox, g.y + GRIP - 2 - oy, g.x + GRIP - 2 - ox, g.y + i - oy, 0x8090a0, 1);
-    }
+    frame_round(v, f, rad, 0xFF000000 | (on ? C_OUTLINE : C_OUTLINE_OFF), CORNERS_ALL);
 }
 
-/* ---- the task bar and the start menu ---- */
+/* ---- the task bar and the launcher ---- */
 
-static bool menu_open;
+static bool menu_open;          /* the launcher */
 /* DWIN_DEBUG=file: where the pointer is after every mouse packet, and
  * what the clicks did, so a test driving the mouse from outside
  * (tools/wintest.py) can aim and follow. */
 static int debug_fd = -1;
-static int menu_hover = -1;
 static bool hangul_on;
 static char clock_text[32];
 
-struct menu_item { const char *label; const char *program; };
-static const struct menu_item menu[] = {
-    { "터미널", "/bin/dterm" },
-    { "시계", "/bin/dclock" },
-    { "시스템 정보", "/bin/dmon" },
-    { "그림판", "/bin/dpaint" },
-    { "빛 동굴 (3D 게임)", "/bin/dcave" },
-    { "빛 동굴 (Windows 판)", "/bin/dcave.exe" },
-    { "빛 동굴 (OpenGL 판)", "/bin/dcave_gl.exe" },
-    { NULL, NULL },                             /* a line */
-    { "창 시스템 끝내기", NULL },
+/* The apps the launcher offers.  Each shows only if its program is there.
+ * `keys` are more words it is found by (English names, what it does). */
+struct app {
+    const char *name, *keys, *icon;
+    uint32_t color;
+    const char *program;
 };
-#define NMENU ((int)(sizeof menu / sizeof menu[0]))
+static const struct app apps[] = {
+    { "터미널", "terminal shell dterm 명령 셸", ">_", 0x374151, "/bin/dterm" },
+    { "시계", "clock time dclock 시간", "시", 0xf59e0b, "/bin/dclock" },
+    { "시스템 정보", "system monitor info dmon cpu 메모리", "정", 0x10b981, "/bin/dmon" },
+    { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint" },
+    { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave" },
+    { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe" },
+    { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe" },
+};
+#define NAPPS ((int)(sizeof apps / sizeof apps[0]))
 
-static rect menu_rect(void)
+#define LP_W     600            /* the launcher's panel */
+#define LP_H     440
+#define LP_RAD   16
+#define LP_COLS  5
+#define TILE_W   112
+#define TILE_H   104
+#define LP_ROWS  3
+
+static bool app_there[NAPPS];
+static char query[128];         /* what was typed into the search */
+static uint32_t query_preedit;  /* the syllable being typed into it */
+static int sel;                 /* the chosen one among those shown */
+
+static rect launcher_rect(void) { return mkrect((W - LP_W) / 2, (H - BAR_H - LP_H) / 2, LP_W, LP_H); }
+static rect launcher_extent(void)
 {
-    return mkrect(4, H - BAR_H - 8 - NMENU * MENU_ROW - 28, MENU_W, NMENU * MENU_ROW + 32);
+    rect r = launcher_rect();
+    return mkrect(r.x - 24, r.y - 24, r.w + 48, r.h + 48 + 6);
+}
+static rect search_rect(void) { rect p = launcher_rect(); return mkrect(p.x + 20, p.y + 20, p.w - 40, 40); }
+static rect tile_rect(int i)
+{
+    rect p = launcher_rect();
+    return mkrect(p.x + 20 + (i % LP_COLS) * TILE_W, p.y + 80 + (i / LP_COLS) * TILE_H, TILE_W, TILE_H);
+}
+static rect power_rect(void) { rect p = launcher_rect(); return mkrect(p.x + p.w - 20 - 168, p.y + p.h - 46, 168, 32); }
+static rect start_rect(void) { return mkrect(8, H - BAR_H + 6, 36, 32); }
+
+/* The search as typed so far, with the syllable still being typed. */
+static void query_text(char *out, size_t len)
+{
+    snprintf(out, len, "%s", query);
+    if (query_preedit) {
+        size_t n = strlen(out);
+        if (n + 4 < len) out[n + put_utf8(out + n, query_preedit)] = 0;
+    }
 }
 
-static rect start_rect(void) { return mkrect(4, H - BAR_H + 3, 64, BAR_H - 6); }
+/* The apps that match the search, in order: indexes into apps[]. */
+static int shown_apps(int *out)
+{
+    char q[160];
+    query_text(q, sizeof q);
+    int n = 0;
+    for (int i = 0; i < NAPPS && n < LP_COLS * LP_ROWS; i++)
+        if (app_there[i] && (appsearch_match(q, apps[i].name) || appsearch_match(q, apps[i].keys))) out[n++] = i;
+    return n;
+}
 
 /* The task bar's buttons, one per window, oldest first. */
 #define MAX_TASKS 16
@@ -379,62 +471,114 @@ static int task_buttons(struct window **ws, rect *rs)
         for (int j = i; j > 0 && ws[j - 1]->id > ws[j]->id; j--) {
             struct window *t = ws[j]; ws[j] = ws[j - 1]; ws[j - 1] = t;
         }
-    int x = 76, avail = W - x - 150, bw = n ? avail / n : 0;
-    if (bw > 180) bw = 180;
-    for (int i = 0; i < n; i++) rs[i] = mkrect(x + i * bw, H - BAR_H + 3, bw - 4, BAR_H - 6);
+    int x = 54, avail = W - x - 190, bw = n ? avail / n : 0;
+    if (bw > 200) bw = 200;
+    for (int i = 0; i < n; i++) rs[i] = mkrect(x + i * bw, H - BAR_H + 6, bw - 6, 32);
     return n;
 }
 
 static void draw_bar(surface *v, int ox, int oy)
 {
     rect all = surface_rect(v);
-    fill_gradient(v, mkrect(-ox, H - BAR_H - oy, W, BAR_H), 0x26313f, C_BAR);
-    hline(v, -ox, H - BAR_H - oy, W, 0x3d4d61);
-    rect s = start_rect();
-    fill_gradient(v, mkrect(s.x - ox, s.y - oy, s.w, s.h), menu_open ? 0x4f8ad2 : 0x3f78c0,
-                  menu_open ? 0x2f5f99 : 0x2c5a8c);
-    draw_text(v, s.x + (s.w - text_width("시작")) / 2 - ox, s.y + 4 - oy, "시작", 0xffffff, all);
+    int y0 = H - BAR_H - oy;
+    fill_blend(v, mkrect(-ox, y0, W, BAR_H), 0xE8111419);
+    hline(v, -ox, y0, W, 0x2a2f38);
+
+    /* The launcher button: a square of dots. */
+    rect s = shift(start_rect(), ox, oy);
+    fill_round(v, s, 8, 0xFF000000 | (menu_open ? C_ACCENT_HI : C_ACCENT), CORNERS_ALL);
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++)
+            fill_round(v, mkrect(s.x + s.w / 2 - 9 + 7 * i, s.y + s.h / 2 - 9 + 7 * j, 4, 4), 1, 0xFFffffff,
+                       CORNERS_ALL);
 
     struct window *ws[MAX_TASKS];
     rect rs[MAX_TASKS];
     int n = task_buttons(ws, rs);
     for (int i = 0; i < n; i++) {
-        rect r = rs[i];
+        rect r = shift(rs[i], ox, oy);
         bool on = focused() == ws[i];
-        fill(v, mkrect(r.x - ox, r.y - oy, r.w, r.h), on ? C_BAR_HI : 0x222c39);
-        if (on) hline(v, r.x - ox, r.y + r.h - 2 - oy, r.w, 0x5a9ae6);
+        if (on) fill_round(v, r, 8, 0x30ffffff, CORNERS_ALL);
+        else if (!ws[i]->minimized) fill_round(v, r, 8, 0x12ffffff, CORNERS_ALL);
+        /* Under it: a long bar for the window with the keyboard, a dot
+           for the others that are up. */
+        if (on) fill_round(v, mkrect(r.x + r.w / 2 - 10, r.y + r.h - 3, 20, 3), 1, 0xFF000000 | C_ACCENT_HI, CORNERS_ALL);
+        else if (!ws[i]->minimized) fill_round(v, mkrect(r.x + r.w / 2 - 3, r.y + r.h - 3, 6, 3), 1, 0xFF8a909a, CORNERS_ALL);
         char t[DW_TITLE_MAX + 4];
-        text_fit(ws[i]->title, r.w - 12, t, sizeof t);
-        draw_text(v, r.x + 6 - ox, r.y + 4 - oy, t, ws[i]->minimized ? 0x8b98a8 : C_BAR_TEXT, all);
+        text_fit(ws[i]->title, r.w - 20, t, sizeof t);
+        draw_text(v, r.x + 10, r.y + 7, t, ws[i]->minimized ? C_TEXT_DIM : C_BAR_TEXT, all);
     }
     /* 한/A and the clock on the right. */
     int cw = text_width(clock_text);
-    draw_text(v, W - cw - 10 - ox, H - BAR_H + 7 - oy, clock_text, C_BAR_TEXT, all);
-    rect ime = mkrect(W - cw - 44, H - BAR_H + 5, 24, 20);
-    fill(v, mkrect(ime.x - ox, ime.y - oy, ime.w, ime.h), hangul_on ? 0x3f78c0 : 0x3a4656);
+    draw_text(v, W - cw - 16 - ox, H - BAR_H + 14 - oy, clock_text, C_BAR_TEXT, all);
+    rect ime = shift(mkrect(W - cw - 16 - 14 - 30, H - BAR_H + 10, 30, 24), ox, oy);
+    fill_round(v, ime, 6, hangul_on ? 0xFF000000 | C_ACCENT : 0xFF2a2f38, CORNERS_ALL);
     const char *m = hangul_on ? "한" : "A";
-    draw_text(v, ime.x + (ime.w - text_width(m)) / 2 - ox, ime.y + 2 - oy, m, 0xffffff, all);
+    draw_text(v, ime.x + (ime.w - text_width(m)) / 2, ime.y + 4, m, 0xffffff, all);
 }
 
-static void draw_menu(surface *v, int ox, int oy)
+static void draw_launcher(surface *v, int ox, int oy)
 {
     rect all = surface_rect(v);
-    rect m = menu_rect();
-    fill_blend(v, mkrect(m.x + 4 - ox, m.y + 4 - oy, m.w, m.h), 0x60000000);
-    fill(v, mkrect(m.x - ox, m.y - oy, m.w, m.h), C_MENU);
-    frame(v, mkrect(m.x - ox, m.y - oy, m.w, m.h), 0x8a96a3);
-    fill_gradient(v, mkrect(m.x + 1 - ox, m.y + 1 - oy, m.w - 2, 26), 0x3f78c0, 0x2c5a8c);
-    draw_text(v, m.x + 10 - ox, m.y + 6 - oy, "Ditto", 0xffffff, all);
-    for (int i = 0; i < NMENU; i++) {
-        rect r = mkrect(m.x + 1, m.y + 30 + i * MENU_ROW, m.w - 2, MENU_ROW);
-        if (!menu[i].label) {
-            hline(v, r.x + 8 - ox, r.y + MENU_ROW / 2 - oy, r.w - 16, 0xc4ccd4);
-            continue;
+    rect p = shift(launcher_rect(), ox, oy);
+    shadow_round(v, mkrect(p.x, p.y + 6, p.w, p.h), LP_RAD, 24, 0x90);
+    fill_round(v, p, LP_RAD, 0xFF1b1e25, CORNERS_ALL);
+    frame_round(v, p, LP_RAD, 0xFF363b45, CORNERS_ALL);
+
+    /* The search box. */
+    rect s = shift(search_rect(), ox, oy);
+    fill_round(v, s, 10, 0xFF262a33, CORNERS_ALL);
+    frame_round(v, s, 10, 0xFF000000 | C_ACCENT, CORNERS_ALL);
+    frame_round(v, mkrect(s.x + 14, s.y + 11, 13, 13), 6, 0xFF9aa1ab, CORNERS_ALL);       /* a lens */
+    line(v, s.x + 25, s.y + 22, s.x + 30, s.y + 27, 0x9aa1ab, 2);
+    int tx = s.x + 42, ty = s.y + (s.h - FONT_H) / 2;
+    if (!query[0] && !query_preedit) {
+        draw_text(v, tx, ty, "앱 이름이나 초성으로 찾기", 0x6f757e, all);
+        fill(v, mkrect(tx, ty, 2, FONT_H), C_ACCENT_HI);
+    } else {
+        int x = draw_text(v, tx, ty, query, C_TITLE_TEXT, all);
+        if (query_preedit) {
+            char pe[8] = { 0 };
+            put_utf8(pe, query_preedit);
+            int x2 = draw_text(v, x, ty, pe, C_TITLE_TEXT, all);
+            hline(v, x, ty + FONT_H + 1, x2 - x, C_ACCENT_HI);
+            x = x2;
         }
-        bool hi = i == menu_hover;
-        if (hi) fill(v, mkrect(r.x - ox, r.y - oy, r.w, r.h), C_MENU_HI);
-        draw_text(v, r.x + 14 - ox, r.y + 6 - oy, menu[i].label, hi ? 0xffffff : C_MENU_TEXT, all);
+        fill(v, mkrect(x + 1, ty, 2, FONT_H), C_ACCENT_HI);
     }
+
+    /* The apps. */
+    int shown[NAPPS];
+    int n = shown_apps(shown);
+    if (sel >= n) sel = n ? n - 1 : 0;
+    for (int k = 0; k < n; k++) {
+        const struct app *a = &apps[shown[k]];
+        rect t = shift(tile_rect(k), ox, oy);
+        if (k == sel) fill_round(v, mkrect(t.x + 4, t.y + 2, t.w - 8, t.h - 4), 12, 0x26ffffff, CORNERS_ALL);
+        rect ic = mkrect(t.x + (t.w - 56) / 2, t.y + 10, 56, 56);
+        fill_round(v, ic, 14, 0xFF000000 | a->color, CORNERS_ALL);
+        fill_round(v, mkrect(ic.x, ic.y, ic.w, ic.h / 2), 14, 0x1effffff, CORNER_TL | CORNER_TR);   /* sheen */
+        int gw = text_width(a->icon) * 2;
+        draw_text_scaled(v, ic.x + (ic.w - gw) / 2, ic.y + (ic.h - 2 * FONT_H) / 2, a->icon, 0xffffff, 2, all);
+        char label[64];
+        text_fit(a->name, t.w - 8, label, sizeof label);
+        draw_text(v, t.x + (t.w - text_width(label)) / 2, t.y + 76, label, C_TITLE_TEXT, all);
+    }
+    if (!n) {
+        const char *none = "찾는 앱이 없어요";
+        draw_text(v, p.x + (p.w - text_width(none)) / 2, p.y + 200, none, C_TEXT_DIM, all);
+    }
+
+    /* Below: the keys, and leaving the window system. */
+    hline(v, p.x + 20, p.y + p.h - 58, p.w - 40, 0x30343c);
+    draw_text(v, p.x + 22, p.y + p.h - 38, "Enter 실행 · 화살표 고르기 · Esc 닫기", C_TEXT_DIM, all);
+    rect pw = shift(power_rect(), ox, oy);
+    fill_round(v, pw, 8, 0xFF2a2f38, CORNERS_ALL);
+    int px = pw.x + 14, py = pw.y + pw.h / 2;
+    frame_round(v, mkrect(px - 1, py - 6, 13, 13), 6, 0xFFf07178, CORNERS_ALL);        /* ⏻ */
+    fill(v, mkrect(px + 4, py - 9, 3, 8), 0x2a2f38);
+    vline(v, px + 5, py - 8, 7, 0xf07178);
+    draw_text(v, px + 22, pw.y + (pw.h - FONT_H) / 2, "창 시스템 끝내기", C_TITLE_TEXT, all);
 }
 
 /* ---- moving and resizing ---- */
@@ -456,8 +600,9 @@ static void damage_outline(rect r)
 static void draw_rubber(surface *v, int ox, int oy)
 {
     rect r = mkrect(rubber.x - ox, rubber.y - oy, rubber.w, rubber.h);
-    frame(v, r, 0xffffff);
-    frame(v, mkrect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 0x2f5f99);
+    fill_blend(v, mkrect(r.x + 2, r.y + 2, r.w - 4, r.h - 4), 0x183b82f6);
+    frame_round(v, r, RADIUS, 0xFF000000 | C_ACCENT_HI, CORNERS_ALL);
+    frame_round(v, mkrect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), RADIUS - 1, 0x80000000 | C_ACCENT_HI, CORNERS_ALL);
 }
 
 /* ---- the pointer ---- */
@@ -538,7 +683,7 @@ static void compose(rect r)
     }
     if (drag_mode == RESIZING) draw_rubber(&v, r.x, r.y);
     if (r.y + r.h > H - BAR_H) draw_bar(&v, r.x, r.y);
-    if (menu_open && !rect_empty(rect_and(menu_rect(), r))) draw_menu(&v, r.x, r.y);
+    if (menu_open && !rect_empty(rect_and(launcher_extent(), r))) draw_launcher(&v, r.x, r.y);
 }
 
 static void flush_screen(void)
@@ -598,16 +743,6 @@ static uint32_t mods(void)
            (alt_l || alt_r ? DW_MOD_ALT : 0) | (meta ? DW_MOD_SUPER : 0);
 }
 
-static int put_utf8(char *o, uint32_t cp)
-{
-    if (cp < 0x80) { o[0] = (char)cp; return 1; }
-    if (cp < 0x800) { o[0] = (char)(0xC0 | cp >> 6); o[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
-    o[0] = (char)(0xE0 | cp >> 12);
-    o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    o[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
-}
-
 static void send_key(uint32_t code, bool down, const char *text)
 {
     struct window *w = focused();
@@ -619,6 +754,14 @@ static void send_key(uint32_t code, bool down, const char *text)
 
 static void set_preedit(uint32_t cp)
 {
+    if (menu_open) {                            /* typing into the launcher's search */
+        if (cp != query_preedit) {
+            query_preedit = cp;
+            sel = 0;
+            damage_add(launcher_rect());
+        }
+        return;
+    }
     if (cp == preedit_shown) return;
     preedit_shown = cp;
     struct window *w = focused();
@@ -631,6 +774,13 @@ static void commit_cp(uint32_t cp)
 {
     char t[8] = {0};
     put_utf8(t, cp);
+    if (menu_open) {
+        size_t n = strlen(query);
+        if (n + strlen(t) < sizeof query) strcat(query, t);
+        sel = 0;
+        damage_add(launcher_rect());
+        return;
+    }
     send_key(0, true, t);
 }
 
@@ -652,6 +802,7 @@ static void toggle_hangul(void)
 static bool running = true;
 static void focus_next(void);
 static void toggle_menu(void);
+static bool launcher_key(uint32_t code);
 static void close_request(struct window *w);
 
 static void key(uint8_t byte)
@@ -689,7 +840,7 @@ static void key(uint8_t byte)
         toggle_hangul();
         return;
     }
-    if (menu_open && code == KEY_ESC) { toggle_menu(); return; }
+    if (menu_open && launcher_key(code)) return;
 
     bool shift = m & DW_MOD_SHIFT;
     char ch = 0;
@@ -716,6 +867,21 @@ static void key(uint8_t byte)
             return;
         }
         commit_preedit();
+    }
+    if (menu_open) {                            /* the rest goes into the search */
+        if (code == KEY_BACKSPACE) {
+            size_t n = strlen(query);
+            while (n && (query[n - 1] & 0xC0) == 0x80) n--;     /* a whole character */
+            if (n) query[n - 1] = 0;
+            sel = 0;
+            damage_add(launcher_rect());
+        } else if (ch && ch != '\t' && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) {
+            char t[2] = { ch, 0 };
+            if (strlen(query) + 1 < sizeof query) strcat(query, t);
+            sel = 0;
+            damage_add(launcher_rect());
+        }
+        return;
     }
     char text[8] = {0};
     if (ch && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) text[0] = ch;
@@ -856,36 +1022,72 @@ static void launch(const char *program)
 
 static void toggle_menu(void)
 {
+    if (!menu_open) commit_preedit();           /* the window gets what was typed */
+    else { hangul_flush(&ime); query_preedit = 0; }
     menu_open = !menu_open;
     if (debug_fd >= 0) dprintf(debug_fd, "dwin: menu %s\n", menu_open ? "open" : "closed");
-    menu_hover = -1;
-    damage_add(rect_or(menu_rect(), mkrect(menu_rect().x, menu_rect().y, menu_rect().w + 4, menu_rect().h + 4)));
+    if (menu_open) {
+        query[0] = 0;
+        query_preedit = 0;
+        sel = 0;
+        for (int i = 0; i < NAPPS; i++) app_there[i] = access(apps[i].program, X_OK) == 0;
+    }
+    damage_add(launcher_extent());
     damage_add(start_rect());
 }
 
-static int menu_item_at(int x, int y)
+/* Which shown app (its place among those shown) is at (x, y), or -1. */
+static int tile_at(int x, int y)
 {
-    rect m = menu_rect();
-    if (!rect_has(m, x, y)) return -1;
-    int i = (y - m.y - 30) / MENU_ROW;
-    if (y < m.y + 30 || i < 0 || i >= NMENU || !menu[i].label) return -1;
-    return i;
+    int shown[NAPPS], n = shown_apps(shown);
+    for (int k = 0; k < n; k++)
+        if (rect_has(tile_rect(k), x, y)) return k;
+    return -1;
+}
+
+static void launch_shown(int k)
+{
+    int shown[NAPPS], n = shown_apps(shown);
+    if (k < 0 || k >= n) return;
+    if (debug_fd >= 0) dprintf(debug_fd, "dwin: launch %s\n", apps[shown[k]].program);
+    launch(apps[shown[k]].program);
+    toggle_menu();
+}
+
+/* Keys the launcher takes for itself; true if it took this one. */
+static bool launcher_key(uint32_t code)
+{
+    int shown[NAPPS], n = shown_apps(shown), old = sel;
+    switch (code) {
+    case KEY_ESC: toggle_menu(); return true;
+    case KEY_ENTER: case KEY_KPENTER:
+        commit_preedit();
+        n = shown_apps(shown);
+        if (n) launch_shown(sel < n ? sel : 0);
+        return true;
+    case KEY_LEFT: if (sel > 0) sel--; break;
+    case KEY_RIGHT: if (sel + 1 < n) sel++; break;
+    case KEY_UP: if (sel >= LP_COLS) sel -= LP_COLS; break;
+    case KEY_DOWN: if (sel + LP_COLS < n) sel += LP_COLS; else if (n) sel = n - 1; break;
+    case KEY_HOME: sel = 0; break;
+    case KEY_END: sel = n ? n - 1 : 0; break;
+    default: return false;
+    }
+    if (sel != old) damage_add(launcher_rect());
+    return true;
 }
 
 static void button_down(uint32_t b)
 {
     int x = px_, y = py_;
     if (debug_fd >= 0) dprintf(debug_fd, "dwin: button %u down at %d %d\n", b, x, y);
-    if (menu_open) {
-        int i = menu_item_at(x, y);
-        if (i >= 0 || !rect_has(start_rect(), x, y)) {
-            if (i >= 0) {
-                if (menu[i].program) launch(menu[i].program);
-                else running = false;
-            }
-            toggle_menu();
-            return;
-        }
+    if (menu_open && !rect_has(start_rect(), x, y)) {
+        if (b != DW_BUTTON_LEFT) return;
+        if (rect_has(power_rect(), x, y)) { running = false; return; }
+        int k = tile_at(x, y);
+        if (k >= 0) launch_shown(k);
+        else if (!rect_has(launcher_rect(), x, y)) toggle_menu();   /* a click outside closes it */
+        return;
     }
     if (y >= H - BAR_H) {                       /* the task bar */
         if (b != DW_BUTTON_LEFT) return;
@@ -1000,10 +1202,10 @@ static void pointer_moved(void)
     }
     if (drag_mode == PRESSING) return;
     if (menu_open) {
-        int i = menu_item_at(px_, py_);
-        if (i != menu_hover) {
-            menu_hover = i;
-            damage_add(menu_rect());
+        int k = tile_at(px_, py_);
+        if (k >= 0 && k != sel) {
+            sel = k;
+            damage_add(launcher_rect());
         }
     }
     struct window *t = focused();
