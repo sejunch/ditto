@@ -51,7 +51,11 @@ GCC = ["gcc", "gcc-13", "gcc-13-x86-64-linux-gnu", "cpp", "cpp-13", "cpp-13-x86-
 # file with -fbdir) and a few X programs to try on it.
 X11 = ["xvfb", "xserver-common", "x11-xkb-utils", "xkb-data", "xauth", "xfonts-encodings",
        "xfonts-utils", "xfonts-scalable", "imagemagick", "imagemagick-6.q16", "imagemagick-6-common",
-       "libmagickcore-6.q16-7t64", "libmagickwand-6.q16-7t64"]
+       "libmagickcore-6.q16-7t64", "libmagickwand-6.q16-7t64",
+       # GTK 3 with what it loads at run time (themes, icons, fonts, schemas)
+       "libgtk-3-0t64", "libgtk-3-common", "adwaita-icon-theme", "hicolor-icon-theme", "fontconfig",
+       "fontconfig-config", "fonts-dejavu-core", "fonts-dejavu-mono", "libglib2.0-0t64", "libglib2.0-data",
+       "gsettings-desktop-schemas", "shared-mime-info", "libgdk-pixbuf-2.0-0", "libgdk-pixbuf2.0-common"]
 SKIP = ("/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/locale/",
         "/usr/share/lintian/", "/usr/share/bug/", "/usr/share/menu/")
 KEEP_DOC = "/copyright"
