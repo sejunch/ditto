@@ -844,6 +844,10 @@ static void launch(const char *program)
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGPIPE, SIG_DFL);
+        /* An ignored SIGCHLD survives execve, and a program started with
+         * it gets no exit status from its own children (Xvfb then thinks
+         * its keymap compiler failed). */
+        signal(SIGCHLD, SIG_DFL);
         execl(program, program, (char *)NULL);
         _exit(127);
     }

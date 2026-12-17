@@ -13,10 +13,11 @@ set Q=qemu-system-x86_64.exe
 where %Q% >nul 2>nul || set Q="C:\Program Files\qemu\qemu-system-x86_64.exe"
 if "%CPUS%"=="" set CPUS=4
 if "%MEM%"=="" set MEM=2048M
-rem 게임 디스크, 이 순서로: GLQuake가 /dev/vdb, Quake III가 /dev/vdc
+rem 디스크, 이 순서로: GLQuake가 /dev/vdb, Quake III가 /dev/vdc, 우분투가 /dev/vdd
 set GAMES=
 if exist quake.qcow2 set GAMES=%GAMES% -drive file=quake.qcow2,format=qcow2,if=virtio,snapshot=on
 if exist q3.qcow2 set GAMES=%GAMES% -drive file=q3.qcow2,format=qcow2,if=virtio,snapshot=on
+if exist linux.qcow2 set GAMES=%GAMES% -drive file=linux.qcow2,format=qcow2,if=virtio,snapshot=on
 set ACCEL=
 set TAB=-device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0
 if "%TABLET%"=="0" set TAB=

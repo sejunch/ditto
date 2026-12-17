@@ -10,10 +10,14 @@
     dist/quake.qcow2    (when given the games) ext4 disks, compressed, with
     dist/q3.qcow2       GLQuake, and the Quake III engine with OpenArena,
                         each with the script that starts it
+    dist/linux.qcow2    (with --linux) a small Ubuntu taken from the build host
+                        (tools/mkrootfs.py --with-x): bash, python3, git,
+                        Ubuntu's X server Xvfb, GTK 3 and ImageMagick, with
+                        /ditto/x.sh, which shows X programs in a Ditto window
     dist/시작하기.md     docs/quickstart.md
     dist/버전.txt        the commit and the date it was made
 
-usage: mkdist.py OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME]
+usage: mkdist.py OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME] [--linux]
 
 SPDX-License-Identifier: MIT
 """
@@ -103,6 +107,38 @@ def q3_disk(out, build, game):
     game_disk(out, "q3", fill)
 
 
+def linux_disk(out):
+    """linux.qcow2: Ubuntu with X and GTK (mkrootfs --with-x), plus
+    /ditto/x.sh and the GTK example /usr/local/bin/gtkhello."""
+    with tempfile.TemporaryDirectory(prefix="mkdist.") as tmp:
+        img = os.path.join(tmp, "linux.img")
+        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "2048", "--with-x"], check=True)
+
+        def debugfs(cmd):
+            subprocess.run(["debugfs", "-w", "-R", cmd, img], check=True, capture_output=True)
+        debugfs("mkdir /ditto")
+        debugfs("write %s /ditto/x.sh" % os.path.join(here, "dist", "x.sh"))
+        gtk = "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0"
+        if shutil.which("gcc") and os.path.exists(gtk):
+            exe = os.path.join(tmp, "gtkhello")
+            subprocess.run(["gcc", "-O2", "-o", exe, os.path.join(here, "x11", "gtkhello.c"), gtk,
+                            "/usr/lib/x86_64-linux-gnu/libgobject-2.0.so.0"], check=True)
+            for d in ("/usr/local", "/usr/local/bin"):
+                subprocess.run(["debugfs", "-w", "-R", "mkdir " + d, img], capture_output=True)
+            debugfs("write %s /usr/local/bin/gtkhello" % exe)
+            debugfs("sif /usr/local/bin/gtkhello mode 0100755")
+        for old in ("linux.img", "linux.qcow2"):
+            if os.path.exists(os.path.join(out, old)):
+                os.unlink(os.path.join(out, old))
+        if shutil.which("qemu-img"):
+            dst = os.path.join(out, "linux.qcow2")
+            subprocess.run(["qemu-img", "convert", "-c", "-O", "qcow2", img, dst], check=True)
+        else:
+            dst = os.path.join(out, "linux.img")
+            shutil.move(img, dst)
+        print("mkdist: %s %d MB" % (os.path.basename(dst), os.path.getsize(dst) >> 20))
+
+
 def main():
     out, kernel, initrd, disk = sys.argv[1:5]
     os.makedirs(out, exist_ok=True)
@@ -121,6 +157,8 @@ def main():
         quake_disk(out, *quake)
     if q3:
         q3_disk(out, *q3)
+    if "--linux" in sys.argv:
+        linux_disk(out)
     try:
         rev = subprocess.run(["git", "-c", "safe.directory=*", "-C", root, "log", "-1", "--format=%h %s"],
                              capture_output=True, text=True).stdout.strip()

@@ -127,6 +127,24 @@ sh /games/q3/q3.sh           # Quake III 엔진 + OpenArena
 QEMU가 하드웨어 가상화 없이 돌면 **초당 3~10장**으로 느립니다(아래 "알려진
 문제"). 게임 창을 누르면 마우스가 게임에 잡히고, Esc가 게임 메뉴입니다.
 
+**우분투 프로그램과 X 창** (우분투 디스크 `linux.qcow2`가 있을 때, `/dev/vdd`).
+이 디스크는 빌드한 컴퓨터의 우분투 24.04 파일을 그대로 담았습니다(bash,
+python3, git, X 서버 Xvfb, GTK 3, ImageMagick). Ditto가 우분투 프로그램을 고치지
+않고 돌리고, X 프로그램의 화면은 Ditto 창(`dxview`)에 보입니다. 마우스와
+키보드도 그 창에서 X 프로그램으로 갑니다.
+
+```sh
+mkdir -p /linux && mount /dev/vdd /linux    # 먼저, 창 시스템을 켜기 전 셸에서
+chroot /linux /bin/bash                      # 우분투 셸 (exit로 나옴)
+dwin
+sh /linux/ditto/x.sh gtkhello      # 터미널에서: GTK 3 예제 창
+sh /linux/ditto/x.sh display       # ImageMagick (창을 누르면 메뉴)
+```
+
+처음 부르면 X 서버를 켜고 "X 화면" 창을 엽니다(TCG에서 1~2분). 그다음부터는
+프로그램만 그 화면에 띄웁니다. 각 프로그램의 기록은 `/linux/tmp/이름.log`에
+남습니다. 아직 창 관리자가 없어서 X 프로그램의 창은 옮길 수 없습니다.
+
 ## 4. 실제 PC에서 (USB)
 
 `ditto.img`를 USB 메모리에 통째로 씁니다. 윈도우는 Rufus("DD 이미지" 방식)나

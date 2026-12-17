@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,6 +266,9 @@ int main(int argc, char **argv)
         else if (argv[i][0] == '-') { usage(); return 2; }
         else fbpath = argv[i];
     }
+    /* Started in the background from a script or a terminal, dxview stays
+     * until its window is closed, not until that terminal goes. */
+    signal(SIGHUP, SIG_IGN);
     struct fb f;
     if (fb_open(&f, fbpath) < 0) return 1;
     if (dw_connect() < 0) {
