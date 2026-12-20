@@ -11,6 +11,8 @@
  */
 #include "t.h"
 #include <poll.h>
+#include <stdint.h>
+#include <sys/timerfd.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -96,4 +98,26 @@ T(poll_timeout_is_close)
     close(p[1]);
 }
 
-T_MAIN("timing", TCASE(short_sleeps_are_short), TCASE(frame_pacing_at_60_fps), TCASE(poll_timeout_is_close))
+/* A 1 ms timerfd fires every millisecond, not every 4 ms tick. */
+T(timerfd_ticks_every_millisecond)
+{
+    int fd = timerfd_create(CLOCK_MONOTONIC, 0);
+    CHECK(fd >= 0);
+    struct itimerspec its = { { 0, 1000000 }, { 0, 1000000 } };
+    long long a = now_ns();
+    CHECK_EQ(timerfd_settime(fd, 0, &its, NULL), 0);
+    uint64_t total = 0;
+    while (total < 50) {
+        uint64_t n;
+        CHECK_EQ(read(fd, &n, sizeof n), (ssize_t)sizeof n);
+        total += n;
+    }
+    double per = (double)(now_ns() - a) / 1000.0 / (double)total;
+    printf("      timerfd 1 ms: 한 번에 평균 %.0f µs (%llu번)\n", per, (unsigned long long)total);
+    CHECK(per >= 900);
+    CHECK(per < 1500);
+    close(fd);
+}
+
+T_MAIN("timing", TCASE(short_sleeps_are_short), TCASE(frame_pacing_at_60_fps), TCASE(poll_timeout_is_close),
+       TCASE(timerfd_ticks_every_millisecond))

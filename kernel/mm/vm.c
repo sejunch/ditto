@@ -499,9 +499,12 @@ fail:
 
 /* ---- faults ---- */
 
+uint64_t page_fills_file;
+
 static int fill_page(struct vma *v, uint64_t va, void *kpage)
 {
     if (!v->file) return 0;             /* already zero */
+    __atomic_add_fetch(&page_fills_file, 1, __ATOMIC_RELAXED);
     uint64_t off = v->pgoff + (va - v->start);
     uint64_t want = PG;
     if (v->file_limit && va + PG > v->file_limit)

@@ -104,6 +104,10 @@ struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *sh
 
 /* Size of the address space in pages (all VMAs). */
 uint64_t mm_total_pages(struct mm *mm);
+
+/* Counters for /proc/vmstat. */
+extern uint64_t page_faults_total;     /* every page fault */
+extern uint64_t page_fills_file;       /* pages read from a file on a fault */
 /* Copy len bytes at addr in another address space into kbuf, faulting
  * pages in as needed.  Returns bytes copied (short at an unmapped hole). */
 size_t mm_read_remote(struct mm *mm, uint64_t addr, void *kbuf, size_t len);

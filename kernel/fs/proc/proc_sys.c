@@ -122,6 +122,16 @@ static int show_stat(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+/* Linux's names: pgfault counts every fault, pgmajfault the ones that
+ * had to read the page from a file. */
+static int show_vmstat(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "pgfault %lu\npgmajfault %lu\n", __atomic_load_n(&page_faults_total, __ATOMIC_RELAXED),
+              __atomic_load_n(&page_fills_file, __ATOMIC_RELAXED));
+    return 0;
+}
+
 /* ---- CPUs ---- */
 
 struct cpu_flag { uint8_t reg; uint8_t bit; const char *name; };
@@ -410,7 +420,7 @@ NET_SHOW(unix, unix_describe)
 /* The tree.  Each entry names its directory by index, so keep the order. */
 enum {
     D_ROOT, E_SELF, E_THREAD_SELF, E_MEMINFO, E_UPTIME, E_LOADAVG, E_CPUINFO, E_VERSION,
-    E_STAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
+    E_STAT, E_VMSTAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
     E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP, E_DITTO_SOUND,
@@ -428,6 +438,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_CPUINFO] = { "cpuinfo", D_ROOT, FK_FILE, 0444, show_cpuinfo, NULL, NULL },
     [E_VERSION] = { "version", D_ROOT, FK_FILE, 0444, show_version, NULL, NULL },
     [E_STAT] = { "stat", D_ROOT, FK_FILE, 0444, show_stat, NULL, NULL },
+    [E_VMSTAT] = { "vmstat", D_ROOT, FK_FILE, 0444, show_vmstat, NULL, NULL },
     [E_FILESYSTEMS] = { "filesystems", D_ROOT, FK_FILE, 0444, show_filesystems, NULL, NULL },
     [E_CMDLINE] = { "cmdline", D_ROOT, FK_FILE, 0444, show_cmdline, NULL, NULL },
     [E_DEVICES] = { "devices", D_ROOT, FK_FILE, 0444, show_devices, NULL, NULL },

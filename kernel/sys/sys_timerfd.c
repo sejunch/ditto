@@ -9,8 +9,8 @@
  * Internally the expiry is kept on CLOCK_MONOTONIC.  An absolute
  * CLOCK_REALTIME time is converted when it is set (so setting the clock
  * later does not move it; TFD_TIMER_CANCEL_ON_SET is accepted but never
- * fires).  The timer runs on the kernel tick, so it fires up to one tick
- * (4 ms) late, never early: an early tick re-arms for the rest.
+ * fires).  It is a precise timer (kernel/core/timer.c), so it fires at
+ * its time, not on the next 4 ms tick; never early.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -41,17 +41,17 @@ struct timerfd {
     uint64_t expires;               /* CLOCK_MONOTONIC ns; 0: disarmed */
     uint64_t interval;              /* ns; 0: one-shot */
     uint64_t ticks;                 /* expirations not yet read */
-    struct ktimer timer;
+    struct hrtimer timer;
     struct wait_queue wq;
 };
 
 static void arm_locked(struct timerfd *t, uint64_t now)
 {
-    uint64_t delta = t->expires > now ? t->expires - now : 0;
-    ktimer_arm(&t->timer, delta / NS_PER_TICK + 1);
+    (void)now;
+    hrtimer_arm(&t->timer, t->expires);
 }
 
-static void tfd_fire(struct ktimer *kt)
+static void tfd_fire(struct hrtimer *kt)
 {
     struct timerfd *t = kt->data;
     uint64_t fl = spin_lock_irqsave(&t->lock);
@@ -69,7 +69,7 @@ static void tfd_fire(struct ktimer *kt)
         t->ticks += n;
         fired = true;
     } else if (t->expires) {
-        arm_locked(t, now);           /* the tick came early */
+        arm_locked(t, now);           /* the timer came early */
     }
     spin_unlock_irqrestore(&t->lock, fl);
     if (fired) wake_up(&t->wq);
@@ -107,7 +107,7 @@ static int tfd_release(struct inode *ino, struct file *f)
     (void)ino;
     struct timerfd *t = f->priv;
     if (!t) return 0;
-    ktimer_cancel(&t->timer);
+    hrtimer_cancel(&t->timer);
     kfree(t);
     return 0;
 }
@@ -131,7 +131,7 @@ int64_t sys_timerfd_create(int clockid, int flags)
     t->lock = (spinlock_t)SPINLOCK_INIT("timerfd");
     t->clockid = clockid;
     wait_queue_init(&t->wq);
-    ktimer_init(&t->timer, tfd_fire, t);
+    hrtimer_init(&t->timer, tfd_fire, t);
     int fd = anon_fd_new("timerfd", &timerfd_fops, t, O_RDWR | (uint32_t)flags, NULL);
     if (fd < 0) kfree(t);
     return fd;
@@ -188,7 +188,7 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_k *unew,
         return -EINVAL;
     }
 
-    ktimer_cancel(&t->timer);
+    hrtimer_cancel(&t->timer);
     uint64_t fl = spin_lock_irqsave(&t->lock);
     uint64_t now = clock_monotonic_ns();
     struct itimerspec_k old = current_locked(t, now);
