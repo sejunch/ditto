@@ -94,3 +94,10 @@ Ray-Tracing Support For VMs".
 ## 그 밖의 계획
 
 - **Firefox:** 우분투 디스크의 기본 앱으로 넣기. GTK 3과 X 창은 이미 동작합니다.
+- **Wayland (dwl):** X 서버 없이 리눅스 프로그램을 Ditto 창에 직접 띄우는 길.
+  첫 단계가 들어갔습니다: `dwl`이 Wayland 합성기이자 dwin 프로그램이라,
+  프로그램의 xdg_toplevel 하나가 Ditto 창 하나가 됩니다. wl_shm 버퍼, 프레임
+  콜백(초당 60번까지), 마우스, 창 크기 바꾸기, 닫기가 되고 `make check-wayland`가
+  직접 만든 Wayland 프로그램(`wltest`)으로 확인합니다. 다음은 키보드(XKB 키맵),
+  하위 표면과 팝업(GTK 메뉴), 커서 모양, 클립보드, 한국어 입력(text-input-v3),
+  그다음 GTK·Firefox를 Wayland로 돌리고, X 프로그램은 Xwayland로 옮깁니다.

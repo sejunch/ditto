@@ -1,0 +1,916 @@
+/*
+ * dwl: Wayland for Ditto's window system.
+ *
+ *     dwl [socket path]          (default /tmp/wayland-0)
+ *
+ * A Wayland compositor that is itself a dwin program: every xdg_toplevel
+ * a Wayland program opens becomes a dwin window, and the window's mouse
+ * events, resizes and close requests go back to the program as Wayland
+ * events.  Programs draw into wl_shm buffers; on each commit dwl copies
+ * the damaged part into the dwin window's picture and tells dwin, then
+ * releases the buffer, and answers frame callbacks at most 60 times a
+ * second.  Kept out of dwin itself, so a Wayland program that confuses
+ * it cannot take the desktop down.
+ *
+ * What it speaks: wl_display, wl_registry, wl_callback, wl_compositor,
+ * wl_surface, wl_region, wl_shm (ARGB8888, XRGB8888), wl_shm_pool,
+ * wl_buffer, wl_output, wl_seat with a pointer, xdg_wm_base, xdg_surface,
+ * xdg_toplevel and xdg_positioner (accepted, unused).  Not yet: the
+ * keyboard (it needs an XKB keymap), subsurfaces, popups, the clipboard,
+ * cursor shapes.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "dwin.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_CLIENTS 32
+#define MAX_OBJS    4096            /* object ids a client may use: 1..MAX_OBJS-1 */
+#define MAX_FDS     16
+#define FRAME_NS    16666667ull
+
+enum {
+    T_NONE, T_DISPLAY, T_REGISTRY, T_CALLBACK, T_COMPOSITOR, T_SURFACE, T_REGION, T_SHM, T_POOL,
+    T_BUFFER, T_OUTPUT, T_SEAT, T_POINTER, T_KEYBOARD, T_WM_BASE, T_XDG_SURFACE, T_TOPLEVEL,
+    T_POSITIONER,
+};
+
+struct pool {
+    int refs;
+    int fd;                         /* kept for resize */
+    void *map;
+    size_t size;
+};
+
+struct buffer {
+    struct pool *pool;
+    uint32_t id;
+    int32_t offset, w, h, stride;
+    uint32_t format;
+};
+
+struct client;
+
+struct surface {
+    struct client *c;
+    uint32_t id;
+    struct buffer *pending;         /* attached, not committed */
+    bool attached;
+    int dx0, dy0, dx1, dy1;         /* pending damage, surface coordinates; dx1 <= dx0: none */
+    uint32_t frames[16];            /* pending frame callbacks */
+    int nframes;
+    uint32_t xdg;                   /* its xdg_surface, 0 for none */
+    uint32_t toplevel;
+    bool configured, entered_output;
+    uint32_t serial;
+    char title[DW_TITLE_MAX];
+    dw_window *win;
+};
+
+struct obj {
+    uint8_t type;
+    uint32_t version;
+    void *p;                        /* pool, buffer, surface, or the surface id for xdg objects */
+};
+
+struct client {
+    int fd;
+    uint8_t in[8192];
+    size_t inlen;
+    int fds[MAX_FDS];
+    int nfds;
+    struct obj obj[MAX_OBJS];
+    uint32_t pointer_focus;         /* surface id the pointer is on, 0 none */
+    bool dead;
+};
+
+static struct client *clients[MAX_CLIENTS];
+static int listen_fd = -1;
+static uint32_t next_serial = 1;
+static int screen_w = 1024, screen_h = 768;
+
+/* frame callbacks waiting for the next tick: client and callback id */
+static struct { struct client *c; uint32_t id; } frames[256];
+static int nframes;
+static uint64_t next_tick;
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static uint32_t now_ms(void) { return (uint32_t)(now_ns() / 1000000); }
+
+/* ---- sending ---- */
+
+struct msg {
+    uint32_t w[256];
+    int n;                          /* words so far, header included */
+    int fd;
+};
+
+static void msg_start(struct msg *m, uint32_t obj, uint16_t op)
+{
+    m->w[0] = obj;
+    m->w[1] = op;
+    m->n = 2;
+    m->fd = -1;
+}
+
+static void put_u(struct msg *m, uint32_t v) { if (m->n < 256) m->w[m->n++] = v; }
+static void put_i(struct msg *m, int32_t v) { put_u(m, (uint32_t)v); }
+
+static void put_s(struct msg *m, const char *s)
+{
+    size_t len = strlen(s) + 1, words = (len + 3) / 4;
+    if (m->n + 1 + (int)words > 256) return;
+    put_u(m, (uint32_t)len);
+    memset(&m->w[m->n], 0, words * 4);
+    memcpy(&m->w[m->n], s, len);
+    m->n += (int)words;
+}
+
+static void put_array(struct msg *m, const void *p, size_t len)
+{
+    size_t words = (len + 3) / 4;
+    if (m->n + 1 + (int)words > 256) return;
+    put_u(m, (uint32_t)len);
+    memset(&m->w[m->n], 0, words * 4);
+    if (len) memcpy(&m->w[m->n], p, len);
+    m->n += (int)words;
+}
+
+static void msg_send(struct client *c, struct msg *m)
+{
+    if (c->dead) return;
+    m->w[1] |= (uint32_t)(m->n * 4) << 16;
+    struct iovec iov = { m->w, (size_t)m->n * 4 };
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } u;
+    struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1 };
+    if (m->fd >= 0) {
+        mh.msg_control = u.b;
+        mh.msg_controllen = sizeof u.b;
+        struct cmsghdr *h = CMSG_FIRSTHDR(&mh);
+        h->cmsg_level = SOL_SOCKET;
+        h->cmsg_type = SCM_RIGHTS;
+        h->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(h), &m->fd, sizeof(int));
+    }
+    /* A program that does not read its events is let go, not waited for. */
+    if (sendmsg(c->fd, &mh, MSG_DONTWAIT | MSG_NOSIGNAL) != (ssize_t)iov.iov_len) c->dead = true;
+}
+
+static void delete_id(struct client *c, uint32_t id)
+{
+    struct msg m;
+    msg_start(&m, 1, 1);            /* wl_display.delete_id */
+    put_u(&m, id);
+    msg_send(c, &m);
+}
+
+static void post_error(struct client *c, uint32_t obj, uint32_t code, const char *text)
+{
+    struct msg m;
+    msg_start(&m, 1, 0);            /* wl_display.error */
+    put_u(&m, obj);
+    put_u(&m, code);
+    put_s(&m, text);
+    msg_send(c, &m);
+    fprintf(stderr, "dwl: 프로그램 오류 (객체 %u): %s\n", obj, text);
+    c->dead = true;
+}
+
+/* ---- objects ---- */
+
+static struct obj *get(struct client *c, uint32_t id, uint8_t type)
+{
+    if (!id || id >= MAX_OBJS || c->obj[id].type != type) return NULL;
+    return &c->obj[id];
+}
+
+static bool new_obj(struct client *c, uint32_t id, uint8_t type, uint32_t version, void *p)
+{
+    if (!id || id >= MAX_OBJS || c->obj[id].type != T_NONE) {
+        post_error(c, 1, 0, "invalid new object id");
+        return false;
+    }
+    c->obj[id] = (struct obj){ type, version, p };
+    return true;
+}
+
+static void pool_put(struct pool *p)
+{
+    if (--p->refs > 0) return;
+    if (p->map) munmap(p->map, p->size);
+    close(p->fd);
+    free(p);
+}
+
+static void surface_free(struct client *c, struct surface *s)
+{
+    if (s->win) dw_destroy(s->win);
+    if (c->pointer_focus == s->id) c->pointer_focus = 0;
+    free(s);
+}
+
+/* Free an object the client destroyed and give its id back. */
+static void destroy_obj(struct client *c, uint32_t id)
+{
+    struct obj *o = &c->obj[id];
+    switch (o->type) {
+    case T_POOL: pool_put(o->p); break;
+    case T_BUFFER: {
+        struct buffer *b = o->p;
+        /* surfaces that still have it attached forget it */
+        for (uint32_t i = 1; i < MAX_OBJS; i++)
+            if (c->obj[i].type == T_SURFACE && ((struct surface *)c->obj[i].p)->pending == b)
+                ((struct surface *)c->obj[i].p)->pending = NULL;
+        pool_put(b->pool);
+        free(b);
+        break;
+    }
+    case T_SURFACE: surface_free(c, o->p); break;
+    default: break;
+    }
+    *o = (struct obj){ 0 };
+    delete_id(c, id);
+}
+
+/* ---- globals ---- */
+
+static const struct global {
+    const char *name;
+    uint8_t type;
+    uint32_t version;
+} globals[] = {
+    { "wl_compositor", T_COMPOSITOR, 4 },
+    { "wl_shm", T_SHM, 1 },
+    { "xdg_wm_base", T_WM_BASE, 2 },
+    { "wl_seat", T_SEAT, 5 },
+    { "wl_output", T_OUTPUT, 2 },
+};
+#define NGLOBALS (int)(sizeof globals / sizeof globals[0])
+
+static void send_output(struct client *c, uint32_t id, uint32_t version)
+{
+    struct msg m;
+    msg_start(&m, id, 0);           /* geometry */
+    put_i(&m, 0); put_i(&m, 0); put_i(&m, screen_w * 254 / 960); put_i(&m, screen_h * 254 / 960);
+    put_i(&m, 0);
+    put_s(&m, "Ditto");
+    put_s(&m, "dwin");
+    put_i(&m, 0);
+    msg_send(c, &m);
+    msg_start(&m, id, 1);           /* mode: current | preferred */
+    put_u(&m, 3); put_i(&m, screen_w); put_i(&m, screen_h); put_i(&m, 60000);
+    msg_send(c, &m);
+    if (version >= 2) {
+        msg_start(&m, id, 3);       /* scale */
+        put_i(&m, 1);
+        msg_send(c, &m);
+        msg_start(&m, id, 2);       /* done */
+        msg_send(c, &m);
+    }
+}
+
+static void bind_global(struct client *c, uint32_t name, const char *iface, uint32_t version, uint32_t id)
+{
+    if (name < 1 || name > NGLOBALS || strcmp(iface, globals[name - 1].name) || !version) {
+        post_error(c, 1, 0, "bind: no such global");
+        return;
+    }
+    const struct global *g = &globals[name - 1];
+    if (version > g->version) version = g->version;
+    if (!new_obj(c, id, g->type, version, NULL)) return;
+    struct msg m;
+    if (g->type == T_SHM) {
+        msg_start(&m, id, 0);       /* format */
+        put_u(&m, 0);               /* ARGB8888 */
+        msg_send(c, &m);
+        msg_start(&m, id, 0);
+        put_u(&m, 1);               /* XRGB8888 */
+        msg_send(c, &m);
+    } else if (g->type == T_SEAT) {
+        msg_start(&m, id, 0);       /* capabilities: pointer */
+        put_u(&m, 1);
+        msg_send(c, &m);
+        if (version >= 2) {
+            msg_start(&m, id, 1);
+            put_s(&m, "seat0");
+            msg_send(c, &m);
+        }
+    } else if (g->type == T_OUTPUT) {
+        send_output(c, id, version);
+    }
+}
+
+/* ---- surfaces and windows ---- */
+
+static uint32_t find_output(struct client *c)
+{
+    for (uint32_t i = 1; i < MAX_OBJS; i++)
+        if (c->obj[i].type == T_OUTPUT) return i;
+    return 0;
+}
+
+static void send_configure(struct surface *s, int w, int h, bool active)
+{
+    struct client *c = s->c;
+    struct msg m;
+    if (s->toplevel) {
+        msg_start(&m, s->toplevel, 0);  /* xdg_toplevel.configure */
+        put_i(&m, w);
+        put_i(&m, h);
+        uint32_t states[1] = { 4 };     /* activated */
+        put_array(&m, states, active ? sizeof states : 0);
+        msg_send(c, &m);
+    }
+    s->serial = next_serial++;
+    msg_start(&m, s->xdg, 0);           /* xdg_surface.configure */
+    put_u(&m, s->serial);
+    msg_send(c, &m);
+}
+
+/* Copy the damaged part of the buffer into the window's picture. */
+static void copy_in(struct surface *s, struct buffer *b, int x0, int y0, int x1, int y1)
+{
+    surface *pic = &s->win->pic;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > b->w) x1 = b->w;
+    if (y1 > b->h) y1 = b->h;
+    if (x1 > pic->w) x1 = pic->w;
+    if (y1 > pic->h) y1 = pic->h;
+    if (x1 <= x0 || y1 <= y0) return;
+    const uint8_t *base = (const uint8_t *)b->pool->map + b->offset;
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *src = (const uint32_t *)(base + (size_t)y * (size_t)b->stride) + x0;
+        uint32_t *dst = pic->px + (size_t)y * (size_t)pic->stride + x0;
+        if (b->format == 1)
+            for (int x = 0; x < x1 - x0; x++) dst[x] = src[x] | 0xFF000000u;
+        else
+            memcpy(dst, src, (size_t)(x1 - x0) * 4);
+    }
+    dw_damage(s->win, mkrect(x0, y0, x1 - x0, y1 - y0));
+}
+
+static void commit(struct surface *s)
+{
+    struct client *c = s->c;
+    for (int i = 0; i < s->nframes && nframes < (int)(sizeof frames / sizeof frames[0]); i++)
+        frames[nframes++] = (typeof(frames[0])){ c, s->frames[i] };
+    s->nframes = 0;
+
+    if (s->toplevel && !s->configured) {
+        /* the first commit, without a buffer: the program waits to be told its size */
+        s->configured = true;
+        send_configure(s, 0, 0, true);
+    }
+    struct buffer *b = s->pending;
+    if (!s->attached) {
+        s->dx1 = s->dx0;
+        return;
+    }
+    s->attached = false;
+    if (!b || !s->toplevel) {
+        if (!b && s->win) {                 /* a null buffer unmaps it */
+            dw_destroy(s->win);
+            s->win = NULL;
+        }
+        s->dx1 = s->dx0;
+        return;
+    }
+    int x0 = s->dx0, y0 = s->dy0, x1 = s->dx1, y1 = s->dy1;
+    if (s->win && (s->win->pic.w != b->w || s->win->pic.h != b->h)) {
+        /* a size of its own choosing: a new window (dwin sizes windows) */
+        dw_destroy(s->win);
+        s->win = NULL;
+    }
+    if (!s->win) {
+        s->win = dw_create(b->w, b->h, s->title[0] ? s->title : "Wayland", 0);
+        if (!s->win) {
+            post_error(c, s->id, 0, "dwl: no window");
+            return;
+        }
+        s->win->user = s;
+        x0 = 0; y0 = 0; x1 = b->w; y1 = b->h;
+        uint32_t out = find_output(c);
+        if (out && !s->entered_output) {
+            struct msg m;
+            msg_start(&m, s->id, 0);        /* wl_surface.enter */
+            put_u(&m, out);
+            msg_send(c, &m);
+            s->entered_output = true;
+        }
+    }
+    if (x1 > x0 && y1 > y0) copy_in(s, b, x0, y0, x1, y1);
+    s->dx1 = s->dx0;
+    struct msg m;
+    msg_start(&m, b->id, 0);                /* wl_buffer.release: copied */
+    msg_send(c, &m);
+}
+
+/* ---- requests ---- */
+
+struct args {
+    const uint32_t *w;
+    int n, i;
+    bool bad;
+};
+
+static uint32_t a_u(struct args *a)
+{
+    if (a->i >= a->n) { a->bad = true; return 0; }
+    return a->w[a->i++];
+}
+
+static int32_t a_i(struct args *a) { return (int32_t)a_u(a); }
+
+static const char *a_s(struct args *a)
+{
+    uint32_t len = a_u(a);
+    uint32_t words = (len + 3) / 4;
+    if (a->bad || a->i + (int)words > a->n || (len && ((const char *)&a->w[a->i])[len - 1])) {
+        a->bad = true;
+        return "";
+    }
+    const char *s = len ? (const char *)&a->w[a->i] : "";
+    a->i += (int)words;
+    return s;
+}
+
+static int take_fd(struct client *c)
+{
+    if (!c->nfds) return -1;
+    int fd = c->fds[0];
+    memmove(c->fds, c->fds + 1, (size_t)(c->nfds - 1) * sizeof(int));
+    c->nfds--;
+    return fd;
+}
+
+static void damage_union(struct surface *s, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > 16384) w = 16384;
+    if (h > 16384) h = 16384;
+    if (s->dx1 <= s->dx0) {
+        s->dx0 = x; s->dy0 = y; s->dx1 = x + w; s->dy1 = y + h;
+        return;
+    }
+    if (x < s->dx0) s->dx0 = x;
+    if (y < s->dy0) s->dy0 = y;
+    if (x + w > s->dx1) s->dx1 = x + w;
+    if (y + h > s->dy1) s->dy1 = y + h;
+}
+
+static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
+{
+    struct obj *o = &c->obj[id];
+    struct msg m;
+    switch (o->type) {
+    case T_DISPLAY:
+        if (op == 0) {                      /* sync */
+            uint32_t cb = a_u(a);
+            if (a->bad || !new_obj(c, cb, T_CALLBACK, 1, NULL)) return;
+            msg_start(&m, cb, 0);
+            put_u(&m, next_serial++);
+            msg_send(c, &m);
+            c->obj[cb] = (struct obj){ 0 };
+            delete_id(c, cb);
+        } else if (op == 1) {               /* get_registry */
+            uint32_t r = a_u(a);
+            if (a->bad || !new_obj(c, r, T_REGISTRY, 1, NULL)) return;
+            for (int g = 0; g < NGLOBALS; g++) {
+                msg_start(&m, r, 0);
+                put_u(&m, (uint32_t)g + 1);
+                put_s(&m, globals[g].name);
+                put_u(&m, globals[g].version);
+                msg_send(c, &m);
+            }
+        }
+        return;
+    case T_REGISTRY:
+        if (op == 0) {
+            uint32_t name = a_u(a);
+            const char *iface = a_s(a);
+            uint32_t version = a_u(a), nid = a_u(a);
+            if (!a->bad) bind_global(c, name, iface, version, nid);
+        }
+        return;
+    case T_COMPOSITOR:
+        if (op == 0) {                      /* create_surface */
+            uint32_t sid = a_u(a);
+            struct surface *s = calloc(1, sizeof *s);
+            if (!s || a->bad || !new_obj(c, sid, T_SURFACE, o->version, s)) { free(s); return; }
+            s->c = c;
+            s->id = sid;
+        } else if (op == 1) {               /* create_region */
+            new_obj(c, a_u(a), T_REGION, 1, NULL);
+        }
+        return;
+    case T_REGION:
+        if (op == 0) destroy_obj(c, id);   /* add and subtract: regions are not used */
+        return;
+    case T_SURFACE: {
+        struct surface *s = o->p;
+        switch (op) {
+        case 0: destroy_obj(c, id); break;
+        case 1: {                           /* attach */
+            uint32_t bid = a_u(a);
+            a_i(a); a_i(a);
+            struct obj *bo = bid ? get(c, bid, T_BUFFER) : NULL;
+            if (bid && !bo) { post_error(c, id, 0, "attach: not a buffer"); break; }
+            s->pending = bo ? bo->p : NULL;
+            s->attached = true;
+            break;
+        }
+        case 2: case 9: {                   /* damage, damage_buffer (scale 1: the same) */
+            int x = a_i(a), y = a_i(a), w = a_i(a), h = a_i(a);
+            if (!a->bad) damage_union(s, x, y, w, h);
+            break;
+        }
+        case 3: {                           /* frame */
+            uint32_t cb = a_u(a);
+            if (a->bad || !new_obj(c, cb, T_CALLBACK, 1, NULL)) break;
+            if (s->nframes < 16) s->frames[s->nframes++] = cb;
+            break;
+        }
+        case 6: commit(s); break;
+        default: break;                     /* regions, transform, scale, offset: accepted */
+        }
+        return;
+    }
+    case T_SHM:
+        if (op == 0) {                      /* create_pool */
+            uint32_t pid = a_u(a);
+            int fd = take_fd(c);
+            int32_t size = a_i(a);
+            if (a->bad || fd < 0 || size <= 0) {
+                if (fd >= 0) close(fd);
+                post_error(c, id, 0, "create_pool: bad arguments");
+                return;
+            }
+            struct pool *p = calloc(1, sizeof *p);
+            void *map = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+            if (!p || map == MAP_FAILED) {
+                free(p);
+                close(fd);
+                post_error(c, id, 0, "create_pool: cannot map");
+                return;
+            }
+            p->refs = 1;
+            p->fd = fd;
+            p->map = map;
+            p->size = (size_t)size;
+            if (!new_obj(c, pid, T_POOL, 1, p)) pool_put(p);
+        }
+        return;
+    case T_POOL: {
+        struct pool *p = o->p;
+        if (op == 0) {                      /* create_buffer */
+            uint32_t bid = a_u(a);
+            int32_t off = a_i(a), w = a_i(a), h = a_i(a), stride = a_i(a);
+            uint32_t fmt = a_u(a);
+            if (a->bad || w <= 0 || h <= 0 || w > 4096 || h > 4096 || off < 0 || stride < w * 4 ||
+                (uint64_t)off + (uint64_t)stride * (uint64_t)h > p->size || fmt > 1) {
+                post_error(c, id, 0, "create_buffer: bad size or format");
+                return;
+            }
+            struct buffer *b = calloc(1, sizeof *b);
+            if (!b) return;
+            *b = (struct buffer){ p, bid, off, w, h, stride, fmt };
+            p->refs++;
+            if (!new_obj(c, bid, T_BUFFER, 1, b)) { pool_put(p); free(b); }
+        } else if (op == 1) {
+            destroy_obj(c, id);
+        } else if (op == 2) {               /* resize: map it again, larger */
+            int32_t size = a_i(a);
+            if (a->bad || (size_t)size < p->size) { post_error(c, id, 0, "resize: smaller"); return; }
+            void *nm = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, p->fd, 0);
+            if (nm == MAP_FAILED) { post_error(c, id, 0, "resize: cannot map"); return; }
+            munmap(p->map, p->size);
+            p->map = nm;
+            p->size = (size_t)size;
+        }
+        return;
+    }
+    case T_BUFFER:
+        if (op == 0) destroy_obj(c, id);
+        return;
+    case T_OUTPUT:
+        if (op == 0) destroy_obj(c, id);   /* release */
+        return;
+    case T_SEAT:
+        if (op == 0) {                      /* get_pointer */
+            new_obj(c, a_u(a), T_POINTER, o->version, NULL);
+        } else if (op == 1) {               /* get_keyboard: no keys yet, but a valid object */
+            new_obj(c, a_u(a), T_KEYBOARD, o->version, NULL);
+        } else if (op == 3) {
+            destroy_obj(c, id);
+        }
+        return;
+    case T_POINTER: case T_KEYBOARD:
+        if ((o->type == T_POINTER && op == 1) || (o->type == T_KEYBOARD && op == 0)) destroy_obj(c, id);
+        return;                             /* set_cursor: Ditto's pointer stays */
+    case T_WM_BASE:
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) new_obj(c, a_u(a), T_POSITIONER, 1, NULL);
+        else if (op == 2) {                 /* get_xdg_surface */
+            uint32_t xid = a_u(a), sid = a_u(a);
+            struct obj *so = get(c, sid, T_SURFACE);
+            if (a->bad || !so) { post_error(c, id, 0, "get_xdg_surface: not a surface"); return; }
+            if (!new_obj(c, xid, T_XDG_SURFACE, o->version, so->p)) return;
+            ((struct surface *)so->p)->xdg = xid;
+        }
+        return;                             /* pong */
+    case T_POSITIONER:
+        if (op == 0) destroy_obj(c, id);
+        return;
+    case T_XDG_SURFACE: {
+        struct surface *s = o->p;
+        if (op == 0) {
+            if (s && s->xdg == id) s->xdg = 0;
+            o->p = NULL;
+            destroy_obj(c, id);
+        } else if (op == 1) {               /* get_toplevel */
+            uint32_t tid = a_u(a);
+            if (a->bad || !s || !new_obj(c, tid, T_TOPLEVEL, o->version, s)) return;
+            s->toplevel = tid;
+        } else if (op == 2) {
+            post_error(c, id, 0, "popups are not supported yet");
+        }
+        return;                             /* set_window_geometry, ack_configure */
+    }
+    case T_TOPLEVEL: {
+        struct surface *s = o->p;
+        if (op == 0) {
+            if (s) {
+                if (s->win) { dw_destroy(s->win); s->win = NULL; }
+                s->toplevel = 0;
+                s->configured = false;
+            }
+            o->p = NULL;
+            destroy_obj(c, id);
+        } else if (op == 2 && s) {          /* set_title */
+            const char *t = a_s(a);
+            if (a->bad) return;
+            snprintf(s->title, sizeof s->title, "%s", t);
+            if (s->win) dw_set_title(s->win, s->title);
+        }
+        return;
+    }
+    default:
+        post_error(c, id, 0, "no such object");
+        return;
+    }
+}
+
+/* ---- clients ---- */
+
+static void client_free(struct client *c)
+{
+    for (uint32_t i = 1; i < MAX_OBJS; i++) {
+        struct obj *o = &c->obj[i];
+        if (o->type == T_SURFACE) surface_free(c, o->p);
+        else if (o->type == T_POOL) pool_put(o->p);
+        else if (o->type == T_BUFFER) { pool_put(((struct buffer *)o->p)->pool); free(o->p); }
+    }
+    for (int i = 0; i < c->nfds; i++) close(c->fds[i]);
+    int k = 0;
+    for (int i = 0; i < nframes; i++)
+        if (frames[i].c != c) frames[k++] = frames[i];
+    nframes = k;
+    close(c->fd);
+    free(c);
+}
+
+static void read_client(struct client *c)
+{
+    union { struct cmsghdr h; char b[CMSG_SPACE(MAX_FDS * sizeof(int))]; } u;
+    struct iovec iov = { c->in + c->inlen, sizeof c->in - c->inlen };
+    struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof u.b };
+    ssize_t n = recvmsg(c->fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (n <= 0) { c->dead = true; return; }
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&mh); h; h = CMSG_NXTHDR(&mh, h)) {
+        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+        int nfd = (int)((h->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for (int i = 0; i < nfd; i++) {
+            int f;
+            memcpy(&f, CMSG_DATA(h) + i * sizeof(int), sizeof f);
+            if (c->nfds < MAX_FDS) c->fds[c->nfds++] = f;
+            else close(f);
+        }
+    }
+    c->inlen += (size_t)n;
+    size_t pos = 0;
+    while (!c->dead && c->inlen - pos >= 8) {
+        uint32_t hdr[2];
+        memcpy(hdr, c->in + pos, 8);
+        uint32_t size = hdr[1] >> 16;
+        if (size < 8 || size % 4 || size > sizeof c->in) { post_error(c, 1, 1, "bad message size"); break; }
+        if (c->inlen - pos < size) break;
+        uint32_t words[2048];
+        memcpy(words, c->in + pos + 8, size - 8);
+        struct args a = { words, (int)(size - 8) / 4, 0, false };
+        if (!hdr[0] || hdr[0] >= MAX_OBJS || c->obj[hdr[0]].type == T_NONE) {
+            /* a request to an object already destroyed on our side: ignore */
+        } else {
+            request(c, hdr[0], (uint16_t)(hdr[1] & 0xFFFF), &a);
+            if (a.bad) post_error(c, hdr[0], 1, "bad arguments");
+        }
+        pos += size;
+    }
+    memmove(c->in, c->in + pos, c->inlen - pos);
+    c->inlen -= pos;
+}
+
+static void accept_client(void)
+{
+    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    int slot = -1;
+    for (int i = 0; i < MAX_CLIENTS && slot < 0; i++)
+        if (!clients[i]) slot = i;
+    struct client *c = slot >= 0 ? calloc(1, sizeof *c) : NULL;
+    if (!c) { close(fd); return; }
+    int big = 1 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+    c->fd = fd;
+    c->obj[1] = (struct obj){ T_DISPLAY, 1, NULL };
+    clients[slot] = c;
+}
+
+/* ---- dwin's events ---- */
+
+static struct surface *surface_of(dw_window *w) { return w ? w->user : NULL; }
+
+static void pointer_send(struct client *c, uint16_t op, const uint32_t *v, int n)
+{
+    for (uint32_t i = 1; i < MAX_OBJS; i++) {
+        if (c->obj[i].type != T_POINTER) continue;
+        struct msg m;
+        msg_start(&m, i, op);
+        for (int k = 0; k < n; k++) put_u(&m, v[k]);
+        msg_send(c, &m);
+        if (c->obj[i].version >= 5) {
+            msg_start(&m, i, 5);            /* frame */
+            msg_send(c, &m);
+        }
+    }
+}
+
+static void mouse_event(struct surface *s, const struct dw_ev_mouse *e)
+{
+    struct client *c = s->c;
+    if (e->kind == DW_MOUSE_LEAVE) {
+        if (c->pointer_focus == s->id) {
+            uint32_t v[2] = { next_serial++, s->id };
+            pointer_send(c, 1, v, 2);
+            c->pointer_focus = 0;
+        }
+        return;
+    }
+    uint32_t fx = (uint32_t)(e->x * 256), fy = (uint32_t)(e->y * 256);
+    if (c->pointer_focus != s->id) {
+        if (c->pointer_focus) {
+            uint32_t v[2] = { next_serial++, c->pointer_focus };
+            pointer_send(c, 1, v, 2);
+        }
+        uint32_t v[4] = { next_serial++, s->id, fx, fy };
+        pointer_send(c, 0, v, 4);
+        c->pointer_focus = s->id;
+    }
+    uint32_t t = now_ms();
+    if (e->kind == DW_MOUSE_MOVE) {
+        uint32_t v[3] = { t, fx, fy };
+        pointer_send(c, 2, v, 3);
+    } else if (e->kind == DW_MOUSE_DOWN || e->kind == DW_MOUSE_UP) {
+        uint32_t btn = e->button == DW_BUTTON_RIGHT ? 0x111 : e->button == DW_BUTTON_MIDDLE ? 0x112 : 0x110;
+        uint32_t v[4] = { next_serial++, t, btn, e->kind == DW_MOUSE_DOWN };
+        pointer_send(c, 3, v, 4);
+    } else if (e->kind == DW_MOUSE_WHEEL) {
+        uint32_t v[3] = { t, 0, (uint32_t)(-e->wheel * 10 * 256) };
+        pointer_send(c, 4, v, 3);
+    }
+}
+
+static void dwin_event(const dw_event *ev)
+{
+    struct surface *s = surface_of(ev->win);
+    if (!s) return;
+    struct msg m;
+    switch (ev->type) {
+    case DW_EV_MOUSE: mouse_event(s, &ev->u.mouse); break;
+    case DW_EV_RESIZE:
+        /* the window's picture is already the new size (dwin.c); ask for a matching buffer */
+        send_configure(s, (int)ev->u.resize.w, (int)ev->u.resize.h, true);
+        break;
+    case DW_EV_CLOSE:
+        if (s->toplevel) {
+            msg_start(&m, s->toplevel, 1);
+            msg_send(s->c, &m);
+        }
+        break;
+    default: break;
+    }
+}
+
+/* ---- main ---- */
+
+int main(int argc, char **argv)
+{
+    const char *path = argc > 1 ? argv[1] : "/tmp/wayland-0";
+    if (!strcmp(path, "-h") || !strcmp(path, "--help")) {
+        printf("사용법: dwl [소켓 경로]\n"
+               "Wayland 프로그램을 Ditto 창에 띄웁니다 (기본 소켓 /tmp/wayland-0).\n"
+               "프로그램 쪽: WAYLAND_DISPLAY=소켓 경로\n");
+        return 0;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    if (dw_connect() < 0) {
+        fprintf(stderr, "dwl: 창 시스템(dwin)에 연결하지 못했습니다\n");
+        return 1;
+    }
+    dw_screen_size(&screen_w, &screen_h);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (strlen(path) >= sizeof a.sun_path) {
+        fprintf(stderr, "dwl: 소켓 경로가 너무 깁니다\n");
+        return 1;
+    }
+    strcpy(a.sun_path, path);
+    listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    unlink(path);
+    if (listen_fd < 0 || bind(listen_fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(listen_fd, 16) < 0) {
+        perror(path);
+        return 1;
+    }
+    fprintf(stderr, "dwl: Wayland 준비됨 (%s)\n", path);
+
+    for (;;) {
+        struct pollfd p[2 + MAX_CLIENTS];
+        int idx[MAX_CLIENTS];
+        int n = 0;
+        p[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
+        p[n++] = (struct pollfd){ dw_fd(), POLLIN, 0 };
+        for (int i = 0; i < MAX_CLIENTS; i++)
+            if (clients[i]) {
+                idx[n - 2] = i;
+                p[n++] = (struct pollfd){ clients[i]->fd, POLLIN, 0 };
+            }
+        int timeout = -1;
+        uint64_t now = now_ns();
+        if (nframes) {
+            if (!next_tick || next_tick < now) next_tick = now + FRAME_NS;
+            timeout = (int)((next_tick - now + 999999) / 1000000);
+        }
+        if (poll(p, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
+        if (p[0].revents & POLLIN) accept_client();
+        if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            dw_event ev;
+            int r;
+            while ((r = dw_poll(&ev)) > 0) dwin_event(&ev);
+            if (r < 0) break;                       /* dwin is gone */
+        }
+        for (int k = 2; k < n; k++) {
+            struct client *c = clients[idx[k - 2]];
+            if (p[k].revents & (POLLIN | POLLHUP | POLLERR)) read_client(c);
+        }
+        now = now_ns();
+        if (nframes && now >= next_tick) {
+            uint32_t t = now_ms();
+            for (int i = 0; i < nframes; i++) {
+                struct msg m;
+                msg_start(&m, frames[i].id, 0);    /* wl_callback.done */
+                put_u(&m, t);
+                msg_send(frames[i].c, &m);
+                if (frames[i].id < MAX_OBJS) frames[i].c->obj[frames[i].id] = (struct obj){ 0 };
+                delete_id(frames[i].c, frames[i].id);
+            }
+            nframes = 0;
+            next_tick = now + FRAME_NS;
+        }
+        for (int i = 0; i < MAX_CLIENTS; i++)
+            if (clients[i] && clients[i]->dead) {
+                client_free(clients[i]);
+                clients[i] = NULL;
+            }
+    }
+    return 0;
+}
