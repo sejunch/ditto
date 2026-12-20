@@ -20,7 +20,9 @@ if [ ! -e "$R/tmp/.ditto-tmpfs" ]; then
 fi
 if [ ! -e "$R/tmp/.X11-unix/X1" ]; then
     echo "X 서버를 켭니다..."
-    chroot "$R" /usr/bin/env -i $ENV /usr/bin/Xvfb :1 -screen 0 1024x680x24 -fbdir /tmp -nolisten tcp > "$R/tmp/Xvfb.log" 2>&1 &
+    # -nocursor: Xvfb would draw its own pointer into the picture, a second
+    # one beside Ditto's
+    chroot "$R" /usr/bin/env -i $ENV /usr/bin/Xvfb :1 -screen 0 1024x680x24 -fbdir /tmp -nolisten tcp -nocursor > "$R/tmp/Xvfb.log" 2>&1 &
     n=0
     # the socket comes first, the screen file once the screen is set up
     while { [ ! -e "$R/tmp/.X11-unix/X1" ] || [ ! -s "$R/tmp/Xvfb_screen0" ]; } && [ $n -lt 120 ]; do
