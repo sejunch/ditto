@@ -675,7 +675,105 @@ static void draw_pointer(rect r)
 
 /* ---- putting the screen together ---- */
 
+static uint64_t st_flushes, st_pixels, st_compose_ns, st_copy_ns, st_since, st_fast;
+
+/* DWIN_VERIFY=1 (with DWIN_STATS): put every fast update together the slow
+ * way too and count the pixels that differ, so a test can show the fast
+ * way draws exactly the same picture. */
+static bool verify_fast;
+static uint64_t st_wrong;
+static void compose_slow(rect r);
+
+static void check_fast(rect r)
+{
+    static uint32_t *saved;
+    static size_t saved_len;
+    size_t need = (size_t)r.w * r.h;
+    if (need > saved_len) {
+        free(saved);
+        saved = malloc(need * 4);
+        saved_len = saved ? need : 0;
+        if (!saved) return;
+    }
+    for (int y = 0; y < r.h; y++)
+        memcpy(saved + (size_t)y * r.w, back.px + (long)(r.y + y) * back.stride + r.x, (size_t)r.w * 4);
+    compose_slow(r);
+    for (int y = 0; y < r.h; y++)
+        for (int x = 0; x < r.w; x++)
+            if (saved[(size_t)y * r.w + x] != back.px[(long)(r.y + y) * back.stride + r.x + x]) st_wrong++;
+}
+
+/* The fast way for the common case of a program redrawing its picture
+ * (a game, a video): when nothing but one window's own picture shows in r,
+ * copy that picture and skip the wallpaper, the shadows and the windows
+ * below it. */
+static bool compose_fast(rect r, rect *rest, int *nrest)
+{
+    *nrest = 0;
+    if (drag_mode == RESIZING || r.y + r.h > H - BAR_H) return false;
+    if (menu_open && !rect_empty(rect_and(launcher_extent(), r))) return false;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {                 /* front to back */
+        struct window *w = deck_entry(pos, struct window, node);
+        if (w->minimized || rect_empty(rect_and(extent_of(w), r))) continue;
+        /* The topmost window reaching r: r must lie in its picture, and
+         * the picture must be whole. */
+        rect body = mkrect(w->x, w->y, w->w, w->h);
+        if (!w->pic.px || w->pic.w < w->w || w->pic.h < w->h) return false;
+        if (rect_and(r, body).w != r.w || rect_and(r, body).h != r.h) return false;
+        int brad = w->maximized ? 0 : RADIUS - BORDER;
+        /* The rounded bottom corners show what is below, so those two
+           small squares go the slow way and the rest is copied. */
+        int n = 0;
+        int cut = body.y + body.h - brad;
+        rect corner[2] = { mkrect(body.x, cut, brad, brad),
+                           mkrect(body.x + body.w - brad, cut, brad, brad) };
+        rect hit[2];
+        for (int i = 0; i < 2; i++) {
+            hit[i] = rect_and(corner[i], r);
+            if (!rect_empty(hit[i])) rest[n++] = hit[i];
+        }
+        rect band[2] = { r, { 0 } };
+        int nb = 1;
+        if (n) {
+            /* Above the corners, then the bottom rows minus the corners. */
+            int top_h = cut > r.y ? cut - r.y : 0;
+            if (top_h > r.h) top_h = r.h;
+            nb = 0;
+            if (top_h) band[nb++] = mkrect(r.x, r.y, r.w, top_h);
+            int y0 = r.y + top_h, h = r.y + r.h - y0;
+            int x0 = r.x, x1 = r.x + r.w;
+            int lx = body.x + brad, rx = body.x + body.w - brad;
+            if (h > 0) {
+                int a = x0 > lx ? x0 : lx, b = x1 < rx ? x1 : rx;
+                if (b > a) band[nb++] = mkrect(a, y0, b - a, h);
+            }
+        }
+        for (int i = 0; i < nb; i++) {
+            surface v = view_of(band[i]);
+            blit(&v, 0, 0, &w->pic, mkrect(band[i].x - w->x, band[i].y - w->y, band[i].w, band[i].h),
+                 surface_rect(&v));
+        }
+        *nrest = n;
+        return true;
+    }
+    return false;
+}
+
 static void compose(rect r)
+{
+    rect rest[2];
+    int nrest;
+    if (compose_fast(r, rest, &nrest)) {
+        st_fast++;
+        for (int i = 0; i < nrest; i++) compose_slow(rest[i]);
+        if (verify_fast) check_fast(r);
+        return;
+    }
+    compose_slow(r);
+}
+
+static void compose_slow(rect r)
 {
     surface v = view_of(r);
     blit(&v, 0, 0, &wallpaper, r, surface_rect(&v));
@@ -690,16 +788,57 @@ static void compose(rect r)
     if (menu_open && !rect_empty(rect_and(launcher_extent(), r))) draw_launcher(&v, r.x, r.y);
 }
 
+/* DWIN_STATS=file: every 2 s, how many screen updates there were, how
+ * many pixels they covered and how long putting them together took, for
+ * measuring the window system's own cost (tools/dwinbench.py). */
+static int stats_fd = -1;
+
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void stats_report(uint64_t now)
+{
+    if (!st_since) { st_since = now; return; }
+    if (now - st_since < 2000000000ull) return;
+    if (st_flushes) {
+        char line[200];
+        int n = snprintf(line, sizeof line,
+                         "dwin-stats: %llu updates in %llu ms, %llu px each, compose %llu us, copy %llu us, fast %llu, wrong %llu\n",
+                         (unsigned long long)st_flushes, (unsigned long long)((now - st_since) / 1000000),
+                         (unsigned long long)(st_pixels / st_flushes),
+                         (unsigned long long)(st_compose_ns / st_flushes / 1000),
+                         (unsigned long long)(st_copy_ns / st_flushes / 1000), (unsigned long long)st_fast, (unsigned long long)st_wrong);
+        if (n > 0 && write(stats_fd, line, (size_t)n) < 0) stats_fd = -1;
+    }
+    st_flushes = st_pixels = st_compose_ns = st_copy_ns = st_fast = 0;
+    st_since = now;
+}
+
 static void flush_screen(void)
 {
+    if (!ndamage) return;
+    uint64_t t0 = stats_fd >= 0 ? mono_ns() : 0, tc = 0;
     for (int i = 0; i < ndamage; i++) {
         rect r = damage[i];
+        uint64_t a = stats_fd >= 0 ? mono_ns() : 0;
         compose(r);
+        if (stats_fd >= 0) { tc += mono_ns() - a; st_pixels += (uint64_t)r.w * r.h; }
         if (fb_native) copy_rect(fb, fb_stride, &back, r);
         else convert_rect(r);
         draw_pointer(r);
     }
     ndamage = 0;
+    if (stats_fd >= 0) {
+        uint64_t t1 = mono_ns();
+        st_flushes++;
+        st_compose_ns += tc;
+        st_copy_ns += (t1 - t0) - tc;
+        stats_report(t1);
+    }
 }
 
 static void move_pointer(int x, int y)
@@ -1572,6 +1711,8 @@ int main(int argc, char **argv)
     signal(SIGCHLD, SIG_IGN);                   /* programs we start need no waiting for */
 
     if (getenv("DWIN_DEBUG")) debug_fd = open(getenv("DWIN_DEBUG"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
+    if (getenv("DWIN_STATS")) stats_fd = open(getenv("DWIN_STATS"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
+    verify_fast = stats_fd >= 0 && getenv("DWIN_VERIFY");
     make_wallpaper();
     px_ = W / 2;
     py_ = H / 2;

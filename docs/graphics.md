@@ -91,6 +91,19 @@ QEMU TCG는 CPU를 소프트웨어로 흉내 내므로 호스트보다 열 배 �
 진짜 PC나 KVM에서는 호스트 줄에 가까울 것으로 봅니다(아직 재지 못함).
 창에서는 기본으로 창 크기의 절반으로 그려 두 배로 늘립니다(`--scale`).
 
+### 창 시스템이 한 장마다 드는 값
+
+`tools/dwinbench.py`는 dwin을 `DWIN_STATS`로 띄우고, 640×480 창 전체를
+초당 60번 다시 그리는 `dwbench`를 돌려 한 장을 화면에 올리는 데 드는 값을
+잽니다. `--verify`를 붙이면 dwin이 빠른 길로 만든 그림을 느린 길로 다시
+만들어 픽셀 하나라도 다르면 실패합니다.
+
+    DITTO_CPUS=4 python3 tools/dwinbench.py build/ditto.bin build/ditto-initramfs.cpio [--verify]
+
+창 하나가 그 부분을 다 덮으면 배경·그림자·아래 창을 건너뛰고 창 그림만
+복사합니다(아래 둥근 모서리 두 칸만 느린 길). QEMU TCG, 4 CPU에서
+한 장 합성이 약 3.0 ms에서 0.9 ms로 줄었고, 화면 복사는 약 0.7 ms입니다.
+
 ## 한계
 
 - r3d는 한 코어로만 그립니다. (윈도우 프로그램의 OpenGL은 여러 코어로 나눠
