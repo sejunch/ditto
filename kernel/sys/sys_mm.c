@@ -53,6 +53,12 @@ int64_t sys_mmap(uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, int
             file_put(f);
             return -EACCES;
         }
+        /* A memfd sealed against writing takes no new writable shared mapping. */
+        if ((flags & MAP_TYPE) == MAP_SHARED && (prot & PROT_WRITE) &&
+            (ramfs_seals(f->inode) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))) {
+            file_put(f);
+            return -EPERM;
+        }
         if (!S_ISREG(f->inode->mode) && !S_ISBLK(f->inode->mode) && !S_ISCHR(f->inode->mode)) {
             file_put(f);
             return -ENODEV;

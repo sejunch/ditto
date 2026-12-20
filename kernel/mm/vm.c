@@ -370,6 +370,9 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
         for (uint64_t a = addr; a < end;) {
             struct vma *v = vma_find(mm, a);
             if ((v->flags & VM_FILESHARED) && !(v->file->flags & O_ACCMODE)) return -EACCES;
+            if ((v->flags & VM_FILESHARED) && !(v->prot & PROT_WRITE) &&
+                (ramfs_seals(v->file->inode) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
+                return -EPERM;
             a = v->end;
         }
     }

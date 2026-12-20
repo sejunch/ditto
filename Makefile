@@ -930,7 +930,7 @@ dist: kernel $(DITTO_CPIO) $(DISK_IMG)
 	@python3 tools/mkdist.py dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
 	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME)) \
-	    $(if $(LINUX),--linux)
+	    $(if $(LINUX),--linux $(if $(FIREFOX),--firefox $(FIREFOX)))
 
 # Boot the disk image the way a PC would: BIOS, MBR, Ditto's loader.
 run-disk: $(DISK_IMG)

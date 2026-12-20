@@ -640,6 +640,8 @@ int64_t sys_fcntl(int fd, int cmd, uint64_t arg)
     case F_SETOWN: r = 0; break;
     case F_GETPIPE_SZ:
     case F_SETPIPE_SZ: r = pipe_fcntl(f, cmd, arg); break;
+    case F_ADD_SEALS:
+    case F_GET_SEALS: r = ramfs_seal_fcntl(f, cmd, arg); break;
     default: r = -EINVAL;
     }
     file_put(f);

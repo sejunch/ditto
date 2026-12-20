@@ -20,6 +20,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002
+#endif
+
 static int fb_open(struct fb_var_screeninfo *v, struct fb_fix_screeninfo *x)
 {
     int fd = open("/dev/fb0", O_RDWR);
@@ -204,6 +216,60 @@ static int recv_fd(int sock)
     return fd;
 }
 
+/* Seals, as Firefox and Wayland programs use them to share memory they
+ * can trust: once sealed, a memfd's size or contents cannot change. */
+T(memfd_seals)
+{
+    int plain = memfd_create("봉인 없음", 0);
+    CHECK(plain >= 0);
+    CHECK_EQ(fcntl(plain, F_GET_SEALS), F_SEAL_SEAL);       /* no MFD_ALLOW_SEALING */
+    CHECK_EQ(fcntl(plain, F_ADD_SEALS, F_SEAL_GROW), -1);
+    CHECK_EQ(errno, EPERM);
+    close(plain);
+    int tmp = open("/tmp", O_RDWR | O_TMPFILE, 0600);
+    if (tmp >= 0) {
+        CHECK_EQ(fcntl(tmp, F_GET_SEALS), -1);              /* not a memfd */
+        CHECK_EQ(errno, EINVAL);
+        close(tmp);
+    }
+
+    int fd = memfd_create("봉인", MFD_ALLOW_SEALING);
+    CHECK(fd >= 0);
+    CHECK_EQ(fcntl(fd, F_GET_SEALS), 0);
+    CHECK_EQ(ftruncate(fd, 8192), 0);
+    CHECK_EQ(fcntl(fd, F_ADD_SEALS, 0x100), -1);            /* no such seal */
+    CHECK_EQ(errno, EINVAL);
+    CHECK_EQ(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW), 0);
+    CHECK_EQ(fcntl(fd, F_GET_SEALS), F_SEAL_SHRINK | F_SEAL_GROW);
+    CHECK_EQ(ftruncate(fd, 4096), -1);
+    CHECK_EQ(errno, EPERM);
+    CHECK_EQ(ftruncate(fd, 16384), -1);
+    CHECK_EQ(errno, EPERM);
+    CHECK_EQ(pwrite(fd, "ab", 2, 8191), -1);                /* past the end: grows */
+    CHECK_EQ(errno, EPERM);
+    CHECK_EQ(pwrite(fd, "ab", 2, 100), 2);                  /* inside: fine */
+
+    CHECK_EQ(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL), 0);
+    CHECK_EQ(pwrite(fd, "cd", 2, 100), -1);
+    CHECK_EQ(errno, EPERM);
+    CHECK(mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED);
+    CHECK_EQ(errno, EPERM);
+    char *r = mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(r != MAP_FAILED);
+    CHECK(r[100] == 'a' && r[101] == 'b');
+    CHECK_EQ(mprotect(r, 8192, PROT_READ | PROT_WRITE), -1);
+    CHECK_EQ(errno, EPERM);
+    char *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    CHECK(p != MAP_FAILED);                                 /* a private copy may change */
+    p[100] = 'z';
+    CHECK(r[100] == 'a');
+    CHECK_EQ(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK), -1);    /* F_SEAL_SEAL: no more */
+    CHECK_EQ(errno, EPERM);
+    munmap(p, 8192);
+    munmap(r, 8192);
+    close(fd);
+}
+
 T(memfd_shared_between_processes)
 {
     int fd = memfd_create("창 버퍼", MFD_CLOEXEC);
@@ -296,5 +362,6 @@ T_MAIN("graphics",
     TCASE(read_only_file_maps_read_only),
     TCASE(console_mode_comes_back),
     TCASE(mouse_speaks_ps2),
+    TCASE(memfd_seals),
     TCASE(memfd_shared_between_processes),
     TCASE(shared_file_mapping_writes_the_file))

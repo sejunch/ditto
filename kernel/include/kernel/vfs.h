@@ -383,6 +383,17 @@ const char *chrdev_name(uint32_t major);    /* NULL if none */
 /* Create /dev/<name> */
 struct file *ramfs_memfd(const char *name, uint32_t flags);
 const char *ramfs_memfd_name(struct inode *ino);  /* NULL unless a memfd */
+/* memfd seals (fcntl F_ADD_SEALS / F_GET_SEALS) */
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL         0x0001
+#define F_SEAL_SHRINK       0x0002
+#define F_SEAL_GROW         0x0004
+#define F_SEAL_WRITE        0x0008
+#define F_SEAL_FUTURE_WRITE 0x0010
+#define F_SEAL_ALL          0x001f
+uint32_t ramfs_seals(struct inode *ino);           /* 0 unless a sealed memfd */
+int64_t ramfs_seal_fcntl(struct file *f, int cmd, uint64_t arg);
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
 void devfs_init(void);
 

@@ -319,6 +319,7 @@ void force_sig_fault(int sig, int code, uint64_t addr)
     info.si_signo = sig;
     info.si_code = code;
     info.fault.addr = addr;
+    if (syscall_trace_all) syscall_trace_fault(sig, code, addr);
     if (t->rr) rr_note_sync(t, sig);
     uint64_t f = spin_lock_irqsave(&t->sighand->lock);
     /* A fault while the signal is blocked or ignored cannot be survived:

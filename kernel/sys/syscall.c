@@ -11,6 +11,10 @@
 #include "sys.h"
 #include <kernel/printk.h>
 #include <kernel/rr.h>
+#include <kernel/task.h>
+#include <kernel/vm.h>
+#include <kernel/wait.h>
+#include "../fs/proc/procfs.h"
 #include <arch/smp.h>
 #include <arch/cpu.h>
 #include <lib/string.h>
@@ -71,6 +75,30 @@ static bool traced(const struct task *t)
     key[n + 1] = ',';
     key[n + 2] = 0;
     return strstr(trace_only, key) != NULL;
+}
+
+/* A traced program got a fault signal: say where, and in which file the
+ * instruction was (as Linux logs "segfault at ... ip ... in libxul.so"). */
+void syscall_trace_fault(int sig, int code, uint64_t addr)
+{
+    struct task *t = current;
+    if (!traced(t)) return;
+    uint64_t rip = t->uregs ? t->uregs->rip : 0;
+    char where[160] = "?";
+    uint64_t base = 0;
+    struct mm *mm = t->mm;
+    if (mm && mutex_trylock(&mm->lock)) {
+        struct vma *v = vma_find(mm, rip);
+        if (v && v->file) {
+            proc_describe_file(v->file, where, sizeof where);
+            base = v->start - v->pgoff;
+        } else if (v) {
+            memcpy(where, "anonymous", 10);
+        }
+        mutex_unlock(&mm->lock);
+    }
+    printk("[%d %s] signal %d (code %d) at %#lx, rip %#lx in %s+%#lx\n", t->tid, t->name, sig, code,
+           addr, rip, where, rip - base);
 }
 
 static void trace(struct task *t, uint64_t nr, const struct trap_frame *f, int64_t r)

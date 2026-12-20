@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mkrootfs: an ext4 disk image holding a small Ubuntu, taken from this machine.
 
-    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc] [--with-x]
+    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR]
 
 The build host's own Debian or Ubuntu packages are copied, file by file
 (as `dpkg -L` lists them, without manuals and translations), together
@@ -18,6 +18,11 @@ them through its Linux system call layer after
     mount --bind /dev /mnt/dev
     mount -t proc proc /mnt/proc
     chroot /mnt /bin/bash
+
+--firefox=TAR unpacks Mozilla's own Linux build (firefox-*.tar.xz, as
+download.mozilla.org gives it) into /opt/firefox, links /usr/bin/firefox
+to it, and copies the libraries it loads (GTK, X, ALSA, D-Bus...) from
+the host like any other program.
 
 The image is for testing and trying Ditto; it is not part of Ditto and
 is not distributed with it (the packages keep their own licences, which
@@ -55,7 +60,9 @@ X11 = ["xvfb", "xserver-common", "x11-xkb-utils", "xkb-data", "xauth", "xfonts-e
        # GTK 3 with what it loads at run time (themes, icons, fonts, schemas)
        "libgtk-3-0t64", "libgtk-3-common", "adwaita-icon-theme", "hicolor-icon-theme", "fontconfig",
        "fontconfig-config", "fonts-dejavu-core", "fonts-dejavu-mono", "libglib2.0-0t64", "libglib2.0-data",
-       "gsettings-desktop-schemas", "shared-mime-info", "libgdk-pixbuf-2.0-0", "libgdk-pixbuf2.0-common"]
+       "gsettings-desktop-schemas", "shared-mime-info", "libgdk-pixbuf-2.0-0", "libgdk-pixbuf2.0-common",
+       # a font with Hangul, so Korean pages and labels show
+       "fonts-wqy-zenhei"]
 SKIP = ("/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/locale/",
         "/usr/share/lintian/", "/usr/share/bug/", "/usr/share/menu/")
 KEEP_DOC = "/copyright"
@@ -135,8 +142,9 @@ def is_elf(path):
         return False
 
 
-def libs_of(path):
-    r = subprocess.run(["ldd", path], capture_output=True, text=True)
+def libs_of(path, extra=None):
+    env = dict(os.environ, LD_LIBRARY_PATH=extra) if extra else None
+    r = subprocess.run(["ldd", path], capture_output=True, text=True, env=env)
     out = []
     for line in r.stdout.splitlines():
         parts = line.split()
@@ -168,15 +176,29 @@ def main():
                 if f.startswith(SKIP) and not f.endswith(KEEP_DOC):
                     continue
                 st.copy(f)
+        # Firefox, as Mozilla builds it, in /opt/firefox.
+        ff = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--firefox=")), None)
+        ffdir = st.dest("/opt/firefox")
+        todo = []
+        if ff:
+            os.makedirs(st.dest("/opt"), exist_ok=True)
+            subprocess.run(["tar", "-xJf", ff, "-C", st.dest("/opt")], check=True)
+            if not os.path.isfile(os.path.join(ffdir, "firefox")):
+                raise SystemExit("mkrootfs: %s has no firefox/firefox" % ff)
+            os.symlink("/opt/firefox/firefox", st.dest("/usr/bin/firefox"))
+            for dp, _, fs in os.walk(ffdir):
+                todo += [os.path.join(dp, f) for f in fs if is_elf(os.path.join(dp, f))]
         # Every shared library a program or library here loads.
-        todo = [p for p in list(st.copied) if os.path.isfile(p) and is_elf(p)]
+        todo += [p for p in list(st.copied) if os.path.isfile(p) and is_elf(p)]
         seen = set()
         while todo:
             p = todo.pop()
             if p in seen:
                 continue
             seen.add(p)
-            for lib in libs_of(p):
+            for lib in libs_of(p, ffdir if p.startswith(ffdir) else None):
+                if lib.startswith(st.root):     # Firefox's own, already there
+                    continue
                 if lib not in st.copied:
                     st.copy(lib)
                     real = os.path.realpath(lib)

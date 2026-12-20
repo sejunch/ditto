@@ -13,11 +13,12 @@
     dist/linux.qcow2    (with --linux) a small Ubuntu taken from the build host
                         (tools/mkrootfs.py --with-x): bash, python3, git,
                         Ubuntu's X server Xvfb, GTK 3 and ImageMagick, with
-                        /ditto/x.sh, which shows X programs in a Ditto window
+                        /ditto/x.sh, which shows X programs in a Ditto window,
+                        and with --firefox TAR Mozilla's Firefox in /opt/firefox
     dist/시작하기.md     docs/quickstart.md
     dist/버전.txt        the commit and the date it was made
 
-usage: mkdist.py OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME] [--linux]
+usage: mkdist.py OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME] [--linux [--firefox TAR]]
 
 SPDX-License-Identifier: MIT
 """
@@ -107,12 +108,15 @@ def q3_disk(out, build, game):
     game_disk(out, "q3", fill)
 
 
-def linux_disk(out):
+def linux_disk(out, firefox=None):
     """linux.qcow2: Ubuntu with X and GTK (mkrootfs --with-x), plus
-    /ditto/x.sh and the GTK example /usr/local/bin/gtkhello."""
+    /ditto/x.sh, the GTK example /usr/local/bin/gtkhello and, given its
+    tarball, Firefox."""
     with tempfile.TemporaryDirectory(prefix="mkdist.") as tmp:
         img = os.path.join(tmp, "linux.img")
-        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "2048", "--with-x"], check=True)
+        extra = ["--firefox=" + os.path.abspath(firefox)] if firefox else []
+        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "2560", "--with-x"] + extra,
+                       check=True)
 
         def debugfs(cmd):
             subprocess.run(["debugfs", "-w", "-R", cmd, img], check=True, capture_output=True)
@@ -158,7 +162,8 @@ def main():
     if q3:
         q3_disk(out, *q3)
     if "--linux" in sys.argv:
-        linux_disk(out)
+        ff = opt("--firefox", 1)
+        linux_disk(out, ff[0] if ff else None)
     try:
         rev = subprocess.run(["git", "-c", "safe.directory=*", "-C", root, "log", "-1", "--format=%h %s"],
                              capture_output=True, text=True).stdout.strip()

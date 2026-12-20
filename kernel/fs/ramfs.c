@@ -30,6 +30,7 @@ struct rfile {
     struct page **pages;
     uint64_t cap;               /* slots in pages[] */
     char name[64];              /* memfd_create's name, for /proc/<pid>/fd */
+    uint32_t seals;             /* F_SEAL_*: what may no longer change */
 };
 
 static const struct inode_ops ramfs_dir_iops, ramfs_file_iops, ramfs_link_iops;
@@ -286,6 +287,9 @@ static int ensure_cap(struct rfile *rf, uint64_t npages)
 static int r_truncate(struct inode *ino, uint64_t size)
 {
     struct rfile *rf = ino->priv;
+    if ((size < ino->size && (rf->seals & F_SEAL_SHRINK)) ||
+        (size > ino->size && (rf->seals & F_SEAL_GROW)))
+        return -EPERM;
     uint64_t keep = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     for (uint64_t i = keep; i < rf->cap; i++) {
         /* A shared mapping may still hold the page; it goes with its last user. */
@@ -327,6 +331,11 @@ static int64_t r_write(struct file *f, const void *buf, uint64_t len, uint64_t *
     struct rfile *rf = ino->priv;
     if (*pos + len < *pos) return -EFBIG;
     mutex_lock(&ino->lock);
+    if ((rf->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) ||
+        ((rf->seals & F_SEAL_GROW) && *pos + len > ino->size)) {
+        mutex_unlock(&ino->lock);
+        return -EPERM;
+    }
     uint64_t done = 0;
     int err = ensure_cap(rf, (*pos + len + PAGE_SIZE - 1) / PAGE_SIZE);
     while (!err && done < len) {
@@ -442,6 +451,11 @@ void ramfs_register(void)
 static struct super *memfd_sb;
 static struct mutex memfd_lock = MUTEX_INIT(memfd_lock);
 
+#define MFD_CLOEXEC       0x0001u
+#define MFD_ALLOW_SEALING 0x0002u
+
+/* flags: O_CLOEXEC, and MFD_ALLOW_SEALING (without it the file comes
+ * sealed against more seals, as on Linux). */
 struct file *ramfs_memfd(const char *name, uint32_t flags)
 {
     mutex_lock(&memfd_lock);
@@ -457,6 +471,7 @@ struct file *ramfs_memfd(const char *name, uint32_t flags)
     ino->nlink = 0;                         /* goes with its last file */
     struct rfile *rf = ino->priv;
     strlcpy(rf->name, name, sizeof rf->name);
+    rf->seals = (flags & MFD_ALLOW_SEALING) ? 0 : F_SEAL_SEAL;
     if (current->group) {
         ino->uid = current->group->cred.fsuid;
         ino->gid = current->group->cred.fsgid;
@@ -472,8 +487,33 @@ const char *ramfs_memfd_name(struct inode *ino)
     return ((struct rfile *)ino->priv)->name;
 }
 
-#define MFD_CLOEXEC       0x0001u
-#define MFD_ALLOW_SEALING 0x0002u
+static bool is_memfd(struct inode *ino)
+{
+    return memfd_sb && ino->sb == memfd_sb && S_ISREG(ino->mode);
+}
+
+uint32_t ramfs_seals(struct inode *ino)
+{
+    return is_memfd(ino) ? ((struct rfile *)ino->priv)->seals : 0;
+}
+
+/* fcntl F_ADD_SEALS and F_GET_SEALS.  Only memfds take seals; other
+ * files answer -EINVAL, as on Linux for files that are not shmem. */
+int64_t ramfs_seal_fcntl(struct file *f, int cmd, uint64_t arg)
+{
+    struct inode *ino = f->inode;
+    if (!is_memfd(ino)) return -EINVAL;
+    struct rfile *rf = ino->priv;
+    if (cmd == F_GET_SEALS) return rf->seals;
+    if (arg & ~(uint64_t)F_SEAL_ALL) return -EINVAL;
+    if ((f->flags & O_ACCMODE) != O_RDWR && (f->flags & O_ACCMODE) != O_WRONLY) return -EPERM;
+    mutex_lock(&ino->lock);
+    int64_t r = 0;
+    if (rf->seals & F_SEAL_SEAL) r = -EPERM;
+    else rf->seals |= (uint32_t)arg;
+    mutex_unlock(&ino->lock);
+    return r;
+}
 
 int64_t sys_memfd_create(const char *uname, unsigned int flags)
 {
@@ -482,7 +522,7 @@ int64_t sys_memfd_create(const char *uname, unsigned int flags)
     long n = strncpy_from_user(name, uname, sizeof name);
     if (n == -ENAMETOOLONG || n >= (long)sizeof name) return -EINVAL;
     if (n < 0) return n;
-    struct file *f = ramfs_memfd(name, (flags & MFD_CLOEXEC) ? O_CLOEXEC : 0);
+    struct file *f = ramfs_memfd(name, ((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0) | (flags & MFD_ALLOW_SEALING));
     if (IS_ERR(f)) return PTR_ERR(f);
     int fd = fd_install(current->files, f, 0, flags & MFD_CLOEXEC);
     if (fd < 0) file_put(f);
