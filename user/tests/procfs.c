@@ -558,11 +558,45 @@ T(directory_listing)
     CHECK_EQ(n, 0);
     CHECK(saw_status);
     CHECK(saw_fd);
-    CHECK_EQ(names, 18);                                /* . .. and 16 entries */
+    CHECK_EQ(names, 19);                                /* . .. and 17 entries */
     close(fd);
     CHECK(dir_has("/proc/sys/kernel", "hostname"));
     CHECK(dir_has("/proc/sys/kernel/random", "boot_id"));
     CHECK(!dir_has("/proc/sys", "hostname"));
+}
+
+/* /proc/<pid>/syscall: the call a thread waits in (as Linux), which is
+ * how a hung program is looked into from outside. */
+T(syscall_file)
+{
+    int p[2];
+    CHECK_EQ(pipe(p), 0);
+    pid_t c = fork();
+    if (c == 0) {
+        char b;
+        close(p[1]);
+        _exit(read(p[0], &b, 1) == 1 ? 0 : 1);          /* waits here */
+    }
+    close(p[0]);
+    char path[64], buf[256];
+    snprintf(path, sizeof path, "/proc/%d/syscall", c);
+    bool waiting = false;
+    for (int i = 0; i < 200 && !waiting; i++) {
+        ssize_t n = slurp(path, buf, sizeof buf);
+        waiting = n > 2 && buf[0] == '0' && buf[1] == ' ';   /* read is call 0 */
+        if (!waiting) usleep(10000);
+    }
+    CHECK(waiting);
+    unsigned long nr, a0;
+    CHECK_EQ(sscanf(buf, "%lu %lx", &nr, &a0), 2);
+    CHECK_EQ(nr, (unsigned long)SYS_read);
+    CHECK_EQ(write(p[1], "x", 1), 1);
+    int st;
+    CHECK_EQ(waitpid(c, &st, 0), c);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(slurp("/proc/self/syscall", buf, sizeof buf) > 0);
+    CHECK(!strncmp(buf, "running", 7));
+    close(p[1]);
 }
 
 T_MAIN("procfs",
@@ -570,4 +604,4 @@ T_MAIN("procfs",
        TCASE(comm_file), TCASE(maps_file), TCASE(fd_links), TCASE(fdinfo_file),
        TCASE(cwd_and_root), TCASE(task_directories), TCASE(process_list_and_exit),
        TCASE(privacy), TCASE(system_files), TCASE(sys_kernel), TCASE(limits_file),
-       TCASE(directory_listing))
+       TCASE(directory_listing), TCASE(syscall_file))

@@ -19,14 +19,14 @@
 With dcave.exe and winrun, the same game built as a Windows program
 (user/3d/dcave_win.c, Win32 user32 and gdi32) is checked as well: on this
 machine through winrun, on Ditto from the shell, both ending on the very
-same picture as the Ditto build, and from the start menu's eighth row in a
+same picture as the Ditto build, and from the start menu's ninth row in a
 window of its own.
 
 With dcave_gl.exe, the game drawn through OpenGL 1.1 (opengl32 and glu32,
 Ditto's own CPU renderer) is checked too: its picture of a posed scene is
 held against the Ditto renderer's (two renderers, so close rather than
 equal), it runs on Ditto from the shell, and it is played from the start
-menu's ninth row.
+menu's tenth row.
 
 SPDX-License-Identifier: MIT
 """
@@ -264,17 +264,17 @@ def screen_runs(kernel, initrd, exe, gl=None):
             m.type("DWIN_DEBUG=/dev/ttyS0 DCAVE_LOG=/dev/ttyS0 dwin\n")
             time.sleep(6)
             desk = wintest.pixels(m)
-            # the start menu's seventh row: the game built for Ditto
-            play(m, p, desk, 6, "dcave", "game_")
+            # the start menu's eighth tile: the game built for Ditto
+            play(m, p, desk, 7, "dcave", "game_")
             if exe:
-                # the eighth row: the same game built as a Windows program,
+                # the ninth tile: the same game built as a Windows program,
                 # in a window of its own through winrun's user32 and gdi32
                 time.sleep(2)
-                play(m, p, desk, 7, "dcave.exe", "windows_game_")
+                play(m, p, desk, 8, "dcave.exe", "windows_game_")
             if gl:
-                # the ninth row: drawn through opengl32 and glu32
+                # the tenth tile: drawn through opengl32 and glu32
                 time.sleep(2)
-                play(m, p, desk, 8, "dcave_gl.exe", "opengl_game_")
+                play(m, p, desk, 9, "dcave_gl.exe", "opengl_game_")
         finally:
             m.stop()
 

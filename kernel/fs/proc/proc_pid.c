@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "procfs.h"
+#include <arch/trap.h>
 #include <kernel/eventpoll.h>
 
 #include <kernel/errno.h>
@@ -514,6 +515,19 @@ int proc_show_fdinfo(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+/* As Linux: "running", or the call a thread waits in with its six
+ * arguments, the stack pointer and the instruction after the call. */
+static int show_syscall(struct pctx *c, struct sbuf *s)
+{
+    struct task *t = c->t;
+    int32_t nr = __atomic_load_n(&t->sysno, __ATOMIC_RELAXED);
+    const struct trap_frame *f = t->uregs;
+    if (nr < 0 || !f || t == current) { sb_printf(s, "running\n"); return 0; }
+    sb_printf(s, "%d %#lx %#lx %#lx %#lx %#lx %#lx %#lx %#lx\n", nr, f->rdi, f->rsi, f->rdx, f->r10,
+              f->r8, f->r9, f->rsp, f->rip);
+    return 0;
+}
+
 static int show_wchan(struct pctx *c, struct sbuf *s)
 {
     (void)c;
@@ -535,6 +549,7 @@ const struct proc_pid_entry proc_pid_entries[] = {
     { "maps",    PK_FILE,       0444, PE_PRIVATE,  show_maps, NULL, PL_NONE },
     { "mounts",  PK_FILE,       0444, 0,           proc_show_mounts, NULL, PL_NONE },
     { "wchan",   PK_FILE,       0444, 0,           show_wchan, NULL, PL_NONE },
+    { "syscall", PK_FILE,       0400, PE_PRIVATE,  show_syscall, NULL, PL_NONE },
     { "cwd",     PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_CWD },
     { "root",    PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_ROOT },
     { "exe",     PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_EXE },

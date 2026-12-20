@@ -73,6 +73,7 @@ struct task {
     void *fpu;                      /* XSAVE/FXSAVE area, user tasks only */
     uint64_t fs_base;
     struct trap_frame *uregs;       /* user registers at kernel entry */
+    int32_t sysno;                  /* the system call it is in, -1 when none (/proc/<pid>/syscall) */
 
     /* -- process -- */
     struct mm *mm;

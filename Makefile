@@ -837,6 +837,10 @@ check-pe: kernel $(DITTO_CPIO)
 
 # Use the window system with the keyboard and the mouse through the QEMU
 # monitor and check the screen dumps.  See tools/wintest.py.
+# Mozilla's Firefox draws a page on Ditto (FIREFOX=firefox-*.tar.xz).
+check-firefox: kernel $(DITTO_CPIO)
+	@timeout 1800 python3 tools/firefoxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
+
 check-win: kernel $(DITTO_CPIO)
 	@timeout 400 python3 tools/wintest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 

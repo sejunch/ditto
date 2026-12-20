@@ -1,4 +1,4 @@
-# 창 시스템의 앱: 파일과 텍스트 편집기
+# 창 시스템의 앱: 파일, 텍스트 편집기, Firefox
 
 창 시스템(`dwin`)에서 런처로 켜는 기본 앱 가운데 둘입니다. 런처에서 `파일`,
 `편집`, `메모장`, `files`, `dedit` 같은 말로 찾고, 터미널에서 `dfiles 폴더`,
@@ -68,12 +68,33 @@
 | Enter | 새 줄, 윗줄 들여쓰기 따라감 |
 | Home | 줄의 첫 글자, 한 번 더 누르면 맨 앞 |
 
+## Firefox
+
+![Ditto의 Firefox](img/firefox-on-ditto.png)
+
+Mozilla가 배포하는 리눅스용 Firefox(162, 한국어판)를 고치지 않고 씁니다. 우분투
+디스크(`linux.qcow2`)의 `/opt/firefox`에 들어 있고, 그 디스크의 X 서버(Xvfb)
+위에서 돌며 화면은 "X 화면" 창(`dxview`)에 보입니다. `rootfs/bin/firefox`가
+디스크를 찾아 `/linux`에 붙이고 `/linux/ditto/x.sh firefox`를 부릅니다.
+
+- 켜는 데 TCG(가상화 없는 QEMU)에서 40초쯤, 페이지 하나 그리는 데 20~40초.
+- Ditto에 seccomp와 사용자 이름공간이 아직 없어서 Firefox의 보안 샌드박스는
+  꺼 두었습니다(`MOZ_DISABLE_*_SANDBOX`).
+- 이걸 돌리려고 커널에 memfd 봉인(`F_ADD_SEALS`)을 넣었습니다. Firefox는 공유
+  메모리를 만들 때 봉인을 확인하고, 안 되면 스스로 멈춥니다.
+- 멈춘 프로그램을 들여다보려고 `/proc/<pid>/syscall`(리눅스와 같은 모양)과,
+  `strace=` 부팅 옵션에서 잘못된 메모리 접근이 난 곳(파일과 오프셋)을 찍는
+  기능도 넣었습니다.
+
 ## 시험
 
 - `make test T=textbuf`: 편집기의 글 모델(넣기·지우기, 되돌리기 묶음, 찾기와
   바꾸기, 줄 끝 보존, 4000줄 글).
 - `make test T=fileops`: 목록과 정렬, 복사·옮기기(폴더째, 자기 안으로는 거절),
   이름 바꾸기, 휴지통에 버리고 되돌리기, 파일 종류 알아보기.
+- `make check-firefox FIREFOX=firefox-*.tar.xz`: Firefox가 Ditto에서 한글
+  제목, 자바스크립트 결과, CSS 그러데이션이 있는 페이지를 그리고, 그림의 색을
+  하나하나 맞춰 봅니다 (12가지).
 - `make check-win`: 실제 화면에서 런처로 편집기를 켜 영어와 한글을 치고 Ctrl+S로
   저장, 파일 관리자로 그 파일을 휴지통에 버린 뒤 터미널로 확인합니다.
 

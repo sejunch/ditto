@@ -403,6 +403,7 @@ static const struct app apps[] = {
     { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint" },
     { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles" },
     { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit" },
+    { "Firefox", "firefox 파이어폭스 웹 브라우저 browser 인터넷 internet web", "웹", 0xea580c, "/bin/firefox" },
     { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave" },
     { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe" },
     { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe" },

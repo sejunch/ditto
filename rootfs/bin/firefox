@@ -1,0 +1,21 @@
+#!/bin/sh
+# firefox [주소...]: 우분투 디스크(linux.qcow2)의 Firefox를 Ditto 창에 띄웁니다.
+# 디스크가 /linux에 붙어 있지 않으면 찾아서 붙입니다(run.sh에서는 보통 /dev/vdd).
+if [ ! -e /linux/ditto/x.sh ]; then
+    mkdir -p /linux
+    for d in /dev/vdd /dev/vdb /dev/vdc /dev/vde /dev/vdf /dev/sdb /dev/sdc /dev/nvme0n2; do
+        [ -e "$d" ] || continue
+        mount "$d" /linux 2>/dev/null || continue
+        [ -e /linux/ditto/x.sh ] && break
+        umount /linux
+    done
+fi
+if [ ! -e /linux/ditto/x.sh ]; then
+    echo "firefox: 우분투 디스크(linux.qcow2)를 찾지 못했습니다. run.sh로 켜면 붙습니다." >&2
+    exit 1
+fi
+if [ ! -x /linux/opt/firefox/firefox ]; then
+    echo "firefox: 이 우분투 디스크에는 Firefox가 없습니다." >&2
+    exit 1
+fi
+exec sh /linux/ditto/x.sh firefox "$@"

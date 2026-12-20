@@ -143,6 +143,14 @@ sh /linux/ditto/x.sh gtkhello      # 터미널에서: GTK 3 예제 창
 sh /linux/ditto/x.sh display       # ImageMagick (창을 누르면 메뉴)
 ```
 
+**Firefox.** 우분투 디스크에 Firefox가 들어 있으면(`make dist LINUX=1
+FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 터미널의
+`firefox 주소`로 켭니다. 디스크를 `/linux`에 붙이는 것도 알아서 합니다. 처음
+켜면 Mozilla의 "Firefox 사용을 환영합니다" 화면이 나오는데, 이용 약관과
+데이터 수집에 동의할지는 직접 고르시면 됩니다(디스크가 `snapshot=on`이라 끄면
+설정이 남지 않아 매번 나옵니다). Ditto에 아직 seccomp가 없어 Firefox의 보안
+샌드박스는 꺼져 있고, 주소창 아래에 그 안내가 뜹니다.
+
 처음 부르면 X 서버를 켜고 "X 화면" 창을 엽니다(TCG에서 1~2분). 그다음부터는
 프로그램만 그 화면에 띄웁니다. 각 프로그램의 기록은 `/linux/tmp/이름.log`에
 남습니다. 아직 창 관리자가 없어서 X 프로그램의 창은 옮길 수 없습니다.

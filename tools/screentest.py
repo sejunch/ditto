@@ -113,6 +113,8 @@ def screen_text(ppm, glyphs):
 KEYNAMES = {
     " ": "spc", "-": "minus", "=": "equal", ".": "dot", ",": "comma", "/": "slash",
     ";": "semicolon", "'": "apostrophe", "\n": "ret", "_": "shift-minus", "~": "shift-grave_accent",
+    ":": "shift-semicolon", "\"": "shift-apostrophe", "?": "shift-slash", "!": "shift-1", "#": "shift-3",
+    "$": "shift-4", "%": "shift-5", "(": "shift-9", ")": "shift-0", "\\": "backslash", "`": "grave_accent",
     "*": "shift-8", "+": "shift-equal", "&": "shift-7", ">": "shift-dot", "<": "shift-comma", "|": "shift-backslash", "\b": "backspace",
 }
 
@@ -136,7 +138,7 @@ class Machine:
         self.tmp = tmp
         self.sock_path = os.path.join(tmp, "mon.sock")
         self.dump = os.path.join(tmp, "screen.ppm")
-        cmd = ["qemu-system-x86_64", "-m", mem, "-no-reboot", "-kernel", kernel, "-initrd", initrd,
+        cmd = ["qemu-system-x86_64", "-m", mem, "-smp", os.environ.get("DITTO_CPUS", "1"), "-no-reboot", "-kernel", kernel, "-initrd", initrd,
                "-vga", "std", "-display", "none", "-serial", "file:" + os.path.join(tmp, "serial.log"),
                "-monitor", "unix:%s,server,nowait" % self.sock_path]
         for d in disks:     # raw disk images, read-only to the guest's writes (snapshot)

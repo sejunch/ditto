@@ -205,6 +205,7 @@ struct task *task_alloc(const char *name)
     if (!t->kstack) { kfree(t); return NULL; }
     t->kstack_top = (uint64_t)t->kstack + KSTACK_SIZE;
     strlcpy(t->name, name, sizeof t->name);
+    t->sysno = -1;
     t->state = TASK_SLEEPING;       /* not runnable until woken */
     t->usage = 1;
     t->alloc_lock = (spinlock_t)SPINLOCK_INIT("task");

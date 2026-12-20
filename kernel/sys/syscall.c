@@ -125,7 +125,9 @@ void syscall_dispatch(struct trap_frame *f)
     if (t->rr && rr_syscall_enter(f, &r)) goto done;
     syscall_fn fn = nr < NR_SYSCALLS ? table[nr] : NULL;
     if (fn) {
+        t->sysno = (int32_t)nr;
         r = fn(f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9);
+        t->sysno = -1;
     } else {
         r = -ENOSYS;
         if (nr < NR_SYSCALLS && !(__atomic_fetch_or(&warned[nr / 64], 1ULL << (nr % 64), __ATOMIC_RELAXED) & (1ULL << (nr % 64))))

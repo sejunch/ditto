@@ -38,7 +38,7 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | | |
 |---|---|
 | **녹화·재생·되감기** | 시간, 난수, 파일 내용, 시그널, 스레드 순서, 네트워크로 받은 바이트까지 녹화. 프로세스 트리 전체. 감시점과 거꾸로 실행(`rc`, `rs`, `rn`)이 되는 디버거 ([docs/record-replay.md](docs/record-replay.md)) |
-| **리눅스 호환** | 리눅스 시스템 호출, ELF 실행(동적 링크 포함), `/proc`, `chroot`. 우분투 24.04의 bash, coreutils, python3, perl, git, gcc, make, vim이 고치지 않고 돌아감 (`make check-linux`). 우분투의 X 서버 Xvfb와 X 프로그램(ImageMagick display)도 그대로 돌아감 (`tools/mkrootfs.py --with-x`, 유닉스 소켓과 System V 공유 메모리로 MIT-SHM) |
+| **리눅스 호환** | 리눅스 시스템 호출, ELF 실행(동적 링크 포함), `/proc`, `chroot`. 우분투 24.04의 bash, coreutils, python3, perl, git, gcc, make, vim이 고치지 않고 돌아감 (`make check-linux`). 우분투의 X 서버 Xvfb와 X 프로그램(ImageMagick display, GTK 3)도 그대로 돌아감 (`tools/mkrootfs.py --with-x`, 유닉스 소켓과 System V 공유 메모리로 MIT-SHM). **Mozilla의 Firefox 162**가 고치지 않고 돌아가 한글 페이지와 자바스크립트를 그림 (`make check-firefox`) |
 | **윈도우 호환** | 64비트 윈도우 프로그램(.exe)을 이름만 쳐서 실행. Wine 없이 kernel32·ntdll·C 런타임·user32·gdi32 등 함수 약 2,400개를 직접 짬. 창을 여는 프로그램은 Ditto 창 시스템 안에 자기 창으로 뜸. OpenGL 1.1(opengl32·glu32)의 함수 336개 전부와 1.2~1.5(멀티텍스처, 3D 텍스처, 큐브맵, 그림자 지도, 텍스처 결합과 DOT3, S3TC 압축 텍스처, 버퍼 객체, 가림 질의 등)를 CPU로 그려 줌. 프로그램이 가져온 DLL 불러오기, 구조적 예외, C++ 예외(FH3·FH4)와 RTTI, 윈도우 소켓(ws2_32), winmm 타이머와 `waveOut` 소리(사운드 카드로 나감). 윈도우용 ripgrep 등이 고치지 않고 돌아감 (`make check-pe`, [docs/windows.md](docs/windows.md)) |
 | **여러 CPU** | CPU를 여러 개 켜서 프로그램의 스레드를 나란히 돌림. 커널은 큰 잠금 하나로 지키고(녹화·재생의 "한 번에 하나" 가정을 그대로 둠), 다른 CPU의 TLB를 무효화 요청으로 맞추고, CPU마다 덱을 두고 노는 CPU가 훔쳐 옴. 녹화되는 프로그램은 CPU 0에서 돌아 CPU 수와 상관없이 같은 기록. OpenGL은 그리기를 나머지 CPU에 넘겨 Quake III가 CPU 넷에서 3.1배 빠름 (`make test CPUS=4`, `make check-q3 CPUS=4`, [docs/smp.md](docs/smp.md)) |
 | **소리** | 인텔 HD Audio(요즘 PC의 소리, QEMU `-device intel-hda`)와 AC'97 사운드 카드 드라이버와 OSS 방식의 `/dev/dsp`·`/dev/mixer`. 샘플레이트 변환, 지연을 고르는 조각 크기, 논블로킹과 `poll`. `play`(WAV, 8~32비트·실수·5.1), `tone`, `volume` 명령. 윈도우 프로그램의 `waveOut`도 카드로 나와서 GLQuake와 Quake III에서 소리가 남. 녹음한 소리로 음 높이·길이·끊김을 재는 시험 (`make check-sound`, [docs/sound.md](docs/sound.md)) |
@@ -75,6 +75,10 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 ![Ditto의 창 시스템에서 도는 Quake III 엔진과 OpenArena](docs/img/openarena-ditto.png)
 
 *Ditto의 터미널에서 `winrun ioquake3.exe`로 띄운 Quake III 엔진(ioquake3)과 OpenArena. 역시 윈도우용 .exe 그대로입니다.*
+
+![Ditto의 창 안에 뜬 Firefox](docs/img/firefox-on-ditto.png)
+
+*Mozilla가 배포하는 Firefox 162 리눅스판을 고치지 않고 Ditto에서 실행한 화면. 우분투의 X 서버 위에서 돌고, `dxview`가 그 화면을 Ditto 창에 보여 줍니다. 런처의 "Firefox" 타일이나 터미널의 `firefox` 명령으로 켭니다.*
 
 ![Ditto의 창 안에 뜬 우분투 GTK 3 프로그램](docs/img/gtk3-on-ditto.png)
 

@@ -512,17 +512,20 @@ T(hangup_when_master_closes)
         write(1, "up\n", 3);
         char buf[8];
         ssize_t n = read(0, buf, sizeof buf);           /* hang-up: end of file */
-        int ok = n == 0;
-        ok = ok && write(1, "x", 1) == -1 && errno == EIO;
-        _exit(ok ? 0 : 1);
+        if (n != 0) _exit(n < 0 ? 100 + errno : 50 + (int)n);
+        _exit(write(1, "x", 1) == -1 && errno == EIO ? 0 : 2);
     }
-    close(s);
+    /* Keep a slave open until the child has said it is up: with none
+     * open the master reads EIO (as on Linux), and the wait would end
+     * before the child has the terminal or ignores SIGHUP. */
     char buf[8];
-    read_wait(m, buf, sizeof buf, 2000);
+    CHECK(read_wait(m, buf, sizeof buf, 10000) >= 3);
+    close(s);
     close(m);
     int st;
     waitpid(c, &st, 0);
-    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(WIFEXITED(st));
+    CHECK_EQ(WEXITSTATUS(st), 0);                       /* 1xx: read failed with errno xx */
 }
 
 T(master_reads_eio_after_slave_closes)
