@@ -675,7 +675,24 @@ static void draw_pointer(rect r)
 
 /* ---- putting the screen together ---- */
 
+/* DWIN_STATS=file: every 2 s, how many screen updates there were, how
+ * many pixels they covered and how long putting them together took, for
+ * measuring the window system's own cost (tools/dwinbench.py). */
+static int stats_fd = -1;
+
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static uint64_t st_flushes, st_pixels, st_compose_ns, st_copy_ns, st_since, st_fast;
+/* Key to screen: from the key going to a window until the update with
+ * that window's answer is on the screen. */
+static uint64_t key_t0, key_n, key_sum_ns, key_worst_ns;
+static uint32_t key_win;
+static bool key_drawn;
 
 /* DWIN_VERIFY=1 (with DWIN_STATS): put every fast update together the slow
  * way too and count the pixels that differ, so a test can show the fast
@@ -788,18 +805,6 @@ static void compose_slow(rect r)
     if (menu_open && !rect_empty(rect_and(launcher_extent(), r))) draw_launcher(&v, r.x, r.y);
 }
 
-/* DWIN_STATS=file: every 2 s, how many screen updates there were, how
- * many pixels they covered and how long putting them together took, for
- * measuring the window system's own cost (tools/dwinbench.py). */
-static int stats_fd = -1;
-
-static uint64_t mono_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 static void stats_report(uint64_t now)
 {
     if (!st_since) { st_since = now; return; }
@@ -813,6 +818,14 @@ static void stats_report(uint64_t now)
                          (unsigned long long)(st_compose_ns / st_flushes / 1000),
                          (unsigned long long)(st_copy_ns / st_flushes / 1000), (unsigned long long)st_fast, (unsigned long long)st_wrong);
         if (n > 0 && write(stats_fd, line, (size_t)n) < 0) stats_fd = -1;
+    }
+    if (key_n && stats_fd >= 0) {
+        char line[160];
+        int n = snprintf(line, sizeof line, "dwin-keys: %llu keys, key to screen %llu us, worst %llu us\n",
+                         (unsigned long long)key_n, (unsigned long long)(key_sum_ns / key_n / 1000),
+                         (unsigned long long)(key_worst_ns / 1000));
+        if (n > 0 && write(stats_fd, line, (size_t)n) < 0) stats_fd = -1;
+        key_n = key_sum_ns = key_worst_ns = 0;
     }
     st_flushes = st_pixels = st_compose_ns = st_copy_ns = st_fast = 0;
     st_since = now;
@@ -834,6 +847,14 @@ static void flush_screen(void)
     ndamage = 0;
     if (stats_fd >= 0) {
         uint64_t t1 = mono_ns();
+        if (key_drawn) {
+            uint64_t d = t1 - key_t0;
+            key_n++;
+            key_sum_ns += d;
+            if (d > key_worst_ns) key_worst_ns = d;
+            key_t0 = 0;
+            key_drawn = false;
+        }
         st_flushes++;
         st_compose_ns += tc;
         st_copy_ns += (t1 - t0) - tc;
@@ -894,6 +915,11 @@ static void send_key(uint32_t code, bool down, const char *text)
      * the syllable a Ctrl+S finishes must not read as a shortcut. */
     struct dw_ev_key k = { { DW_EV_KEY, w->id }, code, code ? mods() : 0, down, {0} };
     if (text) strncpy(k.text, text, sizeof k.text - 1);
+    if (stats_fd >= 0 && down && !key_t0) {
+        key_t0 = mono_ns();
+        key_win = w->id;
+        key_drawn = false;
+    }
     send_to(w->c, &k, sizeof k);
 }
 
@@ -1490,6 +1516,7 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
         r.x += w->x;
         r.y += w->y;
         damage_add(r);
+        if (key_t0 && w->id == key_win) key_drawn = true;
         break;
     }
     case DW_TITLE: {
