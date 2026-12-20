@@ -8,7 +8,8 @@ Boots Ditto, starts the window system with dwl (Wayland to dwin) and
 checks, on screen dumps and on what the two print to the serial line:
 the window opens at its place with the program's colour, frame callbacks
 keep coming (the program animates), holding the mouse button in it
-reaches the program (it turns orange) and letting go too, resizing the
+reaches the program (it turns orange) and letting go too, the keyboard
+comes with an XKB keymap and a key typed reaches the window, resizing the
 window by its corner gives the program a configure with the new size and
 the new picture fills the window, and the window's X closes it
 (xdg_toplevel.close: the program exits).
@@ -17,7 +18,8 @@ Then, on a Debian or Ubuntu host with GTK 3, the same for a real
 toolkit: tools/mkrootfs.py builds the Ubuntu disk, GTK's example
 (tools/x11/gtkhello.c) runs in a chroot with GDK_BACKEND=wayland and no X
 server at all, its window shows its label (no title bar of its own:
-dwin draws that), and clicking its button reaches it.
+dwin draws that), typing into its entry shows the letters, and clicking
+its button reaches it.
 
 SPDX-License-Identifier: MIT
 """
@@ -93,6 +95,12 @@ def main():
             check("program_redraws_while_held", ok, [wt.pixels(m)(*off)])
             m.cmd("mouse_button 0")
             check("button_release_too", wait(lambda: "wltest: button up" in serial(), 5), serial().splitlines()[-3:])
+
+            check("keyboard_comes_with_a_keymap", re.search(r"wltest: keymap [1-9]\d{4,} bytes", serial()),
+                  [l for l in serial().splitlines() if "keymap" in l][-2:])
+            m.type("a")
+            ok = wait(lambda: "wltest: key 30 down" in serial() and "wltest: key 30 up" in serial(), 5)
+            check("keys_reach_the_focused_window", ok, [l for l in serial().splitlines() if "wltest: key" in l][-3:])
 
             gx, gy = WIN[0] + WIN[2] - 6, WIN[1] + WIN[3] - 6
             p.drag(gx, gy, gx + 80, gy + 40)
@@ -171,6 +179,15 @@ def gtk_phase(kernel, initrd, glyphs, check):
             check("gtk_window_shows_its_picture", min(body) > 200, [body])
             title = px(GWIN[0] + 200, GWIN[1] - 16)
             check("title_bar_is_dwins", max(title) < 80, [title])
+            def entry_ink():
+                q = wt.pixels(m)
+                return sum(1 for x in range(GWIN[0] + 8, GWIN[0] + 120) for y in range(GWIN[1] + 80, GWIN[1] + 104)
+                           if max(q(x, y)) < 110)
+            before = entry_ink()
+            p.click(GWIN[0] + GWIN[2] // 2, GWIN[1] + 92)
+            m.type("hello")
+            ok = wait(lambda: entry_ink() > before + 40, 20)
+            check("typing_into_a_gtk_entry", ok, [before, entry_ink()])
             p.click(GWIN[0] + GWIN[2] // 2, GWIN[1] + 157)
             ok = wait(lambda: "clicked 1" in serial(), 20)
             check("gtk_button_clicked_through_wayland", ok, serial().splitlines()[-5:])

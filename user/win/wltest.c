@@ -6,7 +6,8 @@
  *
  * Opens a 320x200 xdg_toplevel titled "wltest" and fills it with one
  * colour (blue unless -c), animates a white bar across the top with
- * frame callbacks, turns orange while the left button is held, follows
+ * frame callbacks, turns orange while the left button is held, reports
+ * the keymap and the keys it gets ("wltest: key 30 down"), follows
  * the size the compositor configures, and ends when the window is
  * closed.  What happens is written to standard error, one line each:
  * "wltest: configured WxH", "wltest: frame N", "wltest: button down".
@@ -28,7 +29,7 @@
 
 static int sock = -1;
 static uint32_t next_id = 2;
-static uint32_t registry, compositor, shm, wm_base, seat, pointer, surface, xdg, toplevel, pool, buffer, frame_cb;
+static uint32_t registry, compositor, shm, wm_base, seat, pointer, keyboard, surface, xdg, toplevel, pool, buffer, frame_cb;
 static int width = 320, height = 200, want_w, want_h;
 static uint32_t colour = 0x2563EB;
 static bool pressed, configured, waiting_frame, closed;
@@ -144,9 +145,18 @@ static void event(uint32_t obj, uint16_t op, const uint32_t *a, int n)
         return;
     }
     if (obj == wm_base && op == 0) { req1(wm_base, 3, a[0]); return; }    /* ping -> pong */
-    if (obj == seat && op == 0 && (a[0] & 1) && !pointer) {
-        pointer = next_id++;
-        req1(seat, 0, pointer);
+    if (obj == seat && op == 0) {
+        if ((a[0] & 1) && !pointer) req1(seat, 0, pointer = next_id++);
+        if ((a[0] & 2) && !keyboard) req1(seat, 1, keyboard = next_id++);
+        return;
+    }
+    if (obj == keyboard && op == 0) {       /* keymap(format, fd, size): the fd came alongside */
+        fprintf(stderr, "wltest: keymap %u bytes\n", a[1]);
+        return;
+    }
+    if (obj == keyboard && op == 1) { fprintf(stderr, "wltest: keyboard enter\n"); return; }
+    if (obj == keyboard && op == 3) {       /* key(serial, time, key, state) */
+        fprintf(stderr, "wltest: key %u %s\n", a[2], a[3] ? "down" : "up");
         return;
     }
     if (obj == toplevel && op == 0) {       /* configure(w, h, states) */

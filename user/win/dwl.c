@@ -18,8 +18,10 @@
  * xdg_toplevel and xdg_positioner (accepted, unused), wl_data_device_manager
  * (objects only: GTK 3 waits for it before it takes the seat) and KDE's
  * server decoration manager (always server-side: dwin draws the title bar).
- * Not yet: the keyboard (it needs an XKB keymap), subsurfaces, popups,
- * clipboard transfers, cursor shapes.
+ * The keyboard comes with the US XKB keymap in /etc/dwl-keymap.xkb; keys go
+ * to the window with the focus, and dwin repeats them (repeat_info 0).
+ * Not yet: Hangul (text-input), subsurfaces, popups, clipboard
+ * transfers, cursor shapes.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -95,6 +97,8 @@ struct client {
     int nfds;
     struct obj obj[MAX_OBJS];
     uint32_t pointer_focus;         /* surface id the pointer is on, 0 none */
+    uint32_t key_focus;             /* surface id with the keyboard, 0 none */
+    uint32_t mods_sent;
     bool dead;
 };
 
@@ -102,6 +106,35 @@ static struct client *clients[MAX_CLIENTS];
 static int listen_fd = -1;
 static uint32_t next_serial = 1;
 static int screen_w = 1024, screen_h = 768;
+
+/* The XKB keymap programs get with the keyboard (a US layout compiled by
+ * tools/mkkeymap.sh): without it there is no keyboard to offer. */
+#define KEYMAP_PATH "/etc/dwl-keymap.xkb"
+static char *keymap;
+static size_t keymap_len;          /* with its NUL */
+
+static void load_keymap(void)
+{
+    FILE *f = fopen(KEYMAP_PATH, "rb");
+    if (!f) return;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            cap = cap ? cap * 2 : 65536;
+            char *n = realloc(buf, cap);
+            if (!n) { free(buf); fclose(f); return; }
+            buf = n;
+        }
+        size_t r = fread(buf + len, 1, 4096, f);
+        len += r;
+        if (r < 4096) break;
+    }
+    fclose(f);
+    buf[len++] = 0;
+    keymap = buf;
+    keymap_len = len;
+}
 
 /* frame callbacks waiting for the next tick: client and callback id */
 static struct { struct client *c; uint32_t id; } frames[256];
@@ -226,6 +259,7 @@ static void surface_free(struct client *c, struct surface *s)
 {
     if (s->win) dw_destroy(s->win);
     if (c->pointer_focus == s->id) c->pointer_focus = 0;
+    if (c->key_focus == s->id) c->key_focus = 0;
     free(s);
 }
 
@@ -312,8 +346,8 @@ static void bind_global(struct client *c, uint32_t name, const char *iface, uint
         put_u(&m, 1);               /* XRGB8888 */
         msg_send(c, &m);
     } else if (g->type == T_SEAT) {
-        msg_start(&m, id, 0);       /* capabilities: pointer */
-        put_u(&m, 1);
+        msg_start(&m, id, 0);       /* capabilities: pointer, keyboard if there is a keymap */
+        put_u(&m, keymap ? 3 : 1);
         msg_send(c, &m);
         if (version >= 2) {
             msg_start(&m, id, 1);
@@ -433,6 +467,80 @@ static void commit(struct surface *s)
     struct msg m;
     msg_start(&m, b->id, 0);                /* wl_buffer.release: copied */
     msg_send(c, &m);
+}
+
+/* ---- the keyboard ---- */
+
+static void send_keymap(struct client *c, uint32_t kid, uint32_t version)
+{
+    struct msg m;
+    int fd = keymap ? memfd_create("dwl keymap", MFD_CLOEXEC) : -1;
+    if (fd >= 0 && write(fd, keymap, keymap_len) == (ssize_t)keymap_len) {
+        msg_start(&m, kid, 0);              /* keymap(xkb_v1, fd, size) */
+        put_u(&m, 1);
+        m.fd = fd;
+        put_u(&m, (uint32_t)keymap_len);
+        msg_send(c, &m);
+    }
+    if (fd >= 0) close(fd);
+    if (version >= 4) {
+        msg_start(&m, kid, 5);              /* repeat_info: dwin repeats keys itself */
+        put_i(&m, 0);
+        put_i(&m, 0);
+        msg_send(c, &m);
+    }
+}
+
+static void keyboard_send(struct client *c, uint16_t op, const uint32_t *v, int n, const void *arr, size_t alen)
+{
+    for (uint32_t i = 1; i < MAX_OBJS; i++) {
+        if (c->obj[i].type != T_KEYBOARD) continue;
+        struct msg m;
+        msg_start(&m, i, op);
+        for (int k = 0; k < n; k++) put_u(&m, v[k]);
+        if (arr) put_array(&m, arr, alen);
+        msg_send(c, &m);
+    }
+}
+
+/* XKB's modifier bits in the compiled keymap: Shift 0, Control 2, Mod1 (Alt) 3, Mod4 (Super) 6 */
+static uint32_t xkb_mods(uint32_t dw)
+{
+    return (dw & DW_MOD_SHIFT ? 1u : 0) | (dw & DW_MOD_CTRL ? 4u : 0) | (dw & DW_MOD_ALT ? 8u : 0) |
+           (dw & DW_MOD_SUPER ? 64u : 0);
+}
+
+static void send_mods(struct client *c, uint32_t mods)
+{
+    uint32_t v[5] = { next_serial++, mods, 0, 0, 0 };
+    keyboard_send(c, 4, v, 5, NULL, 0);
+    c->mods_sent = mods;
+}
+
+static void key_focus(struct surface *s, bool on)
+{
+    struct client *c = s->c;
+    if (on && c->key_focus != s->id) {
+        uint32_t v[2] = { next_serial++, s->id };
+        keyboard_send(c, 1, v, 2, "", 0);   /* enter, with no keys held */
+        c->key_focus = s->id;
+        send_mods(c, 0);
+    } else if (!on && c->key_focus == s->id) {
+        uint32_t v[2] = { next_serial++, s->id };
+        keyboard_send(c, 2, v, 2, NULL, 0);
+        c->key_focus = 0;
+    }
+}
+
+static void key_event(struct surface *s, const struct dw_ev_key *k)
+{
+    struct client *c = s->c;
+    if (!k->code || k->code > 255) return;  /* committed Hangul text has no key: text input comes later */
+    if (c->key_focus != s->id) key_focus(s, true);
+    uint32_t mods = xkb_mods(k->mods);
+    if (mods != c->mods_sent) send_mods(c, mods);
+    uint32_t v[4] = { next_serial++, now_ms(), k->code, k->down ? 1u : 0u };
+    keyboard_send(c, 3, v, 4, NULL, 0);
 }
 
 /* ---- requests ---- */
@@ -630,8 +738,10 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
     case T_SEAT:
         if (op == 0) {                      /* get_pointer */
             new_obj(c, a_u(a), T_POINTER, o->version, NULL);
-        } else if (op == 1) {               /* get_keyboard: no keys yet, but a valid object */
-            new_obj(c, a_u(a), T_KEYBOARD, o->version, NULL);
+        } else if (op == 1) {               /* get_keyboard */
+            uint32_t kid = a_u(a);
+            if (a->bad || !new_obj(c, kid, T_KEYBOARD, o->version, NULL)) return;
+            send_keymap(c, kid, o->version);
         } else if (op == 3) {
             destroy_obj(c, id);
         }
@@ -859,6 +969,8 @@ static void dwin_event(const dw_event *ev)
     struct msg m;
     switch (ev->type) {
     case DW_EV_MOUSE: mouse_event(s, &ev->u.mouse); break;
+    case DW_EV_KEY: key_event(s, &ev->u.key); break;
+    case DW_EV_FOCUS: key_focus(s, ev->u.focus.focused); break;
     case DW_EV_RESIZE:
         /* the window's picture is already the new size (dwin.c); ask for a matching buffer */
         send_configure(s, (int)ev->u.resize.w, (int)ev->u.resize.h, true);
@@ -890,6 +1002,7 @@ int main(int argc, char **argv)
         return 1;
     }
     dw_screen_size(&screen_w, &screen_h);
+    load_keymap();
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     if (strlen(path) >= sizeof a.sun_path) {
         fprintf(stderr, "dwl: 소켓 경로가 너무 깁니다\n");
