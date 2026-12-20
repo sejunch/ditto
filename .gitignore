@@ -4,3 +4,13 @@ build/
 /dist/
 __pycache__/
 build-dld/
+# never in the repository: disk images, downloads, secrets
+*.img
+*.qcow2
+*.iso
+*.tar.xz
+*.tar.zst
+*.drr
+.env
+*.pem
+*.key
