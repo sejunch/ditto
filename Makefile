@@ -17,6 +17,16 @@ WINRUN     := $(BUILD)/user/w64/winrun
 FSSTRESS   := $(BUILD)/host/fsstress
 CC      := clang
 LD      := ld.lld
+
+# Newer compilers than the ones Ditto is tested with (clang 18, GCC 13)
+# bring new warnings; with -Werror they would stop the build, so there
+# the warnings stay warnings.  `make WERROR=-Werror` or `WERROR=` to choose.
+CLANG_MAJOR := $(shell $(CC) -dumpversion 2>/dev/null | cut -d. -f1)
+GCC_MAJOR   := $(shell gcc -dumpversion 2>/dev/null | cut -d. -f1)
+WERROR ?= $(shell [ "$(CLANG_MAJOR)" -le 18 ] 2>/dev/null && [ "$(GCC_MAJOR)" -le 13 ] 2>/dev/null && echo -Werror)
+# GCC 15 and later link libatomic by themselves unless told not to, and
+# GCC 16 writes debug sections whose relocations Ditto's dld does not read.
+cc-option = $(shell $(1) $(2) -c -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo $(2))
 OBJCOPY := llvm-objcopy
 NM      := llvm-nm
 QEMU    ?= qemu-system-x86_64
@@ -25,7 +35,7 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 	-mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-80387 -mcmodel=kernel \
 	-fno-pic -fno-pie -fno-stack-protector -fno-omit-frame-pointer \
 	-fno-asynchronous-unwind-tables -fno-common \
-	-O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wstrict-prototypes \
+	-O2 -g -Wall -Wextra $(WERROR) -Wno-unused-parameter -Wstrict-prototypes \
 	-Ikernel/include -MMD -MP
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
@@ -87,8 +97,9 @@ $(BUILD)/ditto.bin: $(BUILD)/ditto.elf
 
 # ---- user programs: static Linux binaries built against musl ----
 USER_CC     ?= musl-gcc
-USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
-	-Wno-sign-compare -Iuser/lib -Ikernel/include/uapi
+USER_DEBUG  := $(shell [ "$(GCC_MAJOR)" -ge 16 ] 2>/dev/null && echo -g0 || echo -g)
+USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 $(USER_DEBUG) -Wall -Wextra $(WERROR) -Wno-unused-parameter \
+	-Wno-sign-compare -Iuser/lib -Ikernel/include/uapi $(call cc-option,$(USER_CC),-fno-link-libatomic)
 USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
 USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
 USER_LIB_H  := $(wildcard user/lib/*.h)
@@ -247,7 +258,7 @@ $(BUILD)/tc-tests/%.expected: user/tc/tests/dld/%.c
 	$(Q)(cd $(BUILD)/tc-tests && ./$*.host > $*.expected 2>&1; echo "exit $$?" >> $*.expected)
 
 # musl's start files and C library, for linking inside Ditto.
-MUSL_LIB  := /usr/lib/x86_64-linux-musl
+MUSL_LIB  := $(or $(patsubst %/libc.a,%,$(firstword $(wildcard /usr/lib/x86_64-linux-musl/libc.a /usr/lib/musl/lib/libc.a))),/usr/lib/x86_64-linux-musl)
 MUSL_CPIO := usr/ usr/lib/ usr/lib/musl/ $(foreach f,crt1.o crti.o crtn.o libc.a,usr/lib/musl/$(f)=$(MUSL_LIB)/$(f))
 
 # gl.c's GLSL compiler against Mesa: the same programs drawn by both, every
@@ -483,7 +494,7 @@ DFS_TOOL_SRCS  = user/fs/$(patsubst %.dittofs,%,$(notdir $@)).c user/fs/dfslib.c
 DFS_SBIN      := $(addprefix $(BUILD)/user/sbin/,$(DFS_TOOLS))
 DFS_HOST      := $(addprefix $(BUILD)/host/,$(DFS_TOOLS))
 HOST_CC       ?= cc
-HOST_CFLAGS   := -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+HOST_CFLAGS   := -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra $(WERROR) -Wno-unused-parameter \
 	-Wno-sign-compare -Iuser/lib -Ikernel/include
 
 $(BUILD)/user/sbin/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
@@ -699,7 +710,7 @@ $(PE_DIR)/pecheck.obj: user/w64/test/pecheck.c user/w64/test/win.h
 	@mkdir -p $(dir $@)
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
-	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Werror -c $< -o $@
+	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 
 # cxxcheck.exe: C++ exceptions and RTTI, compiled for the MSVC ABI
 PE_CXX      ?= clang++
@@ -708,7 +719,7 @@ $(PE_DIR)/cxxcheck.obj: user/w64/test/cxxcheck.cpp
 	@mkdir -p $(dir $@)
 	$(call msg,PECXX,$<)
 	$(Q)$(PE_CXX) --target=x86_64-pc-windows-msvc -std=c++17 -O2 -fexceptions -fcxx-exceptions \
-	    -fno-stack-protector -Wall -Werror -c $< -o $@
+	    -fno-stack-protector -Wall $(WERROR) -c $< -o $@
 $(PE_CXXCHECK): $(PE_DIR)/cxxcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/vcruntime140.lib $(PE_DIR)/kernel32.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:mainCRTStartup /subsystem:console /nodefaultlib /out:$@ $^
@@ -725,7 +736,7 @@ $(PE_CXXCHECK4): $(PE_CXXCHECK) tools/fh4conv.py
 PE_DLLDIR   := $(PE_DIR)/dll
 PE_DLLTEST  := $(PE_DLLDIR)/dlltest.exe
 PE_DLLCFLAGS = --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
-	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -Werror
+	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter $(WERROR)
 $(PE_DLLDIR)/%.obj: user/w64/test/dll/%.c user/w64/test/dll/common.h user/w64/test/win.h
 	@mkdir -p $(dir $@)
 	$(call msg,PECC,$<)
@@ -754,7 +765,7 @@ $(PE_DIR)/guicheck.obj: user/w64/test/guicheck.c user/w64/test/win.h user/w64/te
 	@mkdir -p $(dir $@)
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
-	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers -Werror -c $< -o $@
+	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
@@ -768,7 +779,7 @@ $(PE_DIR)/glcheck.obj: user/w64/test/glcheck.c $(wildcard user/w64/test/inc/*.h 
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
 	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-	    -Wno-missing-field-initializers -Werror -c $< -o $@
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_GLCHECK): $(PE_DIR)/glcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib \
 	    $(PE_DIR)/gdi32.lib $(PE_DIR)/opengl32.lib $(PE_DIR)/glu32.lib
 	$(call msg,PELD,$@)
@@ -782,7 +793,7 @@ $(PE_DIR)/netcheck.obj: user/w64/test/netcheck.c $(wildcard user/w64/test/inc/*.
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
 	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-	    -Wno-missing-field-initializers -Werror -c $< -o $@
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ws2_32.lib \
 	    $(PE_DIR)/winmm.lib
 	$(call msg,PELD,$@)
@@ -796,7 +807,7 @@ $(PE_DIR)/wavecheck.obj: user/w64/test/wavecheck.c $(wildcard user/w64/test/inc/
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
 	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-	    -Wno-missing-field-initializers -Werror -c $< -o $@
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_WAVECHECK): $(PE_DIR)/wavecheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/winmm.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
@@ -812,7 +823,7 @@ $(PE_DIR)/3d/%.obj: user/3d/%.c $(wildcard user/3d/*.h) $(wildcard user/w64/test
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
 	    -Iuser/w64/test/inc -Iuser/w64/test -Iuser/3d -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-	    -Wno-missing-field-initializers -Werror -c $< -o $@
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_DCAVE): $(PE_3D_OBJS) $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
@@ -891,7 +902,7 @@ $(BUILD)/boot/%.o: boot/%.S
 	@$(CC) --target=i386-unknown-none -c $< -o $@
 
 $(BOOT_MBR): $(BUILD)/boot/mbr.o
-	@$(LD) -m elf_i386 -Ttext=0x7C00 -e _start --oformat=binary $< -o $@
+	@$(LD) -m elf_i386 --image-base=0 -Ttext=0x7C00 -e _start --oformat=binary $< -o $@
 
 $(BOOT_LOADER): $(BUILD)/boot/loader.o boot/boot.ld
 	@$(LD) -m elf_i386 -T boot/boot.ld --oformat=binary $< -o $@
@@ -903,7 +914,7 @@ $(BOOT_LOADER): $(BUILD)/boot/loader.o boot/boot.ld
 EFI_CC     ?= clang
 EFI_LINK   ?= lld-link
 EFI_CFLAGS := --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-stack-protector -mno-red-zone \
-              -fshort-wchar -fno-builtin -mgeneral-regs-only -Wall -Wextra -Werror
+              -fshort-wchar -fno-builtin -mgeneral-regs-only -Wall -Wextra $(WERROR)
 BOOT_EFI   := $(BUILD)/boot/BOOTX64.EFI
 HAVE_EFI   := $(shell command -v $(EFI_CC) >/dev/null && command -v $(EFI_LINK) >/dev/null && echo yes)
 
