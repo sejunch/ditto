@@ -183,7 +183,7 @@ static int futex_wait(uint64_t uaddr, bool private_, uint32_t val, uint64_t dead
         current->state = TASK_SLEEPING;
         if (!__atomic_load_n(&q.woken, __ATOMIC_SEQ_CST) && !signal_pending(current)) {
             if (deadline_ns == UINT64_MAX) schedule();
-            else schedule_timeout((deadline_ns - now) / (NSEC_PER_SEC / HZ) + 1);
+            else schedule_until_ns(deadline_ns);
         }
         current->state = TASK_RUNNING;
         sti();

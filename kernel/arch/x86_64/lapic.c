@@ -160,6 +160,24 @@ static void calibrate(void)
 
 uint32_t lapic_timer_hz(void) { return timer_hz; }
 
+/* One-shot mode: lapic_timer_fire_in() sets when the next interrupt comes.
+ * The timer then runs only to the next event (a tick or a precise timer)
+ * instead of at a fixed rate. */
+void lapic_timer_oneshot(void)
+{
+    if (!timer_hz) calibrate();
+    wr(LAPIC_TIMER_DIV, 0x3);
+    wr(LAPIC_LVT_TIMER, VEC_APIC_TIMER);        /* one-shot, unmasked */
+}
+
+void lapic_timer_fire_in(uint64_t ns)
+{
+    uint64_t count = ns * timer_hz / 1000000000ULL;
+    if (count < 1) count = 1;
+    if (count > 0xFFFFFFFFull) count = 0xFFFFFFFFull;
+    wr(LAPIC_TIMER_INIT, (uint32_t)count);
+}
+
 void lapic_timer_start(unsigned hz)
 {
     if (!timer_hz) calibrate();

@@ -40,6 +40,8 @@ void lapic_send_init_sipi(uint32_t apic_id, uint8_t page);
 /* Start the per-CPU periodic timer at `hz`, using the BSP calibration. */
 void lapic_timer_start(unsigned hz);
 uint32_t lapic_timer_hz(void);      /* input clock after the /16 divider */
+void lapic_timer_oneshot(void);     /* switch the timer to one-shot mode */
+void lapic_timer_fire_in(uint64_t ns);  /* one-shot: interrupt after ns */
 
 void ioapic_init(void);
 /* Route GSI to vector on the CPU with `apic_id`; masked until unmasked. */

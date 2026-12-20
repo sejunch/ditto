@@ -23,6 +23,21 @@ void ktimer_arm(struct ktimer *t, uint64_t ticks);
 bool ktimer_cancel(struct ktimer *t);
 bool ktimer_pending(const struct ktimer *t);
 
+/* Precise timers, in CLOCK_MONOTONIC nanoseconds.  The callback runs in
+ * interrupt context on the CPU that armed it (or the next to take a
+ * timer interrupt); it may re-arm its own timer. */
+struct hrtimer {
+    struct deck_node node;
+    uint64_t expires_ns;
+    void (*fn)(struct hrtimer *t);
+    void *data;
+};
+
+void hrtimer_init(struct hrtimer *t, void (*fn)(struct hrtimer *), void *data);
+void hrtimer_arm(struct hrtimer *t, uint64_t expires_ns);
+bool hrtimer_cancel(struct hrtimer *t);
+bool hrtimer_pending(const struct hrtimer *t);
+
 static inline uint64_t ms_to_ticks(uint64_t ms) { return (ms * 250 + 999) / 1000; }
 
 /* Called from the tick on each CPU; the scheduler overrides it. */

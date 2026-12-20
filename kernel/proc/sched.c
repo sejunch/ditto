@@ -615,6 +615,27 @@ uint64_t schedule_timeout(uint64_t ticks)
     return jiffies >= deadline ? 0 : deadline - jiffies;
 }
 
+static void hr_sleep_fn(struct hrtimer *tm)
+{
+    struct task *t = tm->data;
+    t->timed_out = true;
+    wake_up_task(t);
+}
+
+/* Like schedule_timeout(), but to a CLOCK_MONOTONIC time in nanoseconds,
+ * kept to within the timer's precision instead of rounded up to a tick.
+ * The caller has set its state.  Returns true once the time has come. */
+bool schedule_until_ns(uint64_t deadline_ns)
+{
+    struct task *t = current;
+    hrtimer_init(&t->hr_sleep, hr_sleep_fn, t);
+    t->timed_out = false;
+    hrtimer_arm(&t->hr_sleep, deadline_ns);
+    schedule();
+    hrtimer_cancel(&t->hr_sleep);
+    return clock_monotonic_ns() >= deadline_ns;
+}
+
 void msleep(uint64_t ms)
 {
     uint64_t left = ms_to_ticks(ms);

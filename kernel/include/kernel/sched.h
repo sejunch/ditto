@@ -36,6 +36,7 @@ void wake_up_new(struct task *t);
 /* Sleep; return the ticks left (0 = timed out).  The caller sets
  * current->state first, as with wait queues. */
 uint64_t schedule_timeout(uint64_t ticks);
+bool schedule_until_ns(uint64_t deadline_ns);   /* precise; state set by the caller */
 void msleep(uint64_t ms);
 
 struct task *task_by_tid(int tid);

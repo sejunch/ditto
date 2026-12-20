@@ -132,7 +132,6 @@ static int sleep_until(uint64_t deadline)
     for (;;) {
         uint64_t now = clock_monotonic_ns();
         if (now >= deadline) return 0;
-        uint64_t ticks = (deadline - now + NS_PER_TICK - 1) / NS_PER_TICK;
         cli();
         t->state = TASK_SLEEPING;
         if (signal_pending(t)) {
@@ -140,7 +139,7 @@ static int sleep_until(uint64_t deadline)
             sti();
             return -EINTR;
         }
-        schedule_timeout(ticks);
+        schedule_until_ns(deadline);
         sti();
     }
 }

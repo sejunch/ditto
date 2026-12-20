@@ -122,7 +122,7 @@ static bool poll_sleep(struct poll_ctx *c, uint64_t deadline)
     current->state = TASK_SLEEPING;
     if (!c->triggered && !signal_pending(current)) {
         if (deadline == UINT64_MAX) schedule();
-        else schedule_timeout((deadline - now) / (NSEC_PER_SEC / HZ) + 1);
+        else schedule_until_ns(deadline);
     }
     current->state = TASK_RUNNING;
     sti();

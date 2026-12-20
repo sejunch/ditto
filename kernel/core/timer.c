@@ -9,15 +9,30 @@
  * Timer callbacks run in interrupt context on the bootstrap CPU, with the
  * wheel lock dropped, so a callback may re-arm its own timer.
  *
+ * Precise timers (hrtimer_*) sit beside the wheel, sorted by their time in
+ * nanoseconds.  With a TSC the local APIC timer runs one-shot: each CPU
+ * sets it for whichever comes first, its next tick or the first precise
+ * timer.  So a 1 ms sleep takes about 1 ms instead of up to the next 4 ms
+ * tick, and frames paced by sleeps come evenly.  The tick itself keeps its
+ * rate.  Without a TSC the timer stays periodic and precise timers run on
+ * the tick.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/timer.h>
 #include <kernel/printk.h>
 #include <kernel/spinlock.h>
 #include <kernel/time.h>
+#include <kernel/multiboot.h>
 #include <arch/apic.h>
 #include <arch/percpu.h>
 #include <arch/trap.h>
+
+#define TICK_NS (NSEC_PER_SEC / HZ)
+
+static bool oneshot;                /* the APIC timer runs one-shot */
+static struct deck hrtimers;        /* sorted by expires_ns */
+static spinlock_t hr_lock = SPINLOCK_INIT("hrtimers");
 
 #define WHEEL_SIZE 256
 
@@ -68,6 +83,83 @@ bool ktimer_cancel(struct ktimer *t)
     return was;
 }
 
+/* ---- precise timers ---- */
+
+/* Set this CPU's timer for its next tick or the first precise timer still
+ * to come, whichever is sooner.  Interrupts are off. */
+static void program(struct cpu *c, uint64_t now)
+{
+    uint64_t next = c->next_tick_ns;
+    uint64_t f = spin_lock_irqsave(&hr_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &hrtimers) {
+        uint64_t e = deck_entry(pos, struct hrtimer, node)->expires_ns;
+        if (e <= now) continue;             /* due: this interrupt runs it */
+        if (e < next) next = e;
+        break;
+    }
+    spin_unlock_irqrestore(&hr_lock, f);
+    c->timer_armed_ns = next;
+    lapic_timer_fire_in(next > now ? next - now : 1);
+}
+
+void hrtimer_init(struct hrtimer *t, void (*fn)(struct hrtimer *), void *data)
+{
+    deck_node_init(&t->node);
+    t->fn = fn;
+    t->data = data;
+    t->expires_ns = 0;
+}
+
+bool hrtimer_pending(const struct hrtimer *t) { return deck_node_linked(&t->node); }
+
+void hrtimer_arm(struct hrtimer *t, uint64_t expires_ns)
+{
+    uint64_t f = spin_lock_irqsave(&hr_lock);
+    if (deck_node_linked(&t->node)) deck_remove(&hrtimers, &t->node);
+    t->expires_ns = expires_ns;
+    struct deck_node *pos, *tmp, *before = NULL;
+    deck_for_each(pos, tmp, &hrtimers) {
+        if (deck_entry(pos, struct hrtimer, node)->expires_ns > expires_ns) {
+            before = pos;
+            break;
+        }
+    }
+    if (before) deck_insert_before(&hrtimers, before, &t->node);
+    else deck_push_back(&hrtimers, &t->node);
+    spin_unlock_irqrestore(&hr_lock, f);
+    if (!oneshot) return;
+    /* The CPU that arms it fires it: bring its timer forward if needed. */
+    f = irq_save();
+    struct cpu *c = this_cpu();
+    if (expires_ns < c->timer_armed_ns) program(c, clock_monotonic_ns());
+    irq_restore(f);
+}
+
+bool hrtimer_cancel(struct hrtimer *t)
+{
+    uint64_t f = spin_lock_irqsave(&hr_lock);
+    bool was = deck_node_linked(&t->node);
+    if (was) deck_remove(&hrtimers, &t->node);
+    spin_unlock_irqrestore(&hr_lock, f);
+    return was;
+}
+
+static void run_hrtimers(void)
+{
+    uint64_t now = clock_monotonic_ns();
+    uint64_t f = spin_lock_irqsave(&hr_lock);
+    while (!deck_empty(&hrtimers)) {
+        struct hrtimer *t = deck_entry(deck_front(&hrtimers), struct hrtimer, node);
+        if (t->expires_ns > now) break;
+        deck_remove(&hrtimers, &t->node);
+        spin_unlock_irqrestore(&hr_lock, f);
+        t->fn(t);
+        f = spin_lock_irqsave(&hr_lock);
+    }
+    spin_unlock_irqrestore(&hr_lock, f);
+}
+
 static void run_wheel(void)
 {
     uint64_t f = spin_lock_irqsave(&wheel_lock);
@@ -102,29 +194,65 @@ static bool tick_early(struct trap_frame *frame)
 {
     (void)frame;
     struct cpu *c = this_cpu();
-    c->ticks++;
     lapic_eoi();
-    if (c->id == 0) __atomic_add_fetch(&jiffies, 1, __ATOMIC_RELEASE);
+    if (!oneshot) {
+        c->ticks++;
+        c->tick_due = true;
+        if (c->id == 0) __atomic_add_fetch(&jiffies, 1, __ATOMIC_RELEASE);
+        return false;
+    }
+    /* One-shot: a tick only once its time has come (the interrupt may be
+     * for a precise timer).  Ticks missed while interrupts were off all
+     * count, so jiffies keeps time. */
+    uint64_t now = clock_monotonic_ns();
+    c->tick_due = now >= c->next_tick_ns;
+    if (c->tick_due) {
+        uint64_t n = (now - c->next_tick_ns) / TICK_NS + 1;
+        c->next_tick_ns += n * TICK_NS;
+        c->ticks += n;
+        if (c->id == 0) __atomic_add_fetch(&jiffies, n, __ATOMIC_RELEASE);
+    }
+    program(c, now);
     return false;
 }
 
 static void tick(struct trap_frame *frame, void *ctx)
 {
     (void)ctx;
-    if (this_cpu()->id == 0) run_wheel();
-    scheduler_tick(trap_from_user(frame));
+    struct cpu *c = this_cpu();
+    if (c->tick_due) {
+        if (c->id == 0) run_wheel();
+        scheduler_tick(trap_from_user(frame));
+    }
+    run_hrtimers();
+}
+
+static void start_cpu_timer(void)
+{
+    if (!oneshot) {
+        lapic_timer_start(HZ);
+        return;
+    }
+    struct cpu *c = this_cpu();
+    uint64_t now = clock_monotonic_ns();
+    c->next_tick_ns = now + TICK_NS;
+    lapic_timer_oneshot();
+    program(c, now);
 }
 
 void timer_init(void)
 {
     for (int i = 0; i < WHEEL_SIZE; i++) deck_init(&wheel[i]);
+    deck_init(&hrtimers);
     trap_set_handler(VEC_APIC_TIMER, tick, NULL);
     trap_set_early(VEC_APIC_TIMER, tick_early);
-    lapic_timer_start(HZ);
-    printk("timer: %d Hz tick on the local APIC timer\n", HZ);
+    oneshot = tsc_hz() != 0 && !boot_cmdline_has("periodic_timer");
+    start_cpu_timer();
+    printk("timer: %d Hz tick on the local APIC timer%s\n", HZ,
+           oneshot ? ", one-shot with precise timers" : ", periodic");
 }
 
 void timer_init_ap(void)
 {
-    lapic_timer_start(HZ);
+    start_cpu_timer();
 }

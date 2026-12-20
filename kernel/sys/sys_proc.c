@@ -512,7 +512,7 @@ int64_t sys_rt_sigtimedwait(const sigset_t *uset, struct ksiginfo *uinfo,
             continue;
         }
         if (deadline == UINT64_MAX) schedule();
-        else schedule_timeout((deadline - now) / (NSEC_PER_SEC / HZ) + 1);
+        else schedule_until_ns(deadline);
         sti();
         set_blocked(old);
     }

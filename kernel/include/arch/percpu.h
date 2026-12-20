@@ -46,7 +46,10 @@ struct cpu {
     uint32_t id;                /* 0 = bootstrap CPU */
     uint32_t apic_id;
     bool online;
-    uint64_t ticks;             /* timer interrupts taken on this CPU */
+    uint64_t ticks;             /* scheduler ticks taken on this CPU */
+    uint64_t next_tick_ns;      /* one-shot timer: when this CPU's next tick is due */
+    uint64_t timer_armed_ns;    /* one-shot timer: when it is set to fire */
+    bool tick_due;              /* this timer interrupt is a tick */
     uint64_t idle_ticks;
     uint64_t user_ticks, system_ticks;  /* split of the busy ticks (/proc/stat) */
     int preempt_count;          /* >0: no rescheduling */

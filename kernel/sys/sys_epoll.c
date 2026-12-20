@@ -350,7 +350,7 @@ static int64_t ep_wait(struct eventpoll *ep, struct epoll_event_k *uev, int max,
         prepare_to_wait(&ep->wq, TASK_SLEEPING);
         if (!ep_ready_nonempty(ep) && !signal_pending(current)) {
             if (deadline == UINT64_MAX) schedule();
-            else schedule_timeout((deadline - now) / (NSEC_PER_SEC / HZ) + 1);
+            else schedule_until_ns(deadline);
         }
         finish_wait(&ep->wq);
     }

@@ -115,6 +115,7 @@ struct task {
     /* -- waiting -- */
     struct wait_entry wait;         /* entry for wait_event() and friends */
     struct ktimer sleep_timer;
+    struct hrtimer hr_sleep;        /* schedule_until_ns() */
     bool timed_out;
 
     /* -- record/replay -- */
