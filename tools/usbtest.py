@@ -10,7 +10,7 @@ keyboard and mice are on USB.
 
 1. A "pc" machine with a keyboard, a mouse and a tablet on the root
    ports, a memory stick on a USB 3 port (SuperSpeed), a USB 1.1 hub with
-   a second stick behind it, and a SCSI disk with 4096-byte blocks behind
+   a second stick and a mouse behind it, and a SCSI disk with 4096-byte blocks behind
    a bulk-only bridge (as in an external SSD case):
    - every device is found at its speed, and the hub's port is named 1-N.M;
    - keys pressed through the QEMU monitor reach the screen console:
@@ -224,6 +224,7 @@ def main():
             "-device", "usb-hub,bus=xhci.0,port=5",
             "-drive", f"file={hubstick},if=none,id=hubstick,format=raw",
             "-device", "usb-storage,bus=xhci.0,port=5.2,drive=hubstick,id=hubstick",
+            "-device", "usb-mouse,bus=xhci.0,port=5.3",
             "-drive", f"file={ssd4k},if=none,id=ssd4k,format=raw",
             "-device", "usb-bot,bus=xhci.0,port=6,id=bot",
             "-device", "scsi-hd,bus=bot.0,drive=ssd4k,logical_block_size=4096,physical_block_size=4096",
@@ -242,6 +243,9 @@ def main():
                   dmesg)
             check("hub_found", re.search(r"usb 1-(\d+): 허브, 포트 8개", dmesg), dmesg)
             check("device_behind_hub", re.search(r"usb 1-\d+\.2: .*저장 장치, 풀스피드", dmesg), dmesg)
+            dmesg = wait_dmesg(vm, r"usb 1-\d+\.3: .*QEMU USB Mouse")     # after the stick, on the same hub
+            check("mouse_behind_hub", re.search(r"usb 1-\d+\.3: .*QEMU USB Mouse", dmesg), dmesg)
+            check("controller_told_of_hub", "허브를 알리지 못했습니다" not in dmesg, dmesg)
             check("disk_with_4k_blocks", re.search(r"sd[a-c]: QEMU QEMU HARDDISK, 32 MiB, 4096바이트 블록", dmesg), dmesg)
             names = dict(re.findall(r"(sd[a-z]+): QEMU QEMU HARDDISK, (\d+) MiB", dmesg))
             dev = {v: k for k, v in names.items()}             # size in MiB -> name

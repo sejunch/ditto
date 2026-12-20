@@ -223,6 +223,7 @@ struct xhci {
     volatile uint32_t *db;
     uint32_t max_slots, max_ports;
     uint32_t ctx_size;              /* 32 or 64 */
+    uint32_t hci_version;           /* 0x0100 for xHCI 1.0 */
     uint64_t *dcbaa;
     paddr_t dcbaa_pa;
     struct ring cmd;
@@ -1062,11 +1063,19 @@ static void hub_attach(struct usb_dev *h)
     }
     h->hub = true;
     h->hub_ports = ports;
-    h->hub_mtt = h->speed == USB_SPEED_HIGH && h->dd.bDeviceProtocol == 2;
+    /* A high-speed hub with a transaction translator per port (protocol 2)
+     * starts with one shared translator: its second interface setting turns
+     * the per-port ones on.  The controller must be told which it is. */
+    h->hub_mtt = false;
+    if (h->speed == USB_SPEED_HIGH && h->dd.bDeviceProtocol == 2 &&
+        usb_control(h, USB_RECIP_IFACE, USB_REQ_SET_INTERFACE, 1, 0, NULL, 0) >= 0)
+        h->hub_mtt = true;
     h->hub_ttt = ss ? 0 : (hd[3] >> 5) & 3;
     uint32_t pwr = hd[5] * 2u;          /* ms from power on to power good */
 
-    /* tell the controller it is a hub */
+    /* Tell the controller it is a hub.  From xHCI 1.0 on the hub fields
+     * are taken by Configure Endpoint only (Evaluate Context ignores them),
+     * and a real controller then refuses addresses behind the hub. */
     memset(h->ictx, 0, 2 * (size_t)h->hc->ctx_size);
     ictx_ctl(h)[1] = 1;
     uint32_t *s = ictx_slot(h);
@@ -1076,8 +1085,10 @@ static void hub_attach(struct usb_dev *h)
     s[1] = (s[1] & 0x00FFFFFF) | (uint32_t)ports << 24;
     s[2] = (s[2] & ~(3u << 16)) | (uint32_t)h->hub_ttt << 16;
     s[3] = 0;
-    command(h->hc, (uint32_t)h->ictx_pa, (uint32_t)(h->ictx_pa >> 32), 0,
-            TRB_TYPE(TRB_EVAL_CTX) | (uint32_t)h->slot << 24, NULL);
+    uint32_t cmd = h->hc->hci_version > 0x95 ? TRB_CONFIG_EP : TRB_EVAL_CTX;
+    r = command(h->hc, (uint32_t)h->ictx_pa, (uint32_t)(h->ictx_pa >> 32), 0,
+                TRB_TYPE(cmd) | (uint32_t)h->slot << 24, NULL);
+    if (r) printk("usb %s: 컨트롤러에 허브를 알리지 못했습니다 (%d)\n", h->name, r);
     if (ss) usb_control(h, USB_TYPE_CLASS | USB_RECIP_DEVICE, 12 /* SET_HUB_DEPTH */, (uint16_t)h->depth, 0, NULL, 0);
 
     /* the status-change endpoint */
@@ -1273,6 +1284,7 @@ static int xhci_probe(struct pci_dev *pci)
     c->rt = c->cap + (cap32(c, CAP_RTSOFF) & ~0x1Fu);
     c->db = (volatile uint32_t *)(c->cap + (cap32(c, CAP_DBOFF) & ~3u));
     uint32_t hcs1 = cap32(c, CAP_HCSPARAMS1), hcs2 = cap32(c, CAP_HCSPARAMS2), hcc1 = cap32(c, CAP_HCCPARAMS1);
+    c->hci_version = hciver;
     c->max_slots = hcs1 & 0xFF;
     c->max_ports = hcs1 >> 24;
     if (c->max_slots > 255) c->max_slots = 255;
