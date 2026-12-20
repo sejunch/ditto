@@ -629,7 +629,9 @@ image: $(DITTO_CPIO)
 # their own machine (tools/dittovm.py) read the same number from DITTO_CPUS.
 CPUS ?= $(or $(DITTO_CPUS),1)
 export DITTO_CPUS := $(CPUS)
-QEMU_FLAGS ?= -m 512M -smp $(CPUS) -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
+# CPU=EPYC-Genoa (Zen 4), CPU=max...: run on that CPU model.  QEMU's default
+# has no XSAVE, so a modern CPU's paths are only tried this way.
+QEMU_FLAGS ?= -m 512M -smp $(CPUS) $(if $(CPU),-cpu $(CPU)) -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04
 
 # Boot Ditto with the screen and the serial line both showing the console.
 # A virtio-net card on QEMU's user network; the host's 127.0.0.1:8080 is
@@ -855,6 +857,12 @@ check: kernel
 # Boot with utest as PID 1 and run every user-space test program.
 # utest exits with the number of failures; the kernel turns init's exit
 # into QEMU's exit code (1 when it was 0).
+# The unit tests and the kernel's own tests again on modern CPU models
+# (Zen 4, and everything QEMU can emulate), with XSAVE, AVX-512 and the rest.
+check-cpus: kernel $(BUILD)/test-initramfs.cpio
+	@for c in EPYC-Genoa max; do echo "== CPU $$c"; $(MAKE) -s test CPU=$$c CPUS=$(CPUS) || exit 1; \
+	    $(MAKE) -s check CPU=$$c || exit 1; done
+
 test: kernel $(BUILD)/test-initramfs.cpio
 	@timeout 300 $(QEMU) $(QEMU_FLAGS) -kernel $(BUILD)/ditto.bin \
 	    -initrd $(BUILD)/test-initramfs.cpio -append "panic=exit console=ttyS0$(if $(T), initarg=$(T))" \

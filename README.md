@@ -53,8 +53,8 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 | **한글** | 그래픽 콘솔에 한글을 바로 그리고 두벌식으로 입력. 셸, 명령어, 오류 메시지, 도움말이 모두 한국어 우선 ([docs/console.md](docs/console.md)) |
 | **스스로 빌드** | 어셈블러 `das`(GNU as와 바이트 단위로 같은 출력), 링커 `dld`, `ditto-link`. Ditto 안에서 프로그램을 빌드 |
 | **한랭** | 한국어 프로그래밍 언어 한랭(hanlang)이 기본 스크립트 언어. 컴파일러를 Ditto의 도구로 빌드해 넣음. 한랭의 창 프로그램은 Ditto 창에 뜨고, GPU 프로그램(광선 추적 등)은 셰이더를 CPU 코어 전부로 나눠 돌림 (`hanray`, [ports/hanlang](ports/hanlang/README.md)) |
-| **부팅** | 자체 BIOS 부트로더와 UEFI 부트로더, 둘 다 들어 있어 어느 PC든 켜지는 USB용 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)) |
-| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`를 포함한 명령어 약 90개가 든 `ditto-cmd` |
+| **부팅** | 자체 BIOS 부트로더와 UEFI 부트로더, 둘 다 들어 있어 어느 PC든 켜지는 USB용 디스크 이미지, 또는 GRUB/QEMU의 Multiboot ([docs/booting.md](docs/booting.md)). 실제 PC에서는 `hwinfo`가 CPU, 메모리, PCI 장치와 Ditto 드라이버 유무를 한국어로 보여 줌. 요즘 CPU 모델(Zen 4)에서도 전체 시험 (`make check-cpus`) |
+| **셸과 명령어** | 작업 제어와 한글을 아는 줄 편집기가 있는 셸 `dsh`, `sed`와 `hwinfo`를 포함한 명령어 약 90개가 든 `ditto-cmd` |
 
 ![Ditto의 바탕화면: 터미널과 시계](docs/img/desktop.png)
 

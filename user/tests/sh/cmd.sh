@@ -222,6 +222,14 @@ check whoami root "$(whoami)"
 check which "$(command -v ls)" "$(which ls)"
 check_rc which_missing 1 which no-such-command
 check nproc 1 "$([ "$(nproc)" -ge 1 ] && echo 1)"
+# hwinfo: the processor, memory and PCI devices, each with a line of its own
+hw=$(hwinfo)
+check hwinfo_cpu 1 "$(echo "$hw" | grep -c '^CPU ')"
+check hwinfo_memory 1 "$(echo "$hw" | grep -c '^메모리 ')"
+check hwinfo_pci_heading 1 "$(echo "$hw" | grep -c '^PCI 장치')"
+check hwinfo_has_devices 1 "$([ "$(echo "$hw" | grep -c '^  [0-9a-f][0-9a-f]:')" -ge 1 ] && echo 1)"
+check hwinfo_cpu_only 0 "$(hwinfo -c | grep -c 'PCI')"
+check_rc hwinfo_bad_option 2 hwinfo -x
 check true_rc 0 "$(/bin/true; echo $?)"
 check false_rc 1 "$(/bin/false; echo $?)"
 check tty_not "터미널이 아닙니다" "$(tty </dev/null)"

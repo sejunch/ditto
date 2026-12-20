@@ -434,7 +434,9 @@ static bool on_altstack(struct task *t, uint64_t sp)
 static void *fpu_buffer(void)
 {
     size_t n = fpu_state_size();
-    void *b = kmalloc(n < 1024 ? 1024 : n);    /* 1 KiB slabs are 64-byte aligned */
+    /* 1 KiB slabs are 64-byte aligned.  Zeroed: XSAVE leaves the rest of
+     * the header alone, and it must read as zeros (and not leak). */
+    void *b = kzalloc(n < 1024 ? 1024 : n);
     if (b && ((uint64_t)b & 63)) panic("fpu buffer misaligned");
     return b;
 }

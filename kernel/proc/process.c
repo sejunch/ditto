@@ -183,7 +183,10 @@ void notify_parent_stop(struct task *leader, int why, int sig)
 static void *alloc_fpu_area(void)
 {
     size_t n = fpu_state_size();
-    void *a = kmalloc(n < 1024 ? 1024 : n);
+    /* Zeroed: XSAVE writes only XSTATE_BV of the header, and XRSTOR
+     * faults on anything but zeros in XCOMP_BV and the reserved bytes
+     * (CPUs with compacted saves, Zen 4 among them, check them). */
+    void *a = kzalloc(n < 1024 ? 1024 : n);
     if (a && ((uint64_t)a & 63)) panic("fpu area misaligned");
     return a;
 }
