@@ -15,8 +15,8 @@
  * What it speaks: wl_display, wl_registry, wl_callback, wl_compositor,
  * wl_surface, wl_region, wl_shm (ARGB8888, XRGB8888), wl_shm_pool,
  * wl_buffer, wl_output, wl_seat with a pointer, xdg_wm_base, xdg_surface,
- * xdg_toplevel and xdg_positioner (accepted, unused), wl_data_device_manager
- * (objects only: GTK 3 waits for it before it takes the seat) and KDE's
+ * xdg_toplevel and xdg_positioner, wl_data_device_manager (the clipboard;
+ * GTK 3 also waits for it before it takes the seat) and KDE's
  * server decoration manager (always server-side: dwin draws the title bar).
  * The keyboard comes with the US XKB keymap in /etc/dwl-keymap.xkb; keys go
  * to the window with the focus, and dwin repeats them (repeat_info 0).
@@ -31,7 +31,8 @@
  * Cursor shapes come by name (wp_cursor_shape_v1: text and pointer become
  * dwin's I-beam and hand); cursors drawn by the program (wl_pointer
  * .set_cursor) are not shown: dwin's arrow stays.
- * Not yet: clipboard transfers.
+ * The clipboard works between Wayland programs (data sources, offers,
+ * transfers through the program's own pipe); no drag and drop yet.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -137,8 +138,18 @@ struct client {
     uint32_t pointer_focus;         /* surface id the pointer is on, 0 none */
     uint32_t key_focus;             /* surface id with the keyboard, 0 none */
     uint32_t mods_sent;
+    uint32_t offer_id;              /* the clipboard offer we made it (a server id), 0 none */
+    uint32_t next_server_id;
     bool dead;
 };
+
+/* The clipboard: the data source of the last set_selection. */
+#define MAX_MIMES 16
+struct source {
+    char mime[MAX_MIMES][64];
+    int nmime;
+};
+static struct { struct client *c; uint32_t id; struct source *src; } selection;
 
 static struct client *clients[MAX_CLIENTS];
 static int listen_fd = -1;
@@ -351,6 +362,10 @@ static void destroy_obj(struct client *c, uint32_t id)
     }
     case T_SURFACE: surface_free(c, o->p); break;
     case T_REGION: case T_POSITIONER: case T_TI: free(o->p); break;
+    case T_DATA_SOURCE:
+        if (selection.src == o->p) { selection.src = NULL; selection.c = NULL; selection.id = 0; }
+        free(o->p);
+        break;
     case T_SUBSURFACE: case T_POPUP:
         if (o->p) unparent(o->p);
         break;
@@ -631,6 +646,48 @@ static void commit(struct surface *s)
     else present(r, 0, 0, r->iw, r->ih);
 }
 
+/* ---- the clipboard ---- */
+
+/* Tell a client what is on the clipboard: a new data offer (a server id)
+ * on each of its data devices, with the source's types, then selection. */
+static void send_selection(struct client *c)
+{
+    for (uint32_t i = 1; i < MAX_OBJS; i++) {
+        if (c->obj[i].type != T_DATA_DEVICE) continue;
+        struct msg m;
+        uint32_t offer = 0;
+        if (selection.src) {
+            offer = 0xFF000000u + ++c->next_server_id;
+            msg_start(&m, i, 0);            /* data_offer(new id) */
+            put_u(&m, offer);
+            msg_send(c, &m);
+            for (int k = 0; k < selection.src->nmime; k++) {
+                msg_start(&m, offer, 0);    /* wl_data_offer.offer(mime) */
+                put_s(&m, selection.src->mime[k]);
+                msg_send(c, &m);
+            }
+            c->offer_id = offer;
+        }
+        msg_start(&m, i, 5);                /* selection(offer or null) */
+        put_u(&m, offer);
+        msg_send(c, &m);
+    }
+}
+
+static void set_selection(struct client *c, uint32_t id, struct source *src)
+{
+    if (selection.c && selection.src && (selection.c != c || selection.id != id) && !selection.c->dead) {
+        struct msg m;
+        msg_start(&m, selection.id, 2);     /* the old source: cancelled */
+        msg_send(selection.c, &m);
+    }
+    selection.c = c;
+    selection.id = id;
+    selection.src = src;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i] && clients[i]->key_focus) send_selection(clients[i]);
+}
+
 /* ---- the keyboard ---- */
 
 static void send_keymap(struct client *c, uint32_t kid, uint32_t version)
@@ -737,6 +794,7 @@ static void key_focus(struct surface *s, bool on)
         c->key_focus = s->id;
         send_mods(c, 0);
         ti_focus(c, s->id, true);
+        send_selection(c);
     } else if (!on && c->key_focus == s->id) {
         uint32_t v[2] = { next_serial++, s->id };
         keyboard_send(c, 2, v, 2, NULL, 0);
@@ -813,6 +871,26 @@ static void damage_union(struct surface *s, int x, int y, int w, int h)
     if (y < s->dy0) s->dy0 = y;
     if (x + w > s->dx1) s->dx1 = x + w;
     if (y + h > s->dy1) s->dy1 = y + h;
+}
+
+/* A request to the offer we made: receive(mime, fd) asks the source's
+ * program to write that type into the pipe. */
+static void offer_request(struct client *c, uint16_t op, struct args *a)
+{
+    if (op == 1) {
+        const char *mt = a_s(a);
+        int fd = take_fd(c);
+        if (!a->bad && fd >= 0 && selection.src && !selection.c->dead) {
+            struct msg m;
+            msg_start(&m, selection.id, 1); /* wl_data_source.send(mime, fd) */
+            put_s(&m, mt);
+            m.fd = fd;
+            msg_send(selection.c, &m);
+        }
+        if (fd >= 0) close(fd);
+    } else if (op == 2) {
+        c->offer_id = 0;                    /* destroy: server ids need no delete_id */
+    }
 }
 
 static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
@@ -1101,17 +1179,39 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
         }
         return;                             /* grab, reposition */
     }
-    case T_DDM:                             /* the clipboard: objects, no transfers yet */
-        if (op == 0) new_obj(c, a_u(a), T_DATA_SOURCE, o->version, NULL);
-        else if (op == 1) { uint32_t did = a_u(a); a_u(a); if (!a->bad) new_obj(c, did, T_DATA_DEVICE, o->version, NULL); }
+    case T_DDM:                             /* the clipboard */
+        if (op == 0) {
+            struct source *src = calloc(1, sizeof *src);
+            if (src && !new_obj(c, a_u(a), T_DATA_SOURCE, o->version, src)) free(src);
+        } else if (op == 1) {
+            uint32_t did = a_u(a);
+            a_u(a);
+            if (a->bad || !new_obj(c, did, T_DATA_DEVICE, o->version, NULL)) return;
+            if (c->key_focus) send_selection(c);
+        }
         return;
-    case T_DATA_SOURCE:
-        if (op == 1) destroy_obj(c, id);
-        else if (op == 0) a_s(a);
-        return;
+    case T_DATA_SOURCE: {
+        struct source *src = o->p;
+        if (op == 1) {
+            if (selection.c == c && selection.id == id) set_selection(NULL, 0, NULL);
+            destroy_obj(c, id);
+        } else if (op == 0) {               /* offer(mime) */
+            const char *mt = a_s(a);
+            if (!a->bad && src->nmime < MAX_MIMES) snprintf(src->mime[src->nmime++], 64, "%s", mt);
+        }
+        return;                             /* set_actions */
+    }
     case T_DATA_DEVICE:
-        if (op == 2) destroy_obj(c, id);
-        return;
+        if (op == 1) {                      /* set_selection(source or null, serial) */
+            uint32_t sid = a_u(a);
+            a_u(a);
+            struct obj *so = sid ? get(c, sid, T_DATA_SOURCE) : NULL;
+            if (sid && !so) return;
+            set_selection(so ? c : NULL, sid, so ? so->p : NULL);
+        } else if (op == 2) {
+            destroy_obj(c, id);
+        }
+        return;                             /* start_drag: no dragging yet */
     case T_DECO_MGR:
         if (op == 0) {                      /* create(id, surface) */
             uint32_t did = a_u(a);
@@ -1206,6 +1306,7 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
 
 static void client_free(struct client *c)
 {
+    if (selection.c == c) set_selection(NULL, 0, NULL);
     for (uint32_t i = 1; i < MAX_OBJS; i++) {
         struct obj *o = &c->obj[i];
         if (o->type == T_SURFACE) surface_free(c, o->p);
@@ -1250,7 +1351,9 @@ static void read_client(struct client *c)
         uint32_t words[2048];
         memcpy(words, c->in + pos + 8, size - 8);
         struct args a = { words, (int)(size - 8) / 4, 0, false };
-        if (!hdr[0] || hdr[0] >= MAX_OBJS || c->obj[hdr[0]].type == T_NONE) {
+        if (hdr[0] >= 0xFF000000u) {
+            if (hdr[0] == c->offer_id) offer_request(c, (uint16_t)(hdr[1] & 0xFFFF), &a);
+        } else if (!hdr[0] || hdr[0] >= MAX_OBJS || c->obj[hdr[0]].type == T_NONE) {
             /* a request to an object already destroyed on our side: ignore */
         } else {
             request(c, hdr[0], (uint16_t)(hdr[1] & 0xFFFF), &a);

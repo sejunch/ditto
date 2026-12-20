@@ -2,14 +2,16 @@
  * wltest: a small Wayland program, written against the wire protocol
  * directly (no libwayland), to try dwl.
  *
- *     WAYLAND_DISPLAY=/tmp/wayland-0 wltest [-c 0xRRGGBB]
+ *     WAYLAND_DISPLAY=/tmp/wayland-0 wltest [-c 0xRRGGBB] [-copy TEXT | -paste]
  *
  * Opens a 320x200 xdg_toplevel titled "wltest" and fills it with one
  * colour (blue unless -c), animates a white bar across the top with
  * frame callbacks, turns orange while the left button is held, reports
  * the keymap and the keys it gets ("wltest: key 30 down") and the text
  * input method's strings ("wltest: commit \"한\""), asks for the text
- * cursor over its window (wp_cursor_shape_v1), follows
+ * cursor over its window (wp_cursor_shape_v1), with -copy puts TEXT on
+ * the clipboard when it gets the keyboard and with -paste prints what is
+ * there ("wltest: pasted \"TEXT\""), follows
  * the size the compositor configures, and ends when the window is
  * closed.  What happens is written to standard error, one line each:
  * "wltest: configured WxH", "wltest: frame N", "wltest: button down".
@@ -31,7 +33,7 @@
 
 static int sock = -1;
 static uint32_t next_id = 2;
-static uint32_t registry, compositor, shm, wm_base, seat, pointer, keyboard, tim, ti, csm, csd, surface, xdg, toplevel, pool, buffer, frame_cb;
+static uint32_t registry, compositor, shm, wm_base, seat, pointer, keyboard, tim, ti, csm, csd, ddm, ddev, src, surface, xdg, toplevel, pool, buffer, frame_cb;
 static int width = 320, height = 200, want_w, want_h;
 static uint32_t colour = 0x2563EB;
 static bool pressed, configured, waiting_frame, closed;
@@ -40,6 +42,9 @@ static uint32_t *pixels;
 static size_t pool_size;
 static int pool_fd = -1;
 static uint32_t sync_cb;
+static const char *copy_text;      /* -copy: put this on the clipboard */
+static bool paste;                 /* -paste: print what is on the clipboard */
+static int fds_in[8], nfds_in;
 static bool synced;
 
 static void sendmsg_fd(const uint32_t *w, int n, int fd)
@@ -146,6 +151,7 @@ static void event(uint32_t obj, uint16_t op, const uint32_t *a, int n)
         else if (!strcmp(iface, "wl_seat")) wl_bind(name, iface, version < 5 ? version : 5, seat = next_id++);
         else if (!strcmp(iface, "zwp_text_input_manager_v3")) wl_bind(name, iface, 1, tim = next_id++);
         else if (!strcmp(iface, "wp_cursor_shape_manager_v1")) wl_bind(name, iface, 1, csm = next_id++);
+        else if (!strcmp(iface, "wl_data_device_manager")) wl_bind(name, iface, 3, ddm = next_id++);
         return;
     }
     if (obj == wm_base && op == 0) { req1(wm_base, 3, a[0]); return; }    /* ping -> pong */
@@ -158,7 +164,48 @@ static void event(uint32_t obj, uint16_t op, const uint32_t *a, int n)
         fprintf(stderr, "wltest: keymap %u bytes\n", a[1]);
         return;
     }
-    if (obj == keyboard && op == 1) { fprintf(stderr, "wltest: keyboard enter\n"); return; }
+    if (obj == keyboard && op == 1) {
+        fprintf(stderr, "wltest: keyboard enter\n");
+        if (copy_text && ddev && !src) {    /* copy: a source with one type, then set_selection */
+            src = next_id++;
+            req1(ddm, 0, src);
+            uint32_t w[8] = { 0 };
+            const char *mt = "text/plain;charset=utf-8";
+            w[0] = (uint32_t)strlen(mt) + 1;
+            memcpy(&w[1], mt, strlen(mt) + 1);
+            req(src, 0, 1 + (int)(w[0] + 3) / 4, w, -1);
+            uint32_t sel[2] = { src, a[0] };
+            req(ddev, 1, 2, sel, -1);
+            fprintf(stderr, "wltest: copied\n");
+        }
+        return;
+    }
+    if (src && obj == src && op == 1) {     /* send(mime, fd): write the text into the pipe */
+        if (nfds_in) {
+            int fd = fds_in[--nfds_in];
+            if (write(fd, copy_text, strlen(copy_text)) < 0) perror("wltest: write");
+            close(fd);
+        }
+        return;
+    }
+    if (ddev && obj == ddev && op == 5 && a[0] && paste) {     /* selection(offer) */
+        int p[2];
+        if (pipe(p) < 0) return;
+        uint32_t w[8] = { 0 };
+        const char *mt = "text/plain;charset=utf-8";
+        w[0] = (uint32_t)strlen(mt) + 1;
+        memcpy(&w[1], mt, strlen(mt) + 1);
+        req(a[0], 1, 1 + (int)(w[0] + 3) / 4, w, p[1]);   /* receive(mime, fd) */
+        close(p[1]);
+        char buf[256];
+        ssize_t n, got = 0;
+        while (got < (ssize_t)sizeof buf - 1 && (n = read(p[0], buf + got, sizeof buf - 1 - (size_t)got)) > 0) got += n;
+        close(p[0]);
+        buf[got > 0 ? got : 0] = 0;
+        fprintf(stderr, "wltest: pasted \"%s\"\n", buf);
+        paste = false;
+        return;
+    }
     if (ti && obj == ti && op == 0) {       /* enter: turn text input on */
         req0(ti, 1);
         req0(ti, 7);
@@ -218,7 +265,18 @@ static void read_events(void)
 {
     static uint8_t in[8192];
     static size_t len;
-    ssize_t n = recv(sock, in + len, sizeof in - len, 0);
+    union { struct cmsghdr h; char b[CMSG_SPACE(8 * sizeof(int))]; } u;
+    struct iovec iov = { in + len, sizeof in - len };
+    struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof u.b };
+    ssize_t n = recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&mh); n > 0 && h; h = CMSG_NXTHDR(&mh, h))
+        if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
+            for (size_t k = 0; k < (h->cmsg_len - CMSG_LEN(0)) / sizeof(int); k++) {
+                int f;
+                memcpy(&f, CMSG_DATA(h) + k * sizeof(int), sizeof f);
+                if (nfds_in < 8) fds_in[nfds_in++] = f;
+                else close(f);
+            }
     if (n <= 0) {
         fprintf(stderr, "wltest: 연결이 끊겼습니다\n");
         exit(1);
@@ -243,6 +301,8 @@ int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-c") && i + 1 < argc) colour = (uint32_t)strtoul(argv[++i], NULL, 0) & 0xFFFFFF;
+        else if (!strcmp(argv[i], "-copy") && i + 1 < argc) copy_text = argv[++i];
+        else if (!strcmp(argv[i], "-paste")) paste = true;
     const char *disp = getenv("WAYLAND_DISPLAY");
     if (!disp) disp = "/tmp/wayland-0";
     struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -265,6 +325,11 @@ int main(int argc, char **argv)
     if (!compositor || !shm || !wm_base) {
         fprintf(stderr, "wltest: 필요한 전역 객체가 없습니다\n");
         return 1;
+    }
+    if (ddm && seat) {
+        ddev = next_id++;
+        uint32_t g[2] = { ddev, seat };
+        req(ddm, 1, 2, g, -1);
     }
     if (tim && seat) {
         ti = next_id++;

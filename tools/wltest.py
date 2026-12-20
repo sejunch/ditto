@@ -17,6 +17,8 @@ window by its corner gives the program a configure with the new size and
 the new picture fills the window, and the window's X closes it
 (xdg_toplevel.close: the program exits).
 
+Then the clipboard: one wltest copies a text, a second pastes it.
+
 Then, on a Debian or Ubuntu host with GTK 3, the same for a real
 toolkit: tools/mkrootfs.py builds the Ubuntu disk, GTK's example
 (tools/x11/gtkhello.c) runs in a chroot with GDK_BACKEND=wayland and no X
@@ -144,11 +146,38 @@ def main():
             check("close_button_closes_the_program", ok, serial().splitlines()[-3:])
         finally:
             m.stop()
+    clipboard_phase(kernel, initrd, glyphs, check)
     gtk_phase(kernel, initrd, glyphs, check)
     if len(sys.argv) > 3 and os.path.isfile(sys.argv[3]):
         firefox_phase(kernel, initrd, glyphs, check, sys.argv[3])
     print("wltest: %d개 중 %d개 통과, %d개 실패" % (len(results), sum(results), len(results) - sum(results)))
     return 0 if all(results) else 1
+
+
+def clipboard_phase(kernel, initrd, glyphs, check):
+    """One wltest copies a text, a second one opened after it pastes it."""
+    with tempfile.TemporaryDirectory(prefix="wltest-clip.") as tmp:
+        m = st.Machine(kernel, initrd, tmp)
+        log = os.path.join(tmp, "serial.log")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        try:
+            m.wait_for(glyphs, lambda ls: any(line.startswith(st.PROMPT) for line in ls), 60)
+            for line in ["echo '#!/bin/sh' > /tmp/c.sh", "echo 'exec wltest -copy hello-ditto' >> /tmp/c.sh",
+                         "echo '#!/bin/sh' > /tmp/p.sh", "echo 'sleep 4; exec wltest -c 0x22aa22 -paste' >> /tmp/p.sh",
+                         "chmod +x /tmp/c.sh /tmp/p.sh",
+                         "dwin -e /bin/dwl -e /tmp/c.sh -e /tmp/p.sh 2>/dev/ttyS0"]:
+                m.type(line + "\n")
+                time.sleep(0.5)
+            end = time.time() + 40
+            while time.time() < end and "wltest: pasted" not in serial():
+                time.sleep(0.5)
+            check("clipboard_between_wayland_programs", 'wltest: pasted "hello-ditto"' in serial(),
+                  [l for l in serial().splitlines() if "wltest" in l and "frame" not in l][-8:])
+        finally:
+            m.stop()
 
 
 GTK = "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0"

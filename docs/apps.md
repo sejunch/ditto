@@ -78,7 +78,8 @@ Mozilla가 배포하는 리눅스용 Firefox(162, 한국어판)를 고치지 않
 X 서버 없이 Wayland로, Firefox 창이 곧 Ditto 창입니다(`dwl`, Wayland 합성기이자
 dwin 프로그램). `firefox --x`는 예전 길(X 서버 Xvfb 위, "X 화면" 창 `dxview`)입니다.
 한글은 dwin이 조합해(한/영 키) Wayland의 text-input으로 넘깁니다. 커서 모양은
-글자 위 I자와 링크 위 손이 됩니다(cursor-shape). 아직 안 되는 것: 클립보드.
+글자 위 I자와 링크 위 손이 됩니다(cursor-shape). 클립보드는 Wayland 프로그램끼리
+됩니다(Ditto 자체 프로그램과는 아직 아님).
 
 ![X 서버 없이 Wayland로 뜬 Firefox](img/firefox-wayland.png)
 

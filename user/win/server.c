@@ -1543,9 +1543,13 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
             if (w->y + w->h + BORDER > H - BAR_H) w->y = H - BAR_H - w->h - BORDER;
         }
         if (w->y < TITLE_H + BORDER) w->y = TITLE_H + BORDER;
+        struct window *before = focused();
         deck_node_init(&w->node);
         deck_push_back(&windows, &w->node);
         raise_window(w);
+        /* The first window on an empty desk is already on top, so raising it
+           sends nothing: tell it that it has the keyboard. */
+        if (!before) send_focus(w, true);
         break;
     }
     case DW_BUFFER: {
