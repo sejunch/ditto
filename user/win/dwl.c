@@ -15,9 +15,11 @@
  * What it speaks: wl_display, wl_registry, wl_callback, wl_compositor,
  * wl_surface, wl_region, wl_shm (ARGB8888, XRGB8888), wl_shm_pool,
  * wl_buffer, wl_output, wl_seat with a pointer, xdg_wm_base, xdg_surface,
- * xdg_toplevel and xdg_positioner (accepted, unused).  Not yet: the
- * keyboard (it needs an XKB keymap), subsurfaces, popups, the clipboard,
- * cursor shapes.
+ * xdg_toplevel and xdg_positioner (accepted, unused), wl_data_device_manager
+ * (objects only: GTK 3 waits for it before it takes the seat) and KDE's
+ * server decoration manager (always server-side: dwin draws the title bar).
+ * Not yet: the keyboard (it needs an XKB keymap), subsurfaces, popups,
+ * clipboard transfers, cursor shapes.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -44,7 +46,7 @@
 enum {
     T_NONE, T_DISPLAY, T_REGISTRY, T_CALLBACK, T_COMPOSITOR, T_SURFACE, T_REGION, T_SHM, T_POOL,
     T_BUFFER, T_OUTPUT, T_SEAT, T_POINTER, T_KEYBOARD, T_WM_BASE, T_XDG_SURFACE, T_TOPLEVEL,
-    T_POSITIONER,
+    T_POSITIONER, T_DDM, T_DATA_DEVICE, T_DATA_SOURCE, T_DECO_MGR, T_DECO,
 };
 
 struct pool {
@@ -262,6 +264,11 @@ static const struct global {
     { "xdg_wm_base", T_WM_BASE, 2 },
     { "wl_seat", T_SEAT, 5 },
     { "wl_output", T_OUTPUT, 2 },
+    /* GTK 3 adds seats only once there is a data device manager */
+    { "wl_data_device_manager", T_DDM, 3 },
+    /* KDE's protocol for server-side decorations, the one GTK 3 knows:
+     * dwin draws the title bar, so programs leave theirs out */
+    { "org_kde_kwin_server_decoration_manager", T_DECO_MGR, 1 },
 };
 #define NGLOBALS (int)(sizeof globals / sizeof globals[0])
 
@@ -315,6 +322,10 @@ static void bind_global(struct client *c, uint32_t name, const char *iface, uint
         }
     } else if (g->type == T_OUTPUT) {
         send_output(c, id, version);
+    } else if (g->type == T_DECO_MGR) {
+        msg_start(&m, id, 0);       /* default_mode: server */
+        put_u(&m, 2);
+        msg_send(c, &m);
     }
 }
 
@@ -641,6 +652,36 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
         return;                             /* pong */
     case T_POSITIONER:
         if (op == 0) destroy_obj(c, id);
+        return;
+    case T_DDM:                             /* the clipboard: objects, no transfers yet */
+        if (op == 0) new_obj(c, a_u(a), T_DATA_SOURCE, o->version, NULL);
+        else if (op == 1) { uint32_t did = a_u(a); a_u(a); if (!a->bad) new_obj(c, did, T_DATA_DEVICE, o->version, NULL); }
+        return;
+    case T_DATA_SOURCE:
+        if (op == 1) destroy_obj(c, id);
+        else if (op == 0) a_s(a);
+        return;
+    case T_DATA_DEVICE:
+        if (op == 2) destroy_obj(c, id);
+        return;
+    case T_DECO_MGR:
+        if (op == 0) {                      /* create(id, surface) */
+            uint32_t did = a_u(a);
+            a_u(a);
+            if (a->bad || !new_obj(c, did, T_DECO, 1, NULL)) return;
+            msg_start(&m, did, 0);          /* mode: server */
+            put_u(&m, 2);
+            msg_send(c, &m);
+        }
+        return;
+    case T_DECO:
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) {                 /* request_mode: it stays server-side */
+            a_u(a);
+            msg_start(&m, id, 0);
+            put_u(&m, 2);
+            msg_send(c, &m);
+        }
         return;
     case T_XDG_SURFACE: {
         struct surface *s = o->p;

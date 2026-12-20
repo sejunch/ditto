@@ -13,10 +13,18 @@ window by its corner gives the program a configure with the new size and
 the new picture fills the window, and the window's X closes it
 (xdg_toplevel.close: the program exits).
 
+Then, on a Debian or Ubuntu host with GTK 3, the same for a real
+toolkit: tools/mkrootfs.py builds the Ubuntu disk, GTK's example
+(tools/x11/gtkhello.c) runs in a chroot with GDK_BACKEND=wayland and no X
+server at all, its window shows its label (no title bar of its own:
+dwin draws that), and clicking its button reaches it.
+
 SPDX-License-Identifier: MIT
 """
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -101,8 +109,73 @@ def main():
             check("close_button_closes_the_program", ok, serial().splitlines()[-3:])
         finally:
             m.stop()
+    gtk_phase(kernel, initrd, glyphs, check)
     print("wltest: %d개 중 %d개 통과, %d개 실패" % (len(results), sum(results), len(results) - sum(results)))
     return 0 if all(results) else 1
+
+
+GTK = "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0"
+GWIN = (60, 60, 400, 200)           # gtkhello's window: its default size
+
+
+def gtk_phase(kernel, initrd, glyphs, check):
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not shutil.which("dpkg-query") or not shutil.which("debugfs") or not os.path.exists(GTK) \
+            or not shutil.which("gcc"):
+        print("    (GTK: skipped, needs a Debian or Ubuntu host with GTK 3)")
+        return
+    with tempfile.TemporaryDirectory(prefix="wltest-gtk.") as tmp:
+        img = os.path.join(tmp, "ubuntu.img")
+        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "1024", "--with-x"], check=True,
+                       stdout=subprocess.DEVNULL)
+        exe = os.path.join(tmp, "gtkhello")
+        subprocess.run(["gcc", "-O2", "-o", exe, os.path.join(here, "x11", "gtkhello.c"), GTK,
+                        "/usr/lib/x86_64-linux-gnu/libgobject-2.0.so.0"], check=True)
+        for cmd in ("mkdir /usr/local", "mkdir /usr/local/bin", "write %s /usr/local/bin/gtkhello" % exe,
+                    "sif /usr/local/bin/gtkhello mode 0100755"):
+            subprocess.run(["debugfs", "-w", "-R", cmd, img], capture_output=True)
+        m = st.Machine(kernel, initrd, tmp, mem="1536M", disks=[img])
+        p = wt.Pointer(m)
+        log = os.path.join(tmp, "serial.log")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+
+        def wait(pred, timeout=60):
+            end = time.time() + timeout
+            while True:
+                v = pred()
+                if v or time.time() > end:
+                    return v
+                time.sleep(0.5)
+        try:
+            m.wait_for(glyphs, lambda ls: any(line.startswith(st.PROMPT) for line in ls), 60)
+            env = ("PATH=/usr/bin:/bin HOME=/root LANG=C.UTF-8 WAYLAND_DISPLAY=/tmp/wayland-0 XDG_RUNTIME_DIR=/tmp "
+                   "GDK_BACKEND=wayland")
+            for line in ["mount /dev/vda /mnt", "mount --bind /dev /mnt/dev", "mount -t proc proc /mnt/proc",
+                         "mount -t tmpfs tmpfs /mnt/tmp",
+                         "echo '#!/bin/sh' > /tmp/a.sh", "echo '#!/bin/sh' > /tmp/b.sh",
+                         "echo 'exec /bin/dwl /mnt/tmp/wayland-0' >> /tmp/a.sh",
+                         "echo 'sleep 2; exec chroot /mnt /usr/bin/env -i %s /usr/local/bin/gtkhello' >> /tmp/b.sh" % env,
+                         "chmod +x /tmp/a.sh /tmp/b.sh",
+                         "DWIN_DEBUG=/dev/ttyS0 dwin -e /tmp/a.sh -e /tmp/b.sh > /dev/ttyS0 2>&1"]:
+                m.type(line + "\n")
+                time.sleep(1)
+            ok = wait(lambda: "gtk window up" in serial(), 120)
+            check("gtk_starts_on_wayland_without_x", ok, serial().splitlines()[-5:])
+            time.sleep(3)
+            px = wt.pixels(m)
+            # the label row is GTK's light background; above it dwin's dark title bar, not GTK's
+            body = px(GWIN[0] + 20, GWIN[1] + 10)
+            check("gtk_window_shows_its_picture", min(body) > 200, [body])
+            title = px(GWIN[0] + 200, GWIN[1] - 16)
+            check("title_bar_is_dwins", max(title) < 80, [title])
+            p.click(GWIN[0] + GWIN[2] // 2, GWIN[1] + 157)
+            ok = wait(lambda: "clicked 1" in serial(), 20)
+            check("gtk_button_clicked_through_wayland", ok, serial().splitlines()[-5:])
+        finally:
+            m.stop()
 
 
 if __name__ == "__main__":
