@@ -9,7 +9,8 @@ checks, on screen dumps and on what the two print to the serial line:
 the window opens at its place with the program's colour, frame callbacks
 keep coming (the program animates), holding the mouse button in it
 reaches the program (it turns orange) and letting go too, the keyboard
-comes with an XKB keymap and a key typed reaches the window, resizing the
+comes with an XKB keymap and a key typed reaches the window, Hangul typed
+after the 한/영 switch arrives as text input (preedit, then commit), resizing the
 window by its corner gives the program a configure with the new size and
 the new picture fills the window, and the window's X closes it
 (xdg_toplevel.close: the program exits).
@@ -106,6 +107,17 @@ def main():
             ok = wait(lambda: "wltest: key 30 down" in serial() and "wltest: key 30 up" in serial(), 5)
             check("keys_reach_the_focused_window", ok, [l for l in serial().splitlines() if "wltest: key" in l][-3:])
 
+            # Hangul: dwin composes it (right Alt is 한/영 in QEMU), the program gets text
+            m.press("alt_r")
+            m.type("gksrmf")
+            time.sleep(0.5)
+            m.press("alt_r")
+            ok = wait(lambda: 'wltest: commit "한"' in serial() and 'wltest: commit "글"' in serial(), 10)
+            check("hangul_comes_as_text_input", ok,
+                  [l for l in serial().splitlines() if "preedit" in l or "commit" in l][-4:])
+            check("syllable_being_typed_is_preedit", 'wltest: preedit "하"' in serial() or 'wltest: preedit "한"' in serial(),
+                  [l for l in serial().splitlines() if "preedit" in l][-4:])
+
             gx, gy = WIN[0] + WIN[2] - 6, WIN[1] + WIN[3] - 6
             p.drag(gx, gy, gx + 80, gy + 40)
             sizes = wait(lambda: [(int(a), int(b)) for a, b in re.findall(r"wltest: configured (\d+)x(\d+)", serial())
@@ -194,6 +206,12 @@ def gtk_phase(kernel, initrd, glyphs, check):
             m.type("hello")
             ok = wait(lambda: entry_ink() > before + 40, 20)
             check("typing_into_a_gtk_entry", ok, [before, entry_ink()])
+            latin = entry_ink()
+            m.press("alt_r")
+            m.type("gksrmf")
+            m.press("alt_r")
+            ok = wait(lambda: entry_ink() > latin + 60, 20)
+            check("hangul_into_a_gtk_entry", ok, [latin, entry_ink()])
             p.click(GWIN[0] + GWIN[2] // 2, GWIN[1] + 157)
             ok = wait(lambda: "clicked 1" in serial(), 20)
             check("gtk_button_clicked_through_wayland", ok, serial().splitlines()[-5:])

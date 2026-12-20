@@ -25,7 +25,10 @@
  * window; the pointer goes to the topmost surface under it that takes
  * input, and a click outside the open menus closes them.  Subsurface
  * commits apply at once (no synchronized mode).
- * Not yet: Hangul (text-input), clipboard transfers, cursor shapes.
+ * Hangul: dwin composes it (한/영 key) and dwl hands the syllable being
+ * composed and each finished one to the focused window's enabled
+ * zwp_text_input_v3 as preedit and commit strings (GTK and Firefox use it).
+ * Not yet: clipboard transfers, cursor shapes.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -53,7 +56,13 @@ enum {
     T_NONE, T_DISPLAY, T_REGISTRY, T_CALLBACK, T_COMPOSITOR, T_SURFACE, T_REGION, T_SHM, T_POOL,
     T_BUFFER, T_OUTPUT, T_SEAT, T_POINTER, T_KEYBOARD, T_WM_BASE, T_XDG_SURFACE, T_TOPLEVEL,
     T_POSITIONER, T_DDM, T_DATA_DEVICE, T_DATA_SOURCE, T_DECO_MGR, T_DECO, T_SUBCOMPOSITOR, T_SUBSURFACE,
-    T_POPUP,
+    T_POPUP, T_TIM, T_TI,
+};
+
+/* zwp_text_input_v3: Hangul (and any text dwin's input method commits) */
+struct text_input {
+    bool enabled, pending_enable, pending_disable;
+    uint32_t commits;               /* commit requests so far: the serial of done */
 };
 
 #define MAX_KIDS 16
@@ -336,7 +345,7 @@ static void destroy_obj(struct client *c, uint32_t id)
         break;
     }
     case T_SURFACE: surface_free(c, o->p); break;
-    case T_REGION: case T_POSITIONER: free(o->p); break;
+    case T_REGION: case T_POSITIONER: case T_TI: free(o->p); break;
     case T_SUBSURFACE: case T_POPUP:
         if (o->p) unparent(o->p);
         break;
@@ -365,6 +374,8 @@ static const struct global {
     { "org_kde_kwin_server_decoration_manager", T_DECO_MGR, 1 },
     /* Firefox draws its content in a subsurface */
     { "wl_subcompositor", T_SUBCOMPOSITOR, 1 },
+    /* dwin composes Hangul; programs get the syllables as text */
+    { "zwp_text_input_manager_v3", T_TIM, 1 },
 };
 #define NGLOBALS (int)(sizeof globals / sizeof globals[0])
 
@@ -661,6 +672,55 @@ static void send_mods(struct client *c, uint32_t mods)
     c->mods_sent = mods;
 }
 
+static void ti_focus(struct client *c, uint32_t surface, bool on)
+{
+    for (uint32_t i = 1; i < MAX_OBJS; i++) {
+        if (c->obj[i].type != T_TI) continue;
+        if (!on) ((struct text_input *)c->obj[i].p)->enabled = false;
+        struct msg m;
+        msg_start(&m, i, on ? 0 : 1);       /* enter / leave */
+        put_u(&m, surface);
+        msg_send(c, &m);
+    }
+}
+
+/* Text for the focused window's enabled text inputs: preedit (the syllable
+ * being composed, NULL for none) and/or commit.  True if one took it. */
+static bool ti_text(struct client *c, const char *preedit, const char *commit_text)
+{
+    bool took = false;
+    for (uint32_t i = 1; i < MAX_OBJS; i++) {
+        if (c->obj[i].type != T_TI) continue;
+        struct text_input *t = c->obj[i].p;
+        if (!t->enabled) continue;
+        struct msg m;
+        msg_start(&m, i, 2);                /* preedit_string(text, cursor_begin, cursor_end) */
+        int len = preedit ? (int)strlen(preedit) : 0;
+        if (preedit && *preedit) put_s(&m, preedit);
+        else put_u(&m, 0);                  /* null */
+        put_i(&m, len);
+        put_i(&m, len);
+        msg_send(c, &m);
+        if (commit_text) {
+            msg_start(&m, i, 3);            /* commit_string */
+            put_s(&m, commit_text);
+            msg_send(c, &m);
+        }
+        msg_start(&m, i, 5);                /* done(serial) */
+        put_u(&m, t->commits);
+        msg_send(c, &m);
+        took = true;
+    }
+    return took;
+}
+
+static void put_utf8_cp(char *out, uint32_t cp)
+{
+    if (cp < 0x80) { out[0] = (char)cp; out[1] = 0; }
+    else if (cp < 0x800) { out[0] = (char)(0xC0 | cp >> 6); out[1] = (char)(0x80 | (cp & 63)); out[2] = 0; }
+    else { out[0] = (char)(0xE0 | cp >> 12); out[1] = (char)(0x80 | (cp >> 6 & 63)); out[2] = (char)(0x80 | (cp & 63)); out[3] = 0; }
+}
+
 static void key_focus(struct surface *s, bool on)
 {
     struct client *c = s->c;
@@ -669,9 +729,11 @@ static void key_focus(struct surface *s, bool on)
         keyboard_send(c, 1, v, 2, "", 0);   /* enter, with no keys held */
         c->key_focus = s->id;
         send_mods(c, 0);
+        ti_focus(c, s->id, true);
     } else if (!on && c->key_focus == s->id) {
         uint32_t v[2] = { next_serial++, s->id };
         keyboard_send(c, 2, v, 2, NULL, 0);
+        ti_focus(c, s->id, false);
         c->key_focus = 0;
     }
 }
@@ -679,8 +741,12 @@ static void key_focus(struct surface *s, bool on)
 static void key_event(struct surface *s, const struct dw_ev_key *k)
 {
     struct client *c = s->c;
-    if (!k->code || k->code > 255) return;  /* committed Hangul text has no key: text input comes later */
     if (c->key_focus != s->id) key_focus(s, true);
+    if (!k->code) {                         /* text dwin's input method committed (a Hangul syllable) */
+        if (k->down && k->text[0]) ti_text(c, NULL, k->text);
+        return;
+    }
+    if (k->code > 255) return;
     uint32_t mods = xkb_mods(k->mods);
     if (mods != c->mods_sent) send_mods(c, mods);
     uint32_t v[4] = { next_serial++, now_ms(), k->code, k->down ? 1u : 0u };
@@ -972,6 +1038,33 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             par->nkids++;
         }
         return;                             /* set_sync, set_desync: commits apply at once either way */
+    }
+    case T_TIM:
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) {                 /* get_text_input(id, seat) */
+            uint32_t tid = a_u(a);
+            a_u(a);
+            struct text_input *t = calloc(1, sizeof *t);
+            if (!t || a->bad || !new_obj(c, tid, T_TI, 1, t)) { free(t); return; }
+            if (c->key_focus) {
+                msg_start(&m, tid, 0);      /* enter */
+                put_u(&m, c->key_focus);
+                msg_send(c, &m);
+            }
+        }
+        return;
+    case T_TI: {
+        struct text_input *t = o->p;
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) { t->pending_enable = true; t->pending_disable = false; }
+        else if (op == 2) { t->pending_disable = true; t->pending_enable = false; }
+        else if (op == 7) {                 /* commit */
+            t->commits++;
+            if (t->pending_enable) t->enabled = true;
+            if (t->pending_disable) t->enabled = false;
+            t->pending_enable = t->pending_disable = false;
+        }
+        return;                             /* surrounding text, content type, cursor rectangle */
     }
     case T_POPUP: {
         struct surface *k = o->p;
@@ -1277,6 +1370,13 @@ static void dwin_event(const dw_event *ev)
     switch (ev->type) {
     case DW_EV_MOUSE: mouse_event(s, &ev->u.mouse); break;
     case DW_EV_KEY: key_event(s, &ev->u.key); break;
+    case DW_EV_PREEDIT: {
+        char t[8] = { 0 };
+        if (ev->u.preedit.cp) put_utf8_cp(t, ev->u.preedit.cp);
+        if (s->c->key_focus != s->id) key_focus(s, true);
+        ti_text(s->c, t, NULL);
+        break;
+    }
     case DW_EV_FOCUS: key_focus(s, ev->u.focus.focused); break;
     case DW_EV_RESIZE:
         /* the window's picture is already the new size (dwin.c); ask for a matching buffer */

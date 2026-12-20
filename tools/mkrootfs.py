@@ -214,6 +214,13 @@ def main():
                   "/etc/magic", "/etc/ld.so.conf.d/x86_64-linux-gnu.conf", "/etc/ld.so.conf.d/libc.conf",
                   "/etc/gitconfig", "/etc/protocols", "/etc/services", "/etc/mime.types"):
             st.copy(f)
+        # Caches Debian's triggers write, not in any package: GTK finds its
+        # input method modules (im-wayland: text input on Wayland, Hangul from
+        # dwin) and gdk-pixbuf its image loaders through them.
+        for f in ("/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules.cache",
+                  "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"):
+            if os.path.exists(f) and os.path.isdir(st.dest(os.path.dirname(f))):
+                st.copy(f)
         for name, text in ETC.items():
             p = st.dest("/etc/" + name)
             if os.path.lexists(p):
