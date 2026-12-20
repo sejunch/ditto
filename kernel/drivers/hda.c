@@ -720,7 +720,10 @@ static int hda_probe(struct pci_dev *d)
     for (int a = 0; a < 15 && found < 0; a++)
         if ((codecs & (1u << a)) && probe_codec(h, a)) found = a;
     if (found < 0) {
-        printk("hda: %04x:%04x 아날로그 출력이 있는 코덱이 없음 (코덱 %#x)\n", d->vendor, d->device, codecs);
+        /* QEMU's -device intel-hda alone is a controller with no codec on
+           its link: the sound needs -device hda-output (or hda-duplex). */
+        printk("hda: %04x:%04x 아날로그 출력이 있는 코덱이 없음 (코덱 %#x)%s\n", d->vendor, d->device, codecs,
+               codecs ? "" : " - 링크에 코덱이 하나도 없습니다 (QEMU라면 -device hda-output을 함께 넣으세요)");
         goto fail;
     }
 
