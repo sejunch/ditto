@@ -8,7 +8,8 @@
  * colour (blue unless -c), animates a white bar across the top with
  * frame callbacks, turns orange while the left button is held, reports
  * the keymap and the keys it gets ("wltest: key 30 down") and the text
- * input method's strings ("wltest: commit \"한\""), follows
+ * input method's strings ("wltest: commit \"한\""), asks for the text
+ * cursor over its window (wp_cursor_shape_v1), follows
  * the size the compositor configures, and ends when the window is
  * closed.  What happens is written to standard error, one line each:
  * "wltest: configured WxH", "wltest: frame N", "wltest: button down".
@@ -30,7 +31,7 @@
 
 static int sock = -1;
 static uint32_t next_id = 2;
-static uint32_t registry, compositor, shm, wm_base, seat, pointer, keyboard, tim, ti, surface, xdg, toplevel, pool, buffer, frame_cb;
+static uint32_t registry, compositor, shm, wm_base, seat, pointer, keyboard, tim, ti, csm, csd, surface, xdg, toplevel, pool, buffer, frame_cb;
 static int width = 320, height = 200, want_w, want_h;
 static uint32_t colour = 0x2563EB;
 static bool pressed, configured, waiting_frame, closed;
@@ -144,6 +145,7 @@ static void event(uint32_t obj, uint16_t op, const uint32_t *a, int n)
         else if (!strcmp(iface, "xdg_wm_base")) wl_bind(name, iface, 1, wm_base = next_id++);
         else if (!strcmp(iface, "wl_seat")) wl_bind(name, iface, version < 5 ? version : 5, seat = next_id++);
         else if (!strcmp(iface, "zwp_text_input_manager_v3")) wl_bind(name, iface, 1, tim = next_id++);
+        else if (!strcmp(iface, "wp_cursor_shape_manager_v1")) wl_bind(name, iface, 1, csm = next_id++);
         return;
     }
     if (obj == wm_base && op == 0) { req1(wm_base, 3, a[0]); return; }    /* ping -> pong */
@@ -191,6 +193,16 @@ static void event(uint32_t obj, uint16_t op, const uint32_t *a, int n)
         waiting_frame = false;
         if (frames_done <= 3 || frames_done % 60 == 0) fprintf(stderr, "wltest: frame %d\n", frames_done);
         draw();
+        return;
+    }
+    if (obj == pointer && op == 0 && csm) { /* enter: ask for the text cursor, by name */
+        if (!csd) {
+            csd = next_id++;
+            uint32_t g[2] = { csd, pointer };
+            req(csm, 1, 2, g, -1);
+        }
+        uint32_t sh[2] = { a[0], 9 };
+        req(csd, 1, 2, sh, -1);
         return;
     }
     if (obj == pointer && op == 3) {        /* button(serial, time, button, state) */

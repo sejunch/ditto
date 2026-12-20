@@ -140,6 +140,12 @@ void dw_set_title(dw_window *w, const char *title)
     send_with_fd(&t, sizeof t, -1);
 }
 
+void dw_set_cursor(dw_window *w, uint32_t shape)
+{
+    struct dw_cursor m = { { DW_CURSOR, w->id }, shape };
+    send_with_fd(&m, sizeof m, -1);
+}
+
 void dw_destroy(dw_window *w)
 {
     struct dw_head d = { DW_DESTROY, w->id };

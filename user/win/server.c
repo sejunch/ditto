@@ -142,6 +142,7 @@ struct window {
     char title[DW_TITLE_MAX];
     bool minimized, maximized;
     rect saved;                 /* where it was before maximizing */
+    uint32_t cursor;            /* DW_CURSOR_* over its picture */
 };
 
 static struct deck clients = DECK_INIT(clients);
@@ -623,7 +624,32 @@ static const char *const arrow[] = {
 #define ARROW_W 12
 #define ARROW_H 19
 
-static rect pointer_rect(void) { return mkrect(px_, py_, ARROW_W, ARROW_H); }
+static const char *const ibeam[] = {
+    "XXX XXX", "X..X..X", "XXX.XXX", "  X.X  ", "  X.X  ", "  X.X  ", "  X.X  ", "  X.X  ", "  X.X  ",
+    "  X.X  ", "  X.X  ", "  X.X  ", "  X.X  ", "  X.X  ", "XXX.XXX", "X..X..X", "XXX XXX",
+};
+
+static const char *const hand[] = {
+    "    XX      ", "   X..X     ", "   X..X     ", "   X..X     ", "   X..XXX   ", "   X..X..XX ",
+    "XX X..X..X.X", "X..X.......X", " X.........X", "  X........X", "  X.......X ", "   X......X ",
+    "   X......X ", "    X....X  ", "    XXXXXX  ",
+};
+
+static const struct shape {
+    const char *const *rows;
+    int w, h, hx, hy;           /* size and the point that points */
+} shapes[] = {
+    [DW_CURSOR_ARROW] = { arrow, ARROW_W, ARROW_H, 0, 0 },
+    [DW_CURSOR_TEXT] = { ibeam, 7, 17, 3, 8 },
+    [DW_CURSOR_HAND] = { hand, 12, 15, 4, 0 },
+};
+static uint32_t shape_now;      /* DW_CURSOR_* drawn now */
+
+static rect pointer_rect(void)
+{
+    const struct shape *s = &shapes[shape_now];
+    return mkrect(px_ - s->hx, py_ - s->hy, s->w, s->h);
+}
 
 /* 0x00RRGGBB in the screen's own layout. */
 static uint32_t to_screen(uint32_t c)
@@ -664,10 +690,14 @@ static void convert_rect(rect r)
 /* Draw the pointer straight onto the screen, within r. */
 static void draw_pointer(rect r)
 {
-    rect p = rect_and(pointer_rect(), r);
+    const struct shape *s = &shapes[shape_now];
+    rect all = pointer_rect();
+    rect p = rect_and(all, r);
     for (int y = p.y; y < p.y + p.h; y++)
         for (int x = p.x; x < p.x + p.w; x++) {
-            char c = arrow[y - py_][x - px_];
+            const char *row = s->rows[y - all.y];
+            int i = x - all.x;
+            char c = i < (int)strlen(row) ? row[i] : ' ';
             if (c == 'X') put_pixel(x, y, 0x000000);
             else if (c == '.') put_pixel(x, y, 0xffffff);
         }
@@ -698,6 +728,7 @@ static bool key_drawn;
  * way too and count the pixels that differ, so a test can show the fast
  * way draws exactly the same picture. */
 static bool verify_fast;
+static bool compose_fast(rect r, rect *rest, int *nrest);
 static uint64_t st_wrong;
 static void compose_slow(rect r);
 
@@ -715,6 +746,20 @@ static void check_fast(rect r)
     for (int y = 0; y < r.h; y++)
         memcpy(saved + (size_t)y * r.w, back.px + (long)(r.y + y) * back.stride + r.x, (size_t)r.w * 4);
     compose_slow(r);
+    uint64_t wrong = 0;
+    for (int y = 0; y < r.h; y++)
+        for (int x = 0; x < r.w; x++)
+            if (saved[(size_t)y * r.w + x] != back.px[(long)(r.y + y) * back.stride + r.x + x]) wrong++;
+    if (!wrong) return;
+    /* The program may have drawn its next frame in between (its picture is
+     * shared memory): keep the slow picture and do the fast way once more
+     * right after it; only what still differs counts. */
+    for (int y = 0; y < r.h; y++)
+        memcpy(saved + (size_t)y * r.w, back.px + (long)(r.y + y) * back.stride + r.x, (size_t)r.w * 4);
+    rect rest[2];
+    int nrest;
+    if (!compose_fast(r, rest, &nrest)) return;
+    for (int i = 0; i < nrest; i++) compose_slow(rest[i]);
     for (int y = 0; y < r.h; y++)
         for (int x = 0; x < r.w; x++)
             if (saved[(size_t)y * r.w + x] != back.px[(long)(r.y + y) * back.stride + r.x + x]) st_wrong++;
@@ -1528,6 +1573,12 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
         damage_add(mkrect(0, H - BAR_H, W, BAR_H));
         break;
     }
+    case DW_CURSOR: {
+        const struct dw_cursor *m = buf;
+        if (n < sizeof *m || !w) break;
+        w->cursor = m->shape;
+        break;
+    }
     case DW_DESTROY:
         if (w) {
             if (grab == w) grab = NULL;
@@ -1602,6 +1653,21 @@ static void update_clock(void)
 }
 
 /* ---- start and stop ---- */
+
+/* The pointer takes the shape the window under it asked for (DW_CURSOR),
+ * over its picture only; the arrow anywhere else and while dragging. */
+static void update_shape(void)
+{
+    struct window *w = window_at(px_, py_);
+    uint32_t want = DW_CURSOR_ARROW;
+    if (w && drag_mode == NONE && in_picture(w, px_, py_) && w->cursor < sizeof shapes / sizeof shapes[0] &&
+        !(menu_open && rect_has(launcher_extent(), px_, py_)))
+        want = w->cursor;
+    if (want == shape_now) return;
+    damage_add(pointer_rect());
+    shape_now = want;
+    damage_add(pointer_rect());
+}
 
 static void restore(void)
 {
@@ -1777,6 +1843,7 @@ int main(int argc, char **argv)
                 if (p[3 + i].revents) read_client(cs[i]);
         }
         update_clock();
+        update_shape();
         flush_screen();
     }
     restore();

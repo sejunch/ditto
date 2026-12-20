@@ -9,7 +9,9 @@ checks, on screen dumps and on what the two print to the serial line:
 the window opens at its place with the program's colour, frame callbacks
 keep coming (the program animates), holding the mouse button in it
 reaches the program (it turns orange) and letting go too, the keyboard
-comes with an XKB keymap and a key typed reaches the window, Hangul typed
+comes with an XKB keymap and a key typed reaches the window, the text
+cursor the program asks for shows over its picture (the arrow elsewhere),
+Hangul typed
 after the 한/영 switch arrives as text input (preedit, then commit), resizing the
 window by its corner gives the program a configure with the new size and
 the new picture fills the window, and the window's X closes it
@@ -92,6 +94,10 @@ def main():
             check("program_animates_on_frame_callbacks", ok, ["%.1f s" % (time.time() - t0)])
 
             p.to(*mid)
+            time.sleep(1)
+            q = wt.pixels(m)
+            # 6 rows below the point: the I-beam's white stem, where the arrow has its black edge
+            check("text_cursor_over_the_window", min(q(mid[0], mid[1] + 6)) > 200, [q(mid[0], mid[1] + 6)])
             m.cmd("mouse_button 1")
             ok = wait(lambda: "wltest: button down" in serial(), 5)
             check("mouse_button_reaches_the_program", ok, serial().splitlines()[-3:])
@@ -128,6 +134,11 @@ def main():
             ok = wait(lambda: wt.near(wt.pixels(m)(*far), BLUE, 10), 5)
             check("bigger_picture_fills_the_window", ok, [far, wt.pixels(m)(*far)])
 
+            p.to(WIN[0] + nw - 21, WIN[1] - 16)
+            time.sleep(0.5)
+            q = wt.pixels(m)
+            check("arrow_over_the_title_bar", max(q(WIN[0] + nw - 21, WIN[1] - 16 + 6)) < 60,
+                  [q(WIN[0] + nw - 21, WIN[1] - 16 + 6)])
             p.click(WIN[0] + nw - 21, WIN[1] - 16)
             ok = wait(lambda: "wltest: closed" in serial(), 10)
             check("close_button_closes_the_program", ok, serial().splitlines()[-3:])

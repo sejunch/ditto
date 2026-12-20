@@ -28,7 +28,10 @@
  * Hangul: dwin composes it (한/영 key) and dwl hands the syllable being
  * composed and each finished one to the focused window's enabled
  * zwp_text_input_v3 as preedit and commit strings (GTK and Firefox use it).
- * Not yet: clipboard transfers, cursor shapes.
+ * Cursor shapes come by name (wp_cursor_shape_v1: text and pointer become
+ * dwin's I-beam and hand); cursors drawn by the program (wl_pointer
+ * .set_cursor) are not shown: dwin's arrow stays.
+ * Not yet: clipboard transfers.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -56,7 +59,7 @@ enum {
     T_NONE, T_DISPLAY, T_REGISTRY, T_CALLBACK, T_COMPOSITOR, T_SURFACE, T_REGION, T_SHM, T_POOL,
     T_BUFFER, T_OUTPUT, T_SEAT, T_POINTER, T_KEYBOARD, T_WM_BASE, T_XDG_SURFACE, T_TOPLEVEL,
     T_POSITIONER, T_DDM, T_DATA_DEVICE, T_DATA_SOURCE, T_DECO_MGR, T_DECO, T_SUBCOMPOSITOR, T_SUBSURFACE,
-    T_POPUP, T_TIM, T_TI,
+    T_POPUP, T_TIM, T_TI, T_CSM, T_CSD,
 };
 
 /* zwp_text_input_v3: Hangul (and any text dwin's input method commits) */
@@ -292,6 +295,8 @@ static void pool_put(struct pool *p)
 
 static void present(struct surface *root, int x0, int y0, int x1, int y1);
 
+static struct surface *find_surface(struct client *c, uint32_t id);
+
 static struct surface *root_of(struct surface *s)
 {
     while (s->parent) s = s->parent;
@@ -376,6 +381,8 @@ static const struct global {
     { "wl_subcompositor", T_SUBCOMPOSITOR, 1 },
     /* dwin composes Hangul; programs get the syllables as text */
     { "zwp_text_input_manager_v3", T_TIM, 1 },
+    /* cursor shapes by name (Firefox): text, pointer; dwin draws them */
+    { "wp_cursor_shape_manager_v1", T_CSM, 1 },
 };
 #define NGLOBALS (int)(sizeof globals / sizeof globals[0])
 
@@ -1039,6 +1046,26 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
         }
         return;                             /* set_sync, set_desync: commits apply at once either way */
     }
+    case T_CSM:
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) {                 /* get_pointer(id, wl_pointer) */
+            uint32_t did = a_u(a);
+            a_u(a);
+            if (!a->bad) new_obj(c, did, T_CSD, 1, NULL);
+        }
+        return;                             /* get_tablet_tool_v2: no tablets */
+    case T_CSD:
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) {                 /* set_shape(serial, shape) */
+            a_u(a);
+            uint32_t shape = a_u(a);
+            struct surface *f = find_surface(c, c->pointer_focus);
+            struct surface *r = f ? root_of(f) : NULL;
+            /* cursor-shape-v1: pointer 4, text 9, vertical_text 10; the rest is the arrow */
+            uint32_t dw = shape == 9 || shape == 10 ? DW_CURSOR_TEXT : shape == 4 ? DW_CURSOR_HAND : DW_CURSOR_ARROW;
+            if (r && r->win) dw_set_cursor(r->win, dw);
+        }
+        return;
     case T_TIM:
         if (op == 0) destroy_obj(c, id);
         else if (op == 1) {                 /* get_text_input(id, seat) */

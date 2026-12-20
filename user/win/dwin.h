@@ -48,6 +48,7 @@ dw_window *dw_create(int w, int h, const char *title, uint32_t flags);
 dw_window *dw_create_at(int x, int y, int w, int h, const char *title, uint32_t flags);
 void dw_damage(dw_window *w, rect r);
 void dw_set_title(dw_window *w, const char *title);
+void dw_set_cursor(dw_window *w, uint32_t shape);   /* DW_CURSOR_* */
 void dw_destroy(dw_window *w);
 
 /* Wait up to timeout_ms (-1 forever) for an event: 1 got one, 0 timed

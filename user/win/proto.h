@@ -39,6 +39,16 @@ enum {
     DW_DAMAGE,                  /* part of the picture changed */
     DW_TITLE,
     DW_DESTROY,
+    DW_CURSOR,                  /* the pointer's shape over the picture */
+};
+
+#define DW_CURSOR_ARROW 0
+#define DW_CURSOR_TEXT  1       /* an I-beam, over text */
+#define DW_CURSOR_HAND  2       /* a pointing hand, over links */
+
+struct dw_cursor {
+    struct dw_head hd;
+    uint32_t shape;
 };
 
 #define DW_NORESIZE 0x1         /* the user cannot resize it */
