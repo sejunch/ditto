@@ -20,8 +20,12 @@
  * server decoration manager (always server-side: dwin draws the title bar).
  * The keyboard comes with the US XKB keymap in /etc/dwl-keymap.xkb; keys go
  * to the window with the focus, and dwin repeats them (repeat_info 0).
- * Not yet: Hangul (text-input), subsurfaces, popups, clipboard
- * transfers, cursor shapes.
+ * Subsurfaces (wl_subcompositor) and popups (menus) are drawn into their
+ * toplevel's window, popups placed below their anchor and kept inside the
+ * window; the pointer goes to the topmost surface under it that takes
+ * input, and a click outside the open menus closes them.  Subsurface
+ * commits apply at once (no synchronized mode).
+ * Not yet: Hangul (text-input), clipboard transfers, cursor shapes.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -48,8 +52,11 @@
 enum {
     T_NONE, T_DISPLAY, T_REGISTRY, T_CALLBACK, T_COMPOSITOR, T_SURFACE, T_REGION, T_SHM, T_POOL,
     T_BUFFER, T_OUTPUT, T_SEAT, T_POINTER, T_KEYBOARD, T_WM_BASE, T_XDG_SURFACE, T_TOPLEVEL,
-    T_POSITIONER, T_DDM, T_DATA_DEVICE, T_DATA_SOURCE, T_DECO_MGR, T_DECO,
+    T_POSITIONER, T_DDM, T_DATA_DEVICE, T_DATA_SOURCE, T_DECO_MGR, T_DECO, T_SUBCOMPOSITOR, T_SUBSURFACE,
+    T_POPUP,
 };
+
+#define MAX_KIDS 16
 
 struct pool {
     int refs;
@@ -81,7 +88,26 @@ struct surface {
     uint32_t serial;
     char title[DW_TITLE_MAX];
     dw_window *win;
+    /* what it shows: its last committed buffer, copied (programs reuse buffers) */
+    uint32_t *img;
+    int iw, ih;
+    /* subsurfaces and popups are drawn into their root's window */
+    struct surface *parent;
+    struct surface *kids[MAX_KIDS];
+    int nkids;
+    int sx, sy;                     /* position in the parent */
+    bool input_none;                /* an empty input region: the pointer passes through */
+    uint32_t popup;                 /* its xdg_popup, 0 for none */
+    int gx, gy, gw, gh;             /* xdg window geometry (gw 0: all of it): shadows outside it are cut */
+    int win_gx, win_gy;             /* where the window's (0, 0) is in the surface, as last shown */
+    bool fitted;                    /* asked once to fit the screen */
 };
+
+/* A region: only whether anything was added (input regions: all or nothing). */
+struct region { bool empty; };
+
+/* A positioner: the parts a menu needs. */
+struct positioner { int w, h, ax, ay, aw, ah, ox, oy; uint32_t anchor; };
 
 struct obj {
     uint8_t type;
@@ -255,8 +281,38 @@ static void pool_put(struct pool *p)
     free(p);
 }
 
+static void present(struct surface *root, int x0, int y0, int x1, int y1);
+
+static struct surface *root_of(struct surface *s)
+{
+    while (s->parent) s = s->parent;
+    return s;
+}
+
+/* Take a subsurface or popup out of its parent's window. */
+static void unparent(struct surface *s)
+{
+    struct surface *p = s->parent;
+    if (!p) return;
+    for (int i = 0; i < p->nkids; i++)
+        if (p->kids[i] == s) {
+            memmove(&p->kids[i], &p->kids[i + 1], (size_t)(p->nkids - i - 1) * sizeof p->kids[0]);
+            p->nkids--;
+            break;
+        }
+    s->parent = NULL;
+    struct surface *r = root_of(p);
+    present(r, 0, 0, r->iw, r->ih);
+}
+
 static void surface_free(struct client *c, struct surface *s)
 {
+    unparent(s);
+    for (int i = 0; i < s->nkids; i++) s->kids[i]->parent = NULL;
+    s->nkids = 0;
+    free(s->img);
+    for (uint32_t i = 1; i < MAX_OBJS; i++)     /* its subsurface or popup object forgets it */
+        if ((c->obj[i].type == T_SUBSURFACE || c->obj[i].type == T_POPUP) && c->obj[i].p == s) c->obj[i].p = NULL;
     if (s->win) dw_destroy(s->win);
     if (c->pointer_focus == s->id) c->pointer_focus = 0;
     if (c->key_focus == s->id) c->key_focus = 0;
@@ -280,6 +336,10 @@ static void destroy_obj(struct client *c, uint32_t id)
         break;
     }
     case T_SURFACE: surface_free(c, o->p); break;
+    case T_REGION: case T_POSITIONER: free(o->p); break;
+    case T_SUBSURFACE: case T_POPUP:
+        if (o->p) unparent(o->p);
+        break;
     default: break;
     }
     *o = (struct obj){ 0 };
@@ -303,6 +363,8 @@ static const struct global {
     /* KDE's protocol for server-side decorations, the one GTK 3 knows:
      * dwin draws the title bar, so programs leave theirs out */
     { "org_kde_kwin_server_decoration_manager", T_DECO_MGR, 1 },
+    /* Firefox draws its content in a subsurface */
+    { "wl_subcompositor", T_SUBCOMPOSITOR, 1 },
 };
 #define NGLOBALS (int)(sizeof globals / sizeof globals[0])
 
@@ -390,26 +452,127 @@ static void send_configure(struct surface *s, int w, int h, bool active)
     msg_send(c, &m);
 }
 
-/* Copy the damaged part of the buffer into the window's picture. */
-static void copy_in(struct surface *s, struct buffer *b, int x0, int y0, int x1, int y1)
+/* Copy the damaged part of the buffer into the surface's own picture. */
+static void store(struct surface *s, struct buffer *b, int x0, int y0, int x1, int y1)
 {
-    surface *pic = &s->win->pic;
+    if (s->iw != b->w || s->ih != b->h || !s->img) {
+        uint32_t *n = malloc((size_t)b->w * (size_t)b->h * 4);
+        if (!n) return;
+        free(s->img);
+        s->img = n;
+        s->iw = b->w;
+        s->ih = b->h;
+        x0 = 0; y0 = 0; x1 = b->w; y1 = b->h;
+    }
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > b->w) x1 = b->w;
     if (y1 > b->h) y1 = b->h;
-    if (x1 > pic->w) x1 = pic->w;
-    if (y1 > pic->h) y1 = pic->h;
-    if (x1 <= x0 || y1 <= y0) return;
     const uint8_t *base = (const uint8_t *)b->pool->map + b->offset;
     for (int y = y0; y < y1; y++) {
         const uint32_t *src = (const uint32_t *)(base + (size_t)y * (size_t)b->stride) + x0;
-        uint32_t *dst = pic->px + (size_t)y * (size_t)pic->stride + x0;
+        uint32_t *dst = s->img + (size_t)y * (size_t)s->iw + x0;
         if (b->format == 1)
             for (int x = 0; x < x1 - x0; x++) dst[x] = src[x] | 0xFF000000u;
         else
             memcpy(dst, src, (size_t)(x1 - x0) * 4);
     }
+}
+
+/* Draw a subsurface or popup (and its own) over the window, src-over. */
+static void draw_kid(surface *pic, struct surface *k, int ox, int oy)
+{
+    if (!k->img) return;
+    int bx = ox + k->sx, by = oy + k->sy;
+    for (int y = 0; y < k->ih; y++) {
+        int py = by + y;
+        if (py < 0 || py >= pic->h) continue;
+        const uint32_t *src = k->img + (size_t)y * (size_t)k->iw;
+        uint32_t *dst = pic->px + (size_t)py * (size_t)pic->stride;
+        for (int x = 0; x < k->iw; x++) {
+            int px = bx + x;
+            if (px < 0 || px >= pic->w) continue;
+            uint32_t sp = src[x], a = sp >> 24;
+            if (a == 0xFF) dst[px] = sp;
+            else if (a) {
+                uint32_t dp = dst[px], na = 255 - a;
+                uint32_t r = ((sp >> 16 & 255) * 255 + (dp >> 16 & 255) * na) / 255;
+                uint32_t g = ((sp >> 8 & 255) * 255 + (dp >> 8 & 255) * na) / 255;
+                uint32_t bl = ((sp & 255) * 255 + (dp & 255) * na) / 255;
+                dst[px] = 0xFF000000u | (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (bl > 255 ? 255 : bl);
+            }
+        }
+    }
+    for (int i = 0; i < k->nkids; i++) draw_kid(pic, k->kids[i], bx, by);
+}
+
+/* Put a toplevel's picture, with its subsurfaces and popups, on the screen:
+ * the part x0..x1, y0..y1 when it has none (the fast way for a game),
+ * all of it when it has. */
+static void present(struct surface *s, int x0, int y0, int x1, int y1)
+{
+    struct client *c = s->c;
+    if (!s->toplevel) return;
+    if (!s->img) {
+        if (s->win) { dw_destroy(s->win); s->win = NULL; }
+        return;
+    }
+    /* The window is the window geometry: a program's own shadows around it stay out. */
+    int gx = 0, gy = 0, ww = s->iw, wh = s->ih;
+    if (s->gw > 0 && s->gh > 0) {
+        gx = s->gx < 0 ? 0 : s->gx;
+        gy = s->gy < 0 ? 0 : s->gy;
+        ww = s->gw;
+        wh = s->gh;
+        if (gx + ww > s->iw) ww = s->iw - gx;
+        if (gy + wh > s->ih) wh = s->ih - gy;
+        if (ww <= 0 || wh <= 0) { gx = gy = 0; ww = s->iw; wh = s->ih; }
+    }
+    if (s->win && (s->win->pic.w != ww || s->win->pic.h != wh)) {
+        /* a size of its own choosing: a new window (dwin sizes windows) */
+        dw_destroy(s->win);
+        s->win = NULL;
+    }
+    bool all = s->nkids > 0;
+    if (!s->win) {
+        s->win = dw_create(ww, wh, s->title[0] ? s->title : "Wayland", 0);
+        if (!s->win) {
+            post_error(c, s->id, 0, "dwl: no window");
+            return;
+        }
+        s->win->user = s;
+        all = true;
+        fprintf(stderr, "dwl: 창 \"%s\" %dx%d\n", s->title[0] ? s->title : "Wayland", ww, wh);
+        /* Bigger than the screen (Firefox's first guess on a small one): ask for a size that fits. */
+        int fw = screen_w - 40, fh = screen_h - 44 - 32 - 40;
+        if (!s->fitted && (ww > fw || wh > fh)) {
+            s->fitted = true;
+            send_configure(s, ww > fw ? fw : ww, wh > fh ? fh : wh, true);
+        }
+        uint32_t out = find_output(c);
+        if (out && !s->entered_output) {
+            struct msg m;
+            msg_start(&m, s->id, 0);        /* wl_surface.enter */
+            put_u(&m, out);
+            msg_send(c, &m);
+            s->entered_output = true;
+        }
+    }
+    s->win_gx = gx;
+    s->win_gy = gy;
+    surface *pic = &s->win->pic;
+    /* from the surface's coordinates to the window's */
+    if (all) { x0 = 0; y0 = 0; x1 = ww; y1 = wh; }
+    else { x0 -= gx; x1 -= gx; y0 -= gy; y1 -= gy; }
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > ww) x1 = ww;
+    if (y1 > wh) y1 = wh;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int y = y0; y < y1; y++)
+        memcpy(pic->px + (size_t)y * (size_t)pic->stride + x0,
+               s->img + (size_t)(y + gy) * (size_t)s->iw + gx + x0, (size_t)(x1 - x0) * 4);
+    for (int i = 0; i < s->nkids; i++) draw_kid(pic, s->kids[i], -gx, -gy);
     dw_damage(s->win, mkrect(x0, y0, x1 - x0, y1 - y0));
 }
 
@@ -420,53 +583,34 @@ static void commit(struct surface *s)
         frames[nframes++] = (typeof(frames[0])){ c, s->frames[i] };
     s->nframes = 0;
 
-    if (s->toplevel && !s->configured) {
+    if ((s->toplevel || s->popup) && !s->configured) {
         /* the first commit, without a buffer: the program waits to be told its size */
         s->configured = true;
-        send_configure(s, 0, 0, true);
+        if (s->toplevel) send_configure(s, 0, 0, true);
     }
-    struct buffer *b = s->pending;
     if (!s->attached) {
         s->dx1 = s->dx0;
         return;
     }
     s->attached = false;
-    if (!b || !s->toplevel) {
-        if (!b && s->win) {                 /* a null buffer unmaps it */
-            dw_destroy(s->win);
-            s->win = NULL;
-        }
-        s->dx1 = s->dx0;
-        return;
-    }
+    struct buffer *b = s->pending;
     int x0 = s->dx0, y0 = s->dy0, x1 = s->dx1, y1 = s->dy1;
-    if (s->win && (s->win->pic.w != b->w || s->win->pic.h != b->h)) {
-        /* a size of its own choosing: a new window (dwin sizes windows) */
-        dw_destroy(s->win);
-        s->win = NULL;
-    }
-    if (!s->win) {
-        s->win = dw_create(b->w, b->h, s->title[0] ? s->title : "Wayland", 0);
-        if (!s->win) {
-            post_error(c, s->id, 0, "dwl: no window");
-            return;
-        }
-        s->win->user = s;
-        x0 = 0; y0 = 0; x1 = b->w; y1 = b->h;
-        uint32_t out = find_output(c);
-        if (out && !s->entered_output) {
-            struct msg m;
-            msg_start(&m, s->id, 0);        /* wl_surface.enter */
-            put_u(&m, out);
-            msg_send(c, &m);
-            s->entered_output = true;
-        }
-    }
-    if (x1 > x0 && y1 > y0) copy_in(s, b, x0, y0, x1, y1);
     s->dx1 = s->dx0;
-    struct msg m;
-    msg_start(&m, b->id, 0);                /* wl_buffer.release: copied */
-    msg_send(c, &m);
+    if (b) {
+        bool fresh = !s->img || s->iw != b->w || s->ih != b->h;
+        store(s, b, x0, y0, x1, y1);
+        if (fresh) { x0 = 0; y0 = 0; x1 = b->w; y1 = b->h; }
+        struct msg m;
+        msg_start(&m, b->id, 0);            /* wl_buffer.release: copied */
+        msg_send(c, &m);
+    } else {                                /* a null buffer unmaps it */
+        free(s->img);
+        s->img = NULL;
+        s->iw = s->ih = 0;
+    }
+    struct surface *r = root_of(s);
+    if (r == s) present(s, x0, y0, x1, y1);
+    else present(r, 0, 0, r->iw, r->ih);
 }
 
 /* ---- the keyboard ---- */
@@ -640,11 +784,19 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             s->c = c;
             s->id = sid;
         } else if (op == 1) {               /* create_region */
-            new_obj(c, a_u(a), T_REGION, 1, NULL);
+            struct region *r = calloc(1, sizeof *r);
+            if (!r) return;
+            r->empty = true;
+            if (!new_obj(c, a_u(a), T_REGION, 1, r)) free(r);
         }
         return;
     case T_REGION:
-        if (op == 0) destroy_obj(c, id);   /* add and subtract: regions are not used */
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) {                 /* add */
+            a_i(a); a_i(a);
+            int w = a_i(a), h = a_i(a);
+            if (w > 0 && h > 0) ((struct region *)o->p)->empty = false;
+        }
         return;
     case T_SURFACE: {
         struct surface *s = o->p;
@@ -670,8 +822,13 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             if (s->nframes < 16) s->frames[s->nframes++] = cb;
             break;
         }
+        case 5: {                           /* set_input_region */
+            struct obj *ro = get(c, a_u(a), T_REGION);
+            s->input_none = ro && ((struct region *)ro->p)->empty;
+            break;
+        }
         case 6: commit(s); break;
-        default: break;                     /* regions, transform, scale, offset: accepted */
+        default: break;                     /* opaque region, transform, scale, offset: accepted */
         }
         return;
     }
@@ -751,7 +908,10 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
         return;                             /* set_cursor: Ditto's pointer stays */
     case T_WM_BASE:
         if (op == 0) destroy_obj(c, id);
-        else if (op == 1) new_obj(c, a_u(a), T_POSITIONER, 1, NULL);
+        else if (op == 1) {
+            struct positioner *ps = calloc(1, sizeof *ps);
+            if (ps && !new_obj(c, a_u(a), T_POSITIONER, 1, ps)) free(ps);
+        }
         else if (op == 2) {                 /* get_xdg_surface */
             uint32_t xid = a_u(a), sid = a_u(a);
             struct obj *so = get(c, sid, T_SURFACE);
@@ -760,9 +920,67 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             ((struct surface *)so->p)->xdg = xid;
         }
         return;                             /* pong */
-    case T_POSITIONER:
+    case T_POSITIONER: {
+        struct positioner *ps = o->p;
         if (op == 0) destroy_obj(c, id);
+        else if (op == 1) { ps->w = a_i(a); ps->h = a_i(a); }
+        else if (op == 2) { ps->ax = a_i(a); ps->ay = a_i(a); ps->aw = a_i(a); ps->ah = a_i(a); }
+        else if (op == 3) ps->anchor = a_u(a);
+        else if (op == 6) { ps->ox = a_i(a); ps->oy = a_i(a); }
         return;
+    }
+    case T_SUBCOMPOSITOR:
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1) {                 /* get_subsurface(id, surface, parent) */
+            uint32_t nid = a_u(a);
+            struct obj *so = get(c, a_u(a), T_SURFACE), *po = get(c, a_u(a), T_SURFACE);
+            if (a->bad || !so || !po || so == po) { post_error(c, id, 0, "get_subsurface: bad surfaces"); return; }
+            struct surface *k = so->p, *par = po->p;
+            if (k->parent || par->nkids >= MAX_KIDS || root_of(par) == k) {
+                post_error(c, id, 0, "get_subsurface: already a subsurface");
+                return;
+            }
+            if (!new_obj(c, nid, T_SUBSURFACE, 1, k)) return;
+            k->parent = par;
+            k->sx = k->sy = 0;
+            par->kids[par->nkids++] = k;
+        }
+        return;
+    case T_SUBSURFACE: {
+        struct surface *k = o->p;
+        if (op == 0) destroy_obj(c, id);
+        else if (op == 1 && k) {            /* set_position: kept for the parent's next commit */
+            k->sx = a_i(a);
+            k->sy = a_i(a);
+        } else if ((op == 2 || op == 3) && k && k->parent) {
+            /* place_above / place_below a sibling or the parent: kids are drawn in order */
+            struct obj *sib = get(c, a_u(a), T_SURFACE);
+            struct surface *par = k->parent;
+            if (!sib) return;
+            int at = -1, me = -1;
+            for (int i = 0; i < par->nkids; i++) {
+                if (par->kids[i] == sib->p) at = i;
+                if (par->kids[i] == k) me = i;
+            }
+            if (me < 0) return;
+            memmove(&par->kids[me], &par->kids[me + 1], (size_t)(par->nkids - me - 1) * sizeof par->kids[0]);
+            par->nkids--;
+            if (at > me) at--;
+            int pos = sib->p == par ? 0 : at < 0 ? par->nkids : op == 2 ? at + 1 : at;
+            memmove(&par->kids[pos + 1], &par->kids[pos], (size_t)(par->nkids - pos) * sizeof par->kids[0]);
+            par->kids[pos] = k;
+            par->nkids++;
+        }
+        return;                             /* set_sync, set_desync: commits apply at once either way */
+    }
+    case T_POPUP: {
+        struct surface *k = o->p;
+        if (op == 0) {
+            if (k) k->popup = 0;
+            destroy_obj(c, id);
+        }
+        return;                             /* grab, reposition */
+    }
     case T_DDM:                             /* the clipboard: objects, no transfers yet */
         if (op == 0) new_obj(c, a_u(a), T_DATA_SOURCE, o->version, NULL);
         else if (op == 1) { uint32_t did = a_u(a); a_u(a); if (!a->bad) new_obj(c, did, T_DATA_DEVICE, o->version, NULL); }
@@ -803,10 +1021,42 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             uint32_t tid = a_u(a);
             if (a->bad || !s || !new_obj(c, tid, T_TOPLEVEL, o->version, s)) return;
             s->toplevel = tid;
-        } else if (op == 2) {
-            post_error(c, id, 0, "popups are not supported yet");
+        } else if (op == 2) {               /* get_popup(id, parent xdg_surface, positioner) */
+            uint32_t pid = a_u(a);
+            struct obj *xo = get(c, a_u(a), T_XDG_SURFACE), *po = get(c, a_u(a), T_POSITIONER);
+            if (a->bad || !s || !po || !xo || !xo->p) { post_error(c, id, 0, "get_popup: no parent"); return; }
+            struct surface *par = xo->p;
+            struct positioner *ps = po->p;
+            if (s->parent || par->nkids >= MAX_KIDS || !new_obj(c, pid, T_POPUP, o->version, s)) return;
+            /* Below the anchor rectangle by default, as menus open; then kept inside the window. */
+            int x = ps->ax + ps->ox, y = ps->ay + ps->ah + ps->oy;
+            if (ps->anchor == 1) y = ps->ay - ps->h + ps->oy;                         /* top */
+            struct surface *r = root_of(par);
+            int rx = 0, ry = 0;
+            for (struct surface *q = par; q && q != r; q = q->parent) { rx += q->sx; ry += q->sy; }
+            if (rx + x + ps->w > r->iw) x = r->iw - rx - ps->w;
+            if (ry + y + ps->h > r->ih) y = r->ih - ry - ps->h;
+            if (rx + x < 0) x = -rx;
+            if (ry + y < 0) y = -ry;
+            s->popup = pid;
+            s->parent = par;
+            /* the positioner speaks of the parent's window geometry */
+            s->sx = x + (par->gw > 0 ? par->gx : 0);
+            s->sy = y + (par->gw > 0 ? par->gy : 0);
+            par->kids[par->nkids++] = s;
+            struct msg m;
+            msg_start(&m, pid, 0);          /* xdg_popup.configure */
+            put_i(&m, x); put_i(&m, y); put_i(&m, ps->w > 0 ? ps->w : 1); put_i(&m, ps->h > 0 ? ps->h : 1);
+            msg_send(c, &m);
+            s->serial = next_serial++;
+            msg_start(&m, id, 0);           /* xdg_surface.configure */
+            put_u(&m, s->serial);
+            msg_send(c, &m);
         }
-        return;                             /* set_window_geometry, ack_configure */
+        if (op == 3 && s) {                 /* set_window_geometry: applies with the next commit */
+            s->gx = a_i(a); s->gy = a_i(a); s->gw = a_i(a); s->gh = a_i(a);
+        }
+        return;                             /* ack_configure */
     }
     case T_TOPLEVEL: {
         struct surface *s = o->p;
@@ -927,18 +1177,75 @@ static void pointer_send(struct client *c, uint16_t op, const uint32_t *v, int n
     }
 }
 
-static void mouse_event(struct surface *s, const struct dw_ev_mouse *e)
+/* Where a surface's (0, 0) is in its root's picture. */
+static void origin(struct surface *k, int *x, int *y)
 {
-    struct client *c = s->c;
+    *x = *y = 0;
+    for (; k && k->parent; k = k->parent) { *x += k->sx; *y += k->sy; }
+}
+
+/* The surface under (x, y) of s: the topmost subsurface or popup there that
+ * takes the pointer, or s itself. */
+static struct surface *hit(struct surface *s, int x, int y)
+{
+    for (int i = s->nkids - 1; i >= 0; i--) {
+        struct surface *k = s->kids[i];
+        int lx = x - k->sx, ly = y - k->sy;
+        if (!k->img || lx < 0 || ly < 0 || lx >= k->iw || ly >= k->ih) continue;
+        struct surface *h = hit(k, lx, ly);
+        if (h != k || !k->input_none) return h;
+    }
+    return s;
+}
+
+static bool in_popup(struct surface *k)
+{
+    for (; k; k = k->parent)
+        if (k->popup) return true;
+    return false;
+}
+
+/* A click outside the open menus closes them (xdg_popup.popup_done). */
+static void dismiss_popups(struct surface *s)
+{
+    for (int i = s->nkids - 1; i >= 0; i--) {
+        struct surface *k = s->kids[i];
+        dismiss_popups(k);
+        if (k->popup) {
+            struct msg m;
+            msg_start(&m, k->popup, 1);
+            msg_send(k->c, &m);
+        }
+    }
+}
+
+static struct surface *find_surface(struct client *c, uint32_t id)
+{
+    struct obj *o = get(c, id, T_SURFACE);
+    return o ? o->p : NULL;
+}
+
+static void mouse_event(struct surface *root, const struct dw_ev_mouse *e)
+{
+    struct client *c = root->c;
     if (e->kind == DW_MOUSE_LEAVE) {
-        if (c->pointer_focus == s->id) {
-            uint32_t v[2] = { next_serial++, s->id };
+        if (c->pointer_focus) {
+            uint32_t v[2] = { next_serial++, c->pointer_focus };
             pointer_send(c, 1, v, 2);
             c->pointer_focus = 0;
         }
         return;
     }
-    uint32_t fx = (uint32_t)(e->x * 256), fy = (uint32_t)(e->y * 256);
+    /* While a button is held the surface that got the press keeps the pointer. */
+    struct surface *s = NULL;
+    int ex = e->x + root->win_gx, ey = e->y + root->win_gy;     /* in the root surface */
+    struct surface *held = e->buttons && e->kind != DW_MOUSE_DOWN ? find_surface(c, c->pointer_focus) : NULL;
+    if (held && root_of(held) == root) s = held;
+    else s = hit(root, ex, ey);
+    int ox, oy;
+    origin(s, &ox, &oy);
+    uint32_t fx = (uint32_t)((ex - ox) * 256), fy = (uint32_t)((ey - oy) * 256);
+    if (e->kind == DW_MOUSE_DOWN && !in_popup(s)) dismiss_popups(root);
     if (c->pointer_focus != s->id) {
         if (c->pointer_focus) {
             uint32_t v[2] = { next_serial++, c->pointer_focus };

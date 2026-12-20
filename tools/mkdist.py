@@ -122,6 +122,7 @@ def linux_disk(out, firefox=None):
             subprocess.run(["debugfs", "-w", "-R", cmd, img], check=True, capture_output=True)
         debugfs("mkdir /ditto")
         debugfs("write %s /ditto/x.sh" % os.path.join(here, "dist", "x.sh"))
+        debugfs("write %s /ditto/wl.sh" % os.path.join(here, "dist", "wl.sh"))
         gtk = "/usr/lib/x86_64-linux-gnu/libgtk-3.so.0"
         if shutil.which("gcc") and os.path.exists(gtk):
             exe = os.path.join(tmp, "gtkhello")

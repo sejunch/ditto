@@ -101,8 +101,9 @@ Ray-Tracing Support For VMs".
   직접 만든 Wayland 프로그램(`wltest`)과, X 서버 없이 Wayland로 띄운 우분투의
   GTK 3 프로그램(창이 뜨고 단추 클릭이 닿음)으로 확인합니다. 제목 표시줄은 KDE의
   서버 장식 프로토콜로 dwin이 그립니다. 키보드는 미국 배열 XKB 키맵
-  (`tools/mkkeymap.sh`)과 함께 가고, GTK 입력 칸에 친 글자가 보입니다. 다음은
-  하위 표면과 팝업(GTK 메뉴), 커서 모양, 클립보드, 한국어 입력(text-input-v3),
-  그다음 Firefox를 Wayland로 돌리고, X 프로그램은 Xwayland로 옮깁니다.
+  (`tools/mkkeymap.sh`)과 함께 가고, GTK 입력 칸에 친 글자가 보입니다. 하위
+  표면(wl_subcompositor)과 팝업(메뉴), 창 형상(window geometry)이 들어가 Firefox가
+  X 서버 없이 Ditto 창으로 뜹니다(`firefox` 명령의 기본). 다음은 커서 모양,
+  클립보드, 한국어 입력(text-input-v3), 그다음 X 프로그램을 Xwayland로 옮깁니다.
 
   ![X 서버 없이 Wayland로 뜬 GTK 3 창](img/gtk-wayland.png)

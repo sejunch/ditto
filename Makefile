@@ -859,7 +859,7 @@ check-firefox: kernel $(DITTO_CPIO)
 
 # A Wayland program in a Ditto window through dwl (tools/wltest.py).
 check-wayland: kernel $(DITTO_CPIO)
-	@timeout 900 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+	@timeout 1500 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 check-win: kernel $(DITTO_CPIO)
 	@timeout 400 python3 tools/wintest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)

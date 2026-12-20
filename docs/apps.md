@@ -73,9 +73,13 @@
 ![Ditto의 Firefox](img/firefox-on-ditto.png)
 
 Mozilla가 배포하는 리눅스용 Firefox(162, 한국어판)를 고치지 않고 씁니다. 우분투
-디스크(`linux.qcow2`)의 `/opt/firefox`에 들어 있고, 그 디스크의 X 서버(Xvfb)
-위에서 돌며 화면은 "X 화면" 창(`dxview`)에 보입니다. `rootfs/bin/firefox`가
-디스크를 찾아 `/linux`에 붙이고 `/linux/ditto/x.sh firefox`를 부릅니다.
+디스크(`linux.qcow2`)의 `/opt/firefox`에 들어 있습니다. `rootfs/bin/firefox`가
+디스크를 찾아 `/linux`에 붙이고 `/linux/ditto/wl.sh firefox`를 부릅니다:
+X 서버 없이 Wayland로, Firefox 창이 곧 Ditto 창입니다(`dwl`, Wayland 합성기이자
+dwin 프로그램). `firefox --x`는 예전 길(X 서버 Xvfb 위, "X 화면" 창 `dxview`)입니다.
+Wayland 길에서 아직 안 되는 것: 한글 입력(text-input), 클립보드, 커서 모양.
+
+![X 서버 없이 Wayland로 뜬 Firefox](img/firefox-wayland.png)
 
 - 켜는 데 TCG(가상화 없는 QEMU)에서 40초쯤, 페이지 하나 그리는 데 20~40초.
 - Ditto에 seccomp와 사용자 이름공간이 아직 없어서 Firefox의 보안 샌드박스는

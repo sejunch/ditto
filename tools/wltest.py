@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """wltest: a Wayland program in a Ditto window, through dwl.
 
-    python3 tools/wltest.py build/ditto.bin build/ditto-initramfs.cpio
+    python3 tools/wltest.py build/ditto.bin build/ditto-initramfs.cpio [firefox.tar.xz]
 
 Boots Ditto, starts the window system with dwl (Wayland to dwin) and
 /bin/wltest (a Wayland program that speaks the protocol itself), and
@@ -20,6 +20,10 @@ toolkit: tools/mkrootfs.py builds the Ubuntu disk, GTK's example
 server at all, its window shows its label (no title bar of its own:
 dwin draws that), typing into its entry shows the letters, and clicking
 its button reaches it.
+
+With Mozilla's Firefox tarball, last: Firefox itself through
+tools/dist/wl.sh, no X server: it opens a window that fits the screen
+(the first-run terms page is left alone: agreeing is the user's).
 
 SPDX-License-Identifier: MIT
 """
@@ -118,6 +122,8 @@ def main():
         finally:
             m.stop()
     gtk_phase(kernel, initrd, glyphs, check)
+    if len(sys.argv) > 3 and os.path.isfile(sys.argv[3]):
+        firefox_phase(kernel, initrd, glyphs, check, sys.argv[3])
     print("wltest: %d개 중 %d개 통과, %d개 실패" % (len(results), sum(results), len(results) - sum(results)))
     return 0 if all(results) else 1
 
@@ -191,6 +197,45 @@ def gtk_phase(kernel, initrd, glyphs, check):
             p.click(GWIN[0] + GWIN[2] // 2, GWIN[1] + 157)
             ok = wait(lambda: "clicked 1" in serial(), 20)
             check("gtk_button_clicked_through_wayland", ok, serial().splitlines()[-5:])
+        finally:
+            m.stop()
+
+
+def firefox_phase(kernel, initrd, glyphs, check, tar):
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not shutil.which("dpkg-query") or not shutil.which("debugfs"):
+        print("    (Firefox: skipped, needs a Debian or Ubuntu host)")
+        return
+    with tempfile.TemporaryDirectory(prefix="wltest-ff.") as tmp:
+        img = os.path.join(tmp, "ubuntu.img")
+        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "2560", "--with-x",
+                        "--firefox=" + os.path.abspath(tar)], check=True, stdout=subprocess.DEVNULL)
+        for cmd in ("mkdir /ditto", "write %s /ditto/wl.sh" % os.path.join(here, "dist", "wl.sh")):
+            subprocess.run(["debugfs", "-w", "-R", cmd, img], capture_output=True)
+        m = st.Machine(kernel, initrd, tmp, mem="3072M", disks=[img])
+        log = os.path.join(tmp, "serial.log")
+
+        def serial():
+            with open(log, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        try:
+            m.wait_for(glyphs, lambda ls: any(line.startswith(st.PROMPT) for line in ls), 60)
+            for line in ["mount /dev/vda /mnt", "echo '#!/bin/sh' > /tmp/b.sh",
+                         "echo 'sh /mnt/ditto/wl.sh firefox' >> /tmp/b.sh",
+                         "echo 'while sleep 3; do cat /mnt/tmp/dwl.log > /dev/ttyS0; done' >> /tmp/b.sh",
+                         "chmod +x /tmp/b.sh", "dwin -e /tmp/b.sh"]:
+                m.type(line + "\n")
+                time.sleep(1)
+            end = time.time() + 420
+            sizes = []
+            while time.time() < end and not sizes:
+                sizes = [(int(a), int(b)) for a, b in re.findall(r'dwl: 창 "Mozilla Firefox" (\d+)x(\d+)', serial())]
+                time.sleep(3)
+            check("firefox_opens_a_window_without_x", sizes, serial().splitlines()[-5:])
+            time.sleep(20)
+            sizes = [(int(a), int(b)) for a, b in re.findall(r'dwl: 창 "Mozilla Firefox" (\d+)x(\d+)', serial())]
+            check("firefox_window_fits_the_screen", sizes and sizes[-1][0] <= wt.W and sizes[-1][1] <= wt.H - 44, sizes)
+            m.cmd("screendump " + os.path.join(here, "..", "build", "wltest-firefox.ppm"))
         finally:
             m.stop()
 
