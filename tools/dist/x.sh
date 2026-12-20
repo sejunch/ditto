@@ -8,6 +8,12 @@ R=$(cd "$R" && pwd)
 # Ubuntu's programs get an environment of their own, not Ditto's
 ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=xterm"
 [ -e "$R/dev/null" ] || mount --bind /dev "$R/dev"
+# Names on the network: Ubuntu's programs ask the name servers Ditto got
+# by DHCP (without the file, glibc asks 127.0.0.1, where nothing answers).
+if [ -s /etc/resolv.conf ]; then
+    rm -f "$R/etc/resolv.conf"
+    cp /etc/resolv.conf "$R/etc/resolv.conf"
+fi
 [ -e "$R/proc/self" ] || mount -t proc proc "$R/proc"
 if [ ! -e "$R/tmp/.ditto-tmpfs" ]; then
     mount -t tmpfs tmpfs "$R/tmp" && : > "$R/tmp/.ditto-tmpfs"
