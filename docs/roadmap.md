@@ -67,6 +67,10 @@ Ditto를 가상 머신이 아닌 실제 PC에 설치해, 실제 NVIDIA RTX 그�
 1. **그래픽 드라이버 틀:** 리눅스의 /dev/dri 장치와 DRM ioctl을 호환 계층에 만들고,
    QEMU virtio-gpu로 그 틀을 먼저 시험합니다. 개발 환경에는 실제 GPU가 없어서
    virtio-gpu는 자동 시험용으로 계속 씁니다.
+   *첫 걸음 (12월 21일):* `drivers/virtio_gpu.c`가 virtio 1.0 방식으로 virtio-gpu를
+   켜고, 메모리에 만든 화면을 2D 자원으로 붙여 초당 60번 내보냅니다. VGA가 없는
+   가상 머신(`-vga none -device virtio-gpu-pci`)에서 콘솔과 창 시스템이 그 위에
+   뜹니다(`make check-virtio-gpu`). 다음은 /dev/dri와 DRM ioctl, 그다음 virgl·Venus.
 2. **리눅스 커널 함수 흉내 층:** NVIDIA open-gpu-kernel-modules를 올려 실제 카드를
    찾고 GSP 펌웨어를 켭니다. 이 단계부터는 마왕님 PC에서만 시험할 수 있습니다.
 3. **화면 출력:** RTX가 그린 Ditto의 창 시스템 화면을 처음엔 펌웨어 화면 버퍼로

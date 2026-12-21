@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-wayland check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-wayland check-virtio-gpu check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -681,6 +681,10 @@ check-sound: kernel $(BUILD)/test-initramfs.cpio
 # back by matching each cell against the font (Hangul input end to end).
 check-screen: kernel $(DITTO_CPIO)
 	@timeout 300 python3 tools/screentest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+
+# The screen on a virtio GPU with no VGA (drivers/virtio_gpu.c).
+check-virtio-gpu: kernel $(DITTO_CPIO)
+	@timeout 300 python3 tools/vgputest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # Windows programs on Ditto: user/w64/test/pecheck.exe, built here with
 # clang and lld-link for Windows (no Windows SDK or C library needed), and

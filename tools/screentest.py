@@ -134,12 +134,12 @@ def keys_for(text):
 
 
 class Machine:
-    def __init__(self, kernel, initrd, tmp, mem="512M", disks=()):
+    def __init__(self, kernel, initrd, tmp, mem="512M", disks=(), vga=("-vga", "std")):
         self.tmp = tmp
         self.sock_path = os.path.join(tmp, "mon.sock")
         self.dump = os.path.join(tmp, "screen.ppm")
         cmd = ["qemu-system-x86_64", "-m", mem, "-smp", os.environ.get("DITTO_CPUS", "1"), "-no-reboot", "-kernel", kernel, "-initrd", initrd,
-               "-vga", "std", "-display", "none", "-serial", "file:" + os.path.join(tmp, "serial.log"),
+               *vga, "-display", "none", "-serial", "file:" + os.path.join(tmp, "serial.log"),
                "-monitor", "unix:%s,server,nowait" % self.sock_path]
         for d in disks:     # raw disk images, read-only to the guest's writes (snapshot)
             cmd += ["-drive", "file=%s,if=virtio,format=raw,snapshot=on" % d]

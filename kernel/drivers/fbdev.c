@@ -159,7 +159,7 @@ static int fb_map_page(struct file *f, uint64_t off, bool write, struct map_fram
     if (off >= ALIGN_UP(fb_size(), PAGE_SIZE)) return -EFAULT;
     out->page = NULL;
     out->phys = fbi.phys + off;
-    out->cache = PTE_CACHE_WC;
+    out->cache = fbi.ram ? PTE_CACHE_WB : PTE_CACHE_WC;
     return 0;
 }
 

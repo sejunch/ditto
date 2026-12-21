@@ -24,6 +24,7 @@ struct fbcon_info {
     uint8_t *vram;
     uint32_t width, height, pitch, bpp;
     uint8_t rpos, gpos, bpos;
+    bool ram;                       /* ordinary memory (a virtio GPU shows it): mapped write-back */
 };
 bool fbcon_get_info(struct fbcon_info *out);
 /* KD_GRAPHICS (on) or KD_TEXT; call with the console lock held. */

@@ -25,6 +25,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/fbcon.h>
+#include <kernel/virtio_gpu.h>
 #include <kernel/multiboot.h>
 #include <kernel/pci.h>
 #include <kernel/printk.h>
@@ -47,6 +48,7 @@ struct fb {
     uint8_t rpos, gpos, bpos;
     uint32_t xoff, yoff;        /* where the text area starts */
     uint64_t phys;              /* physical address of vram */
+    bool ram;                   /* vram is ordinary memory (virtio-gpu) */
 };
 
 static struct fb fb;
@@ -241,6 +243,7 @@ bool fbcon_get_info(struct fbcon_info *out)
     out->rpos = fb.rpos;
     out->gpos = fb.gpos;
     out->bpos = fb.bpos;
+    out->ram = fb.ram;
     return true;
 }
 
@@ -339,6 +342,24 @@ static bool std_vga_mode(void)
     return fb.vram != NULL;
 }
 
+/* A virtio GPU (a virtual machine with no VGA): a framebuffer in memory it shows. */
+static bool virtio_fb(void)
+{
+    struct virtio_gpu_fb v;
+    if (!virtio_gpu_framebuffer(&v)) return false;
+    fb.width = v.width;
+    fb.height = v.height;
+    fb.pitch = v.pitch;
+    fb.bpp = 32;
+    fb.rpos = 16;
+    fb.gpos = 8;
+    fb.bpos = 0;
+    fb.phys = v.phys;
+    fb.vram = v.vram;
+    fb.ram = true;
+    return true;
+}
+
 static bool boot_fb(void)
 {
     if (!boot_info.has_fb) return false;
@@ -364,7 +385,7 @@ struct screen *fbcon_init(void)
     const char *from = strcmp(boot_info.loader, "Ditto UEFI") ? "부트 로더 VESA" : "UEFI GOP";
     if (!boot_fb()) {
         from = "표준 VGA";
-        if (!std_vga_mode()) {
+        if (!std_vga_mode() && (from = "virtio-gpu", !virtio_fb())) {
             printk("fbcon: 그래픽 화면을 찾지 못해 글자 화면을 그대로 씁니다\n");
             return NULL;
         }
