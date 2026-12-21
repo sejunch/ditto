@@ -93,6 +93,7 @@ static void kernel_init(void *arg)
     if (scr) vt_switch_screen(scr);
     tty_devices_init();
     fbdev_init();                   /* /dev/fb0 on the same pixels */
+    drm_init();                     /* and /dev/dri/card0 */
     ps2kbd_init();                  /* and the mouse, /dev/input/mice */
     xhci_init();                    /* USB keyboards, mice, tablets, disks */
 

@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-wayland check-virtio-gpu check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-wayland check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -291,7 +291,7 @@ $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLI
 # The graphical window system (user/win): the display server dwin and its
 # programs.  The terminal reuses the console's emulator and the Hangul
 # input method from the kernel's sources, compiled again for user space.
-WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dwbench dwl wltest
+WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dwbench dwl wltest kmstest
 WIN_BINS   := $(addprefix $(BUILD)/user/win/,$(WIN_PROGS))
 WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H)
 WIN_KSRC   := kernel/core/term.c kernel/lib/utf8.c kernel/lib/hangul.c
@@ -320,6 +320,7 @@ $(BUILD)/user/win/dterm: $(BUILD)/user/win/dterm.o $(BUILD)/user/win/dwin.o $(BU
 $(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dwl: $(BUILD)/user/win/dwl.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/wltest: $(BUILD)/user/win/wltest.o
+$(BUILD)/user/win/kmstest: $(BUILD)/user/win/kmstest.o
 $(BUILD)/user/win/dwbench: $(BUILD)/user/win/dwbench.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dmon: $(BUILD)/user/win/dmon.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dpaint: $(BUILD)/user/win/dpaint.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
@@ -689,6 +690,10 @@ check-screen: kernel $(DITTO_CPIO)
 # The screen on a virtio GPU with no VGA (drivers/virtio_gpu.c).
 check-virtio-gpu: kernel $(DITTO_CPIO)
 	@timeout 300 python3 tools/vgputest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+
+# /dev/dri/card0 (kernel/drivers/drm.c) worked by kmstest, on standard VGA and on virtio-gpu.
+check-drm: kernel $(DITTO_CPIO)
+	@timeout 600 python3 tools/drmtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # Windows programs on Ditto: user/w64/test/pecheck.exe, built here with
 # clang and lld-link for Windows (no Windows SDK or C library needed), and

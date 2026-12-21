@@ -71,6 +71,13 @@ Ditto를 가상 머신이 아닌 실제 PC에 설치해, 실제 NVIDIA RTX 그�
    켜고, 메모리에 만든 화면을 2D 자원으로 붙여 초당 60번 내보냅니다. VGA가 없는
    가상 머신(`-vga none -device virtio-gpu-pci`)에서 콘솔과 창 시스템이 그 위에
    뜹니다(`make check-virtio-gpu`). 다음은 /dev/dri와 DRM ioctl, 그다음 virgl·Venus.
+   *둘째 걸음 (12월 22일):* `drivers/drm.c`가 `/dev/dri/card0`을 리눅스 DRM 장치로
+   내놓습니다(리눅스의 simpledrm과 같은 모양: CRTC·인코더·커넥터·주 평면 하나씩, 화면
+   크기 60Hz 모드 하나). 덤 버퍼 만들기·매핑, ADDFB/ADDFB2, SETCRTC, 이벤트 있는 페이지
+   넘기기, DIRTYFB, 평면·속성 조회, WAIT_VBLANK를 합니다. 표시는 아직 화면 메모리로
+   복사입니다. `kmstest`가 리눅스 프로그램과 같은 순서로 장치를 써 보고, `make
+   check-drm`이 표준 VGA와 virtio-gpu에서 화면을 덤프해 확인합니다(초당 44~64번
+   넘김, TCG). 다음은 virtio-gpu에서 복사 없이 버퍼를 바로 띄우기, 그다음 virgl·Venus.
 2. **리눅스 커널 함수 흉내 층:** NVIDIA open-gpu-kernel-modules를 올려 실제 카드를
    찾고 GSP 펌웨어를 켭니다. 이 단계부터는 마왕님 PC에서만 시험할 수 있습니다.
 3. **화면 출력:** RTX가 그린 Ditto의 창 시스템 화면을 처음엔 펌웨어 화면 버퍼로

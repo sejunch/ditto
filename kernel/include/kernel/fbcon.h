@@ -36,6 +36,7 @@ void vt_set_mode(int mode);
 struct tty;
 int64_t vt_kd_ioctl(struct tty *t, uint32_t cmd, uint64_t arg);
 void fbdev_init(void);
+void drm_init(void);                    /* /dev/dri/card0 on the same screen (drivers/drm.c) */
 void ps2mouse_init(void);
 /* For other mice (USB): movement as a PS/2 mouse counts it (y up, the
  * wheel positive towards the user), and /dev/input/mice for them. */
