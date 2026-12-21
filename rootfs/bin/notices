@@ -1,0 +1,34 @@
+#!/bin/sh
+# notices: 오픈소스 고지. Ditto와 함께 배포되는 남의 저작물의 저작권과 사용 허가.
+#   notices          목록
+#   notices 이름     그 항목의 고지 전문
+D=/usr/share/doc/ditto
+case "$1" in
+--help|-h)
+    echo "notices: 오픈소스 고지 (저작권과 사용 허가)"
+    echo "  notices          목록"
+    echo "  notices 이름     그 항목의 고지 전문 (예: notices ditto)"
+    exit 0 ;;
+"")
+    echo "Ditto와 함께 배포되는 저작물 (notices 이름 으로 전문을 봅니다):"
+    echo "  ditto            Ditto 자체, MIT"
+    echo "  unifont          화면 글꼴 GNU Unifont, GPL 2판 이상"
+    echo "  ca-certificates  루트 인증서 목록 (Mozilla), MPL 2.0"
+    R=$(sh /lib/ditto/linux-disk)
+    if [ -n "$R" ] && [ -d $R/usr/share/doc ]; then
+        echo ""
+        echo "리눅스 프로그램 디스크의 꾸러미 (각자의 고지):"
+        ls $R/usr/share/doc
+    fi
+    exit 0 ;;
+ditto) cat $D/LICENSE; exit 0 ;;
+unifont) cat /usr/share/fonts/README.md; echo; cat /usr/share/fonts/COPYING.GPL-2; exit 0 ;;
+ca-certificates) cat /etc/ssl/certs/README.md; exit 0 ;;
+esac
+R=$(sh /lib/ditto/linux-disk)
+if [ -n "$R" ] && [ -e "$R/usr/share/doc/$1/copyright" ]; then
+    cat "$R/usr/share/doc/$1/copyright"
+    exit 0
+fi
+echo "notices: '$1'의 고지가 없습니다. notices 로 목록을 보세요." >&2
+exit 1

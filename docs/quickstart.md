@@ -129,31 +129,20 @@ sh /games/q3/q3.sh           # Quake III 엔진 + OpenArena
 QEMU가 하드웨어 가상화 없이 돌면 **초당 3~10장**으로 느립니다(아래 "알려진
 문제"). 게임 창을 누르면 마우스가 게임에 잡히고, Esc가 게임 메뉴입니다.
 
-**우분투 프로그램과 X 창** (우분투 디스크 `linux.qcow2`가 있을 때, `/dev/vdd`).
-이 디스크는 빌드한 컴퓨터의 우분투 24.04 파일을 그대로 담았습니다(bash,
-python3, git, X 서버 Xvfb, GTK 3, ImageMagick). Ditto가 우분투 프로그램을 고치지
-않고 돌리고, X 프로그램의 화면은 Ditto 창(`dxview`)에 보입니다. 마우스와
-키보드도 그 창에서 X 프로그램으로 갑니다.
+**리눅스 프로그램** (리눅스 프로그램 디스크 `linux.qcow2`가 있을 때).
+리눅스 프로그램이 쓰는 라이브러리(bash, python3, git, Xvfb, GTK 3, ImageMagick)를
+담은 디스크입니다. Ditto가 필요할 때 알아서 붙이고, 파일 관리자와 `mount`·`df`
+목록에는 나오지 않습니다. 프로그램의 화면은 Ditto 창에 뜹니다.
 
-```sh
-mkdir -p /linux && mount /dev/vdd /linux    # 먼저, 창 시스템을 켜기 전 셸에서
-chroot /linux /bin/bash                      # 우분투 셸 (exit로 나옴)
-dwin
-sh /linux/ditto/x.sh gtkhello      # 터미널에서: GTK 3 예제 창
-sh /linux/ditto/x.sh display       # ImageMagick (창을 누르면 메뉴)
-```
-
-**Firefox.** 우분투 디스크에 Firefox가 들어 있으면(`make dist LINUX=1
+**Firefox.** 디스크에 Firefox가 들어 있으면(`make dist LINUX=1
 FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 터미널의
-`firefox 주소`로 켭니다. 디스크를 `/linux`에 붙이는 것도 알아서 합니다. 처음
-켜면 Mozilla의 "Firefox 사용을 환영합니다" 화면이 나오는데, 이용 약관과
-데이터 수집에 동의할지는 직접 고르시면 됩니다(디스크가 `snapshot=on`이라 끄면
-설정이 남지 않아 매번 나옵니다). Ditto에 아직 seccomp가 없어 Firefox의 보안
-샌드박스는 꺼져 있고, 주소창 아래에 그 안내가 뜹니다.
+`firefox 주소`로 켭니다. 처음 켜면 Mozilla의 "Firefox 사용을 환영합니다" 화면이
+나오는데, 이용 약관과 데이터 수집에 동의할지는 직접 고르시면 됩니다(디스크가
+`snapshot=on`이라 끄면 설정이 남지 않아 매번 나옵니다). Ditto에 아직 seccomp가
+없어 Firefox의 보안 샌드박스는 꺼져 있고, 주소창 아래에 그 안내가 뜹니다.
 
-처음 부르면 X 서버를 켜고 "X 화면" 창을 엽니다(TCG에서 1~2분). 그다음부터는
-프로그램만 그 화면에 띄웁니다. 각 프로그램의 기록은 `/linux/tmp/이름.log`에
-남습니다. 아직 창 관리자가 없어서 X 프로그램의 창은 옮길 수 없습니다.
+**오픈소스 고지.** `notices`가 Ditto와 함께 배포되는 저작물의 목록을, `notices
+이름`이 그 저작권과 사용 허가 전문을 보여 줍니다.
 
 ## 4. 실제 PC에서 (USB)
 

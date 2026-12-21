@@ -1,14 +1,13 @@
-# 우분투의 X 프로그램(Firefox, GTK 프로그램)을 Ditto 창에 띄웁니다.
-# 우분투 디스크를 /linux에 붙이고, 창 시스템의 터미널에서:
-#     sh /linux/ditto/x.sh firefox
-#     sh /linux/ditto/x.sh display          (ImageMagick 그림 보기)
-# 처음 한 번은 X 서버(우분투의 Xvfb)를 켜고 그 화면을 보여 줄 창(dxview)을 엽니다.
+# 리눅스 X 프로그램(Firefox, GTK 프로그램)을 Ditto 창에 띄웁니다.
+# 보통은 firefox 명령이 부릅니다. 직접 쓸 때는 창 시스템의 터미널에서:
+#     sh $(sh /lib/ditto/linux-disk)/ditto/x.sh display     (ImageMagick 그림 보기)
+# 처음 한 번은 X 서버(Xvfb)를 켜고 그 화면을 보여 줄 창(dxview)을 엽니다.
 R=$(dirname "$0")/..
 R=$(cd "$R" && pwd)
-# Ubuntu's programs get an environment of their own, not Ditto's
+# The disk's programs get an environment of their own, not Ditto's
 ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=xterm"
 [ -e "$R/dev/null" ] || mount --bind /dev "$R/dev"
-# Names on the network: Ubuntu's programs ask the name servers Ditto got
+# Names on the network: the disk's programs ask the name servers Ditto got
 # by DHCP (without the file, glibc asks 127.0.0.1, where nothing answers).
 if [ -s /etc/resolv.conf ]; then
     rm -f "$R/etc/resolv.conf"

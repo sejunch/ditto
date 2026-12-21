@@ -746,6 +746,14 @@ static int read_mounts(struct mnt **out)
     return n;
 }
 
+/* Mounts under a directory whose name starts with a dot, like the disk of
+ * Linux programs at /.linux (rootfs/lib/ditto/linux-disk), are Ditto's own
+ * business: left out of the lists below unless asked for by path. */
+static bool hidden_mount(const char *dir)
+{
+    return dir[0] == '/' && dir[1] == '.' && dir[2] != 0 && dir[2] != '.';
+}
+
 static unsigned long mount_flags(const char *opts, char *data, size_t dn)
 {
     unsigned long fl = 0;
@@ -822,6 +830,7 @@ static int mount_main(int argc, char **argv)
         int k = read_mounts(&v);
         for (int i = 0; i < k; i++) {
             if (type && strcmp(type, v[i].type) != 0) continue;
+            if (hidden_mount(v[i].dir)) continue;
             if (lang_is_korean()) printf("%s → %s (%s, %s)\n", v[i].src, v[i].dir, v[i].type, v[i].opts);
             else printf("%s on %s type %s (%s)\n", v[i].src, v[i].dir, v[i].type, v[i].opts);
         }
@@ -920,7 +929,7 @@ static int df_main(int argc, char **argv)
     printf(" %s\n", TR("붙은 곳", "Mounted on"));
     int rc = 0;
     for (int i = 0; i < n; i++) {
-        bool wanted = o.ind >= argc;
+        bool wanted = o.ind >= argc && !hidden_mount(v[i].dir);
         for (int k = o.ind; k < argc; k++) {
             struct stat a, b;
             if (stat(argv[k], &a) == 0 && stat(v[i].dir, &b) == 0 && a.st_dev == b.st_dev) wanted = true;
@@ -1260,7 +1269,7 @@ const struct command sys_commands[] = {
       "Mount a file system, or list mounts.\n  -t type  -o options  -r read only" },
     { "chroot", chroot_main, "디렉터리 [명령 [인자...]]",
       "디렉터리를 루트(/)로 삼아 명령을 실행합니다. 명령이 없으면 셸을 띄웁니다.\n"
-      "  예: 우분투 디스크를 /mnt에 붙인 뒤 chroot /mnt /bin/bash",
+      "  예: 리눅스 프로그램 디스크를 /mnt에 붙인 뒤 chroot /mnt /bin/bash",
       "Run a command with DIR as the root directory (default: a shell)." },
     { "umount", umount_main, "[-l] 위치...", "붙어 있는 파일 시스템을 뗍니다.\n  -l  쓰는 프로그램이 있어도 지금 떼기 (그들이 끝나면 정리)",
       "Unmount file systems.\n  -l lazy detach" },

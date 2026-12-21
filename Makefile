@@ -598,6 +598,10 @@ BUSYBOX_APPLETS := $(if $(BUSYBOX),$(filter-out busybox,$(shell $(BUSYBOX) --lis
 SH_TESTS := $(sort $(wildcard user/tests/sh/*.sh))
 # Files every Ditto image carries, such as /etc/passwd.
 ROOTFS_FILES := $(sort $(shell find rootfs -type f))
+# Directories under rootfs/ that the image does not make otherwise, and
+# Ditto's own license where `notices` finds it.
+ROOTFS_DIRS := lib/ lib/ditto/ usr/ usr/share/ usr/share/doc/ usr/share/doc/ditto/ \
+	usr/share/doc/ditto/LICENSE=LICENSE
 
 # The console font: GNU Unifont's Latin, symbols and Hangul (fonts/README.md),
 # loaded by the kernel from the root file system (kernel/drivers/fbcon.c).
@@ -613,10 +617,10 @@ CA_CPIO := etc/ssl/ etc/ssl/certs/ etc/ssl/certs/ca-certificates.crt=$(CA_BUNDLE
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
-	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
+	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
@@ -628,10 +632,10 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
 	$(call msg,CPIO,$@)
 	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
-	    $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
+	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \

@@ -1,6 +1,6 @@
-# 우분투의 Wayland 프로그램(Firefox, GTK 프로그램)을 X 서버 없이 Ditto 창에 띄웁니다.
-# 우분투 디스크를 /linux에 붙이고, 창 시스템의 터미널에서:
-#     sh /linux/ditto/wl.sh firefox
+# 리눅스 Wayland 프로그램(Firefox, GTK 프로그램)을 X 서버 없이 Ditto 창에 띄웁니다.
+# 보통은 firefox 명령이 부릅니다. 직접 쓸 때는 창 시스템의 터미널에서:
+#     sh $(sh /lib/ditto/linux-disk)/ditto/wl.sh 프로그램
 # 처음 한 번은 Wayland 합성기(dwl)를 켭니다. 프로그램의 창 하나가 Ditto 창 하나가 됩니다.
 R=$(dirname "$0")/..
 R=$(cd "$R" && pwd)

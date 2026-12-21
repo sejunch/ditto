@@ -70,16 +70,43 @@ KEEP_DOC = "/copyright"
 ETC = {
     "passwd": "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
     "group": "root:x:0:\nnogroup:x:65534:\n",
-    "hostname": "ubuntu-on-ditto\n",
-    "hosts": "127.0.0.1 localhost ubuntu-on-ditto\n",
+    "hostname": "ditto\n",
+    "hosts": "127.0.0.1 localhost ditto\n",
     "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
     "profile": ("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
                 "export LANG=C.UTF-8 TERM=${TERM:-linux}\n"
-                "[ -n \"$BASH_VERSION\" ] && PS1='\\u@ubuntu-on-ditto:\\w\\$ '\n"),
-    "bash.bashrc": "[ -z \"$PS1\" ] && return\nPS1='\\u@ubuntu-on-ditto:\\w\\$ '\n",
+                "[ -n \"$BASH_VERSION\" ] && PS1='\\u@ditto:\\w\\$ '\n"),
+    "bash.bashrc": "[ -z \"$PS1\" ] && return\nPS1='\\u@ditto:\\w\\$ '\n",
     "ld.so.conf": "include /etc/ld.so.conf.d/*.conf\n",
     "shells": "/bin/sh\n/bin/bash\n/usr/bin/bash\n",
+    # What the disk says it is: Ditto.  The packages are still the build
+    # host's (ID_LIKE and the codename keep tools that ask working), and each
+    # one's copyright file stays under /usr/share/doc, shown by `notices`.
+    "lsb-release": "DISTRIB_ID=Ditto\nDISTRIB_RELEASE=2026.12\nDISTRIB_DESCRIPTION=\"Ditto\"\n",
+    "issue": "Ditto \\n \\l\n\n",
+    "issue.net": "Ditto\n",
 }
+
+
+def os_release():
+    """/usr/lib/os-release for the disk: Ditto's name, the host's codename."""
+    host = {}
+    try:
+        with open("/usr/lib/os-release") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                host[k] = v.strip('"')
+    except OSError:
+        pass
+    like = " ".join(x for x in (host.get("ID", ""), host.get("ID_LIKE", "")) if x)
+    out = ['NAME="Ditto"', 'PRETTY_NAME="Ditto"', "ID=ditto", 'VERSION_ID="2026.12"',
+           'HOME_URL="https://github.com/sejunch/ditto"']
+    if like:
+        out.append('ID_LIKE="%s"' % like)
+    for k in ("VERSION_CODENAME", "UBUNTU_CODENAME"):
+        if host.get(k):
+            out.append("%s=%s" % (k, host[k]))
+    return "\n".join(out) + "\n"
 
 
 def installed(pkg):
@@ -227,6 +254,12 @@ def main():
                 os.unlink(p)
             with open(p, "w") as f:
                 f.write(text)
+        for p in (st.dest("/usr/lib/os-release"), st.dest("/etc/os-release")):
+            if os.path.lexists(p):
+                os.unlink(p)
+        with open(st.dest("/usr/lib/os-release"), "w") as f:
+            f.write(os_release())
+        os.symlink("../usr/lib/os-release", st.dest("/etc/os-release"))
         # Commands Debian names through update-alternatives (awk, vi, vim,
         # editor, pager...): point each straight at the program chosen on
         # this machine, when that program was copied.
@@ -258,7 +291,7 @@ def main():
             os.unlink(out)
         with open(out, "wb") as f:
             f.truncate(size_mb << 20)
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-L", "ubuntu", "-d", st.root, out], check=True)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-L", "ditto-linux", "-d", st.root, out], check=True)
         used = subprocess.run(["du", "-sm", st.root], capture_output=True, text=True).stdout.split()[0]
         print(f"mkrootfs: {out}: {len(st.copied)} files, {used} MiB, from {len(pkgs) - len(missing)} packages"
               + (f" (not installed here: {', '.join(missing)})" if missing else ""))

@@ -22,7 +22,7 @@ if ! command -v "$QEMU" >/dev/null 2>&1; then
 fi
 set -- -m "${MEM:-2048M}" -smp "${CPUS:-4}" -no-reboot \
     -drive file=ditto.img,format=raw,if=virtio,snapshot=on
-# more disks, in this order: GLQuake is /dev/vdb, Quake III /dev/vdc, Ubuntu /dev/vdd
+# more disks, in this order: GLQuake is /dev/vdb, Quake III /dev/vdc, the Linux programs' disk /dev/vdd
 for g in quake q3 linux; do
     if [ -f $g.qcow2 ]; then set -- "$@" -drive file=$g.qcow2,format=qcow2,if=virtio,snapshot=on
     elif [ -f $g.img ]; then set -- "$@" -drive file=$g.img,format=raw,if=virtio,snapshot=on

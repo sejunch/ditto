@@ -42,6 +42,11 @@ def main():
                        check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["debugfs", "-w", "-R", f"write {os.path.join(HERE, 'linux-check.sh')} /root/check.sh", img],
                        check=True, capture_output=True)
+        # mkdist puts ditto/x.sh on the disk; rootfs/lib/ditto/linux-disk
+        # knows the disk by it.
+        subprocess.run(["debugfs", "-w", "-R", "mkdir /ditto", img], check=True, capture_output=True)
+        subprocess.run(["debugfs", "-w", "-R", f"write {os.path.join(HERE, 'dist', 'x.sh')} /ditto/x.sh", img],
+                       check=True, capture_output=True)
         vm = Ditto(KERNEL, INITRD, [img])
         try:
             for cmd in ["mount /dev/vda /mnt", "mount --bind /dev /mnt/dev",
@@ -64,6 +69,26 @@ def main():
                 out, st = vm.run(f"umount {mp}")
                 if st:
                     failures.append(f"umount {mp}: {out}")
+            # The disk is Ditto's own business: mounted out of sight, named
+            # Ditto inside, its licenses one command away.
+            hidden = [
+                ("sh /lib/ditto/linux-disk", lambda o: o.strip().splitlines()[-1:] == ["/.linux"]),
+                ("mount", lambda o: ".linux" not in o and "vda" not in o),
+                ("df", lambda o: ".linux" not in o),
+                ("ls /", lambda o: ".linux" not in o),
+                ("cat /.linux/etc/hostname", lambda o: o.strip() == "ditto"),
+                ("grep ^ID= /.linux/etc/os-release", lambda o: o.strip() == "ID=ditto"),
+                ("notices", lambda o: "ditto" in o and "bash" in o and "coreutils" in o),
+                ("notices ditto", lambda o: "MIT License" in o),
+                ("notices bash", lambda o: "Copyright" in o),
+                ("umount /.linux", lambda o: True),
+            ]
+            for cmd, good in hidden:
+                out, st = vm.run(cmd)
+                if st or not good(out):
+                    failures.append(f"{cmd} (status {st}): {out[-400:]}")
+                else:
+                    print(f"  ok   hidden disk: {cmd}")
         finally:
             vm.close()
         p = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True)

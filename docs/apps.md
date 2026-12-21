@@ -8,8 +8,7 @@
 
 ![파일 관리자](img/files.png)
 
-- 왼쪽: 홈, 컴퓨터 전체, 임시 파일, 우분투 디스크(있으면, 누르면 `/linux`에
-  알아서 붙임), 휴지통.
+- 왼쪽: 홈, 컴퓨터 전체, 임시 파일, 휴지통.
 - 오른쪽: 폴더가 먼저, 이름은 숫자를 숫자답게 정렬(`2.txt`가 `10.txt` 앞).
   크기와 바꾼 날짜.
 - 두 번 누르거나 Enter: 폴더는 들어가고, 글은 텍스트 편집기, `.ppm` 그림은
@@ -17,8 +16,7 @@
 - 오른쪽 단추 메뉴: 열기, 터미널에서 실행, 잘라내기·복사·붙여넣기, 이름 바꾸기,
   휴지통에 버리기, 영구히 지우기, 새 폴더, 여기서 터미널 열기, 숨긴 파일 보기.
 - 휴지통은 freedesktop 방식(`~/.local/share/Trash`)이라 원래 있던 곳을 기억하고
-  "되돌리기"로 그 자리에 돌아갑니다. 리눅스 데스크톱과 같은 모양이라 우분투
-  디스크의 휴지통도 그대로 읽힙니다.
+  "되돌리기"로 그 자리에 돌아갑니다. 리눅스 데스크톱과 같은 모양입니다.
 - 복사·잘라내기는 창 사이에 공유되는 클립보드를 써서, 창 둘을 열어 놓고 파일을
   옮길 수 있습니다. 폴더째 복사하고, 다른 디스크로 옮기면 복사한 뒤 지웁니다.
   같은 이름이 있으면 `이름 (2).txt`처럼 새 이름을 붙입니다.
@@ -72,9 +70,9 @@
 
 ![Ditto의 Firefox](img/firefox-on-ditto.png)
 
-Mozilla가 배포하는 리눅스용 Firefox(162, 한국어판)를 고치지 않고 씁니다. 우분투
-디스크(`linux.qcow2`)의 `/opt/firefox`에 들어 있습니다. `rootfs/bin/firefox`가
-디스크를 찾아 `/linux`에 붙이고 `/linux/ditto/wl.sh firefox`를 부릅니다:
+Mozilla가 배포하는 리눅스용 Firefox(162, 한국어판)를 고치지 않고 씁니다. 리눅스
+프로그램 디스크(`linux.qcow2`)의 `/opt/firefox`에 들어 있습니다. `rootfs/bin/firefox`가
+`/lib/ditto/linux-disk`로 디스크를 숨긴 곳 `/.linux`에 붙이고 `ditto/wl.sh firefox`를 부릅니다:
 X 서버 없이 Wayland로, Firefox 창이 곧 Ditto 창입니다(`dwl`, Wayland 합성기이자
 dwin 프로그램). `firefox --x`는 예전 길(X 서버 Xvfb 위, "X 화면" 창 `dxview`)입니다.
 한글은 dwin이 조합해(한/영 키) Wayland의 text-input으로 넘깁니다. 커서 모양은

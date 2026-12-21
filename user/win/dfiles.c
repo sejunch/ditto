@@ -1,10 +1,10 @@
 /*
  * dfiles: the file manager.
  *
- * Folders on the left (home, the whole disk, /tmp, the Ubuntu disk when
- * there is one, the trash), the folder's files on the right with their
- * size and date.  Double-click (or Enter) opens: folders here, text in
- * the text editor, .ppm pictures in the paint program, programs run.
+ * Folders on the left (home, the whole disk, /tmp, the trash), the
+ * folder's files on the right with their size and date.  Double-click
+ * (or Enter) opens: folders here, text in the text editor, .ppm pictures
+ * in the paint program, programs run.
  * Copy, cut and paste whole folders (the clipboard is shared, so two
  * windows can pass files), rename in place, new folders, and the trash,
  * which keeps where each thing came from so it can go back.  What the
@@ -108,18 +108,6 @@ struct place { const char *name; char path[FO_PATH_MAX]; uint32_t colour; const 
 static struct place places[6];
 static int nplaces;
 
-static bool mounted(const char *dir)
-{
-    FILE *f = fopen("/proc/mounts", "re");
-    if (!f) return false;
-    char line[512], a[256], b[256];
-    bool yes = false;
-    while (fgets(line, sizeof line, f))
-        if (sscanf(line, "%255s %255s", a, b) == 2 && !strcmp(b, dir)) { yes = true; break; }
-    fclose(f);
-    return yes;
-}
-
 static void set_places(void)
 {
     nplaces = 0;
@@ -127,9 +115,6 @@ static void set_places(void)
     snprintf(places[0].path, FO_PATH_MAX, "%s", home);
     places[nplaces++] = (struct place){ "컴퓨터 전체", "/", 0x4b5563, "/" };
     places[nplaces++] = (struct place){ "임시 파일", "/tmp", 0x0891b2, "임" };
-    struct stat st;
-    if (stat("/linux", &st) == 0 || stat("/dev/vdd", &st) == 0)
-        places[nplaces++] = (struct place){ "우분투 디스크", "/linux", 0xea580c, "U" };
     places[nplaces] = (struct place){ "휴지통", "", 0x6b7280, "휴" };
     snprintf(places[nplaces++].path, FO_PATH_MAX, "%s", trash);
 }
@@ -266,33 +251,8 @@ static void go_up(void)
 
 /* ---- running things ---- */
 
-static int run_wait(const char *const argv[])
-{
-    pid_t p = fork();
-    if (p < 0) return -1;
-    if (p == 0) {
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    int st;
-    while (waitpid(p, &st, 0) < 0)
-        if (errno != EINTR) return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-}
-
 static void open_place(int i)
 {
-    if (!strcmp(places[i].path, "/linux") && !mounted("/linux")) {
-        struct stat st;
-        if (stat("/dev/vdd", &st) == 0) {
-            mkdir("/linux", 0755);
-            const char *argv[] = { "mount", "/dev/vdd", "/linux", NULL };
-            if (run_wait(argv) != 0) {
-                say(true, "우분투 디스크를 붙이지 못했습니다 (/dev/vdd)");
-                return;
-            }
-        }
-    }
     if (!strcmp(places[i].path, trash)) {          /* make it, the first time */
         char p[FO_PATH_MAX];
         snprintf(p, sizeof p, "%s", trash);
