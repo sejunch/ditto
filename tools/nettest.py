@@ -255,7 +255,7 @@ except socket.timeout:
 check("udp_to_host", data == b"udp from ditto\n", repr(data))
 
 # Ditto as a server: httpd behind the forwarded port
-run("mkdir -p /srv/docs && echo 'served by Ditto 천세준' > /srv/index.html && echo a > /srv/docs/a.txt")
+run("mkdir -p /srv/docs && echo 'served by Ditto' > /srv/index.html && echo a > /srv/docs/a.txt")
 run("httpd -p 8080 /srv 2>/tmp/httpd.log &")
 time.sleep(1)
 ask("netstat_listen", "netstat -tl | grep -c ':8080 .*LISTEN'", r"1")
@@ -267,7 +267,7 @@ for _ in range(10):
     except Exception as e:
         body = repr(e).encode()
         time.sleep(1)
-check("httpd_from_host", body == "served by Ditto 천세준\n".encode(), repr(body))
+check("httpd_from_host", body == "served by Ditto\n".encode(), repr(body))
 try:
     big = urllib.request.urlopen(f"http://127.0.0.1:{fwd_port}/docs/", timeout=10).read()
     check("httpd_dir_listing", b'href="a.txt"' in big, repr(big[:200]))

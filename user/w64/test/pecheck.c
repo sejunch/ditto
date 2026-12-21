@@ -188,10 +188,10 @@ static void check_console(void)
     }
     check(GetConsoleOutputCP() == 65001, "콘솔 코드 페이지는 UTF-8");
     char u8[64];
-    int n = WideCharToMultiByte(CP_UTF8, 0, L"천세준", -1, u8, sizeof u8, NULL, NULL);
+    int n = WideCharToMultiByte(CP_UTF8, 0, L"한국어", -1, u8, sizeof u8, NULL, NULL);
     WCHAR back[16];
     int m = MultiByteToWideChar(CP_UTF8, 0, u8, -1, back, 16);
-    check(n == 10 && m == 4 && weq(back, L"천세준"), "UTF-8과 UTF-16 변환");
+    check(n == 10 && m == 4 && weq(back, L"한국어"), "UTF-8과 UTF-16 변환");
 }
 
 static void check_files(void)

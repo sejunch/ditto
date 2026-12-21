@@ -241,3 +241,9 @@ check`, `make test` and the `check-*` targets run the test suites in QEMU.
 
 MIT. [LICENSE](LICENSE)를 보세요. 글꼴은 GNU Unifont에서 고른 것이며 그
 라이선스는 [fonts/README.md](fonts/README.md)에 있습니다.
+
+저장소 안에서 MIT가 아닌 것은 이것뿐입니다.
+
+- `fonts/`: GNU Unifont 글리프, GPL 2판 이상(font embedding exception). [fonts/README.md](fonts/README.md)
+- `certs/ca-certificates.crt`: Mozilla 루트 인증서 목록, MPL 2.0. [certs/README.md](certs/README.md)
+- `ports/quake/*.patch`, `ports/ioq3/*.patch`: GPL 프로그램(Quake, ioquake3, OpenArena)에 대는 패치라 원본과 같은 GPL 2판 이상. 원본 소스와 게임 데이터는 저장소에 없고 빌드할 때 받습니다.

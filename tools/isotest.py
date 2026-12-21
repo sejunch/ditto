@@ -60,7 +60,7 @@ def put(root, rel, data, mode=0o644):
 def unix_tree(root):
     r = random.Random(9660)
     put(root, "README.TXT", b"Ditto reads CDs.\n")
-    put(root, "한글 이름.txt", "천세준이 설계한 OS\n".encode())
+    put(root, "한글 이름.txt", "디토 운영체제의 한글 파일\n".encode())
     put(root, "a very long file name with spaces and more characters.text", b"long\n" * 100)
     put(root, "MixedCase.Name", b"mixed\n")
     put(root, "secret.bin", b"x" * 10, 0o600)

@@ -71,7 +71,7 @@ def make_ref(root, big=True, many=True):
     put("readme.txt", b"Ditto reads FAT.\n")
     put("HELLO.TXT", b"HELLO FROM AN 8.3 NAME\n")
     put("MixedCase.Txt", b"mixed case\n")
-    put("한글 이름.txt", "천세준이 설계한 OS\n".encode())
+    put("한글 이름.txt", "디토 운영체제의 한글 파일\n".encode())
     put("a very long file name with spaces and more.text", b"long\n" * 100)
     put("dots.in.the.name.tar.gz", bytes(rnd.randrange(256) for _ in range(777)))
     put("Sub Dir/nested/deeper/deepest/file.txt", b"deep\n")

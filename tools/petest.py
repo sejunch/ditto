@@ -205,7 +205,7 @@ def main():
                     ok("rg.exe --version: " + out.splitlines()[0])
                 else:
                     fail("rg.exe --version", out)
-                for needle in ("WINAPI", "static", "천세준"):
+                for needle in ("WINAPI", "static", "한글"):
                     want = expected_counts(src, needle)
                     out, st = vm.run(f"/mnt/rg.exe -c -F '{needle}' /mnt/src", 300)
                     got = {}

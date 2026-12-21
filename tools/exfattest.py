@@ -75,7 +75,7 @@ def make_ref(root, big=True):
 
     put("readme.txt", b"Ditto reads exFAT.\n", 1700000000)
     put("MixedCase.Txt", b"mixed case\n")
-    put("한글 이름.txt", "천세준이 설계한 OS\n".encode())
+    put("한글 이름.txt", "디토 운영체제의 한글 파일\n".encode())
     put("한글폴더/열다섯 글자를 훌쩍 넘는 아주 긴 한글 파일 이름.txt", "문서\n".encode() * 50)
     put("a" * 15 + ".txt", b"fifteen and more\n")
     put("b" * 15, b"exactly fifteen units\n")
@@ -244,7 +244,7 @@ def volume(tmp, name, size_mb, cluster, tz, chains, fsstress=True):
         "a case-only rename": "mixedcase.txt" in os.listdir(o) and "MixedCase.Txt" not in os.listdir(o),
         "a case-only rename of a folder": "photos" in os.listdir(o) and "Photos" not in os.listdir(o)
         and rd("photos/p") == b"p\n",
-        "a move between folders": rd("한글폴더/옮긴 이름.txt") == "천세준이 설계한 OS\n".encode()
+        "a move between folders": rd("한글폴더/옮긴 이름.txt") == "디토 운영체제의 한글 파일\n".encode()
         and rd("한글 이름.txt") is None,
         "deleting a 255-unit name": rd("c" * 255) is None,
         "deleting a nested folder": not os.path.exists(os.path.join(o, "Sub Dir")),

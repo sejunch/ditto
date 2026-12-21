@@ -79,7 +79,7 @@ def make_ref(root, variant):
 
     put("readme.txt", b"Ditto reads NTFS.\n", 1700000000)
     put("MixedCase.Txt", b"mixed case\n")
-    put("한글 이름.txt", "천세준이 설계한 OS\n".encode())
+    put("한글 이름.txt", "디토 운영체제의 한글 파일\n".encode())
     put("한글폴더/열다섯 글자를 훌쩍 넘는 아주 긴 한글 파일 이름.txt", "문서\n".encode() * 50)
     put("Long File Name With Spaces.document", b"long\n" * 300)
     put("c" * 255, b"the longest name NTFS holds\n")
