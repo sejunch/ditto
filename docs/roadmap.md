@@ -114,3 +114,7 @@ Ray-Tracing Support For VMs".
   프로그램과 클립보드를 잇는 것입니다.
 
   ![X 서버 없이 Wayland로 뜬 GTK 3 창](img/gtk-wayland.png)
+- **외부 앱 설치 (apt):** 마왕님 결정(12월 21일)으로 pacman 대신 apt입니다. 지금의
+  우분투 디스크를 그대로 두고, Ditto 안에서 그 디스크의 `apt`와 `dpkg`가 돌게 해
+  우분투 꾸러미를 받아 깝니다. Xwayland(`xwayland` 꾸러미), 스팀, Node와 Claude
+  Code도 이 길로 가져옵니다.
