@@ -48,6 +48,9 @@ PACKAGES = [
     "libpython3.12-stdlib", "perl", "perl-base", "perl-modules-5.38", "libperl5.38t64",
     "git", "make",
 ]
+# Installing more: apt and dpkg, so `pkg install` (rootfs/bin/pkg) brings in
+# packages from the archive this disk's packages came from.
+APT = ["apt", "libapt-pkg6.0t64", "dpkg", "debconf", "gpgv", "debianutils", "ubuntu-keyring", "libc-bin"]
 GCC = ["gcc", "gcc-13", "gcc-13-x86-64-linux-gnu", "cpp", "cpp-13", "cpp-13-x86-64-linux-gnu",
        "binutils", "binutils-x86-64-linux-gnu", "binutils-common", "libbinutils", "libsframe1",
        "libctf0", "libctf-nobfd0", "libgprofng0", "libc6-dev", "libc-dev-bin", "libgcc-13-dev",
@@ -88,6 +91,105 @@ ETC = {
 }
 
 
+def dpkg_database(st):
+    """dpkg's record of what is installed, for apt: every package that has a
+    file on the disk (also those whose libraries came along through ldd),
+    with its paragraph from this machine's status file and its file list.
+    And apt's own setup: where to get packages, run as root, no pager."""
+    owner = {}
+    info = "/var/lib/dpkg/info"
+    for name in os.listdir(info):
+        if not name.endswith(".list"):
+            continue
+        pkg = name[:-5]
+        with open(os.path.join(info, name), errors="replace") as f:
+            for line in f:
+                path = line.rstrip("\n")
+                if path and not path.endswith("/"):
+                    owner.setdefault(path, pkg)
+    def canon(path):
+        # /lib, /bin and /sbin are links into /usr: a file has two names
+        for a in ("/lib/", "/bin/", "/sbin/", "/lib64/"):
+            if path.startswith(a):
+                return "/usr" + path
+        return path
+    canon_owner = {}
+    for path, pkg in owner.items():
+        canon_owner.setdefault(canon(path), pkg)
+    have = set()
+    for path in st.copied:
+        if os.path.isdir(path) and not os.path.islink(path):
+            continue                    # directories belong to many packages
+        p = owner.get(path) or canon_owner.get(canon(path)) or canon_owner.get(canon(os.path.realpath(path)))
+        if p:
+            have.add(p)
+    with open("/var/lib/dpkg/status", errors="replace") as f:
+        paras = f.read().split("\n\n")
+    keep = []
+    for para in paras:
+        fields = dict(l.split(": ", 1) for l in para.splitlines() if ": " in l and not l.startswith(" "))
+        name, arch = fields.get("Package"), fields.get("Architecture", "")
+        if not name or "install ok installed" not in fields.get("Status", ""):
+            continue
+        if name in have or f"{name}:{arch}" in have:
+            keep.append(para.strip("\n"))
+            for suffix in (".list", ".md5sums", ".conffiles"):
+                for n in (name + suffix, f"{name}:{arch}{suffix}"):
+                    src = os.path.join(info, n)
+                    if os.path.exists(src):
+                        os.makedirs(st.dest(info), exist_ok=True)
+                        shutil.copy2(src, st.dest(os.path.join(info, n)))
+    for d in ("/var/lib/dpkg/info", "/var/lib/dpkg/updates", "/var/lib/dpkg/triggers", "/var/lib/apt/lists/partial",
+              "/var/cache/apt/archives/partial", "/var/log/apt", "/etc/apt/sources.list.d", "/etc/apt/apt.conf.d",
+              "/etc/apt/preferences.d", "/etc/apt/trusted.gpg.d"):
+        os.makedirs(st.dest(d), exist_ok=True)
+    # A package that only shares a file with one copied here (and whose own
+    # dependencies are not on the disk) is left out, so the record is whole.
+    def fields_of(para):
+        f, key = {}, None
+        for line in para.splitlines():
+            if line.startswith((" ", "\t")) and key:
+                f[key] += " " + line.strip()
+            elif ": " in line:
+                key, v = line.split(": ", 1)
+                f[key] = v
+        return f
+    while True:
+        fs = [fields_of(p) for p in keep]
+        names = {f["Package"] for f in fs}
+        provides = {x.strip().split(" ")[0] for f in fs for x in f.get("Provides", "").split(",") if x.strip()}
+        bad = set()
+        for f in fs:
+            for field in ("Pre-Depends", "Depends"):
+                for dep in f.get(field, "").split(","):
+                    alts = [a.strip().split(" ")[0].split(":")[0] for a in dep.split("|") if a.strip()]
+                    if alts and not any(a in names or a in provides for a in alts):
+                        bad.add(f["Package"])
+        if not bad:
+            break
+        keep = [p for p, f in zip(keep, fs) if f["Package"] not in bad]
+    with open(st.dest("/var/lib/dpkg/status"), "w") as f:
+        f.write("\n\n".join(keep) + "\n")
+    for n in ("available", "lock", "lock-frontend", "triggers/Lock"):
+        open(st.dest("/var/lib/dpkg/" + n), "a").close()
+    code = "noble"
+    try:
+        with open("/usr/lib/os-release") as f:
+            for line in f:
+                if line.startswith("VERSION_CODENAME="):
+                    code = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    with open(st.dest("/etc/apt/sources.list.d/ditto.sources"), "w") as f:
+        f.write("Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n"
+                f"Suites: {code} {code}-updates {code}-security\nComponents: main universe\n"
+                "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+    with open(st.dest("/etc/apt/apt.conf.d/99ditto"), "w") as f:
+        f.write('APT::Sandbox::User "root";\nDpkg::Use-Pty "0";\nAcquire::Languages "none";\n'
+                'APT::Install-Recommends "false";\nBinary::apt::Pager "false";\n')
+    print(f"mkrootfs: dpkg knows {len(keep)} packages")
+
+
 def os_release():
     """/usr/lib/os-release for the disk: Ditto's name, the host's codename."""
     host = {}
@@ -107,6 +209,57 @@ def os_release():
         if host.get(k):
             out.append("%s=%s" % (k, host[k]))
     return "\n".join(out) + "\n"
+
+
+def host_status():
+    """This machine's dpkg status: name -> (fields) for installed packages,
+    and name -> packages that provide it."""
+    pk, prov = {}, {}
+    with open("/var/lib/dpkg/status", errors="replace") as f:
+        for para in f.read().split("\n\n"):
+            fields, key = {}, None
+            for line in para.splitlines():
+                if line.startswith((" ", "\t")) and key:
+                    fields[key] += " " + line.strip()
+                elif ": " in line:
+                    key, v = line.split(": ", 1)
+                    fields[key] = v
+            name = fields.get("Package")
+            if name and "install ok installed" in fields.get("Status", ""):
+                pk[name] = fields
+                for p in fields.get("Provides", "").split(","):
+                    p = p.strip().split(" ")[0]
+                    if p:
+                        prov.setdefault(p, []).append(name)
+    return pk, prov
+
+
+def with_dependencies(pkgs):
+    """pkgs and everything they depend on (Depends, Pre-Depends), as
+    installed here, so that dpkg's record on the disk is whole and apt can
+    install more without first wanting to repair it."""
+    pk, prov = host_status()
+    out, todo = [], list(pkgs)
+    seen = set()
+    while todo:
+        n = todo.pop(0).split(":")[0]
+        if n in seen:
+            continue
+        seen.add(n)
+        out.append(n)
+        f = pk.get(n)
+        if not f:
+            continue
+        for field in ("Pre-Depends", "Depends"):
+            for dep in f.get(field, "").split(","):
+                alts = [a.strip().split(" ")[0].split(":")[0] for a in dep.split("|") if a.strip()]
+                if not alts:
+                    continue
+                pick = next((a for a in alts if a in pk), None) or \
+                    next((prov[a][0] for a in alts if a in prov), None)
+                if pick and pick not in seen:
+                    todo.append(pick)
+    return out
 
 
 def installed(pkg):
@@ -191,10 +344,11 @@ def main():
         return 2
     out = args[0]
     size_mb = int(args[1]) if len(args) > 1 else 1024
-    pkgs = PACKAGES + (GCC if "--with-gcc" in sys.argv else []) + (X11 if "--with-x" in sys.argv else [])
+    pkgs = PACKAGES + APT + (GCC if "--with-gcc" in sys.argv else []) + (X11 if "--with-x" in sys.argv else [])
     with tempfile.TemporaryDirectory() as tmp:
         st = Stage(os.path.join(tmp, "root"))
         missing = []
+        pkgs = with_dependencies(pkgs)
         for pkg in pkgs:
             if not installed(pkg):
                 missing.append(pkg)
@@ -260,6 +414,7 @@ def main():
         with open(st.dest("/usr/lib/os-release"), "w") as f:
             f.write(os_release())
         os.symlink("../usr/lib/os-release", st.dest("/etc/os-release"))
+        dpkg_database(st)
         # Commands Debian names through update-alternatives (awk, vi, vim,
         # editor, pager...): point each straight at the program chosen on
         # this machine, when that program was copied.

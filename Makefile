@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-wayland check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux host-tools test clean
+.PHONY: dist winrun check-wayland check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -589,6 +589,10 @@ check-iso: kernel $(DITTO_CPIO) $(FSSTRESS)
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
 check-linux: kernel $(DITTO_CPIO)
 	@timeout 2400 python3 tools/linuxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+
+# pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
+check-apt: kernel $(DITTO_CPIO)
+	@timeout 2400 python3 tools/apttest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per

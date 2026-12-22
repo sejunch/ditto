@@ -1,0 +1,14 @@
+#!/bin/sh
+# linux-enter 디스크: 리눅스 프로그램이 디스크 안에서 돌 준비 (/dev, /proc, /tmp,
+# 그리고 Ditto가 DHCP로 받은 이름 서버). 여러 번 불러도 됩니다.
+R=$1
+[ -e "$R/dev/null" ] || mount --bind /dev "$R/dev"
+[ -e "$R/proc/self" ] || mount -t proc proc "$R/proc"
+if [ ! -e "$R/tmp/.ditto-tmpfs" ]; then
+    mount -t tmpfs tmpfs "$R/tmp" && : > "$R/tmp/.ditto-tmpfs"
+fi
+if [ -s /etc/resolv.conf ]; then
+    rm -f "$R/etc/resolv.conf"
+    cp /etc/resolv.conf "$R/etc/resolv.conf"
+fi
+exit 0

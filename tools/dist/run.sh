@@ -12,7 +12,9 @@
 #   TABLET=0    USB 태블릿을 빼고 PS/2 마우스만 씁니다. 기본은 USB 태블릿이라
 #               마우스가 QEMU 창에 잡히지 않고 그대로 드나듭니다.
 #
-# 디스크는 snapshot=on이라 Ditto 안에서 무엇을 바꿔도 파일은 그대로입니다.
+# 디스크는 snapshot=on이라 Ditto 안에서 무엇을 바꿔도 파일은 그대로입니다. 리눅스
+# 프로그램 디스크(linux.qcow2)만은 pkg install로 깐 것이 남도록 바뀐 대로 저장합니다
+# (처음 상태로 돌리려면 꾸러미의 linux.qcow2를 다시 복사하면 됩니다).
 # SPDX-License-Identifier: MIT
 cd "$(dirname "$0")" || exit 1
 QEMU=${QEMU:-qemu-system-x86_64}
@@ -24,8 +26,10 @@ set -- -m "${MEM:-2048M}" -smp "${CPUS:-4}" -no-reboot \
     -drive file=ditto.img,format=raw,if=virtio,snapshot=on
 # more disks, in this order: GLQuake is /dev/vdb, Quake III /dev/vdc, the Linux programs' disk /dev/vdd
 for g in quake q3 linux; do
-    if [ -f $g.qcow2 ]; then set -- "$@" -drive file=$g.qcow2,format=qcow2,if=virtio,snapshot=on
-    elif [ -f $g.img ]; then set -- "$@" -drive file=$g.img,format=raw,if=virtio,snapshot=on
+    snap=,snapshot=on
+    [ $g = linux ] && snap=
+    if [ -f $g.qcow2 ]; then set -- "$@" -drive file=$g.qcow2,format=qcow2,if=virtio$snap
+    elif [ -f $g.img ]; then set -- "$@" -drive file=$g.img,format=raw,if=virtio$snap
     fi
 done
 set -- "$@" -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0

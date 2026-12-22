@@ -1,0 +1,12 @@
+#!/bin/sh
+# linux 프로그램 [인자...]: 리눅스 프로그램 디스크의 프로그램을 실행합니다
+# (pkg install로 깐 것들). 프로그램 없이 부르면 그 안의 bash를 띄웁니다.
+R=$(sh /lib/ditto/linux-disk)
+if [ -z "$R" ]; then
+    echo "linux: 리눅스 프로그램 디스크(linux.qcow2)를 찾지 못했습니다." >&2
+    exit 1
+fi
+sh /lib/ditto/linux-enter "$R"
+ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=${TERM:-linux}"
+[ $# -gt 0 ] || set -- /bin/bash
+exec chroot "$R" /usr/bin/env -i $ENV "$@"
