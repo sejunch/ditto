@@ -192,6 +192,7 @@ static int run_pe32(const char *path, int verbose, int argc, char **argv)
     w64_peb.os_platform = 2;
     w64_init_process(argc, argv, path);
     w64_set_gs(t);
+    pe32_args(argc, argv);
     return pe32_run(path, f, (size_t)st.st_size);
 }
 

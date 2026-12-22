@@ -207,6 +207,12 @@ extern int w64_trace;
 int w64_has_export(const char *dll, const char *name);   /* exports.c */
 int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose);   /* pe32.c */
 int pe32_run(const char *path, const uint8_t *f, size_t fsize);                  /* pe32.c */
+void pe32_args(int argc, char **argv);
+void *h32_alloc(size_t n, int zero);                                              /* heap32.c: below 4 GiB */
+void h32_free(void *p);
+void *h32_realloc(void *p, size_t n);
+size_t h32_size(void *p);
+int h32_owns(const void *p);
 void *w64_export_fn(const char *dll, const char *name);                           /* exports.c */
 extern const char *w64_self;            /* the winrun program itself */               /* WINRUN_TRACE=1: log every call by name */
 

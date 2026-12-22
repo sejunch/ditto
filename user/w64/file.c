@@ -1682,6 +1682,85 @@ WINAPI BOOL k32_FindNextFileW(HANDLE h, struct find_data *d)
     return TRUE;
 }
 
+/* The ANSI forms (UTF-8 here, as everywhere in winrun): WIN32_FIND_DATAA
+ * is the wide one with byte names, 260 and 14 long. */
+struct find_data_a {
+    DWORD attrs;
+    uint32_t ctime[2], atime[2], mtime[2];
+    DWORD size_high, size_low, reserved0, reserved1;
+    char name[260];
+    char alt[14];
+};
+
+static void find_to_a(const struct find_data *w, struct find_data_a *a)
+{
+    memcpy(a, w, offsetof(struct find_data, name));
+    char *n = w2u(w->name, -1), *alt = w2u(w->alt, -1);
+    snprintf(a->name, sizeof a->name, "%s", n ? n : "");
+    snprintf(a->alt, sizeof a->alt, "%s", alt ? alt : "");
+    free(n);
+    free(alt);
+}
+
+WINAPI HANDLE k32_FindFirstFileA(const char *pattern, struct find_data_a *d)
+{
+    WCHAR *w = u2w(pattern, -1, NULL);
+    struct find_data fd;
+    HANDLE h = k32_FindFirstFileW(w, &fd);
+    free(w);
+    if (h != INVALID_HANDLE_VALUE) find_to_a(&fd, d);
+    return h;
+}
+
+WINAPI BOOL k32_FindNextFileA(HANDLE h, struct find_data_a *d)
+{
+    struct find_data fd;
+    if (!k32_FindNextFileW(h, &fd)) return FALSE;
+    find_to_a(&fd, d);
+    return TRUE;
+}
+
+WINAPI BOOL k32_SetFileAttributesA(const char *name, DWORD a)
+{
+    WCHAR *w = u2w(name, -1, NULL);
+    BOOL r = k32_SetFileAttributesW(w, a);
+    free(w);
+    return r;
+}
+
+WINAPI BOOL k32_RemoveDirectoryA(const char *name)
+{
+    WCHAR *w = u2w(name, -1, NULL);
+    BOOL r = k32_RemoveDirectoryW(w);
+    free(w);
+    return r;
+}
+
+WINAPI BOOL k32_SetCurrentDirectoryA(const char *name)
+{
+    WCHAR *w = u2w(name, -1, NULL);
+    BOOL r = k32_SetCurrentDirectoryW(w);
+    free(w);
+    return r;
+}
+
+WINAPI DWORD k32_GetTempPathA(DWORD cap, char *buf)
+{
+    WCHAR w[260 + 1];
+    DWORD n = k32_GetTempPathW(260 + 1, w);
+    if (!n || n > 260) return 0;
+    char *u = w2u(w, (long)n);
+    if (!u) return 0;
+    size_t len = strlen(u);
+    if (len + 1 > cap) {
+        free(u);
+        return (DWORD)len + 1;
+    }
+    memcpy(buf, u, len + 1);
+    free(u);
+    return (DWORD)len;
+}
+
 WINAPI BOOL k32_FindClose(HANDLE h)
 {
     if (!h_get(h, H_DIR_SEARCH)) {

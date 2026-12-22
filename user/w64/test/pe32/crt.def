@@ -1,0 +1,11 @@
+LIBRARY msvcrt.dll
+EXPORTS
+__getmainargs
+_initterm
+malloc
+free
+realloc
+strlen
+strcpy
+strcat
+memset

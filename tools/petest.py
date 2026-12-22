@@ -140,6 +140,14 @@ def main():
                                     "/dynamicbase", "/out:" + os.path.join(root, name + ".exe"),
                                     os.path.join(b32, name + ".o"), os.path.join(b32, "k32.lib")],
                                    check=True, capture_output=True)
+                subprocess.run(["llvm-dlltool", "-m", "i386", "-d", os.path.join(d32, "crt.def"),
+                                "-l", os.path.join(b32, "crt.lib")], check=True, capture_output=True)
+                subprocess.run(["clang", "--target=i686-pc-windows-msvc", "-O1", "-c", os.path.join(d32, "t32crt.c"),
+                                "-o", os.path.join(b32, "t32crt.o")], check=True, capture_output=True)
+                subprocess.run(["lld-link", "/nologo", "/entry:start@0", "/subsystem:console", "/nodefaultlib",
+                                "/dynamicbase", "/out:" + os.path.join(root, "t32crt.exe"),
+                                os.path.join(b32, "t32crt.o"), os.path.join(b32, "k32.lib"),
+                                os.path.join(b32, "crt.lib")], check=True, capture_output=True)
                 t32 = os.path.join(root, "t32.exe")
             except subprocess.CalledProcessError:
                 t32 = None
@@ -246,6 +254,11 @@ def main():
                     ok("a 32-bit call to a function winrun lacks stops the program and names it")
                 else:
                     fail(f"winrun t32miss.exe (status {st})", out)
+                out, st = vm.run("winrun /mnt/t32crt.exe 하늘")
+                if st == 0 and out.strip() == "crt 하늘 mhics":
+                    ok("32-bit C runtime: arguments, malloc below 4 GiB, heaps, _initterm, critical sections")
+                else:
+                    fail(f"winrun t32crt.exe (status {st})", out)
                 out, st = vm.run("winrun /mnt/t32ret.exe")
                 if st == 7:
                     ok("a 32-bit program's entry returning ends it with that status")
