@@ -271,6 +271,10 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     t->tgid = (flags & CLONE_THREAD) ? cur->tgid : t->tid;
     if (!(flags & CLONE_THREAD)) __atomic_add_fetch(&total_forks, 1, __ATOMIC_RELAXED);
     t->exit_signal = (flags & CLONE_THREAD) ? 0 : (int)(flags & CSIGNAL);
+    task_sync_user_state(cur);
+    t->user_ds = cur->user_ds;
+    t->user_es = cur->user_es;
+    t->user_fs = cur->user_fs;
     t->fs_base = (flags & CLONE_SETTLS) ? tls : cur->fs_base;
     t->user_gs_base = cur->user_gs_base;
     t->start_ns = clock_monotonic_ns();

@@ -1,11 +1,13 @@
 /* t32: a small 32-bit Windows program for winrun (tools/petest.py): imports, one of them a
  * function winrun lacks, and a table of addresses for base relocations.  Run, it prints
- * "bcde" and ends with status 0: c, a value round trip through SetLastError and GetLastError;
+ * "bcdef" and ends with status 0: c, a value round trip through SetLastError and GetLastError;
  * d, the same through a function found with LoadLibraryA and GetProcAddress; e, memory from
- * VirtualAlloc, written, made read-only with VirtualProtect and freed.
+ * VirtualAlloc, written, made read-only with VirtualProtect and freed; f, the thread block
+ * through fs: (its self pointer, the end of the exception chain, the process block).
  * Built with -DMISS it calls the function winrun lacks; with -DRET it returns 7 from its
  * entry instead of calling ExitProcess (Windows then ends the process with that status).
  * SPDX-License-Identifier: MIT */
+unsigned long __readfsdword(unsigned long);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
 __declspec(dllimport) void *__stdcall GetStdHandle(unsigned);
 __declspec(dllimport) int __stdcall WriteFile(void *, const void *, unsigned, unsigned *, void *);
@@ -39,6 +41,10 @@ unsigned __stdcall start(void)
             VirtualFree((void *)mem, 0, 0x8000))
             WriteFile(out, "e", 1, &n, 0);
     }
+    unsigned self = __readfsdword(0x18), peb = __readfsdword(0x30);
+    if (self && __readfsdword(0) == 0xffffffffu && *(unsigned *)self == 0xffffffffu && peb &&
+        ((unsigned *)peb)[0xa4 / 4] == 10)
+        WriteFile(out, "f", 1, &n, 0);
 #ifdef MISS
     DittoNotThere();
 #else

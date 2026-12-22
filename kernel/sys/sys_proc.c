@@ -653,8 +653,12 @@ int64_t sys_arch_prctl(int code, uint64_t addr)
         t->user_gs_base = addr;
         wrmsr(MSR_KERNEL_GS_BASE, addr);    /* swapgs makes it the user's GS */
         return 0;
-    case ARCH_GET_FS: return put_user(t->fs_base, (uint64_t *)addr) ? -EFAULT : 0;
-    case ARCH_GET_GS: return put_user(t->user_gs_base, (uint64_t *)addr) ? -EFAULT : 0;
+    case ARCH_GET_FS:
+        task_sync_user_state(t);
+        return put_user(t->fs_base, (uint64_t *)addr) ? -EFAULT : 0;
+    case ARCH_GET_GS:
+        task_sync_user_state(t);
+        return put_user(t->user_gs_base, (uint64_t *)addr) ? -EFAULT : 0;
     default: return -EINVAL;
     }
 }

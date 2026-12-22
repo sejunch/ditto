@@ -8,6 +8,8 @@
 #include <kernel/printk.h>
 #include <lib/string.h>
 
+bool fsgsbase_enabled;
+
 struct cpu_features cpu_features;
 
 void cpu_detect(void)
@@ -91,6 +93,7 @@ void cpu_init_bsp(void)
     if (cpu_features.smep) cr4 |= CR4_SMEP;
     if (cpu_features.smap) { cr4 |= CR4_SMAP; extern bool smap_enabled; smap_enabled = true; }
     if (cpu_features.umip) cr4 |= CR4_UMIP;
+    if (cpu_features.fsgsbase) { cr4 |= CR4_FSGSBASE; fsgsbase_enabled = true; }
     write_cr4(cr4);
 
     if (!cpu_features.fxsr || !cpu_features.sse2)

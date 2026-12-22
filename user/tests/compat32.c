@@ -7,13 +7,19 @@
  * support do.  These tests hold the kernel to what that needs: a 32-bit
  * user code segment (the 64-bit one less 0x10, as on Linux), timer
  * interrupts and preemption while in 32-bit mode coming back to it
- * intact, and signals arriving in 32-bit code going to a 64-bit handler
- * and returning to the 32-bit code.
+ * intact, also when the task moves between CPUs (the data selectors
+ * 32-bit code needs go with the task), signals arriving in 32-bit code
+ * going to a 64-bit handler and returning to the 32-bit code, and FS
+ * reaching a 32-bit thread block (where the CPU lets user code set the
+ * FS base itself, the kernel keeps it across switches).
  *
  * SPDX-License-Identifier: MIT
  */
 #include "t.h"
 #include <signal.h>
+#include <sys/auxv.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -24,7 +30,8 @@
 #define CODE32   0x000
 #define TRAMP64  0x200
 #define SAVED    0x300      /* +0 the 64-bit rsp, +8 where to go back to */
-#define RESULT   0x310      /* +0 the sum, +4 popped back from the stack */
+#define RESULT   0x310      /* +0 the sum, +4 popped back from the stack, +8 read through FS */
+#define BLOCK    0x800      /* what FS points at in the FS test */
 #define STACK32  0x1000     /* top; the 32-bit stack grows down from here */
 
 static uint8_t *low;
@@ -33,7 +40,7 @@ static void put32(uint8_t **p, uint32_t v) { memcpy(*p, &v, 4); *p += 4; }
 
 /* 32-bit: sum n..1 in eax, push and pop it through the stack, store both,
  * then far-jump to the 64-bit trampoline. */
-static void build(uint32_t n, uint16_t cs64)
+static void build_fs(uint32_t n, uint16_t cs64, int fs)
 {
     uint8_t *p = low + CODE32;
     uint32_t base = (uint32_t)(uintptr_t)low;
@@ -46,6 +53,10 @@ static void build(uint32_t n, uint16_t cs64)
     *p++ = 0x50;                                        /* push eax */
     *p++ = 0x5a;                                        /* pop edx */
     *p++ = 0x89; *p++ = 0x15; put32(&p, base + RESULT + 4);   /* mov [RESULT+4], edx */
+    if (fs) {
+        *p++ = 0x64; *p++ = 0xa1; put32(&p, 0);                 /* mov eax, fs:[0] */
+        *p++ = 0xa3; put32(&p, base + RESULT + 8);              /* mov [RESULT+8], eax */
+    }
     *p++ = 0xea; put32(&p, base + TRAMP64);             /* jmp far cs64:TRAMP64 */
     *p++ = (uint8_t)cs64; *p++ = (uint8_t)(cs64 >> 8);
     /* 64-bit: rsp and rip back from SAVED */
@@ -56,12 +67,13 @@ static void build(uint32_t n, uint16_t cs64)
     *p++ = 0xff; *p++ = 0x25; put32(&p, (uint32_t)d);                     /* jmp [rip+d] */
 }
 
+static void build(uint32_t n, uint16_t cs64) { build_fs(n, cs64, 0); }
+
 static void run32(uint16_t cs32)
 {
-    /* where to go, in the page: +16 the 32-bit selector, +24 the entry, +32 the stack */
+    /* where to go, in the page: +16 the entry and 32-bit selector, +32 the stack */
     uint64_t *sv = (uint64_t *)(low + SAVED);
-    sv[2] = cs32;
-    sv[3] = (uint64_t)(uintptr_t)(low + CODE32);
+    sv[2] = (uint64_t)cs32 << 32 | (uint32_t)(uintptr_t)(low + CODE32);   /* far pointer: offset, selector */
     sv[4] = (uint64_t)(uintptr_t)(low + STACK32);
     void *p = sv;
     __asm__ volatile(
@@ -74,9 +86,9 @@ static void run32(uint16_t cs32)
         "lea 1f(%%rip), %%rax\n\t"
         "mov %%rax, 8(%%rdi)\n\t"
         "mov 32(%%rdi), %%rsp\n\t"
-        "pushq 16(%%rdi)\n\t"
-        "pushq 24(%%rdi)\n\t"
-        "lretq\n"
+        /* a far jump rather than a far return: QEMU with SMAP reads the
+         * far return's stack as the kernel would, and faults */
+        ".byte 0xff, 0x6f, 0x10\n"         /* jmp far [rdi+16] */
         "1:\n\t"
         : "+D"(p)
         :
@@ -171,5 +183,93 @@ T(signals_in_32_bit_mode)
     CHECK_EQ(((uint32_t *)(low + RESULT))[1], expected(n));
 }
 
+/* Busy processes on every CPU, so the 32-bit loop is preempted often and
+ * moves between CPUs: DS and ES must come back valid each time (a null
+ * one faults in 32-bit mode). */
+T(preempted_and_moved_in_32_bit_mode)
+{
+    CHECK_EQ(setup(), 0);
+    uint16_t cs = cs64();
+    pid_t kids[4];
+    for (int i = 0; i < 4; i++) {
+        kids[i] = fork();
+        if (kids[i] == 0) for (;;) __asm__ volatile("" ::: "memory");
+    }
+    uint32_t n = 60000000;
+    build(n, cs);
+    run32((uint16_t)(cs - 0x10));
+    for (int i = 0; i < 4; i++) {
+        kill(kids[i], SIGKILL);
+        waitpid(kids[i], NULL, 0);
+    }
+    CHECK_EQ(((uint32_t *)(low + RESULT))[0], expected(n));
+    CHECK_EQ(((uint32_t *)(low + RESULT))[1], expected(n));
+}
+
+/* FS: the user data selector, its base set with wrfsbase to a block the
+ * 32-bit code reads (fs:[0], as Windows code reads its thread block);
+ * then FS back to this program's own base.  And a GS base set with
+ * wrgsbase survives sleeps on a busy machine. */
+T(fs_reaches_32_bit_code)
+{
+    if (!(getauxval(AT_HWCAP2) & 2)) {
+        printf("      이 CPU는 FSGSBASE가 없어 건너뜁니다\n");
+        return;
+    }
+    CHECK_EQ(setup(), 0);
+    uint16_t cs = cs64();
+    ((uint32_t *)(low + BLOCK))[0] = 0xc0ffee;
+    build_fs(1000, cs, 1);
+    uint64_t *sv = (uint64_t *)(low + SAVED);
+    sv[2] = (uint64_t)(uint16_t)(cs - 0x10) << 32 | (uint32_t)(uintptr_t)(low + CODE32);
+    sv[4] = (uint64_t)(uintptr_t)(low + STACK32);
+    sv[6] = (uint64_t)(uintptr_t)(low + BLOCK);
+    void *p = sv;
+    __asm__ volatile(
+        "mov %%rsp, (%%rdi)\n\t"
+        "rdfsbase %%rax\n\t"
+        "mov %%rax, 40(%%rdi)\n\t"
+        "mov %%ss, %%eax\n\t"
+        "mov %%eax, %%ds\n\t"
+        "mov %%eax, %%es\n\t"
+        "mov %%eax, %%fs\n\t"
+        "mov 48(%%rdi), %%rax\n\t"
+        "wrfsbase %%rax\n\t"
+        "lea 1f(%%rip), %%rax\n\t"
+        "mov %%rax, 8(%%rdi)\n\t"
+        "mov 32(%%rdi), %%rsp\n\t"
+        ".byte 0xff, 0x6f, 0x10\n"         /* jmp far [rdi+16] */
+        "1:\n\t"
+        "mov %[sv], %%edi\n\t"
+        "xor %%eax, %%eax\n\t"
+        "mov %%eax, %%fs\n\t"
+        "mov 40(%%rdi), %%rax\n\t"
+        "wrfsbase %%rax\n\t"
+        : "+D"(p)
+        : [sv] "i"((uint32_t)(uintptr_t)(LOW + SAVED))
+        : "rax", "rbx", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+          "memory", "cc");
+    CHECK_EQ(((uint32_t *)(low + RESULT))[2], 0xc0ffeeu);
+
+    pid_t kids[4];
+    for (int i = 0; i < 4; i++) {
+        kids[i] = fork();
+        if (kids[i] == 0) for (;;) __asm__ volatile("" ::: "memory");
+    }
+    uint64_t want = 0x12345000, got = 0;
+    __asm__ volatile("wrgsbase %0" :: "r"(want));
+    for (int i = 0; i < 50; i++) {
+        struct timespec ts = { 0, 200000 };
+        nanosleep(&ts, NULL);
+    }
+    __asm__ volatile("rdgsbase %0" : "=r"(got));
+    __asm__ volatile("wrgsbase %0" :: "r"(0ul));
+    for (int i = 0; i < 4; i++) {
+        kill(kids[i], SIGKILL);
+        waitpid(kids[i], NULL, 0);
+    }
+    CHECK_EQ(got, want);
+}
+
 T_MAIN("compat32", TCASE(switches_to_32_bit_and_back), TCASE(timer_interrupts_in_32_bit_mode),
-       TCASE(signals_in_32_bit_mode))
+       TCASE(signals_in_32_bit_mode), TCASE(preempted_and_moved_in_32_bit_mode), TCASE(fs_reaches_32_bit_code))

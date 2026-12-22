@@ -382,7 +382,7 @@ static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
         AT_CLKTCK, 100,
         AT_SECURE, 0,
         AT_RANDOM, random,
-        AT_HWCAP2, 0,
+        AT_HWCAP2, fsgsbase_enabled ? 2 : 0,    /* HWCAP2_FSGSBASE */
         AT_EXECFN, execfn,
         AT_MINSIGSTKSZ, 2048 + fpu_state_size(),
         AT_NULL, 0,
@@ -659,6 +659,8 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     t->clear_child_tid = t->set_child_tid = 0;
     t->fs_base = 0;
     t->user_gs_base = 0;
+    t->user_ds = t->user_es = t->user_fs = 0;
+    __asm__ volatile("movw %w0, %%ds\n\tmovw %w0, %%es\n\tmovw %w0, %%fs" :: "r"(0));
     wrmsr(MSR_FS_BASE, 0);
     wrmsr(MSR_KERNEL_GS_BASE, 0);
     fpu_state_init(t->fpu);

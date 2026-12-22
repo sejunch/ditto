@@ -41,6 +41,8 @@
 #include <lib/format.h>
 #include <lib/string.h>
 
+static void load_user_state(struct task *t);
+
 #define TF_YIELD (1u << 8)
 
 extern void context_switch(uint64_t *save_rsp, uint64_t load_rsp);
@@ -477,11 +479,8 @@ void schedule(void)
     if (prev->fpu) fpu_save(prev->fpu);
     if (next->fpu) fpu_restore(next->fpu);
     ptrace_load_debugregs(next);
-    if (next->mm) {
-        wrmsr(MSR_FS_BASE, next->fs_base);
-        /* In the kernel the user's GS base sits in KERNEL_GS_BASE (swapgs). */
-        wrmsr(MSR_KERNEL_GS_BASE, next->user_gs_base);
-    }
+    if (prev->mm) task_sync_user_state(prev);
+    if (next->mm) load_user_state(next);
     c->tss.rsp[0] = next->kstack_top;
     c->kernel_rsp = next->kstack_top;
     c->curr = next;
@@ -494,6 +493,34 @@ void schedule(void)
     finish_switch(rq);
     spin_unlock(&rq->lock);
     irq_restore(flags);
+}
+
+/* A user task's data selectors and, where user code can change them
+ * itself (FSGSBASE), its FS and GS bases: the CPU holds them while it runs. */
+void task_sync_user_state(struct task *t)
+{
+    uint16_t ds, es, fs;
+    __asm__ volatile("movw %%ds, %0\n\tmovw %%es, %1\n\tmovw %%fs, %2" : "=r"(ds), "=r"(es), "=r"(fs));
+    t->user_ds = ds;
+    t->user_es = es;
+    t->user_fs = fs;
+    if (fsgsbase_enabled) {
+        t->fs_base = rdmsr(MSR_FS_BASE);
+        /* In the kernel the user's GS base sits in KERNEL_GS_BASE (swapgs). */
+        t->user_gs_base = rdmsr(MSR_KERNEL_GS_BASE);
+    }
+}
+
+static void load_user_state(struct task *t)
+{
+    uint16_t ds, es, fs;
+    __asm__ volatile("movw %%ds, %0\n\tmovw %%es, %1\n\tmovw %%fs, %2" : "=r"(ds), "=r"(es), "=r"(fs));
+    if (ds != t->user_ds) __asm__ volatile("movw %0, %%ds" :: "r"(t->user_ds));
+    if (es != t->user_es) __asm__ volatile("movw %0, %%es" :: "r"(t->user_es));
+    /* loading FS sets its base from the descriptor: the base comes after */
+    if (fs != t->user_fs) __asm__ volatile("movw %0, %%fs" :: "r"(t->user_fs));
+    wrmsr(MSR_FS_BASE, t->fs_base);
+    wrmsr(MSR_KERNEL_GS_BASE, t->user_gs_base);
 }
 
 void yield(void)

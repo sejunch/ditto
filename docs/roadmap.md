@@ -167,7 +167,12 @@ Ray-Tracing Support For VMs".
     넘기는 층이 생겨 32비트 프로그램이 실제로 돕니다. 함수마다 인자를 32비트에서 64비트로
     바꾸는 표가 있고, LoadLibraryA·GetProcAddress·VirtualAlloc처럼 32비트 주소를 주고받는
     함수는 따로 만들었습니다. Firefox 설치 파일은 UPX 압축을 풀고 함수 107개를 찾는 데까지
-    갑니다. 다음은 32비트 스레드 정보 블록(TEB, `fs:`)과 설치기가 쓰는 함수들의 표입니다.
+    갑니다. 32비트 스레드 정보 블록(TEB, PEB)도 `fs:`로 닿습니다. 이를 위해 커널이 작업을
+    바꿀 때 데이터 세그먼트 선택자와 FS·GS 기준 주소를 작업마다 지키고, CPU가 되면
+    FSGSBASE를 켭니다(전환이 시스템 호출 없이 명령 하나로 끝납니다). 최신 CPU 모델(QEMU의
+    EPYC-Genoa, max)에서 32비트 진입이 깨지던 문제도 찾아 고쳤습니다. 다음은 설치기가
+    쓰는 함수들입니다: C 런타임의 cdecl 호출, 32비트와 64비트에서 모양이 다른 구조체
+    (CRITICAL_SECTION, STARTUPINFO, SYSTEM_INFO), 4GiB 아래 주소를 돌려줘야 하는 함수.
   - 옛 16비트(DOS, Win16)는 마지막에 봅니다.
   - 그래픽: GDI → Direct3D 9/11 → 12. Direct3D는 Vulkan 위에 올립니다(DXVK 방식).
 - **할 수 없는 것으로 분명한 것:** 커널 안티치트와 윈도우 커널 드라이버를 요구하는

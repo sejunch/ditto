@@ -23,7 +23,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 struct pe32_opt {
     uint16_t magic;                     /* 0x10b */
@@ -253,8 +256,24 @@ static int nimports;
 /* the low page: stubs, the dispatcher and its variables */
 #define LOW_SIZE 0x20000
 #define LOW_DISP 0x0000
-#define LOW_VARS 0x0100     /* +0 stack64, +8 entry, +16 eax, +20 esp, +24 eip, +32 far pointer */
-#define LOW_EXIT 0x0140     /* where the program's entry returns to */
+#define LOW_VARS 0x0100     /* the dispatcher's variables, below */
+#define LOW_EXIT 0x0180     /* where the program's entry returns to */
+/* +0 the 64-bit stack, +8 pe32_dispatch, +16 eax to return, +20 esp to
+ * return to, +24 eip and +28 the 32-bit selector (the far pointer back),
+ * +32 the dispatcher's far pointer (offset, 64-bit selector), +40 the
+ * program's entry and +44 the 32-bit selector, +48 its stack, +56 the FS
+ * base of winrun's own code (its thread-local storage), +64 the 32-bit
+ * thread block's (what fs: means to the program). */
+#define V_STACK64 0
+#define V_ENTRY   8
+#define V_EAX     16
+#define V_ESP     20
+#define V_BACK    24
+#define V_DISP    32
+#define V_START   40
+#define V_STACK32 48
+#define V_TLS64   56
+#define V_TEB32   64
 #define LOW_STUB 0x0200     /* 16 bytes each */
 static uint8_t *low;
 static uint32_t image32;      /* the program's base: GetModuleHandleA(NULL) */
@@ -292,7 +311,9 @@ typedef uint64_t (__attribute__((ms_abi)) *fn12)(uint64_t, uint64_t, uint64_t, u
 void pe32_dispatch(uint32_t idx, uint64_t esp32);
 void pe32_dispatch(uint32_t idx, uint64_t esp32)
 {
-    uint32_t *vars = (uint32_t *)(low + LOW_VARS);
+    uint8_t *vars = low + LOW_VARS;
+    uint32_t *teb = (uint32_t *)(uintptr_t)*(uint64_t *)(vars + V_TEB32);
+    w64_teb()->last_error = teb[0x34 / 4];   /* the program may set it itself (fs:[0x34]) */
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
     if (idx >= (uint32_t)nimports) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
     struct import32 *im = &imports[idx];
@@ -321,40 +342,67 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32)
         else
             fprintf(stderr, "[32]   -> %x\n", (uint32_t)r);
     }
-    vars[4] = (uint32_t)r;                              /* eax */
-    vars[5] = (uint32_t)(esp32 + 4 + 4u * (uint32_t)n); /* esp after the return address and arguments */
-    vars[6] = st[0];                                    /* eip: back to the caller */
+    teb[0x34 / 4] = w64_teb()->last_error;
+    *(uint32_t *)(vars + V_EAX) = (uint32_t)r;
+    *(uint32_t *)(vars + V_ESP) = (uint32_t)(esp32 + 4 + 4u * (uint32_t)n);   /* past the return address and arguments */
+    *(uint32_t *)(vars + V_BACK) = st[0];                                     /* back to the caller */
 }
 
 static uint8_t *emit32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); return p + 4; }
 static uint32_t stub(int i);
 
+static int fsgsbase;     /* user code may set the FS base itself (wrfsbase) */
+
+/* FS base := the variable at off: wrfsbase, or arch_prctl(ARCH_SET_FS)
+ * where the CPU or kernel does not allow it (clobbers rax, rcx, rdi, rsi, r11). */
+static uint8_t *emit_fs(uint8_t *p, int off)
+{
+#define RIPV(off) emit32(p, (uint32_t)((int32_t)((low + LOW_VARS + (off)) - (p + 4))))
+    if (fsgsbase) {
+        *p++ = 0x48; *p++ = 0x8b; *p++ = 0x05; p = RIPV(off);              /* mov rax,[var] */
+        static const uint8_t w[] = { 0xf3, 0x48, 0x0f, 0xae, 0xd0 };        /* wrfsbase rax */
+        memcpy(p, w, sizeof w);
+        return p + sizeof w;
+    }
+    *p++ = 0xb8; p = emit32(p, 158);                                       /* mov eax, SYS_arch_prctl */
+    *p++ = 0xbf; p = emit32(p, 0x1002);                                    /* mov edi, ARCH_SET_FS */
+    *p++ = 0x48; *p++ = 0x8b; *p++ = 0x35; p = RIPV(off);                  /* mov rsi,[var] */
+    *p++ = 0x0f; *p++ = 0x05;                                              /* syscall */
+    return p;
+}
+
+/* The dispatcher, 64-bit code entered by the stubs' far jump with eax the
+ * import's number and esp the 32-bit stack (return address, arguments).
+ * The way back is a far jump too: a far return (lret) reads the stack in
+ * a way some emulators (QEMU with SMAP) get wrong. */
 static void build_low(uint16_t cs64, uint16_t cs32)
 {
     uint32_t base = (uint32_t)(uintptr_t)low;
     uint8_t *p = low + LOW_DISP, *v = low + LOW_VARS;
-#define RIP(target, insn_end) emit32(p, (uint32_t)((int32_t)((low + (target)) - (p + 4 + (insn_end)))))
     static const uint8_t a1[] = { 0x41, 0x89, 0xe4, 0x41, 0x89, 0xc5 };   /* mov r12d,esp; mov r13d,eax */
     memcpy(p, a1, sizeof a1); p += sizeof a1;
-    *p++ = 0x48; *p++ = 0x8b; *p++ = 0x25; p = RIP(LOW_VARS + 0, 0);       /* mov rsp,[stack64] */
-    static const uint8_t a2[] = { 0x57, 0x56, 0x44, 0x89, 0xef, 0x4c, 0x89, 0xe6 };   /* push rdi; push rsi; mov edi,r13d; mov rsi,r12 */
+    *p++ = 0x48; *p++ = 0x8b; *p++ = 0x25; p = RIPV(V_STACK64);            /* mov rsp,[stack64] */
+    *p++ = 0x57; *p++ = 0x56;                                              /* push rdi; push rsi */
+    p = emit_fs(p, V_TLS64);                                               /* winrun's FS */
+    static const uint8_t a2[] = { 0x44, 0x89, 0xef, 0x4c, 0x89, 0xe6 };   /* mov edi,r13d; mov rsi,r12 */
     memcpy(p, a2, sizeof a2); p += sizeof a2;
-    *p++ = 0xff; *p++ = 0x15; p = RIP(LOW_VARS + 8, 0);                    /* call [entry] */
+    *p++ = 0xff; *p++ = 0x15; p = RIPV(V_ENTRY);                           /* call [pe32_dispatch] */
+    p = emit_fs(p, V_TEB32);                                               /* the program's FS */
     *p++ = 0x5e; *p++ = 0x5f;                                              /* pop rsi; pop rdi */
-    *p++ = 0x8b; *p++ = 0x05; p = RIP(LOW_VARS + 16, 0);                   /* mov eax,[eax slot] */
-    *p++ = 0x44; *p++ = 0x8b; *p++ = 0x25; p = RIP(LOW_VARS + 20, 0);      /* mov r12d,[esp slot] */
-    *p++ = 0x44; *p++ = 0x8b; *p++ = 0x2d; p = RIP(LOW_VARS + 24, 0);      /* mov r13d,[eip slot] */
-    static const uint8_t a3[] = { 0x49, 0x8d, 0x64, 0x24, 0xf0,            /* lea rsp,[r12-16] */
-                                  0x4c, 0x89, 0x2c, 0x24,                  /* mov [rsp],r13 */
-                                  0x48, 0xc7, 0x44, 0x24, 0x08 };          /* mov qword [rsp+8],imm32 */
-    memcpy(p, a3, sizeof a3); p += sizeof a3;
-    p = emit32(p, cs32);
-    *p++ = 0x48; *p++ = 0xcb;                                              /* lretq */
-#undef RIP
-    *(uint64_t *)(v + 8) = (uint64_t)(uintptr_t)pe32_dispatch;
-    emit32(v + 32, base + LOW_DISP);                                       /* far pointer: offset, then selector */
-    v[36] = (uint8_t)cs64;
-    v[37] = (uint8_t)(cs64 >> 8);
+    *p++ = 0x8b; *p++ = 0x05; p = RIPV(V_EAX);                             /* mov eax,[eax] */
+    *p++ = 0x44; *p++ = 0x8b; *p++ = 0x25; p = RIPV(V_ESP);                /* mov r12d,[esp] */
+    *p++ = 0x4c; *p++ = 0x89; *p++ = 0xe4;                                 /* mov rsp,r12 */
+    *p++ = 0xff; *p++ = 0x2d; p = RIPV(V_BACK);                            /* jmp far [eip:cs32] */
+#undef RIPV
+    if (p > low + LOW_VARS) w64_die("32비트 전환 코드가 너무 깁니다", "the 32-bit dispatcher is too long");
+    *(uint64_t *)(v + V_ENTRY) = (uint64_t)(uintptr_t)pe32_dispatch;
+    v[V_BACK + 4] = (uint8_t)cs32;
+    v[V_BACK + 5] = (uint8_t)(cs32 >> 8);
+    emit32(v + V_DISP, base + LOW_DISP);
+    v[V_DISP + 4] = (uint8_t)cs64;
+    v[V_DISP + 5] = (uint8_t)(cs64 >> 8);
+    v[V_START + 4] = (uint8_t)cs32;
+    v[V_START + 5] = (uint8_t)(cs32 >> 8);
     /* the return from the entry: ExitProcess(eax) */
     int exit_idx = -1;
     for (int i = 0; i < nimports; i++)
@@ -367,7 +415,7 @@ static void build_low(uint16_t cs64, uint16_t cs32)
     p = low + LOW_EXIT;
     *p++ = 0x50; *p++ = 0x6a; *p++ = 0x00;                                 /* push eax; push 0 */
     *p++ = 0xb8; p = emit32(p, (uint32_t)exit_idx);                        /* mov eax, idx */
-    *p++ = 0xff; *p++ = 0x2d; emit32(p, base + LOW_VARS + 32);             /* jmp far [ptr] */
+    *p++ = 0xff; *p++ = 0x2d; emit32(p, base + LOW_VARS + V_DISP);         /* jmp far [ptr] */
     for (int i = 0; i < nimports; i++)
         stub(i);
 }
@@ -377,7 +425,7 @@ static uint32_t stub(int i)
 {
     uint8_t *p = low + LOW_STUB + 16 * i;
     *p++ = 0xb8; p = emit32(p, (uint32_t)i);
-    *p++ = 0xff; *p++ = 0x2d; emit32(p, (uint32_t)(uintptr_t)low + LOW_VARS + 32);
+    *p++ = 0xff; *p++ = 0x2d; emit32(p, (uint32_t)(uintptr_t)low + LOW_VARS + V_DISP);
     return (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * i);
 }
 
@@ -448,6 +496,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     }
     uint16_t cs64;
     __asm__("mov %%cs, %0" : "=r"(cs64));
+    fsgsbase = (getauxval(AT_HWCAP2) & 2) != 0;       /* HWCAP2_FSGSBASE */
     build_low(cs64, (uint16_t)(cs64 - 0x10));
     /* sections' protections: code executable; the low page runs too */
     mprotect(img, size, PROT_READ | PROT_WRITE | PROT_EXEC);
@@ -456,33 +505,79 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     uint32_t ssize = o->size_of_stack_reserve > (1u << 20) ? o->size_of_stack_reserve : (1u << 20);
     if (ssize > (64u << 20)) ssize = 64u << 20;
     uint8_t *stk = map_low(0x60000000, ssize);
-    if (!stk) {
+    uint8_t *tb = map_low(0x7ffd0000, 0x3000);
+    if (!stk || !tb) {
         fprintf(stderr, "winrun: 32비트 스택에 쓸 메모리가 없습니다\n");
         return 1;
     }
     uint32_t *top = (uint32_t *)(stk + ssize - 16);
     top[0] = (uint32_t)(uintptr_t)(low + LOW_EXIT);
-    uint64_t entry = (uint64_t)(uintptr_t)(img + o->address_of_entry_point);
-    uint64_t *vars = (uint64_t *)(low + LOW_VARS);
-    vars[5] = (uint16_t)(cs64 - 0x10);                  /* scratch for the jump below (+40..+63) */
-    vars[6] = entry;
-    vars[7] = (uint64_t)(uintptr_t)top;
+    /* The 32-bit thread block (TEB) and process block (PEB), at the
+     * offsets 32-bit Windows code reads through fs: */
+    uint32_t teb = (uint32_t)(uintptr_t)tb, peb = teb + 0x1000;
+    uint32_t *t32 = (uint32_t *)tb, *p32 = (uint32_t *)(tb + 0x1000);
+    t32[0x00 / 4] = 0xffffffffu;                        /* ExceptionList: the end of the SEH chain */
+    t32[0x04 / 4] = (uint32_t)(uintptr_t)(stk + ssize); /* StackBase */
+    t32[0x08 / 4] = (uint32_t)(uintptr_t)stk;           /* StackLimit */
+    t32[0x18 / 4] = teb;                                /* Self */
+    t32[0x20 / 4] = (uint32_t)w64_teb()->client_pid;      /* ClientId */
+    t32[0x24 / 4] = (uint32_t)w64_teb()->client_tid;
+    t32[0x2c / 4] = teb + 0xe10;                        /* ThreadLocalStoragePointer: the TLS slots for now */
+    t32[0x30 / 4] = peb;
+    p32[0x08 / 4] = image32;                            /* ImageBaseAddress */
+    p32[0x18 / 4] = 0;                                  /* ProcessHeap: none of its own yet */
+    p32[0xa4 / 4] = 10;                                 /* OSMajorVersion */
+    p32[0xa8 / 4] = 0;
+    p32[0xac / 4] = 19045;                              /* OSBuildNumber */
+    p32[0xb0 / 4] = 2;                                  /* OSPlatformId: NT */
+    uint8_t *vars = low + LOW_VARS;
+    uint64_t tls64 = 0;
+    syscall(SYS_arch_prctl, 0x1003 /* ARCH_GET_FS */, &tls64);
+    *(uint64_t *)(vars + V_TLS64) = tls64;
+    *(uint64_t *)(vars + V_TEB32) = teb;
+    *(uint32_t *)(vars + V_START) = image32 + o->address_of_entry_point;
+    *(uint64_t *)(vars + V_STACK32) = (uint64_t)(uintptr_t)top;
+    /* Into 32-bit mode: DS, ES and FS the user data selector (a null one
+     * faults there); FS's base the thread block.  From the selector load
+     * on, winrun's own thread-local storage is out of reach: no C code. */
     void *pv = vars;
-    __asm__ volatile(
-        "mov %%rsp, %%rax\n\t"
-        "and $-16, %%rax\n\t"
-        "sub $256, %%rax\n\t"
-        "mov %%rax, (%%rdi)\n\t"            /* the dispatcher's 64-bit stack: below this frame */
-        "mov %%ss, %%eax\n\t"
-        "mov %%eax, %%ds\n\t"
-        "mov %%eax, %%es\n\t"
-        "mov 56(%%rdi), %%rsp\n\t"
-        "pushq 40(%%rdi)\n\t"
-        "pushq 48(%%rdi)\n\t"
-        "lretq\n\t"
-        : "+D"(pv)
-        :
-        : "rax", "memory");
+    if (fsgsbase)
+        __asm__ volatile(
+            "mov %%rsp, %%rax\n\t"
+            "and $-16, %%rax\n\t"
+            "sub $256, %%rax\n\t"
+            "mov %%rax, (%%rdi)\n\t"        /* the dispatcher's 64-bit stack: below this frame */
+            "mov %%ss, %%eax\n\t"
+            "mov %%eax, %%ds\n\t"
+            "mov %%eax, %%es\n\t"
+            "mov %%eax, %%fs\n\t"
+            "mov 64(%%rdi), %%rax\n\t"
+            "wrfsbase %%rax\n\t"
+            "mov 48(%%rdi), %%rsp\n\t"
+            ".byte 0xff, 0x6f, 0x28\n\t"     /* jmp far [rdi+40]: entry, 32-bit selector */
+            : "+D"(pv)
+            :
+            : "rax", "memory");
+    else
+        __asm__ volatile(
+            "mov %%rsp, %%rax\n\t"
+            "and $-16, %%rax\n\t"
+            "sub $256, %%rax\n\t"
+            "mov %%rax, (%%rdi)\n\t"
+            "mov %%rdi, %%r12\n\t"
+            "mov %%ss, %%eax\n\t"
+            "mov %%eax, %%ds\n\t"
+            "mov %%eax, %%es\n\t"
+            "mov %%eax, %%fs\n\t"
+            "mov $158, %%eax\n\t"             /* arch_prctl(ARCH_SET_FS, teb) */
+            "mov $0x1002, %%edi\n\t"
+            "mov 64(%%r12), %%rsi\n\t"
+            "syscall\n\t"
+            "mov 48(%%r12), %%rsp\n\t"
+            ".byte 0x41, 0xff, 0x6c, 0x24, 0x28\n\t"   /* jmp far [r12+40] */
+            : "+D"(pv)
+            :
+            : "rax", "rcx", "rsi", "r11", "r12", "memory");
     __builtin_unreachable();
 }
 

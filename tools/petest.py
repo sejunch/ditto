@@ -219,23 +219,25 @@ def main():
 
             if t32:
                 out, st = vm.run("winrun --info32 /mnt/t32.exe")
-                if st == 0 and "함수  11개, winrun에 있음  10개  없음: DittoNotThere" in out and "재배치 26개" in out \
-                        and "부를 수 있는 함수 10개" in out:
+                rel = re.search(r"재배치 (\d+)개.*가리키는 것 (\d+)개", out)
+                if st == 0 and "함수  11개, winrun에 있음  10개  없음: DittoNotThere" in out and rel \
+                        and int(rel.group(1)) > 0 and rel.group(1) == rel.group(2) and "부를 수 있는 함수 10개" in out:
                     ok("winrun --info32: a 32-bit program's imports, what winrun lacks, its relocations")
                 else:
                     fail("winrun --info32 t32.exe", out)
                 out, st = vm.run("WINRUN_PE32_MOVE=1 winrun --info32 /mnt/t32.exe")
-                if st == 0 and "옮겨서 적용" in out and "가리키는 것 26개" in out:
+                rel = re.search(r"재배치 (\d+)개 \(옮겨서 적용\), 그중 이미지 안을 가리키는 것 (\d+)개", out)
+                if st == 0 and rel and int(rel.group(1)) > 0 and rel.group(1) == rel.group(2):
                     ok("a 32-bit program mapped away from its base, relocated")
                 else:
                     fail("winrun --info32, moved", out)
                 out, st = vm.run("winrun /mnt/t32.exe")
-                if st == 0 and out.strip() == "bcde":
-                    ok("a 32-bit program runs: calls into winrun, LoadLibraryA, GetProcAddress, VirtualAlloc")
+                if st == 0 and out.strip() == "bcdef":
+                    ok("a 32-bit program runs: calls into winrun, LoadLibraryA, GetProcAddress, VirtualAlloc, fs:")
                 else:
                     fail(f"winrun t32.exe (status {st})", out)
                 out, st = vm.run("WINRUN_PE32_MOVE=1 winrun /mnt/t32.exe")
-                if st == 0 and out.strip() == "bcde":
+                if st == 0 and out.strip() == "bcdef":
                     ok("a 32-bit program runs relocated")
                 else:
                     fail(f"winrun t32.exe moved (status {st})", out)

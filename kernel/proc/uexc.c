@@ -77,8 +77,8 @@ void user_exception(struct trap_frame *f)
     case VEC_XM: sig = SIGFPE; code = simd_code(); break;
     case VEC_AC: sig = SIGBUS; code = BUS_ADRALN; break;
     default:
-        printk("%s[%d]: unexpected exception %s at %#lx\n", current->name, current->tgid,
-               exception_name((int)f->vector), f->rip);
+        printk("%s[%d]: unexpected exception %s at %#lx (error %#lx, cr2 %#lx)\n", current->name, current->tgid,
+               exception_name((int)f->vector), f->rip, f->error, f->vector == 14 ? read_cr2() : 0);
         sig = SIGSEGV; addr = 0;
         break;
     }

@@ -19,6 +19,8 @@ class Ditto:
         cpus = cpus or int(os.environ.get("DITTO_CPUS", "1"))
         cmd = [QEMU, "-m", mem, "-smp", str(cpus), "-no-reboot", "-kernel", kernel, "-initrd", initrd,
                "-append", append, "-display", "none", "-serial", "stdio", "-monitor", "none"]
+        if os.environ.get("DITTO_CPU"):       # a CPU model, e.g. max (FSGSBASE, SMAP)
+            cmd += ["-cpu", os.environ["DITTO_CPU"]]
         for d in disks:
             cmd += ["-drive", f"file={d},if=virtio,format=raw"]
         for d in drives:            # raw -drive specs, e.g. fat:rw:16:DIR

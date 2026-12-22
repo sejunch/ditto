@@ -63,6 +63,7 @@ int last_pid_allocated(void);
 int alloc_pid(void);
 void free_pid(int pid);
 void task_free(struct task *t);
+void task_sync_user_state(struct task *t);  /* t == current: read back FS/GS bases and data selectors */
 struct task *task_alloc(const char *name);
 /* Give t a tid and make it findable. */
 int task_register(struct task *t);

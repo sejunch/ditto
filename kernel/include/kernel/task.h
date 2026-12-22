@@ -91,6 +91,9 @@ struct task {
     uint64_t robust_list;           /* set_robust_list head (futex owner death) */
     int pdeath_signal;              /* prctl(PR_SET_PDEATHSIG) */
     uint64_t user_gs_base;
+    /* The user's data selectors (0 for 64-bit programs; 32-bit code needs
+     * DS, ES and FS valid), switched with the task (sched.c). */
+    uint16_t user_ds, user_es, user_fs;
     uint64_t utime_ticks, stime_ticks;
     uint64_t start_ns;              /* monotonic time at creation */
 

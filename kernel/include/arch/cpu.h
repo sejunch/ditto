@@ -59,6 +59,10 @@ DEFINE_CR(3)
 DEFINE_CR(4)
 #undef DEFINE_CR
 
+/* CR4.FSGSBASE is on: user code may set its FS and GS bases itself
+ * (wrfsbase), so the kernel reads them back when it switches tasks. */
+extern bool fsgsbase_enabled;
+
 static inline uint64_t rdmsr(uint32_t msr)
 {
     uint32_t lo, hi;
