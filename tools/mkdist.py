@@ -109,13 +109,13 @@ def q3_disk(out, build, game):
 
 
 def linux_disk(out, firefox=None):
-    """linux.qcow2: Ubuntu with X and GTK (mkrootfs --with-x), plus
+    """linux.qcow2 (8 GiB, room for pkg install): X and GTK (mkrootfs --with-x), plus
     /ditto/x.sh, the GTK example /usr/local/bin/gtkhello and, given its
     tarball, Firefox."""
     with tempfile.TemporaryDirectory(prefix="mkdist.") as tmp:
         img = os.path.join(tmp, "linux.img")
         extra = ["--firefox=" + os.path.abspath(firefox)] if firefox else []
-        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "2560", "--with-x"] + extra,
+        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "8192", "--with-x"] + extra,
                        check=True)
 
         def debugfs(cmd):
