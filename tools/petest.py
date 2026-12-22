@@ -132,11 +132,14 @@ def main():
             try:
                 subprocess.run(["llvm-dlltool", "-m", "i386", "-k", "-d", os.path.join(d32, "k32.def"),
                                 "-l", os.path.join(b32, "k32.lib")], check=True, capture_output=True)
-                subprocess.run(["clang", "--target=i686-pc-windows-msvc", "-O1", "-c", os.path.join(d32, "t32.c"),
-                                "-o", os.path.join(b32, "t32.o")], check=True, capture_output=True)
-                subprocess.run(["lld-link", "/nologo", "/entry:start@0", "/subsystem:console", "/nodefaultlib",
-                                "/dynamicbase", "/out:" + os.path.join(root, "t32.exe"), os.path.join(b32, "t32.o"),
-                                os.path.join(b32, "k32.lib")], check=True, capture_output=True)
+                for name, flag in (("t32", []), ("t32miss", ["-DMISS"]), ("t32ret", ["-DRET"])):
+                    subprocess.run(["clang", "--target=i686-pc-windows-msvc", "-O1", *flag, "-c",
+                                    os.path.join(d32, "t32.c"), "-o", os.path.join(b32, name + ".o")],
+                                   check=True, capture_output=True)
+                    subprocess.run(["lld-link", "/nologo", "/entry:start@0", "/subsystem:console", "/nodefaultlib",
+                                    "/dynamicbase", "/out:" + os.path.join(root, name + ".exe"),
+                                    os.path.join(b32, name + ".o"), os.path.join(b32, "k32.lib")],
+                                   check=True, capture_output=True)
                 t32 = os.path.join(root, "t32.exe")
             except subprocess.CalledProcessError:
                 t32 = None
@@ -216,20 +219,36 @@ def main():
 
             if t32:
                 out, st = vm.run("winrun --info32 /mnt/t32.exe")
-                if st == 0 and "함수   4개, winrun에 있음   3개  없음: DittoNotThere" in out and "재배치 5개" in out:
+                if st == 0 and "함수  11개, winrun에 있음  10개  없음: DittoNotThere" in out and "재배치 26개" in out \
+                        and "부를 수 있는 함수 10개" in out:
                     ok("winrun --info32: a 32-bit program's imports, what winrun lacks, its relocations")
                 else:
                     fail("winrun --info32 t32.exe", out)
                 out, st = vm.run("WINRUN_PE32_MOVE=1 winrun --info32 /mnt/t32.exe")
-                if st == 0 and "옮겨서 적용" in out and "가리키는 것 5개" in out:
+                if st == 0 and "옮겨서 적용" in out and "가리키는 것 26개" in out:
                     ok("a 32-bit program mapped away from its base, relocated")
                 else:
                     fail("winrun --info32, moved", out)
                 out, st = vm.run("winrun /mnt/t32.exe")
-                if st == 126 and "실행: 아직입니다" in out:
-                    ok("a 32-bit program is read and not yet run (status 126)")
+                if st == 0 and out.strip() == "bcde":
+                    ok("a 32-bit program runs: calls into winrun, LoadLibraryA, GetProcAddress, VirtualAlloc")
                 else:
                     fail(f"winrun t32.exe (status {st})", out)
+                out, st = vm.run("WINRUN_PE32_MOVE=1 winrun /mnt/t32.exe")
+                if st == 0 and out.strip() == "bcde":
+                    ok("a 32-bit program runs relocated")
+                else:
+                    fail(f"winrun t32.exe moved (status {st})", out)
+                out, st = vm.run("winrun /mnt/t32miss.exe")
+                if st == 127 and "DittoNotThere" in out and "winrun에 없는 함수" in out:
+                    ok("a 32-bit call to a function winrun lacks stops the program and names it")
+                else:
+                    fail(f"winrun t32miss.exe (status {st})", out)
+                out, st = vm.run("winrun /mnt/t32ret.exe")
+                if st == 7:
+                    ok("a 32-bit program's entry returning ends it with that status")
+                else:
+                    fail(f"winrun t32ret.exe (status {st})", out)
             if not RG:
                 print("petest: rg.exe not found; the ripgrep part is skipped")
             else:

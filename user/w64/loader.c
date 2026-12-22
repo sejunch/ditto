@@ -161,7 +161,7 @@ static int is_pe32(const char *path)
     return *(uint16_t *)(h + pe + 4) == 0x14c;
 }
 
-static int run_pe32(const char *path, int verbose)
+static int run_pe32(const char *path, int verbose, int argc, char **argv)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     struct stat st;
@@ -175,10 +175,24 @@ static int run_pe32(const char *path, int verbose)
         perror(path);
         return 1;
     }
-    int r = pe32_report(path, f, (size_t)st.st_size, verbose);
-    munmap(f, (size_t)st.st_size);
-    /* reading it worked; running it is not there yet (126: cannot run) */
-    return r ? r : (verbose ? 0 : 126);
+    if (verbose) {
+        int r = pe32_report(path, f, (size_t)st.st_size, verbose);
+        munmap(f, (size_t)st.st_size);
+        return r;
+    }
+    /* Running: the process and a 64-bit thread block for winrun's own
+     * functions (they run on this stack), then the program in 32-bit mode. */
+    size_t ssize = 1u << 20;
+    uint8_t *stk = mmap(NULL, ssize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct teb *t = stk == MAP_FAILED ? NULL : w64_new_teb(stk, stk + ssize);
+    if (!t) w64_die("스레드 환경 블록(TEB)에 쓸 메모리가 없습니다", "no memory for the thread environment block");
+    w64_peb.os_major = 10;
+    w64_peb.os_minor = 0;
+    w64_peb.os_build = 19045;
+    w64_peb.os_platform = 2;
+    w64_init_process(argc, argv, path);
+    w64_set_gs(t);
+    return pe32_run(path, f, (size_t)st.st_size);
 }
 
 int main(int argc, char **argv)
@@ -199,7 +213,7 @@ int main(int argc, char **argv)
     if (getenv("WINRUN_TRACE")) w64_trace = 1;
     const char *exe = argv[i];
     /* A 32-bit program: map it and say what running it will take (pe32.c). */
-    if (is_pe32(exe)) return run_pe32(exe, info32);
+    if (is_pe32(exe)) return run_pe32(exe, info32, argc - i, argv + i);
     if (info32) {
         dprintf(2, "%s: 32비트 윈도우 프로그램이 아닙니다\n", exe);
         return 1;

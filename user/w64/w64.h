@@ -206,6 +206,8 @@ extern struct peb w64_peb;
 extern int w64_trace;
 int w64_has_export(const char *dll, const char *name);   /* exports.c */
 int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose);   /* pe32.c */
+int pe32_run(const char *path, const uint8_t *f, size_t fsize);                  /* pe32.c */
+void *w64_export_fn(const char *dll, const char *name);                           /* exports.c */
 extern const char *w64_self;            /* the winrun program itself */               /* WINRUN_TRACE=1: log every call by name */
 
 extern struct pe_image *w64_modules[W64_MAX_MODULES];   /* [0] is the program */

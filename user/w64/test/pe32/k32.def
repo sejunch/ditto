@@ -4,3 +4,10 @@ ExitProcess@4
 GetStdHandle@4
 WriteFile@20
 DittoNotThere@0
+SetLastError@4
+GetLastError@0
+LoadLibraryA@4
+GetProcAddress@8
+VirtualAlloc@16
+VirtualProtect@16
+VirtualFree@12

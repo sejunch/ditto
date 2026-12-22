@@ -276,3 +276,18 @@ int w64_has_export(const char *dll, const char *name)
         if (find(g[i], name)) return 1;
     return 0;
 }
+
+/* The function itself (no trace wrapper), for the 32-bit call layer (pe32.c). */
+void *w64_export_fn(const char *dll, const char *name)
+{
+    char base[64];
+    w64_dll_base(dll, base, sizeof base);
+    const char *const *g = group(base);
+    if (!g) return NULL;
+    for (int i = 1; i < 5 && g[i]; i++) {
+        const struct w64_export *e = find(g[i], name);
+        if (e) return e->data ? NULL : e->fn;
+    }
+    return NULL;
+}
+
