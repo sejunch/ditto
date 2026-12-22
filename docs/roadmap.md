@@ -77,7 +77,8 @@ Ditto를 가상 머신이 아닌 실제 PC에 설치해, 실제 NVIDIA RTX 그�
    넘기기, DIRTYFB, 평면·속성 조회, WAIT_VBLANK를 합니다. 표시는 아직 화면 메모리로
    복사입니다. `kmstest`가 리눅스 프로그램과 같은 순서로 장치를 써 보고, `make
    check-drm`이 표준 VGA와 virtio-gpu에서 화면을 덤프해 확인합니다(초당 44~64번
-   넘김, TCG). 다음은 virtio-gpu에서 복사 없이 버퍼를 바로 띄우기, 그다음 virgl·Venus.
+   넘김, TCG). 같은 날 virtio-gpu에서는 덤 버퍼를 그 페이지 그대로 GPU 자원으로 붙여
+   복사 없이 띄우게 했습니다(초당 44번 → 1182번). 다음은 virgl·Venus(3D).
 2. **리눅스 커널 함수 흉내 층:** NVIDIA open-gpu-kernel-modules를 올려 실제 카드를
    찾고 GSP 펌웨어를 켭니다. 이 단계부터는 마왕님 PC에서만 시험할 수 있습니다.
 3. **화면 출력:** RTX가 그린 Ditto의 창 시스템 화면을 처음엔 펌웨어 화면 버퍼로

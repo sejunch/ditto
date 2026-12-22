@@ -9,7 +9,8 @@ which works the device as Linux programs do (resources, connector, mode,
 dumb buffers, SETCRTC, page flips with events, DIRTYFB), and checks on
 screen dumps that the screen showed the first buffer, then the second,
 then the corner told with DIRTYFB, and that the console came back
-afterwards with kmstest's report on it.
+afterwards with kmstest's report on it.  On the virtio GPU the buffers
+are shown straight from their pages (no copy), on VGA copied.
 
 SPDX-License-Identifier: MIT
 """
@@ -42,7 +43,7 @@ def classify(m):
     return None
 
 
-def run(kernel, initrd, glyphs, vga, label, check):
+def run(kernel, initrd, glyphs, vga, label, check, direct=None):
     with tempfile.TemporaryDirectory(prefix="drmtest.") as tmp:
         m = st.Machine(kernel, initrd, tmp, vga=vga)
         try:
@@ -70,6 +71,11 @@ def run(kernel, initrd, glyphs, vga, label, check):
                   [s for s in seen if s in ("first", "second", "corner")][:1] == ["first"] and "second" in seen
                   and "corner" in seen and seen.index("second") < seen.index("corner"), [seen])
             lines = m.wait_for(glyphs, lambda ls: any(line.startswith("kmstest-end") for line in ls), 60)
+            if direct is not None:
+                with open(os.path.join(tmp, "serial.log"), "rb") as f:
+                    said = "복사 없이" in f.read().decode("utf-8", "replace")
+                check(label + (": buffers shown by the GPU with no copy" if direct else ": buffers copied"),
+                      said == direct, [said])
             check(label + ": the console came back, kmstest ended with 0", "kmstest-end 0" in lines, lines[-4:])
             m.type("clear; grep -c ok /tmp/k.log; grep -c FAIL /tmp/k.log\n")
             lines = m.wait_for(glyphs, lambda ls: any(line.strip().isdigit() for line in ls), 20)
@@ -94,8 +100,8 @@ def main():
             for line in detail:
                 print("         | " + str(line))
 
-    run(kernel, initrd, glyphs, ("-vga", "std"), "std VGA", check)
-    run(kernel, initrd, glyphs, ("-vga", "none", "-device", "virtio-gpu-pci"), "virtio-gpu", check)
+    run(kernel, initrd, glyphs, ("-vga", "std"), "std VGA", check, False)
+    run(kernel, initrd, glyphs, ("-vga", "none", "-device", "virtio-gpu-pci"), "virtio-gpu", check, True)
     print("drmtest: %d개 중 %d개 통과, %d개 실패" % (len(results), sum(results), len(results) - sum(results)))
     return 0 if all(results) else 1
 

@@ -181,7 +181,7 @@ int main(int argc, char **argv)
     char line[96];
     snprintf(line, sizeof line, "%d page flips, each with its event", flips);
     step(got == flips, line);
-    if (s > 0) printf("     %.1f flips a second (%dx%d, copied)\n", got / s, w, h);
+    if (s > 0) printf("     %.1f flips a second (%ux%u)\n", got / s, w, h);
     /* end on the second buffer, turned around, for whoever looks */
     if (flips % 2 == 0) {
         struct drm_mode_crtc_page_flip pf = { crtcs[0], b.fb, 0, 0, 0 };

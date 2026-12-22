@@ -68,6 +68,8 @@
 #define CMD_RESOURCE_FLUSH     0x0104
 #define CMD_TRANSFER_TO_HOST   0x0105
 #define CMD_ATTACH_BACKING     0x0106
+#define CMD_RESOURCE_UNREF     0x0102
+#define CMD_DETACH_BACKING     0x0107
 #define RESP_OK_NODATA         0x1100
 #define RESP_OK_DISPLAY_INFO   0x1101
 
@@ -104,6 +106,9 @@ static spinlock_t lock = SPINLOCK_INIT("virtio-gpu");
 
 static struct virtio_gpu_fb fb;
 static bool ready;
+static uint32_t shown = 1;           /* the resource on the scanout: 1 is the console's */
+static uint32_t shown_x, shown_y;
+static uint32_t next_res = 2;
 
 static int probe(struct pci_dev *d)
 {
@@ -214,6 +219,30 @@ static uint32_t command(uint32_t len, uint32_t resp_len)
     return ((struct hdr *)(cmdbuf + 2048))->type;
 }
 
+/* The same with a second buffer between the request and the answer (the
+ * backing pages' list of ATTACH_BACKING, which can be longer than cmdbuf). */
+static uint32_t command_ext(uint32_t len, paddr_t extra, uint32_t extra_len, uint32_t resp_len)
+{
+    uint16_t qs = r16(C_QSIZE);
+    desc[0] = (struct vdesc){ cmdbuf_pa, len, DESC_NEXT, 1 };
+    desc[1] = (struct vdesc){ extra, extra_len, DESC_NEXT, 2 };
+    desc[2] = (struct vdesc){ cmdbuf_pa + 2048, resp_len, DESC_WRITE, 0 };
+    uint16_t idx = avail[1];
+    avail[2 + idx % qs] = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    avail[1] = (uint16_t)(idx + 1);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *(volatile uint16_t *)(notify + (uint32_t)notify_off * notify_mult) = 0;
+    for (int i = 0; i < 2000000; i++) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (used[1] != used_seen) break;
+        if (i > 1000) udelay(1);
+    }
+    if (used[1] == used_seen) return 0;
+    used_seen = used[1];
+    return ((struct hdr *)(cmdbuf + 2048))->type;
+}
+
 static struct hdr *req(uint32_t type, size_t size)
 {
     memset(cmdbuf, 0, 4096);
@@ -230,18 +259,26 @@ static bool cmd_simple(uint32_t type, const void *body, size_t len)
     return command((uint32_t)(sizeof(struct hdr) + len), sizeof(struct hdr)) == RESP_OK_NODATA;
 }
 
-static void present_all(void)
+/* Copy a rectangle of a resource to the host and show it; call with lock held. */
+static void transfer_flush(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pitch)
 {
     struct { struct rect r; uint64_t off; uint32_t res, pad; } __attribute__((packed)) t =
-        { { 0, 0, fb.width, fb.height }, 0, 1, 0 };
-    struct { struct rect r; uint32_t res, pad; } __attribute__((packed)) f = { { 0, 0, fb.width, fb.height }, 1, 0 };
-    uint64_t fl = spin_lock_irqsave(&lock);
+        { { x, y, w, h }, (uint64_t)y * pitch + (uint64_t)x * 4, res, 0 };
+    struct { struct rect r; uint32_t res, pad; } __attribute__((packed)) f = { { x, y, w, h }, res, 0 };
     cmd_simple(CMD_TRANSFER_TO_HOST, &t, sizeof t);
     cmd_simple(CMD_RESOURCE_FLUSH, &f, sizeof f);
+}
+
+static void present_all(void)
+{
+    uint64_t fl = spin_lock_irqsave(&lock);
+    if (shown == 1) transfer_flush(1, 0, 0, fb.width, fb.height, fb.pitch);
     spin_unlock_irqrestore(&lock, fl);
 }
 
-/* What is in the memory goes to the host screen 60 times a second. */
+/* What is in the console's memory goes to the host screen 60 times a
+ * second, while the console's resource is the one shown.  A resource of
+ * /dev/dri is sent when its program says (drivers/drm.c). */
 static void flusher(void *arg)
 {
     (void)arg;
@@ -249,6 +286,90 @@ static void flusher(void *arg)
         present_all();
         msleep(16);
     }
+}
+
+bool virtio_gpu_ready(void) { return ready; }
+
+uint32_t virtio_gpu_resource_create(uint32_t w, uint32_t h, struct page *const *pages, uint32_t npages)
+{
+    if (!ready || !w || !h || !npages) return 0;
+    /* the list of pages, 16 bytes each, in one physically contiguous block */
+    uint64_t bytes = (uint64_t)npages * 16;
+    unsigned order = 0;
+    while ((4096ull << order) < bytes) order++;
+    struct page *lp = alloc_pages(order, 0);
+    if (!lp) return 0;
+    struct { uint64_t addr; uint32_t len, pad; } __attribute__((packed)) *ent = page_address(lp);
+    for (uint32_t i = 0; i < npages; i++) {
+        ent[i].addr = page_to_phys(pages[i]);
+        ent[i].len = 4096;
+        ent[i].pad = 0;
+    }
+    uint64_t fl = spin_lock_irqsave(&lock);
+    uint32_t res = next_res++;
+    struct { uint32_t res, format, w, h; } __attribute__((packed)) c = { res, FORMAT_B8G8R8X8, w, h };
+    bool ok = cmd_simple(CMD_RESOURCE_CREATE_2D, &c, sizeof c);
+    if (ok) {
+        struct { uint32_t res, n; } __attribute__((packed)) a = { res, npages };
+        req(CMD_ATTACH_BACKING, 0);
+        memcpy(cmdbuf + sizeof(struct hdr), &a, sizeof a);
+        ok = command_ext((uint32_t)(sizeof(struct hdr) + sizeof a), page_to_phys(lp), (uint32_t)bytes,
+                         sizeof(struct hdr)) == RESP_OK_NODATA;
+        if (!ok) {
+            uint32_t u[2] = { res, 0 };
+            cmd_simple(CMD_RESOURCE_UNREF, u, sizeof u);
+        }
+    }
+    spin_unlock_irqrestore(&lock, fl);
+    free_pages(lp, order);
+    return ok ? res : 0;
+}
+
+void virtio_gpu_resource_destroy(uint32_t res)
+{
+    if (!ready || res < 2) return;
+    uint64_t fl = spin_lock_irqsave(&lock);
+    if (shown == res) {
+        struct { struct rect r; uint32_t scanout, res; } __attribute__((packed)) s =
+            { { 0, 0, fb.width, fb.height }, 0, 1 };
+        cmd_simple(CMD_SET_SCANOUT, &s, sizeof s);
+        shown = 1;
+    }
+    uint32_t u[2] = { res, 0 };
+    cmd_simple(CMD_DETACH_BACKING, u, sizeof u);
+    cmd_simple(CMD_RESOURCE_UNREF, u, sizeof u);
+    spin_unlock_irqrestore(&lock, fl);
+}
+
+void virtio_gpu_show(uint32_t res, uint32_t x, uint32_t y, uint32_t pitch)
+{
+    if (!ready) return;
+    if (!res) res = 1;
+    uint64_t fl = spin_lock_irqsave(&lock);
+    if (res == 1) { x = y = 0; pitch = fb.pitch; }
+    /* the new picture reaches the host before it is shown, so no frame shows a stale one */
+    struct { struct rect r; uint64_t off; uint32_t res, pad; } __attribute__((packed)) t =
+        { { x, y, fb.width, fb.height }, (uint64_t)y * pitch + (uint64_t)x * 4, res, 0 };
+    cmd_simple(CMD_TRANSFER_TO_HOST, &t, sizeof t);
+    if (res != shown || x != shown_x || y != shown_y) {
+        struct { struct rect r; uint32_t scanout, res; } __attribute__((packed)) s =
+            { { x, y, fb.width, fb.height }, 0, res };
+        cmd_simple(CMD_SET_SCANOUT, &s, sizeof s);
+        shown = res;
+        shown_x = x;
+        shown_y = y;
+    }
+    struct { struct rect r; uint32_t res, pad; } __attribute__((packed)) f = { { x, y, fb.width, fb.height }, res, 0 };
+    cmd_simple(CMD_RESOURCE_FLUSH, &f, sizeof f);
+    spin_unlock_irqrestore(&lock, fl);
+}
+
+void virtio_gpu_flush(uint32_t res, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    if (!ready || res != shown) return;
+    uint64_t fl = spin_lock_irqsave(&lock);
+    transfer_flush(res, x, y, w, h, pitch);
+    spin_unlock_irqrestore(&lock, fl);
 }
 
 bool virtio_gpu_framebuffer(struct virtio_gpu_fb *out)

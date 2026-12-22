@@ -33,6 +33,7 @@
 #include <kernel/time.h>
 #include <kernel/timer.h>
 #include <kernel/uaccess.h>
+#include <kernel/virtio_gpu.h>
 #include <kernel/vfs.h>
 #include <kernel/wait.h>
 #include <lib/format.h>
@@ -63,6 +64,7 @@ struct dbuf {
     struct page **pages;
     uint32_t width, height, pitch, bpp;
     uint64_t size;
+    uint32_t vres;                      /* its virtio-gpu resource, once shown that way */
 };
 
 struct dfb {
@@ -93,6 +95,7 @@ static uint32_t magic_next = 1;
 
 /* the CRTC */
 static struct dfb *scanout;             /* shown, or NULL */
+static bool direct;                     /* shown by the GPU from its own pages, no copy */
 static uint32_t scan_x, scan_y;
 static uint32_t sequence;               /* frames shown */
 static uint64_t dpms;
@@ -123,6 +126,7 @@ static struct drm_mode_modeinfo the_mode(void)
 static void dbuf_put(struct dbuf *b)
 {
     if (!b || --b->refs > 0) return;
+    if (b->vres) virtio_gpu_resource_destroy(b->vres);
     for (uint32_t i = 0; i < b->npages; i++)
         if (b->pages[i]) page_put(b->pages[i]);
     kfree(b->pages);
@@ -214,12 +218,57 @@ static void present_rect(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
     }
 }
 
-static void present_all(void) { present_rect(0, 0, fbi.width, fbi.height); }
+/* A virtio GPU shows a dumb buffer straight from its pages: the buffer
+ * becomes a GPU resource (once) and the scanout switches to it. */
+static bool can_direct(struct dfb *fb)
+{
+    if (!virtio_gpu_ready() || !fbi.ram || fb->offset || fb->buf->bpp != 32) return false;
+    if (!fb->buf->vres)
+        fb->buf->vres = virtio_gpu_resource_create(fb->buf->pitch / 4, fb->buf->height, fb->buf->pages,
+                                                   fb->buf->npages);
+    return fb->buf->vres != 0;
+}
+
+/* Show the scanout framebuffer, all of it. */
+static void present_all(void)
+{
+    if (!scanout) return;
+    if (can_direct(scanout)) {
+        static bool said;
+        if (!said) {
+            said = true;
+            printk("drm: virtio-gpu가 버퍼를 복사 없이 바로 띄웁니다\n");
+        }
+        direct = true;
+        virtio_gpu_show(scanout->buf->vres, scan_x, scan_y, scanout->buf->pitch);
+        return;
+    }
+    if (direct) {                       /* from a direct buffer to a copied one */
+        direct = false;
+        virtio_gpu_show(0, 0, 0, 0);
+    }
+    present_rect(0, 0, fbi.width, fbi.height);
+}
+
+/* Show a rectangle (screen coordinates) that the program drew in again. */
+static void present_part(uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2)
+{
+    if (!scanout) return;
+    if (!direct) { present_rect(x1, y1, x2, y2); return; }
+    if (x2 > fbi.width) x2 = fbi.width;
+    if (y2 > fbi.height) y2 = fbi.height;
+    if (x1 >= x2 || y1 >= y2) return;
+    virtio_gpu_flush(scanout->buf->vres, x1 + scan_x, y1 + scan_y, x2 - x1, y2 - y1, scanout->buf->pitch);
+}
 
 static void crtc_off(void)
 {
     if (!scanout) return;
     scanout = NULL;
+    if (direct) {
+        direct = false;
+        virtio_gpu_show(0, 0, 0, 0);    /* the console's memory again */
+    }
     vt_reset_console();
 }
 
@@ -566,7 +615,7 @@ static int64_t drm_ioctl_locked(struct file *f, uint32_t nr, void *a)
             if (copy_from_user(&r, (struct drm_clip_rect *)d->clips_ptr + i, sizeof r)) return -EFAULT;
             uint32_t x1 = r.x1 > scan_x ? r.x1 - scan_x : 0, y1 = r.y1 > scan_y ? r.y1 - scan_y : 0;
             uint32_t x2 = r.x2 > scan_x ? r.x2 - scan_x : 0, y2 = r.y2 > scan_y ? r.y2 - scan_y : 0;
-            present_rect(x1, y1, x2, y2);
+            present_part(x1, y1, x2, y2);
         }
         return 0;
     }
