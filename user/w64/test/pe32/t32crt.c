@@ -1,7 +1,8 @@
 /* t32crt: a 32-bit program on the C runtime's startup functions and winrun's 32-bit memory
  * (tools/petest.py).  It prints "crt <its first argument> <the checks that passed>": m malloc,
  * realloc and free (cdecl, below 4 GiB, the copy kept), h HeapAlloc, i _initterm calling the
- * program's own functions, c a critical section entered twice and left, s GetSystemInfo.
+ * program's own functions, c a critical section entered twice and left, s GetSystemInfo, t two
+ * threads (_beginthreadex: one returns 42, one ends itself with _endthreadex(7)).
  * SPDX-License-Identifier: MIT */
 typedef void(__cdecl *initfn)(void);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
@@ -16,6 +17,12 @@ __declspec(dllimport) void __stdcall LeaveCriticalSection(void *);
 __declspec(dllimport) void __stdcall DeleteCriticalSection(void *);
 __declspec(dllimport) long __stdcall InterlockedIncrement(long volatile *);
 __declspec(dllimport) void __stdcall GetSystemInfo(void *);
+__declspec(dllimport) unsigned __stdcall WaitForSingleObject(void *, unsigned);
+__declspec(dllimport) int __stdcall GetExitCodeThread(void *, unsigned *);
+__declspec(dllimport) int __stdcall CloseHandle(void *);
+__declspec(dllimport) unsigned long __cdecl _beginthreadex(void *, unsigned, unsigned(__stdcall *)(void *), void *,
+                                                        unsigned, unsigned *);
+__declspec(dllimport) void __cdecl _endthreadex(unsigned);
 __declspec(dllimport) int __cdecl __getmainargs(int *, char ***, char ***, int, void *);
 __declspec(dllimport) void __cdecl _initterm(initfn *, initfn *);
 __declspec(dllimport) void *__cdecl malloc(unsigned);
@@ -30,6 +37,19 @@ static long inits;
 static void __cdecl first(void) { InterlockedIncrement(&inits); }
 static void __cdecl second(void) { inits += 10; }
 static initfn table[] = { first, 0, second };
+
+static unsigned __stdcall worker(void *arg)
+{
+    InterlockedIncrement((long volatile *)arg);
+    return 42;
+}
+
+static unsigned __stdcall quitter(void *arg)
+{
+    InterlockedIncrement((long volatile *)arg);
+    _endthreadex(7);
+    return 1;
+}
 
 void __stdcall start(void)
 {
@@ -65,6 +85,15 @@ void __stdcall start(void)
     unsigned si[9];
     GetSystemInfo(si);
     if (si[1] == 4096 && si[5] >= 1) strcat(out, "s");
+    long ran = 0;
+    unsigned tid = 0, c1 = 0, c2 = 0;
+    void *t1 = (void *)_beginthreadex(0, 0, worker, (void *)&ran, 0, &tid);
+    void *t2 = (void *)_beginthreadex(0, 0, quitter, (void *)&ran, 0, 0);
+    if (t1 && t2 && tid && WaitForSingleObject(t1, 20000) == 0 && WaitForSingleObject(t2, 20000) == 0 &&
+        GetExitCodeThread(t1, &c1) && GetExitCodeThread(t2, &c2) && c1 == 42 && c2 == 7 && ran == 2)
+        strcat(out, "t");
+    CloseHandle(t1);
+    CloseHandle(t2);
     unsigned n;
     WriteFile(GetStdHandle(-11), out, strlen(out), &n, 0);
     free(out);

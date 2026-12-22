@@ -173,7 +173,9 @@ Ray-Tracing Support For VMs".
     EPYC-Genoa, max)에서 32비트 진입이 깨지던 문제도 찾아 고쳤습니다. 그다음으로 4GiB 아래
     힙(HeapAlloc, LocalAlloc, malloc, new), C 런타임의 시작 함수와 cdecl 호출, 임계 구역,
     리소스(LoadString)를 넣었습니다. Firefox 설치 파일(7-Zip 자동 압축 해제기)은 이제 설정을
-    읽고 임시 폴더를 만드는 데까지 갑니다. 다음은 32비트 스레드입니다.
+    읽고 임시 폴더를 만든 뒤, 32비트 스레드를 띄워 압축을 풀기 시작합니다. 스레드마다 자기
+    TEB와 32비트 스택을 가집니다. 다음은 진행 창(DialogBoxParamW)입니다. winrun의 64비트
+    창 코드가 프로그램의 32비트 대화 상자 함수를 부르는 반대 방향의 호출이 필요합니다.
   - 옛 16비트(DOS, Win16)는 마지막에 봅니다.
   - 그래픽: GDI → Direct3D 9/11 → 12. Direct3D는 Vulkan 위에 올립니다(DXVK 방식).
 - **할 수 없는 것으로 분명한 것:** 커널 안티치트와 윈도우 커널 드라이버를 요구하는

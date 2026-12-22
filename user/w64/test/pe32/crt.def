@@ -9,3 +9,5 @@ strlen
 strcpy
 strcat
 memset
+_beginthreadex
+_endthreadex

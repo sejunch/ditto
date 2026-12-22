@@ -20,3 +20,6 @@ LeaveCriticalSection@4
 DeleteCriticalSection@4
 InterlockedIncrement@4
 GetSystemInfo@4
+WaitForSingleObject@8
+GetExitCodeThread@8
+CloseHandle@4
