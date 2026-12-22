@@ -19,6 +19,7 @@ run() {
     chroot "$R" /usr/bin/env -i $ENV "$@" 2>&1 | sed -E \
         -e 's#(Get|Hit|Ign|Err):[0-9]+ [a-z]+://[^ ]+ #\1 #' \
         -e 's#[a-z]+://[^ ]*##g' \
+        -e 's#mirror\+file:[^ ]*##g' \
         -e 's#/var/lib/apt/lists/[^ ]*#(목록 파일)#g' \
         -e 's#[Uu]buntu##g'
 }

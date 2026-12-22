@@ -180,8 +180,13 @@ def dpkg_database(st):
                     code = line.split("=", 1)[1].strip().strip('"')
     except OSError:
         pass
+    # A mirror in Korea first (much faster there), the archive itself when
+    # it fails: apt's mirror method goes down the list.  Signatures are
+    # checked the same either way.
+    with open(st.dest("/etc/apt/ditto-mirrors.txt"), "w") as f:
+        f.write("http://mirror.kakao.com/ubuntu\nhttp://archive.ubuntu.com/ubuntu\n")
     with open(st.dest("/etc/apt/sources.list.d/ditto.sources"), "w") as f:
-        f.write("Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n"
+        f.write("Types: deb\nURIs: mirror+file:/etc/apt/ditto-mirrors.txt\n"
                 f"Suites: {code} {code}-updates {code}-security\nComponents: main universe\n"
                 "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
     with open(st.dest("/etc/apt/apt.conf.d/99ditto"), "w") as f:
