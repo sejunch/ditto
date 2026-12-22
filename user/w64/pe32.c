@@ -273,6 +273,7 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W crt_qsort(uint64_t base, uint64_t n, uint64_t size, uint64_t cmp);
 static uint32_t W k32_ExitThread32(uint64_t code);
 static uint32_t W k32_EndThread32(void);
 static uint32_t W k32_CreateThread32(uint64_t sa, uint64_t stack, uint64_t start, uint64_t arg, uint64_t flags,
@@ -375,6 +376,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GlobalUnlock", "p", (void *)k32_LocalUnlock },
     /* the C runtime (msvcrt and its kin: cdecl, see is_cdecl) */
     { "malloc", "u", (void *)crt_malloc },
+    { "qsort", "puup", (void *)crt_qsort },
     { "calloc", "uu", (void *)crt_calloc },
     { "realloc", "pu", (void *)crt_realloc },
     { "free", "p", (void *)crt_free },
@@ -517,6 +519,8 @@ static int nimports;
 #define LOW_VARS 0x0100     /* the dispatcher's variables, below */
 #define LOW_EXIT 0x0180     /* where the program's entry returns to */
 #define LOW_TEXIT 0x01a0    /* and a thread's start routine */
+#define LOW_CBRET 0x01c0    /* 32-bit: where a callback returns to (call32) */
+#define LOW_CBLAND 0x01d0   /* 64-bit: and on into call32 again */
 /* +0 the 64-bit stack, +8 pe32_dispatch, +16 eax to return, +20 esp to
  * return to, +24 eip and +28 the 32-bit selector (the far pointer back),
  * +32 the dispatcher's far pointer (offset, 64-bit selector), +40 the
@@ -533,9 +537,15 @@ static int nimports;
 #define V_STACK32 48
 #define V_TLS64   56
 #define V_TEB32   64
+#define V_CBRSP   72        /* call32: its 64-bit stack, */
+#define V_CBCONT  80        /* where it goes on, */
+#define V_CUR     88        /* the lowest 32-bit esp in use (a callback's frame goes below), */
+#define V_CBGO    96        /* the 32-bit function and selector, */
+#define V_CBESP   104       /* and the esp to call it with */
+#define G_CBLAND  48        /* (in the low page's own variables: LOW_CBLAND's far pointer) */
 #define TB_VARS 0x1000     /* in a thread's block: its TEB, then these variables */
 #define TB_SIZE 0x2000
-#define LOW_STUB 0x0200     /* 16 bytes each */
+#define LOW_STUB 0x0300     /* 16 bytes each */
 static uint8_t *low;
 static uint32_t image32;      /* the program's base: GetModuleHandleA(NULL) */
 static uint32_t res_rva, res_size;   /* its resources */
@@ -646,9 +656,15 @@ typedef uint64_t (__attribute__((ms_abi)) *fn12)(uint64_t, uint64_t, uint64_t, u
                                                    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars);
+static __thread uint8_t *cur_vars;   /* the calling thread's variables, for callbacks */
+
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
 {
     uint32_t *teb = (uint32_t *)(vars - TB_VARS);
+    uint8_t *outer_vars = cur_vars;
+    uint32_t outer_cur = *(uint32_t *)(vars + V_CUR);
+    cur_vars = vars;
+    *(uint32_t *)(vars + V_CUR) = (uint32_t)esp32;      /* a callback's frame goes below this call's */
     w64_teb()->last_error = teb[0x34 / 4];   /* the program may set it itself (fs:[0x34]) */
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
     if (idx >= (uint32_t)nimports) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
@@ -688,6 +704,8 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
             fprintf(stderr, "[32]   -> %x\n", (uint32_t)r);
     }
     teb[0x34 / 4] = w64_teb()->last_error;
+    cur_vars = outer_vars;
+    *(uint32_t *)(vars + V_CUR) = outer_cur;
     *(uint32_t *)(vars + V_EAX) = (uint32_t)r;
     /* past the return address, and for stdcall the arguments */
     *(uint32_t *)(vars + V_ESP) = (uint32_t)(esp32 + 4 + (im->cdecl ? 0 : 4u * (uint32_t)n));
@@ -779,6 +797,29 @@ static void build_low(uint16_t cs64, uint16_t cs32)
         *p++ = 0xb8; p = emit32(p, (uint32_t)(k ? texit_idx : exit_idx));  /* mov eax, number */
         *p++ = 0xff; *p++ = 0x2d; emit32(p, base + LOW_VARS + V_DISP);     /* jmp far [dispatcher] */
     }
+    /* a callback's return: far to LOW_CBLAND, which restores call32's
+     * stack and FS and jumps back into it, eax the result */
+    p = low + LOW_CBRET;
+    *p++ = 0xff; *p++ = 0x2d; emit32(p, base + LOW_VARS + G_CBLAND);       /* jmp far [land] */
+    emit32(v + G_CBLAND, base + LOW_CBLAND);
+    v[G_CBLAND + 4] = (uint8_t)cs64;
+    v[G_CBLAND + 5] = (uint8_t)(cs64 >> 8);
+    p = low + LOW_CBLAND;
+    static const uint8_t l1[] = {
+        0x41, 0x89, 0xc5,                                               /* mov r13d,eax */
+        0x64, 0x8b, 0x04, 0x25, 0x18, 0, 0, 0,                          /* mov eax,fs:[0x18] */
+        0x4c, 0x8d, 0xb0, 0x00, 0x10, 0, 0,                             /* lea r14,[rax+TB_VARS] */
+        0x49, 0x8b, 0x66, V_CBRSP,                                      /* mov rsp,[r14+cbrsp] */
+    };
+    memcpy(p, l1, sizeof l1); p += sizeof l1;
+    p = emit_fs(p, V_TLS64);
+    static const uint8_t l2[] = {
+        0x4c, 0x89, 0xf7,                                               /* mov rdi,r14 */
+        0x44, 0x89, 0xe8,                                               /* mov eax,r13d */
+        0x41, 0xff, 0x66, V_CBCONT,                                     /* jmp [r14+cbcont] */
+    };
+    memcpy(p, l2, sizeof l2); p += sizeof l2;
+    if (p > low + LOW_STUB) w64_die("32비트 전환 코드가 너무 깁니다", "the 32-bit dispatcher is too long");
     for (int i = 0; i < nimports; i++)
         stub(i);
 }
@@ -818,6 +859,9 @@ static uint8_t *thread_block(uint8_t *stk, uint32_t ssize, void **mem)
     vars[V_BACK + 5] = (uint8_t)(sel32 >> 8);
     vars[V_START + 4] = (uint8_t)sel32;
     vars[V_START + 5] = (uint8_t)(sel32 >> 8);
+    vars[V_CBGO + 4] = (uint8_t)sel32;
+    vars[V_CBGO + 5] = (uint8_t)(sel32 >> 8);
+    *(uint32_t *)(vars + V_CUR) = (uint32_t)(uintptr_t)(stk + ssize - 64);
     return tb;
 }
 
@@ -866,6 +910,81 @@ static _Noreturn void enter32(uint8_t *vars)
             :
             : "rax", "rcx", "rsi", "r11", "r12", "memory");
     __builtin_unreachable();
+}
+
+/* Calls a 32-bit function of the program (stdcall or cdecl: either way
+ * its arguments go below the lowest 32-bit stack in use) from winrun's
+ * 64-bit code during one of the program's calls, and returns its eax.
+ * Nested calls back into winrun run on a 64-bit stack below this one. */
+static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
+{
+    uint8_t *vars = cur_vars;
+    if (!vars) w64_die("32비트 콜백을 부를 스레드가 아닙니다", "a 32-bit callback outside a 32-bit call");
+    uint32_t cur = *(uint32_t *)(vars + V_CUR);
+    uint32_t esp = ((cur - 32) & ~15u) - 4u * (uint32_t)n - 4;
+    uint32_t *st = (uint32_t *)(uintptr_t)esp;
+    st[0] = (uint32_t)(uintptr_t)(low + LOW_CBRET);
+    memcpy(st + 1, args, 4u * (uint32_t)n);
+    uint64_t old_stack64 = *(uint64_t *)(vars + V_STACK64), old_rsp = *(uint64_t *)(vars + V_CBRSP),
+             old_cont = *(uint64_t *)(vars + V_CBCONT);
+    uint32_t *teb = (uint32_t *)(vars - TB_VARS);
+    teb[0x34 / 4] = w64_teb()->last_error;
+    *(uint32_t *)(vars + V_CUR) = esp;
+    *(uint32_t *)(vars + V_CBGO) = fn;
+    *(uint64_t *)(vars + V_CBESP) = esp;
+    uint32_t r;
+    void *pv = vars;
+    if (fsgsbase)
+        __asm__ volatile(
+            "sub $128, %%rsp\n\t"               /* past the red zone */
+            "push %%rbp\n\tpush %%rbx\n\tpush %%r12\n\tpush %%r13\n\tpush %%r14\n\tpush %%r15\n\t"
+            "lea 1f(%%rip), %%rax\n\t"
+            "mov %%rax, 80(%%rdi)\n\t"           /* V_CBCONT */
+            "mov %%rsp, 72(%%rdi)\n\t"           /* V_CBRSP */
+            "lea -256(%%rsp), %%rax\n\t"
+            "and $-16, %%rax\n\t"
+            "mov %%rax, (%%rdi)\n\t"             /* V_STACK64: nested calls below this frame */
+            "mov 64(%%rdi), %%rax\n\t"
+            "wrfsbase %%rax\n\t"
+            "mov 104(%%rdi), %%rsp\n\t"
+            ".byte 0xff, 0x6f, 0x60\n"            /* jmp far [rdi+96] */
+            "1:\n\t"
+            "pop %%r15\n\tpop %%r14\n\tpop %%r13\n\tpop %%r12\n\tpop %%rbx\n\tpop %%rbp\n\t"
+            "add $128, %%rsp\n\t"
+            : "=a"(r), "+D"(pv)
+            :
+            : "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
+    else
+        __asm__ volatile(
+            "sub $128, %%rsp\n\t"
+            "push %%rbp\n\tpush %%rbx\n\tpush %%r12\n\tpush %%r13\n\tpush %%r14\n\tpush %%r15\n\t"
+            "lea 1f(%%rip), %%rax\n\t"
+            "mov %%rax, 80(%%rdi)\n\t"
+            "mov %%rsp, 72(%%rdi)\n\t"
+            "lea -256(%%rsp), %%rax\n\t"
+            "and $-16, %%rax\n\t"
+            "mov %%rax, (%%rdi)\n\t"
+            "mov %%rdi, %%r12\n\t"
+            "mov $158, %%eax\n\t"
+            "mov $0x1002, %%edi\n\t"
+            "mov 64(%%r12), %%rsi\n\t"
+            "syscall\n\t"
+            "mov %%r12, %%rdi\n\t"
+            "mov 104(%%rdi), %%rsp\n\t"
+            ".byte 0xff, 0x6f, 0x60\n"
+            "1:\n\t"
+            "pop %%r15\n\tpop %%r14\n\tpop %%r13\n\tpop %%r12\n\tpop %%rbx\n\tpop %%rbp\n\t"
+            "add $128, %%rsp\n\t"
+            : "=a"(r), "+D"(pv)
+            :
+            : "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
+    vars = pv;
+    w64_teb()->last_error = teb[0x34 / 4];
+    *(uint64_t *)(vars + V_STACK64) = old_stack64;
+    *(uint64_t *)(vars + V_CBRSP) = old_rsp;
+    *(uint64_t *)(vars + V_CBCONT) = old_cont;
+    *(uint32_t *)(vars + V_CUR) = cur;
+    return r;
 }
 
 int pe32_run(const char *path, const uint8_t *f, size_t fsize)
@@ -1916,4 +2035,18 @@ static uint32_t W k32_GetModuleFileNameA(uint64_t m, uint64_t buf, uint64_t cap)
         return c;
     }
     return r;
+}
+
+/* qsort with the program's comparator (a 32-bit cdecl function) */
+static int qsort_cmp(const void *a, const void *b, void *fn)
+{
+    uint32_t args[2] = { (uint32_t)(uintptr_t)a, (uint32_t)(uintptr_t)b };
+    return (int)call32((uint32_t)(uintptr_t)fn, args, 2);
+}
+
+static uint32_t W crt_qsort(uint64_t base, uint64_t n, uint64_t size, uint64_t cmp)
+{
+    qsort_r((void *)(uintptr_t)(uint32_t)base, (uint32_t)n, (uint32_t)size, qsort_cmp,
+            (void *)(uintptr_t)(uint32_t)cmp);
+    return 0;
 }

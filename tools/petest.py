@@ -255,8 +255,8 @@ def main():
                 else:
                     fail(f"winrun t32miss.exe (status {st})", out)
                 out, st = vm.run("winrun /mnt/t32crt.exe 하늘")
-                if st == 0 and out.strip() == "crt 하늘 mhicst":
-                    ok("32-bit C runtime: arguments, malloc below 4 GiB, heaps, _initterm, critical sections, threads")
+                if st == 0 and out.strip() == "crt 하늘 mhicstq":
+                    ok("32-bit C runtime: arguments, malloc below 4 GiB, heaps, _initterm, critical sections, threads, a callback (qsort)")
                 else:
                     fail(f"winrun t32crt.exe (status {st})", out)
                 out, st = vm.run("winrun /mnt/t32ret.exe")

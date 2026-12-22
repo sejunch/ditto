@@ -2,7 +2,8 @@
  * (tools/petest.py).  It prints "crt <its first argument> <the checks that passed>": m malloc,
  * realloc and free (cdecl, below 4 GiB, the copy kept), h HeapAlloc, i _initterm calling the
  * program's own functions, c a critical section entered twice and left, s GetSystemInfo, t two
- * threads (_beginthreadex: one returns 42, one ends itself with _endthreadex(7)).
+ * threads (_beginthreadex: one returns 42, one ends itself with _endthreadex(7)), q qsort calling
+ * the program's comparator (which itself calls into kernel32).
  * SPDX-License-Identifier: MIT */
 typedef void(__cdecl *initfn)(void);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
@@ -23,6 +24,7 @@ __declspec(dllimport) int __stdcall CloseHandle(void *);
 __declspec(dllimport) unsigned long __cdecl _beginthreadex(void *, unsigned, unsigned(__stdcall *)(void *), void *,
                                                         unsigned, unsigned *);
 __declspec(dllimport) void __cdecl _endthreadex(unsigned);
+__declspec(dllimport) void __cdecl qsort(void *, unsigned, unsigned, int(__cdecl *)(const void *, const void *));
 __declspec(dllimport) int __cdecl __getmainargs(int *, char ***, char ***, int, void *);
 __declspec(dllimport) void __cdecl _initterm(initfn *, initfn *);
 __declspec(dllimport) void *__cdecl malloc(unsigned);
@@ -37,6 +39,13 @@ static long inits;
 static void __cdecl first(void) { InterlockedIncrement(&inits); }
 static void __cdecl second(void) { inits += 10; }
 static initfn table[] = { first, 0, second };
+
+static long compares;
+static int __cdecl by_value(const void *a, const void *b)
+{
+    InterlockedIncrement(&compares);
+    return *(const int *)a - *(const int *)b;
+}
 
 static unsigned __stdcall worker(void *arg)
 {
@@ -94,6 +103,11 @@ void __stdcall start(void)
         strcat(out, "t");
     CloseHandle(t1);
     CloseHandle(t2);
+    int v[9] = { 5, 3, 9, 1, 7, 2, 8, 6, 4 };
+    qsort(v, 9, sizeof *v, by_value);
+    int sorted = compares > 0;
+    for (int i = 0; i < 9; i++) sorted &= v[i] == i + 1;
+    if (sorted) strcat(out, "q");
     unsigned n;
     WriteFile(GetStdHandle(-11), out, strlen(out), &n, 0);
     free(out);

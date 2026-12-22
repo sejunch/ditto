@@ -11,3 +11,4 @@ strcat
 memset
 _beginthreadex
 _endthreadex
+qsort
