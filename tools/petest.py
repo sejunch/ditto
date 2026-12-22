@@ -123,6 +123,23 @@ def main():
         with open(os.path.join(root, "notpe.exe"), "wb") as f:
             f.write(b"MZ" + b"\0" * 200 + b"not a Windows program\n")
         os.chmod(os.path.join(root, "notpe.exe"), 0o755)
+        # a 32-bit program, built here when clang can (user/w64/test/pe32)
+        t32 = None
+        if shutil.which("clang") and shutil.which("lld-link") and shutil.which("llvm-dlltool"):
+            d32 = os.path.join(ROOT, "user", "w64", "test", "pe32")
+            b32 = os.path.join(tmp, "b32")
+            os.makedirs(b32)
+            try:
+                subprocess.run(["llvm-dlltool", "-m", "i386", "-k", "-d", os.path.join(d32, "k32.def"),
+                                "-l", os.path.join(b32, "k32.lib")], check=True, capture_output=True)
+                subprocess.run(["clang", "--target=i686-pc-windows-msvc", "-O1", "-c", os.path.join(d32, "t32.c"),
+                                "-o", os.path.join(b32, "t32.o")], check=True, capture_output=True)
+                subprocess.run(["lld-link", "/nologo", "/entry:start@0", "/subsystem:console", "/nodefaultlib",
+                                "/dynamicbase", "/out:" + os.path.join(root, "t32.exe"), os.path.join(b32, "t32.o"),
+                                os.path.join(b32, "k32.lib")], check=True, capture_output=True)
+                t32 = os.path.join(root, "t32.exe")
+            except subprocess.CalledProcessError:
+                t32 = None
         src = os.path.join(root, "src")
         shutil.copytree(os.path.join(ROOT, "user", "w64"), os.path.join(src, "w64"))
         shutil.copytree(os.path.join(ROOT, "kernel", "proc"), os.path.join(src, "proc"))
@@ -197,6 +214,22 @@ def main():
             else:
                 fail("a file that only starts with MZ", out)
 
+            if t32:
+                out, st = vm.run("winrun --info32 /mnt/t32.exe")
+                if st == 0 and "함수   4개, winrun에 있음   3개  없음: DittoNotThere" in out and "재배치 5개" in out:
+                    ok("winrun --info32: a 32-bit program's imports, what winrun lacks, its relocations")
+                else:
+                    fail("winrun --info32 t32.exe", out)
+                out, st = vm.run("WINRUN_PE32_MOVE=1 winrun --info32 /mnt/t32.exe")
+                if st == 0 and "옮겨서 적용" in out and "가리키는 것 5개" in out:
+                    ok("a 32-bit program mapped away from its base, relocated")
+                else:
+                    fail("winrun --info32, moved", out)
+                out, st = vm.run("winrun /mnt/t32.exe")
+                if st == 126 and "실행: 아직입니다" in out:
+                    ok("a 32-bit program is read and not yet run (status 126)")
+                else:
+                    fail(f"winrun t32.exe (status {st})", out)
             if not RG:
                 print("petest: rg.exe not found; the ripgrep part is skipped")
             else:

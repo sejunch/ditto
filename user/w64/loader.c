@@ -148,14 +148,49 @@ static void find_self(const char *argv0)
     }
 }
 
+static int is_pe32(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint8_t h[0x200];
+    ssize_t n = read(fd, h, sizeof h);
+    close(fd);
+    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return 0;
+    uint32_t pe = *(uint32_t *)(h + 0x3c);
+    if (pe + 6 > (uint32_t)n || memcmp(h + pe, "PE\0\0", 4)) return 0;
+    return *(uint16_t *)(h + pe + 4) == 0x14c;
+}
+
+static int run_pe32(const char *path, int verbose)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0) {
+        perror(path);
+        return 1;
+    }
+    uint8_t *f = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (f == MAP_FAILED) {
+        perror(path);
+        return 1;
+    }
+    int r = pe32_report(path, f, (size_t)st.st_size, verbose);
+    munmap(f, (size_t)st.st_size);
+    /* reading it worked; running it is not there yet (126: cannot run) */
+    return r ? r : (verbose ? 0 : 126);
+}
+
 int main(int argc, char **argv)
 {
+    int info32 = 0;
     find_self(argv[0]);
     const char *lang = getenv("LANG");
     quiet_ko = lang && !strncmp(lang, "en", 2);
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "--trace")) w64_trace = 1;
+        else if (!strcmp(argv[i], "--info32")) info32 = 1;
         else if (!strcmp(argv[i], "--")) { i++; break; }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) usage();
         else break;
@@ -163,6 +198,12 @@ int main(int argc, char **argv)
     if (i >= argc) usage();
     if (getenv("WINRUN_TRACE")) w64_trace = 1;
     const char *exe = argv[i];
+    /* A 32-bit program: map it and say what running it will take (pe32.c). */
+    if (is_pe32(exe)) return run_pe32(exe, info32);
+    if (info32) {
+        dprintf(2, "%s: 32비트 윈도우 프로그램이 아닙니다\n", exe);
+        return 1;
+    }
     w64_load_main(exe);
 
     /* The main thread's stack: SizeOfStackReserve, at least 8 MB, below a

@@ -263,3 +263,16 @@ void *w64_lookup(const char *dll, const char *name)
     if (w64_trace && !e->data) return trace_stub(where, name, e->fn);
     return e->fn;
 }
+
+/* Whether winrun has a function of that name for that DLL (its group of
+ * DLLs, as the loader looks), without making anything. */
+int w64_has_export(const char *dll, const char *name)
+{
+    char base[64];
+    w64_dll_base(dll, base, sizeof base);
+    const char *const *g = group(base);
+    if (!g) return 0;
+    for (int i = 1; i < 5 && g[i]; i++)
+        if (find(g[i], name)) return 1;
+    return 0;
+}
