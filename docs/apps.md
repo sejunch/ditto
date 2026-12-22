@@ -71,7 +71,7 @@
 ![Ditto의 Firefox](img/firefox-on-ditto.png)
 
 Mozilla가 배포하는 리눅스용 Firefox(162, 한국어판)를 고치지 않고 씁니다. 리눅스
-프로그램 디스크(`linux.qcow2`)의 `/opt/firefox`에 들어 있습니다. `rootfs/bin/firefox`가
+프로그램 파일(Ditto 디스크의 2번 파티션)의 `/opt/firefox`에 들어 있습니다. `rootfs/bin/firefox`가
 `/lib/ditto/linux-disk`로 디스크를 숨긴 곳 `/.linux`에 붙이고 `ditto/wl.sh firefox`를 부릅니다:
 X 서버 없이 Wayland로, Firefox 창이 곧 Ditto 창입니다(`dwl`, Wayland 합성기이자
 dwin 프로그램). `firefox --x`는 예전 길(X 서버 Xvfb 위, "X 화면" 창 `dxview`)입니다.

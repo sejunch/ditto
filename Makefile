@@ -591,8 +591,8 @@ check-linux: kernel $(DITTO_CPIO)
 	@timeout 2400 python3 tools/linuxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
-check-apt: kernel $(DITTO_CPIO)
-	@timeout 2400 python3 tools/apttest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+	@timeout 2400 python3 tools/apttest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
@@ -977,7 +977,7 @@ dist: kernel $(DITTO_CPIO) $(DISK_IMG)
 	@python3 tools/mkdist.py dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
 	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME)) \
-	    $(if $(LINUX),--linux $(if $(FIREFOX),--firefox $(FIREFOX)))
+	    $(if $(LINUX),--linux --boot $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(if $(FIREFOX),--firefox $(FIREFOX)))
 
 # Boot the disk image the way a PC would: BIOS, MBR, Ditto's loader.
 run-disk: $(DISK_IMG)

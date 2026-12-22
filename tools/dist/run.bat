@@ -13,16 +13,18 @@ set Q=qemu-system-x86_64.exe
 where %Q% >nul 2>nul || set Q="C:\Program Files\qemu\qemu-system-x86_64.exe"
 if "%CPUS%"=="" set CPUS=4
 if "%MEM%"=="" set MEM=2048M
-rem 디스크, 이 순서로: GLQuake가 /dev/vdb, Quake III가 /dev/vdc, 리눅스 프로그램 디스크가 /dev/vdd
+rem Ditto 디스크: 리눅스 프로그램이 든 ditto.qcow2가 있으면 그것(깐 것이 남음), 없으면 ditto.img
+set DISK=-drive file=ditto.img,format=raw,if=virtio,snapshot=on
+if exist ditto.qcow2 set DISK=-drive file=ditto.qcow2,format=qcow2,if=virtio
+rem 디스크, 이 순서로: GLQuake가 /dev/vdb, Quake III가 /dev/vdc
 set GAMES=
 if exist quake.qcow2 set GAMES=%GAMES% -drive file=quake.qcow2,format=qcow2,if=virtio,snapshot=on
 if exist q3.qcow2 set GAMES=%GAMES% -drive file=q3.qcow2,format=qcow2,if=virtio,snapshot=on
-if exist linux.qcow2 set GAMES=%GAMES% -drive file=linux.qcow2,format=qcow2,if=virtio
 set ACCEL=
 set TAB=-device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0
 if "%TABLET%"=="0" set TAB=
 if not "%FAST%"=="" set ACCEL=-accel whpx -accel tcg
-%Q% -m %MEM% -smp %CPUS% -no-reboot -drive file=ditto.img,format=raw,if=virtio,snapshot=on %GAMES% %TAB% ^
+%Q% -m %MEM% -smp %CPUS% -no-reboot %DISK% %GAMES% %TAB% ^
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080 -device virtio-net-pci,netdev=n0 ^
   -audiodev dsound,id=snd0 -device AC97,audiodev=snd0 %ACCEL% -serial stdio
 if errorlevel 1 pause

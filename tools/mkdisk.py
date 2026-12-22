@@ -107,7 +107,7 @@ def main():
     loader = bytearray(open(a.loader, "rb").read())
     kernel = open(a.kernel, "rb").read()
     initrd = open(a.initrd, "rb").read() if a.initrd else b""
-    data = open(a.data, "rb").read() if a.data else b""
+    data_size = os.path.getsize(a.data) if a.data else 0     # copied in pieces below, holes kept
 
     if len(mbr) > 446:
         die(f"the MBR code is {len(mbr)} bytes; it must fit in 446")
@@ -147,14 +147,15 @@ def main():
         esp = make_fat32(esp_mib << 20, files, label="DITTO EFI", hidden=esp_lba)
         slots[2] = part_entry(False, 0xEF, esp_lba, len(esp) // SECTOR)
         total = esp_lba + len(esp) // SECTOR
-    if data:
+    if data_size:
         data_lba = total
-        data_len = (sectors(len(data)) + 2047) // 2048 * 2048
+        data_len = (sectors(data_size) + 2047) // 2048 * 2048
         slots[1] = part_entry(False, 0x83, data_lba, data_len)
         total = data_lba + data_len
     table = b"".join(slots)
 
-    img = bytearray(total * SECTOR)
+    head = data_lba if data_size else total
+    img = bytearray(head * SECTOR)
     img[0:len(mbr)] = mbr
     img[440:444] = struct.pack("<I", 0x44545430)          # disk signature "0TTD"
     img[446:510] = table
@@ -165,12 +166,25 @@ def main():
     img[initrd_lba * SECTOR:initrd_lba * SECTOR + len(initrd)] = initrd
     if esp:
         img[esp_lba * SECTOR:esp_lba * SECTOR + len(esp)] = esp
-    if data:
-        img[data_lba * SECTOR:data_lba * SECTOR + len(data)] = data
-    open(a.output, "wb").write(img)
-    print(f"mkdisk: {a.output}: {len(img) // (1024 * 1024)} MiB, kernel {ksize // 1024} KiB at "
+    with open(a.output, "wb") as out:
+        out.write(img)
+        if data_size:
+            # A big file system (the Linux programs' one is gigabytes, mostly
+            # empty): a mebibyte at a time, and runs of zeros left as holes.
+            zero = bytes(1 << 20)
+            with open(a.data, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    if chunk == zero[:len(chunk)]:
+                        out.seek(len(chunk), 1)
+                    else:
+                        out.write(chunk)
+        out.truncate(total * SECTOR)
+    print(f"mkdisk: {a.output}: {total * SECTOR // (1024 * 1024)} MiB, kernel {ksize // 1024} KiB at "
           f"{load_addr:#x}, initramfs {len(initrd) // 1024} KiB" + (f", EFI partition {len(esp) >> 20} MiB" if esp else "")
-          + (f", data {len(data) // 1024} KiB" if data else ""))
+          + (f", data {data_size // 1024} KiB" if data_size else ""))
 
 
 if __name__ == "__main__":

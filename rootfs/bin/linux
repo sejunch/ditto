@@ -3,7 +3,7 @@
 # (pkg install로 깐 것들). 프로그램 없이 부르면 그 안의 bash를 띄웁니다.
 R=$(sh /lib/ditto/linux-disk)
 if [ -z "$R" ]; then
-    echo "linux: 리눅스 프로그램 디스크(linux.qcow2)를 찾지 못했습니다." >&2
+    echo "linux: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
     exit 1
 fi
 sh /lib/ditto/linux-enter "$R"

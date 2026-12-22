@@ -29,6 +29,8 @@
 #include "proto.h"
 #include "../lib/deck.h"
 #include "appsearch.h"
+#include "desktop.h"
+#include <dirent.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -396,21 +398,74 @@ struct app {
     const char *name, *keys, *icon;
     uint32_t color;
     const char *program;
+    const char *arg1, *arg2;        /* for installed Linux programs: how to run it */
 };
 static const struct app apps[] = {
-    { "터미널", "terminal shell dterm 명령 셸", ">_", 0x374151, "/bin/dterm" },
-    { "시계", "clock time dclock 시간", "시", 0xf59e0b, "/bin/dclock" },
-    { "시스템 정보", "system monitor info dmon cpu 메모리", "정", 0x10b981, "/bin/dmon" },
-    { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint" },
-    { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles" },
-    { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit" },
-    { "Firefox", "firefox 파이어폭스 웹 브라우저 browser 인터넷 internet web", "웹", 0xea580c, "/bin/firefox" },
-    { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave" },
-    { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe" },
-    { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe" },
-    { "광선추적", "한랭 hanlang 레이 트레이싱 ray tracer GPU 광선 추적 3D", "광", 0x0d9488, "/bin/hanray" },
+    { "터미널", "terminal shell dterm 명령 셸", ">_", 0x374151, "/bin/dterm", NULL, NULL },
+    { "시계", "clock time dclock 시간", "시", 0xf59e0b, "/bin/dclock", NULL, NULL },
+    { "시스템 정보", "system monitor info dmon cpu 메모리", "정", 0x10b981, "/bin/dmon", NULL, NULL },
+    { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint", NULL, NULL },
+    { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles", NULL, NULL },
+    { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit", NULL, NULL },
+    { "Firefox", "firefox 파이어폭스 웹 브라우저 browser 인터넷 internet web", "웹", 0xea580c, "/bin/firefox", NULL, NULL },
+    { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave", NULL, NULL },
+    { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe", NULL, NULL },
+    { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe", NULL, NULL },
+    { "광선추적", "한랭 hanlang 레이 트레이싱 ray tracer GPU 광선 추적 3D", "광", 0x0d9488, "/bin/hanray", NULL, NULL },
 };
-#define NAPPS ((int)(sizeof apps / sizeof apps[0]))
+#define NSTATIC ((int)(sizeof apps / sizeof apps[0]))
+
+/* Linux programs installed with pkg: their .desktop files on the Linux
+ * programs' partition (rootfs/lib/ditto/linux-disk), read each time the
+ * launcher opens, run through /lib/ditto/linux-app. */
+#define MAX_LINUX_APPS 64
+#define NAPPS (NSTATIC + MAX_LINUX_APPS)
+#define LINUX_ROOT "/.linux"
+static struct app linux_apps[MAX_LINUX_APPS];
+static char linux_text[MAX_LINUX_APPS][4][256];   /* name, keys, icon, exec */
+static int nlinux;
+
+static const struct app *app_at(int i) { return i < NSTATIC ? &apps[i] : &linux_apps[i - NSTATIC]; }
+
+static void read_linux_apps(void)
+{
+    static const uint32_t colors[] = { 0x2563eb, 0x16a34a, 0xdc2626, 0x9333ea, 0x0891b2, 0xd97706, 0xdb2777, 0x4f46e5 };
+    static const char *const dirs[] = { LINUX_ROOT "/usr/share/applications", LINUX_ROOT "/usr/local/share/applications" };
+    nlinux = 0;
+    for (size_t d = 0; d < sizeof dirs / sizeof *dirs; d++) {
+        DIR *dp = opendir(dirs[d]);
+        if (!dp) continue;
+        struct dirent *de;
+        while ((de = readdir(dp)) && nlinux < MAX_LINUX_APPS) {
+            size_t l = strlen(de->d_name);
+            if (l < 9 || strcmp(de->d_name + l - 8, ".desktop")) continue;
+            char path[512], text[8192];
+            snprintf(path, sizeof path, "%s/%s", dirs[d], de->d_name);
+            FILE *f = fopen(path, "re");
+            if (!f) continue;
+            size_t n = fread(text, 1, sizeof text - 1, f);
+            fclose(f);
+            text[n] = 0;
+            struct desktop_entry e;
+            if (!desktop_parse(text, &e)) continue;
+            char (*t)[256] = linux_text[nlinux];
+            snprintf(t[0], 256, "%s", e.name);
+            snprintf(t[1], 256, "%s 리눅스 linux", e.keys);
+            /* the tile's letter: the name's first character */
+            const unsigned char *c = (const unsigned char *)e.name;
+            int len = *c >= 0xF0 ? 4 : *c >= 0xE0 ? 3 : *c >= 0xC0 ? 2 : 1;
+            snprintf(t[2], 256, "%.*s", len, e.name);
+            if (len == 1 && t[2][0] >= 'a' && t[2][0] <= 'z') t[2][0] = (char)(t[2][0] - 'a' + 'A');
+            snprintf(t[3], 256, "%s", e.exec);
+            uint32_t h = 2166136261u;
+            for (const char *q = e.name; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
+            linux_apps[nlinux] = (struct app){ t[0], t[1], t[2], colors[h % 8], "/lib/ditto/linux-app",
+                                               e.terminal ? "terminal" : "window", t[3] };
+            nlinux++;
+        }
+        closedir(dp);
+    }
+}
 
 #define LP_W     600            /* the launcher's panel */
 #define LP_H     440
@@ -456,8 +511,8 @@ static int shown_apps(int *out)
     char q[160];
     query_text(q, sizeof q);
     int n = 0;
-    for (int i = 0; i < NAPPS && n < LP_COLS * LP_ROWS; i++)
-        if (app_there[i] && (appsearch_match(q, apps[i].name) || appsearch_match(q, apps[i].keys))) out[n++] = i;
+    for (int i = 0; i < NSTATIC + nlinux && n < LP_COLS * LP_ROWS; i++)
+        if (app_there[i] && (appsearch_match(q, app_at(i)->name) || appsearch_match(q, app_at(i)->keys))) out[n++] = i;
     return n;
 }
 
@@ -557,7 +612,7 @@ static void draw_launcher(surface *v, int ox, int oy)
     int n = shown_apps(shown);
     if (sel >= n) sel = n ? n - 1 : 0;
     for (int k = 0; k < n; k++) {
-        const struct app *a = &apps[shown[k]];
+        const struct app *a = app_at(shown[k]);
         rect t = shift(tile_rect(k), ox, oy);
         if (k == sel) fill_round(v, mkrect(t.x + 4, t.y + 2, t.w - 8, t.h - 4), 12, 0x26ffffff, CORNERS_ALL);
         rect ic = mkrect(t.x + (t.w - 56) / 2, t.y + 10, 56, 56);
@@ -1221,7 +1276,7 @@ static void focus_next(void)
     damage_add(mkrect(0, H - BAR_H, W, BAR_H));
 }
 
-static void launch(const char *program)
+static void launch(const char *program, const char *arg1, const char *arg2)
 {
     pid_t p = fork();
     if (p == 0) {
@@ -1234,7 +1289,8 @@ static void launch(const char *program)
          * it gets no exit status from its own children (Xvfb then thinks
          * its keymap compiler failed). */
         signal(SIGCHLD, SIG_DFL);
-        execl(program, program, (char *)NULL);
+        if (arg1) execl("/bin/sh", "sh", program, arg1, arg2, (char *)NULL);
+        else execl(program, program, (char *)NULL);
         _exit(127);
     }
 }
@@ -1249,7 +1305,8 @@ static void toggle_menu(void)
         query[0] = 0;
         query_preedit = 0;
         sel = 0;
-        for (int i = 0; i < NAPPS; i++) app_there[i] = access(apps[i].program, X_OK) == 0;
+        read_linux_apps();
+        for (int i = 0; i < NSTATIC + nlinux; i++) app_there[i] = access(app_at(i)->program, X_OK) == 0;
     }
     damage_add(launcher_extent());
     damage_add(start_rect());
@@ -1268,8 +1325,9 @@ static void launch_shown(int k)
 {
     int shown[NAPPS], n = shown_apps(shown);
     if (k < 0 || k >= n) return;
-    if (debug_fd >= 0) dprintf(debug_fd, "dwin: launch %s\n", apps[shown[k]].program);
-    launch(apps[shown[k]].program);
+    const struct app *a = app_at(shown[k]);
+    if (debug_fd >= 0) dprintf(debug_fd, "dwin: launch %s%s%s\n", a->program, a->arg2 ? " " : "", a->arg2 ? a->arg2 : "");
+    launch(a->program, a->arg1, a->arg2);
     toggle_menu();
 }
 
@@ -1784,15 +1842,36 @@ int main(int argc, char **argv)
     int nstart = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-e") && i + 1 < argc && nstart < 8) start[nstart++] = argv[++i];
+        else if (!strcmp(argv[i], "--apps")) {
+            /* The launcher's list, as text: what each tile runs. */
+            if (system("sh /lib/ditto/linux-disk >/dev/null 2>&1")) {}
+            read_linux_apps();
+            for (int k = 0; k < NSTATIC + nlinux; k++) {
+                const struct app *a = app_at(k);
+                if (access(a->program, X_OK)) continue;
+                printf("%s\t%s%s%s\n", a->name, a->arg2 ? (a->arg1[0] == 't' ? "터미널: " : "창: ") : "",
+                       a->arg2 ? a->arg2 : a->program, "");
+            }
+            return 0;
+        }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("사용법: dwin [-e 프로그램]...\n"
+            printf("사용법: dwin [-e 프로그램]... | dwin --apps\n"
                    "Ditto 그래픽 창 시스템을 켭니다. -e로 준 프로그램을 처음에 띄웁니다.\n"
+                   "--apps: 시작 메뉴에 뜨는 앱과 각각 실행하는 것을 보여 줍니다.\n"
                    "끝내기: 시작 메뉴의 '창 시스템 끝내기' 또는 Ctrl+Alt+Backspace\n");
             return 0;
         } else {
             fprintf(stderr, "사용법: dwin [-e 프로그램]...\n");
             return 2;
         }
+    }
+    /* The Linux programs' files, for the launcher's tiles of installed
+     * programs: mounted in the background, quietly (linux-disk). */
+    if (access("/lib/ditto/linux-disk", R_OK) == 0 && fork() == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        execl("/bin/sh", "sh", "/lib/ditto/linux-disk", (char *)NULL);
+        _exit(127);
     }
     if (!font_load(FONT_PATH)) {
         fprintf(stderr, "dwin: %s를 읽을 수 없습니다\n", FONT_PATH);
@@ -1816,7 +1895,7 @@ int main(int argc, char **argv)
     update_clock();
     damage_add(mkrect(0, 0, W, H));
     flush_screen();
-    for (int i = 0; i < nstart; i++) launch(start[i]);
+    for (int i = 0; i < nstart; i++) launch(start[i], NULL, NULL);
 
     while (running) {
         struct pollfd p[3 + 64];

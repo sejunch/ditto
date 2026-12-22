@@ -6,7 +6,9 @@
 | 파일 | 쓰는 곳 |
 |---|---|
 | `run.bat` / `run.sh` | 윈도우 / 맥·리눅스에서 QEMU로 켜기 (화면, 네트워크, 소리 포함) |
-| `ditto.img` | 디스크 이미지. QEMU가 PC처럼 켜고, USB 메모리에 쓰면 실제 PC에서도 켬 |
+| `ditto.qcow2` | Ditto 디스크(리눅스 프로그램 포함). run.sh·run.bat이 이것으로 켭니다. 깐 것이 남습니다 |
+| `ditto-usb.img.xz` | 같은 디스크를 USB 메모리에 쓰는 압축 이미지 (Rufus, balenaEtcher) |
+| `ditto.img` | (리눅스 프로그램 없는 꾸러미에만) 작은 디스크 이미지 |
 | `ditto.bin`, `ditto-initramfs.cpio` | 커널과 램디스크. QEMU의 `-kernel`이나 GRUB으로 켤 때 |
 | `quake.qcow2`, `q3.qcow2` | (있으면) 게임 디스크: GLQuake, Quake III 엔진 + OpenArena. 압축된 QEMU 디스크라 그대로 붙습니다 |
 | `버전.txt` | 어느 커밋으로 만들었는지 |
@@ -29,9 +31,9 @@ QEMU 창이 Ditto의 화면입니다. 부트로더가 3초 기다렸다가 켜�
 등)와 오류가 여기에 나옵니다. 셸을 화면 대신 이 창에서 쓰고 싶으면 부트로더에서
 `E`를 누르고 `console=ttyS0`을 넣습니다.
 
-끌 때는 `poweroff`. 디스크는 `snapshot=on`으로 붙이므로 Ditto 안에서 무엇을
-지우거나 바꿔도 이미지 파일은 그대로이고, 끄면 모두 처음으로 돌아갑니다. 리눅스
-프로그램 디스크(`linux.qcow2`)만은 `pkg install`로 깐 것이 남도록 바뀐 대로 저장합니다.
+끌 때는 `poweroff`. `ditto.qcow2`는 바뀐 대로 저장해서 `pkg install`로 깐 것이
+남습니다. 처음 상태로 돌리려면 꾸러미의 `ditto.qcow2`를 다시 복사하면 됩니다.
+`ditto.img`와 게임 디스크는 `snapshot=on`이라 끄면 처음으로 돌아갑니다.
 
 설정은 환경 변수로 바꿉니다(윈도우는 `set 이름=값` 뒤에 `run.bat`).
 
@@ -130,10 +132,9 @@ sh /games/q3/q3.sh           # Quake III 엔진 + OpenArena
 QEMU가 하드웨어 가상화 없이 돌면 **초당 3~10장**으로 느립니다(아래 "알려진
 문제"). 게임 창을 누르면 마우스가 게임에 잡히고, Esc가 게임 메뉴입니다.
 
-**리눅스 프로그램** (리눅스 프로그램 디스크 `linux.qcow2`가 있을 때).
-리눅스 프로그램이 쓰는 라이브러리(bash, python3, git, Xvfb, GTK 3, ImageMagick)를
-담은 디스크입니다. Ditto가 필요할 때 알아서 붙이고, 파일 관리자와 `mount`·`df`
-목록에는 나오지 않습니다. 프로그램의 화면은 Ditto 창에 뜹니다.
+**리눅스 프로그램.** 리눅스 프로그램이 쓰는 라이브러리(bash, python3, git, Xvfb,
+GTK 3, ImageMagick)는 Ditto 디스크 안(2번 파티션)에 들어 있어서 따로 붙일 디스크가
+없습니다. 프로그램의 화면은 Ditto 창에 뜹니다.
 
 **Firefox.** 디스크에 Firefox가 들어 있으면(`make dist LINUX=1
 FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 터미널의
@@ -143,20 +144,20 @@ FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 
 
 **프로그램 받아 깔기.** `pkg install 이름`이 리눅스 프로그램을 받아 디스크에 깔고(필요한
 것도 함께), `linux 이름`이 그것을 실행합니다. `pkg search 낱말`, `pkg remove 이름`,
-`pkg list`, `pkg update`도 있습니다. 인터넷이 되어야 합니다. run.sh와 run.bat은 이 디스크만
-바뀐 대로 저장해서 깐 것이 남고, 처음 상태로 돌리려면 꾸러미의 `linux.qcow2`를 다시
-복사하면 됩니다.
+`pkg list`, `pkg update`도 있습니다. 인터넷이 되어야 합니다. 깐 프로그램 중
+`.desktop` 파일이 있는 것(창 프로그램 대부분)은 시작 메뉴에 타일로 뜨고, 누르면
+창이나 터미널로 실행됩니다. `dwin --apps`가 시작 메뉴의 목록을 글로 보여 줍니다.
 
 **오픈소스 고지.** `notices`가 Ditto와 함께 배포되는 저작물의 목록을, `notices
 이름`이 그 저작권과 사용 허가 전문을 보여 줍니다.
 
 ## 4. 실제 PC에서 (USB)
 
-`ditto.img`를 USB 메모리에 통째로 씁니다. 윈도우는 Rufus("DD 이미지" 방식)나
-balenaEtcher, 맥·리눅스는 `dd`입니다.
+`ditto-usb.img.xz`를 USB 메모리(9GB 이상)에 통째로 씁니다. 윈도우는 Rufus("DD 이미지"
+방식)나 balenaEtcher가 압축된 채로 받고, 맥·리눅스는 `xz`로 풀며 `dd`로 씁니다.
 
 ```sh
-sudo dd if=ditto.img of=/dev/sdX bs=4M conv=fsync   # sdX를 꼭 확인. 통째로 덮어씀
+xz -dc ditto-usb.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync   # sdX를 꼭 확인. 통째로 덮어씀
 ```
 
 PC의 부팅 메뉴(보통 켤 때 F12, F11, Esc 중 하나)에서 USB를 고릅니다. BIOS로

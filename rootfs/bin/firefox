@@ -3,7 +3,7 @@
 # 기본은 X 서버 없이 Wayland(dwl)로, --x는 예전처럼 X 서버(Xvfb) 화면 창으로.
 R=$(sh /lib/ditto/linux-disk)
 if [ -z "$R" ]; then
-    echo "firefox: 리눅스 프로그램 디스크(linux.qcow2)를 찾지 못했습니다. run.sh로 켜면 붙습니다." >&2
+    echo "firefox: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
     exit 1
 fi
 if [ ! -x $R/opt/firefox/firefox ]; then

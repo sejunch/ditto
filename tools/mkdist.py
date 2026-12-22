@@ -10,15 +10,19 @@
     dist/quake.qcow2    (when given the games) ext4 disks, compressed, with
     dist/q3.qcow2       GLQuake, and the Quake III engine with OpenArena,
                         each with the script that starts it
-    dist/linux.qcow2    (with --linux) a small Ubuntu taken from the build host
-                        (tools/mkrootfs.py --with-x): bash, python3, git,
-                        Ubuntu's X server Xvfb, GTK 3 and ImageMagick, with
-                        /ditto/x.sh, which shows X programs in a Ditto window,
-                        and with --firefox TAR Mozilla's Firefox in /opt/firefox
+    dist/ditto.qcow2    (with --linux, in place of ditto.img) the same disk with
+                        partition 2 holding the files Linux programs use, taken
+                        from the build host (tools/mkrootfs.py --with-x): bash,
+                        python3, git, apt and dpkg for pkg install, Xvfb, GTK 3,
+                        ImageMagick, with --firefox TAR Mozilla's Firefox; QEMU
+                        writes to it, so what pkg installs stays
+    dist/ditto-usb.img.xz   that disk raw and compressed, to write to a USB
+                        stick (Rufus and balenaEtcher take .xz)
     dist/시작하기.md     docs/quickstart.md
     dist/버전.txt        the commit and the date it was made
 
-usage: mkdist.py OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME] [--linux [--firefox TAR]]
+usage: mkdist.py OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME]
+                  [--linux --boot MBR LOADER EFI|- [--firefox TAR]]
 
 SPDX-License-Identifier: MIT
 """
@@ -108,10 +112,11 @@ def q3_disk(out, build, game):
     game_disk(out, "q3", fill)
 
 
-def linux_disk(out, firefox=None):
-    """linux.qcow2 (8 GiB, room for pkg install): X and GTK (mkrootfs --with-x), plus
-    /ditto/x.sh, the GTK example /usr/local/bin/gtkhello and, given its
-    tarball, Firefox."""
+def linux_disk(out, kernel, initrd, boot, firefox=None):
+    """ditto.qcow2 and ditto-usb.img.xz: the Ditto disk with an 8 GiB
+    partition 2 (room for pkg install) holding X and GTK (mkrootfs
+    --with-x), /ditto/x.sh and wl.sh, the GTK example
+    /usr/local/bin/gtkhello and, given its tarball, Firefox."""
     with tempfile.TemporaryDirectory(prefix="mkdist.") as tmp:
         img = os.path.join(tmp, "linux.img")
         extra = ["--firefox=" + os.path.abspath(firefox)] if firefox else []
@@ -132,16 +137,25 @@ def linux_disk(out, firefox=None):
                 subprocess.run(["debugfs", "-w", "-R", "mkdir " + d, img], capture_output=True)
             debugfs("write %s /usr/local/bin/gtkhello" % exe)
             debugfs("sif /usr/local/bin/gtkhello mode 0100755")
-        for old in ("linux.img", "linux.qcow2"):
+        mbr, loader, efi = boot
+        full = os.path.join(tmp, "ditto-full.img")
+        cmd = [sys.executable, os.path.join(here, "mkdisk.py"), "--mbr", mbr, "--loader", loader, "--kernel", kernel,
+               "--initrd", initrd, "--timeout", "3", "--data", img, "-o", full]
+        if efi != "-":
+            cmd += ["--efi", efi]
+        subprocess.run(cmd, check=True)
+        os.unlink(img)
+        # one Ditto disk now: the old separate pieces go
+        for old in ("linux.img", "linux.qcow2", "ditto.img", "ditto.qcow2", "ditto-usb.img.xz"):
             if os.path.exists(os.path.join(out, old)):
                 os.unlink(os.path.join(out, old))
-        if shutil.which("qemu-img"):
-            dst = os.path.join(out, "linux.qcow2")
-            subprocess.run(["qemu-img", "convert", "-c", "-O", "qcow2", img, dst], check=True)
-        else:
-            dst = os.path.join(out, "linux.img")
-            shutil.move(img, dst)
+        dst = os.path.join(out, "ditto.qcow2")
+        subprocess.run(["qemu-img", "convert", "-c", "-O", "qcow2", full, dst], check=True)
         print("mkdist: %s %d MB" % (os.path.basename(dst), os.path.getsize(dst) >> 20))
+        usb = os.path.join(out, "ditto-usb.img.xz")
+        with open(usb, "wb") as f:
+            subprocess.run(["xz", "-T0", "-6", "-c", full], stdout=f, check=True)
+        print("mkdist: %s %d MB" % (os.path.basename(usb), os.path.getsize(usb) >> 20))
 
 
 def main():
@@ -164,7 +178,7 @@ def main():
         q3_disk(out, *q3)
     if "--linux" in sys.argv:
         ff = opt("--firefox", 1)
-        linux_disk(out, ff[0] if ff else None)
+        linux_disk(out, kernel, initrd, opt("--boot", 3), ff[0] if ff else None)
     try:
         rev = subprocess.run(["git", "-c", "safe.directory=*", "-C", root, "log", "-1", "--format=%h %s"],
                              capture_output=True, text=True).stdout.strip()

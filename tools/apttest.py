@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """apttest: installing Linux programs in Ditto with pkg (apt and dpkg).
 
-    python3 tools/apttest.py build/ditto.bin build/ditto-initramfs.cpio
+    python3 tools/apttest.py build/ditto.bin build/ditto-initramfs.cpio MBR LOADER
 
 tools/mkrootfs.py makes the Linux programs' disk, which carries apt, dpkg
 and dpkg's record of what is on it.  This builds a small package here
@@ -9,9 +9,11 @@ and dpkg's record of what is on it.  This builds a small package here
 dependency on bash, which the disk has), puts it in a package archive
 served over HTTP from this machine, and in Ditto: points apt at it, runs
 pkg update, pkg install (bash must not be fetched again, the record
-says it is there), runs the program with linux, lists, removes, and
-checks that pkg's output names no archive address.  e2fsck checks the
-disk after.  The build host must be Debian or Ubuntu (dpkg-deb).
+says it is there), runs the program with linux, finds its .desktop tile
+in the start menu's list (dwin --apps), lists, removes, and
+checks that pkg's output names no archive address.  The files sit as
+they ship: partition 2 of a Ditto disk (tools/mkdisk.py --data), found
+there by rootfs/lib/ditto/linux-disk.  e2fsck checks that partition after.  The build host must be Debian or Ubuntu (dpkg-deb).
 
 SPDX-License-Identifier: MIT
 """
@@ -28,13 +30,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from dittovm import Ditto  # noqa: E402
 
-KERNEL, INITRD = sys.argv[1:3]
+KERNEL, INITRD, MBR, LOADER = sys.argv[1:5]
 
 
 def make_deb(tmp):
     root = os.path.join(tmp, "pkg")
     os.makedirs(os.path.join(root, "DEBIAN"))
     os.makedirs(os.path.join(root, "usr", "bin"))
+    os.makedirs(os.path.join(root, "usr", "share", "applications"))
+    with open(os.path.join(root, "usr", "share", "applications", "ditto-hello.desktop"), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Hello\nName[ko]=안녕 프로그램\nExec=ditto-hello %U\n"
+                "Terminal=true\nKeywords=greeting;\n")
     with open(os.path.join(root, "DEBIAN", "control"), "w") as f:
         f.write("Package: ditto-hello\nVersion: 1.0\nArchitecture: all\nMaintainer: Ditto <noreply@example.invalid>\n"
                 "Depends: bash\nDescription: a test package for Ditto's pkg\n")
@@ -93,7 +99,12 @@ def main():
         subprocess.run(["debugfs", "-w", "-R", "mkdir /ditto", img], check=True, capture_output=True)
         subprocess.run(["debugfs", "-w", "-R", f"write {os.path.join(HERE, 'dist', 'x.sh')} /ditto/x.sh", img],
                        check=True, capture_output=True)
-        vm = Ditto(KERNEL, INITRD, [img])
+        disk = os.path.join(tmp, "ditto.img")
+        subprocess.run([sys.executable, os.path.join(HERE, "mkdisk.py"), "--mbr", MBR, "--loader", LOADER,
+                        "--kernel", KERNEL, "--initrd", INITRD, "--data", img, "-o", disk], check=True,
+                       capture_output=True)
+        os.unlink(img)
+        vm = Ditto(KERNEL, INITRD, [disk])
         said = []
         try:
             def run(cmd, t=600):
@@ -101,7 +112,8 @@ def main():
                 said.append(o)
                 return o, st
             o, st = run("sh /lib/ditto/linux-disk")
-            check("the disk mounts out of sight", o.strip().splitlines()[-1:] == ["/.linux"], o)
+            check("the files are found on the Ditto disk's partition 2", o.strip().splitlines()[-1:] == ["/.linux"]
+                  and "vda2" in run("mount -t ext4 2>/dev/null; cat /proc/mounts | grep .linux")[0], o)
             run("rm -f /.linux/etc/apt/sources.list.d/ditto.sources")
             run(f"echo 'deb [trusted=yes] http://10.0.2.2:{port} ./' > /.linux/etc/apt/sources.list.d/test.list")
             o, st = run("pkg update")
@@ -112,6 +124,8 @@ def main():
                 "upgraded")[0].replace("ditto-hello", ""), o)
             o, st = run("linux ditto-hello")
             check("the installed program runs", "hello from a package, bash 5" in o, o)
+            o, st = run("dwin --apps")
+            check("the start menu shows it, run in a terminal", "안녕 프로그램\t터미널: ditto-hello" in o, o)
             o, st = run("cat /.linux/var/lib/ditto-hello-postinst")
             check("its install script ran", "installed" in o, o)
             o, st = run("pkg list | grep -c ditto-hello")
@@ -122,6 +136,8 @@ def main():
             check("pkg remove ditto-hello", st == 0 and "Removing ditto-hello" in o, o)
             o, st = run("linux ditto-hello")
             check("and it is gone", "hello from a package" not in o, o)
+            o, st = run("dwin --apps")
+            check("from the start menu too", "안녕 프로그램" not in o and "터미널\t" in o, o)
             pk = [x for x in said[3:] if "Reading package lists" in x or "Setting up" in x or "Removing" in x]
             joined = "\n".join(pk)
             leak = [line for line in joined.splitlines() if "http://" in line or "10.0.2.2" in line]
@@ -131,6 +147,12 @@ def main():
         finally:
             vm.close()
             srv.shutdown()
+        with open(disk, "rb") as f:
+            f.seek(446 + 16)                       # partition 2's entry
+            ent = f.read(16)
+        lba, n = int.from_bytes(ent[8:12], "little"), int.from_bytes(ent[12:16], "little")
+        subprocess.run(["dd", f"if={disk}", f"of={img}", "bs=512", f"skip={lba}", f"count={n}", "conv=sparse",
+                        "status=none"], check=True)
         p = subprocess.run(["e2fsck", "-fn", img], capture_output=True, text=True)
         check("e2fsck -fn: clean", p.returncode == 0, p.stdout)
     finally:

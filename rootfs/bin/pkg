@@ -6,10 +6,10 @@
 #   pkg show 이름         설명 보기
 #   pkg update            목록 새로 받기
 #   pkg list              깔린 것
-# 깐 프로그램은 리눅스 프로그램 디스크에 들어가고, `linux 이름`으로 실행합니다.
+# 깐 프로그램은 Ditto 디스크에 들어가고, `linux 이름`으로 실행합니다.
 R=$(sh /lib/ditto/linux-disk)
 if [ -z "$R" ]; then
-    echo "pkg: 리눅스 프로그램 디스크(linux.qcow2)를 찾지 못했습니다." >&2
+    echo "pkg: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
     exit 1
 fi
 sh /lib/ditto/linux-enter "$R"
