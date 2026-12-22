@@ -35,8 +35,11 @@ void gdt_init_cpu(struct cpu *c)
     memset(c->gdt, 0, sizeof c->gdt);
     c->gdt[1] = seg(0x00209A00);    /* kernel code: P, DPL0, code, L */
     c->gdt[2] = seg(0x00009200);    /* kernel data: P, DPL0, data, W */
-    c->gdt[3] = seg(0x00CFFA00);    /* user code 32 (unused): P, DPL3, D */
-    c->gdt[4] = seg(0x0000F200);    /* user data: P, DPL3, W */
+    c->gdt[3] = seg(0x00CFFA00);    /* user code 32: P, DPL3, D, 4 GiB */
+    /* User data: P, DPL3, W, and for 32-bit code (compatibility mode, as
+     * WoW64 and i386 programs run) a 4 GiB limit and a 32-bit stack (B);
+     * 64-bit code ignores both. */
+    c->gdt[4] = seg(0x00CFF200);
     c->gdt[5] = seg(0x0020FA00);    /* user code 64: P, DPL3, L */
 
     memset(&c->tss, 0, sizeof c->tss);

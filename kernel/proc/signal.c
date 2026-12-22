@@ -671,7 +671,10 @@ int64_t sys_rt_sigreturn(struct trap_frame *f)
     f->rdx = sc->rdx; f->rax = sc->rax; f->rcx = sc->rcx; f->rsp = sc->rsp;
     f->rip = sc->rip;
     f->rflags = (f->rflags & ~FIX_EFLAGS) | (sc->eflags & FIX_EFLAGS) | RFLAGS_IF;
-    f->cs = SEL_UCODE;
+    /* Back to 64-bit code, or to the 32-bit code a signal interrupted
+     * (compatibility mode, as WoW64 and i386 programs run): the two user
+     * code segments, nothing else. */
+    f->cs = sc->cs == SEL_UCODE32 ? SEL_UCODE32 : SEL_UCODE;
     f->ss = SEL_UDATA;
     f->error = (uint64_t)-2;                        /* never restart this frame */
 
