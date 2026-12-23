@@ -41,5 +41,23 @@ if [ ! -e "$R/ditto/setup-1" ] && [ -d "$R/ditto" ]; then
     fi
     : > "$R/ditto/setup-1"
 fi
+# A disk made by a user other than root (mkfs.ext4 -d keeps the owners
+# it finds) has its system files owned by that user, who may be uid 1000:
+# hand them to root, once, keeping set-user-id bits (chown drops them).
+if [ ! -e "$R/ditto/owners-1" ] && [ -d "$R/ditto" ]; then
+    own=$(chroot "$R" /usr/bin/stat -c %u /usr/bin 2>/dev/null)
+    if [ -n "$own" ] && [ "$own" != 0 ]; then
+        echo "linux: 디스크의 시스템 파일 주인을 root로 바로잡습니다 (한 번만)..." >&2
+        chroot "$R" /bin/sh -c '
+            x=$1
+            find / -xdev \( -path /home -o -path /proc -o -path /dev -o -path /tmp -o -path /run \) -prune -o \
+                \( -uid "$x" -o -gid "$x" \) -perm /6000 -printf "%m %p\n" > /tmp/.ditto-modes
+            find / -xdev \( -path /home -o -path /proc -o -path /dev -o -path /tmp -o -path /run \) -prune -o \
+                \( -uid "$x" -o -gid "$x" \) -print0 | xargs -0 -r chown -h 0:0
+            while read -r m p; do chmod "$m" "$p"; done < /tmp/.ditto-modes
+            rm -f /tmp/.ditto-modes' sh "$own"
+    fi
+    : > "$R/ditto/owners-1"
+fi
 sh /lib/ditto/linux-user setup "$R"
 exit 0

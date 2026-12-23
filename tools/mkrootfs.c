@@ -971,6 +971,34 @@ static char *os_release(void)
     return (char *)b.data;
 }
 
+static FILE *own_script;
+
+static int own_one(const char *p, const struct stat *st, int flag, struct FTW *ftw)
+{
+    (void)st, (void)flag, (void)ftw;
+    const char *rel = p + strlen(stage_root);
+    if (!*rel) rel = "/";
+    if (strchr(rel, '"') || strchr(rel, '\n')) return 0;
+    fprintf(own_script, "sif \"%s\" uid 0\nsif \"%s\" gid 0\n", rel, rel);
+    return 0;
+}
+
+/* Every file of the image root's (debugfs, one script). */
+static void root_owned(const char *img)
+{
+    char *script = xasprintf("%s.own", img);
+    own_script = fopen(script, "w");
+    if (!own_script) die_errno("%s", script);
+    nftw(stage_root, own_one, 64, FTW_PHYS);
+    fclose(own_script);
+    char *argv[] = {"debugfs", "-w", "-f", script, (char *)img, NULL};
+    struct buf o = {0};
+    run(argv, &o, NULL, true);
+    buf_free(&o);
+    unlink(script);
+    free(script);
+}
+
 static bool skipped(const char *f)
 {
     for (int i = 0; SKIP[i]; i++)
@@ -1195,6 +1223,10 @@ int main(int argc, char **argv)
     if (fd < 0 || ftruncate(fd, (off_t)size_mb << 20) || close(fd)) die_errno("%s", out);
     char *mkfs[] = {"mkfs.ext4", "-q", "-F", "-L", "ditto-linux", "-d", stage_root, (char *)out, NULL};
     run_checked(mkfs);
+    /* mkfs.ext4 -d gives each file its owner here; run by someone other than
+       root, that would make the disk's system files that user's, so they
+       are handed to root afterwards (modes, set-user-id included, stay). */
+    if (geteuid() != 0) root_owned(out);
     char *du[] = {"du", "-sm", stage_root, NULL};
     struct buf used = {0};
     run(du, &used, NULL, false);

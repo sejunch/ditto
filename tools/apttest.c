@@ -140,6 +140,13 @@ int main(int argc, char **argv)
         if (run_prog(argv2, &o2, true)) die("debugfs failed");
         char *x = xasprintf("%s/tools/dist/x.sh", src_dir());
         write_disk_file(img, x, "/ditto/x.sh");
+        /* as if a user other than root had made the disk: its files theirs */
+        static const char *const own[] = {"sif /usr/bin uid 1234", "sif /usr/bin/bash uid 1234",
+                                          "sif /usr/bin/bash gid 1234", "sif /usr/bin/su uid 1234"};
+        for (int i = 0; i < 4; i++) {
+            char *a4[] = {"debugfs", "-w", "-R", (char *)own[i], img, NULL};
+            run_prog(a4, NULL, ERR_NULL);
+        }
     }
     char *disk = xasprintf("%s/ditto.img", tmp), *mkdisk = xasprintf("%s/mkdisk", tools);
     char *md[] = {mkdisk, "--mbr", (char *)mbr, "--loader", (char *)loader, "--kernel", (char *)kernel,
@@ -205,6 +212,9 @@ int main(int argc, char **argv)
     apt_check("user rename gives the user another name", st == 0 && has(r, "gamer\ngamer"), r);
     r = run("user rename user && linux id -un && ls -l /.linux/home", &st);
     apt_check("and back", st == 0 && has(r, "user\n") && has(r, " user ") && !has(r, "gamer"), r);
+    r = run("linux --root stat -c '%n %u:%g %a' /usr/bin /usr/bin/bash /usr/bin/su", &st);
+    apt_check("a disk made by another user gets root's system files back, set-user-id kept",
+              has(r, "/usr/bin 0:0 755") && has(r, "/usr/bin/bash 0:0 755") && has(r, "/usr/bin/su 0:0 4755"), r);
     r = run("cat /.linux/etc/apt/apt.conf.d/98ditto-cache; linux --root dpkg --print-foreign-architectures", &st);
     apt_check("apt's cache has room for the archive, and i386 packages are known",
               has(r, "APT::Cache-Start \"209715200\"") && has(r, "i386"), r);
