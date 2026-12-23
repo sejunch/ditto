@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
@@ -274,6 +275,42 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W s_lstrcatW(uint64_t d, uint64_t a);
+static uint32_t W s_lstrcpyA(uint64_t d, uint64_t a);
+static uint32_t W s_lstrcmpiA(uint64_t a, uint64_t b);
+static uint32_t W s_MulDiv(uint64_t a, uint64_t b, uint64_t c);
+static uint32_t W s_CompareFileTime(uint64_t a, uint64_t b);
+static uint32_t W s_CharNextW(uint64_t p);
+static uint32_t W s_CharNextA(uint64_t p);
+static uint32_t W s_CharPrevW(uint64_t start, uint64_t p);
+static uint32_t W k32_lstrcpynW32(uint64_t d, uint64_t s, uint64_t n);
+static uint32_t W k32_lstrcpynA32(uint64_t d, uint64_t s, uint64_t n);
+static uint32_t W sh_SHGetFileInfo(uint64_t path, uint64_t attrs, uint64_t info, uint64_t size, uint64_t flags);
+static uint32_t W ole_CoTaskMemRealloc(uint64_t p, uint64_t n);
+static uint32_t W ole_CoCreateInstance(uint64_t clsid, uint64_t outer, uint64_t ctx, uint64_t iid, uint64_t out);
+static uint32_t W u32_wsprintfW(uint64_t args);
+static uint32_t W u32_wsprintfA(uint64_t args);
+static uint32_t W k32_LoadLibraryExW(uint64_t name, uint64_t file, uint64_t flags);
+static uint32_t W k32_LoadLibraryExA(uint64_t name, uint64_t file, uint64_t flags);
+static uint32_t W k32_GetFullPathNameW32(uint64_t name, uint64_t cap, uint64_t buf, uint64_t part);
+static uint32_t W k32_GetFullPathNameA32(uint64_t name, uint64_t cap, uint64_t buf, uint64_t part);
+static uint32_t W k32_CreateProcess32A(uint64_t app, uint64_t cmd, uint64_t psa, uint64_t tsa, uint64_t inherit,
+                                       uint64_t flags, uint64_t env, uint64_t dir, uint64_t si, uint64_t pi);
+static uint32_t W k32_CreateProcess32W(uint64_t app, uint64_t cmd, uint64_t psa, uint64_t tsa, uint64_t inherit,
+                                       uint64_t flags, uint64_t env, uint64_t dir, uint64_t si, uint64_t pi);
+static uint32_t W k32_MapViewOfFile32(uint64_t h, uint64_t access, uint64_t hi, uint64_t lo, uint64_t n);
+static uint32_t W k32_MapViewOfFileEx32(uint64_t h, uint64_t access, uint64_t hi, uint64_t lo, uint64_t n, uint64_t base);
+static uint32_t W oa_SysAllocStringLen(uint64_t s, uint64_t n);
+static uint32_t W oa_SysAllocString(uint64_t s);
+static uint32_t W oa_SysAllocStringByteLen(uint64_t s, uint64_t n);
+static uint32_t W oa_SysFreeString(uint64_t b);
+static uint32_t W oa_SysStringLen(uint64_t b);
+static uint32_t W oa_SysStringByteLen(uint64_t b);
+static uint32_t W oa_SysReAllocStringLen(uint64_t pb, uint64_t s, uint64_t n);
+static uint32_t W oa_SysReAllocString(uint64_t pb, uint64_t s);
+static uint32_t W oa_VariantInit(uint64_t v);
+static uint32_t W oa_VariantClear(uint64_t v);
+static uint32_t W oa_VariantCopy(uint64_t d, uint64_t s);
 static uint32_t W u32_SetTimer(uint64_t h, uint64_t id, uint64_t ms, uint64_t proc);
 static uint32_t W u32_SetWindowLong(uint64_t h, uint64_t i, uint64_t v);
 static uint32_t W u32_GetWindowLong(uint64_t h, uint64_t i);
@@ -318,6 +355,73 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "VirtualFree", "uuu", (void *)k32_VirtualFree },
     { "VirtualProtect", "uuup", (void *)k32_VirtualProtect },
     { "LoadLibraryW", "p", (void *)k32_LoadLibraryW },
+    { "wsprintfW", "V", (void *)u32_wsprintfW },        /* cdecl varargs: the caller pops */
+    { "wsprintfA", "V", (void *)u32_wsprintfA },
+    { "LoadLibraryExW", "phu", (void *)k32_LoadLibraryExW },
+    { "LoadLibraryExA", "phu", (void *)k32_LoadLibraryExA },
+    { "GetFullPathNameW", "pupp", (void *)k32_GetFullPathNameW32 },
+    { "GetFullPathNameA", "pupp", (void *)k32_GetFullPathNameA32 },
+    { "SetErrorMode", "u", NULL },
+    { "lstrcatW", "pp", (void *)s_lstrcatW },
+    { "lstrcpyA", "pp", (void *)s_lstrcpyA },
+    { "lstrcmpiA", "pp", (void *)s_lstrcmpiA },
+    { "MulDiv", "iii", (void *)s_MulDiv },
+    { "CompareFileTime", "pp", (void *)s_CompareFileTime },
+    { "CharNextW", "p", (void *)s_CharNextW },
+    { "CharNextA", "p", (void *)s_CharNextA },
+    { "CharPrevW", "pp", (void *)s_CharPrevW },
+    { "SHGetFileInfoW", "puppu", (void *)sh_SHGetFileInfo },
+    { "SHGetFileInfoA", "puppu", (void *)sh_SHGetFileInfo },
+    { "ShellExecuteW", "hppppi", NULL },
+    { "ShellExecuteA", "hppppi", NULL },
+    { "CoInitialize", "p", NULL },
+    { "CoInitializeEx", "pu", NULL },
+    { "CoUninitialize", "", NULL },
+    { "OleInitialize", "p", NULL },
+    { "OleUninitialize", "", NULL },
+    { "CoTaskMemAlloc", "u", (void *)crt_malloc },
+    { "CoTaskMemFree", "p", (void *)crt_free },
+    { "CoTaskMemRealloc", "pu", (void *)ole_CoTaskMemRealloc },
+    { "CoCreateInstance", "ppupp", (void *)ole_CoCreateInstance },
+    { "InitCommonControls", "", NULL },
+    { "InitCommonControlsEx", "p", NULL },
+    { "lstrcpynW", "ppi", (void *)k32_lstrcpynW32 },
+    { "lstrcpynA", "ppi", (void *)k32_lstrcpynA32 },
+    { "lstrcatA", "pp", NULL },
+    { "lstrcmpW", "pp", NULL },
+    { "lstrcmpA", "pp", NULL },
+    { "SearchPathW", "pppupp", NULL },
+    { "GetShortPathNameW", "ppu", NULL },
+    { "GetLongPathNameW", "ppu", NULL },
+    { "GetDiskFreeSpaceW", "ppppp", NULL },
+    { "GetDiskFreeSpaceA", "ppppp", NULL },
+    { "GetPrivateProfileStringW", "ppppup", NULL },
+    { "WritePrivateProfileStringW", "pppp", NULL },
+    { "GetFileTime", "hppp", NULL },
+    { "SetFileAttributesW", "pu", NULL },
+    { "CreateProcessA", "ppssuuppp" "p", (void *)k32_CreateProcess32A },
+    { "CreateProcessW", "ppssuuppp" "p", (void *)k32_CreateProcess32W },
+    { "GetExitCodeProcess", "hp", NULL },
+    { "TerminateProcess", "hu", NULL },
+    { "MapViewOfFile", "huuuu", (void *)k32_MapViewOfFile32 },
+    { "MapViewOfFileEx", "huuuup", (void *)k32_MapViewOfFileEx32 },
+    { "UnmapViewOfFile", "p", NULL },
+    { "FlushViewOfFile", "pu", NULL },
+    { "CreateFileMappingA", "hsuuup", NULL },
+    { "CreateFileMappingW", "hsuuup", NULL },
+    { "OpenFileMappingW", "uup", NULL },
+    /* oleaut32: strings and variants in 32-bit memory */
+    { "SysAllocStringLen", "pu", (void *)oa_SysAllocStringLen },
+    { "SysAllocString", "p", (void *)oa_SysAllocString },
+    { "SysAllocStringByteLen", "pu", (void *)oa_SysAllocStringByteLen },
+    { "SysFreeString", "p", (void *)oa_SysFreeString },
+    { "SysStringLen", "p", (void *)oa_SysStringLen },
+    { "SysStringByteLen", "p", (void *)oa_SysStringByteLen },
+    { "SysReAllocStringLen", "ppu", (void *)oa_SysReAllocStringLen },
+    { "SysReAllocString", "pp", (void *)oa_SysReAllocString },
+    { "VariantInit", "p", (void *)oa_VariantInit },
+    { "VariantClear", "p", (void *)oa_VariantClear },
+    { "VariantCopy", "pp", (void *)oa_VariantCopy },
     { "DialogBoxParamW", "mpupu", (void *)u32_DialogBoxParamW },
     { "DialogBoxParamA", "mpupu", (void *)u32_DialogBoxParamA },
     { "DialogBoxIndirectParamW", "mpupu", (void *)u32_DialogBoxIndirectParam },
@@ -512,7 +616,6 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "lstrcpyW", "pp", NULL },
     { "lstrcmpiW", "pp", NULL },
     { "CharUpperW", "p", NULL },
-    { "wsprintfW", NULL, NULL },
     { "MessageBoxA", "hppu", NULL },
     { "MessageBoxW", "hppu", NULL },
     { "CreateDirectoryA", "ps", NULL },
@@ -729,6 +832,29 @@ static uint32_t native_of(const char *name)
     return 0;
 }
 
+/* Functions some DLLs are imported from by number (oleaut32's always are) */
+static const char *by_ordinal(const char *dll, uint32_t ord)
+{
+    char b[64];
+    w64_dll_base(dll, b, sizeof b);
+    if (!strcmp(b, "comctl32")) return ord == 17 ? "InitCommonControls" : NULL;
+    if (strcmp(b, "oleaut32")) return NULL;
+    switch (ord) {
+    case 2: return "SysAllocString";
+    case 3: return "SysReAllocString";
+    case 4: return "SysAllocStringLen";
+    case 5: return "SysReAllocStringLen";
+    case 6: return "SysFreeString";
+    case 7: return "SysStringLen";
+    case 8: return "VariantInit";
+    case 9: return "VariantClear";
+    case 10: return "VariantCopy";
+    case 149: return "SysStringByteLen";
+    case 150: return "SysAllocStringByteLen";
+    }
+    return NULL;
+}
+
 static int sig_at(const char *name)
 {
     for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++)
@@ -783,6 +909,10 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     uint64_t a[12] = { 0 };
     struct { uint32_t len; uint32_t pad; uint64_t sd; uint32_t inherit; uint32_t pad2; } sa64[2];
     int n = (int)strlen(im->sig), nsa = 0;
+    if (im->sig[0] == 'V') {                            /* varargs: the argument list itself */
+        a[0] = (uint64_t)(uintptr_t)(st + 1);
+        n = 0;
+    }
     for (int k = 0; k < n && k < 12; k++) {
         uint32_t v = st[1 + k];
         switch (im->sig[k]) {
@@ -1158,13 +1288,20 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
                     return 1;
                 }
                 const char *name = (v & 0x80000000u) || !in_image(size, v + 2, 1) ? "(번호)" : (const char *)(img + v + 2);
+                if (v & 0x80000000u) {
+                    const char *on = by_ordinal(dll, v & 0xffff);
+                    if (on) {
+                        name = on;
+                        v = 0;                          /* bound by its name from here on */
+                    }
+                }
                 uint32_t nat = (v & 0x80000000u) ? 0 : native_of(name);
                 if (nat) {
                     *(uint32_t *)(img + im->first_thunk + 4 * k) = nat;
                     continue;
                 }
                 imports[nimports] = (struct import32){ dll, name, (v & 0x80000000u) ? NULL : fn_of(dll, name),
-                                                       sig_of(name), is_cdecl(dll) };
+                                                       sig_of(name), is_cdecl(dll) || (sig_of(name) && sig_of(name)[0] == 'V') };
                 *(uint32_t *)(img + im->first_thunk + 4 * k) = (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * nimports);
                 nimports++;
             }
@@ -1349,11 +1486,18 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
 {
     uint32_t m = (uint32_t)module, n = (uint32_t)name;
     uint32_t i = (m - MOD_BASE) / 0x10000u;
+    if (n < 0x10000 && m >= MOD_BASE && !((m - MOD_BASE) % 0x10000u) && i < (uint32_t)nmods) {
+        const char *on = by_ordinal(mods[i], n);
+        if (on) {
+            name = (uint64_t)(uintptr_t)on;             /* winrun's own string: above 4 GiB is fine here */
+            n = 0x10000;
+        }
+    }
     if (m < MOD_BASE || (m - MOD_BASE) % 0x10000u || i >= (uint32_t)nmods || n < 0x10000) {
         set_error(127);                     /* ERROR_PROC_NOT_FOUND (own exports, ordinals: not yet) */
         return 0;
     }
-    const char *dll = mods[i], *fname = str32(name);
+    const char *dll = mods[i], *fname = name >> 32 ? (const char *)(uintptr_t)name : str32(name);
     uint32_t nat = native_of(fname);
     if (nat) return nat;
     pthread_mutex_lock(&imports_lock);
@@ -1382,7 +1526,7 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
         set_error(8);
         return 0;
     }
-    imports[nimports] = (struct import32){ dll, keep, fn, sig_of(fname), is_cdecl(dll) };
+    imports[nimports] = (struct import32){ dll, keep, fn, sig_of(fname), is_cdecl(dll) || (sig_of(fname) && sig_of(fname)[0] == 'V') };
     uint32_t at = stub(nimports);
     __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);   /* the entry first, then the count */
     pthread_mutex_unlock(&imports_lock);
@@ -2263,4 +2407,428 @@ WINAPI uintptr_t user32_SetTimer(HANDLE hwnd, uintptr_t id, UINT ms, void *proc)
 static uint32_t W u32_SetTimer(uint64_t h, uint64_t id, uint64_t ms, uint64_t proc)
 {
     return (uint32_t)user32_SetTimer((HANDLE)(intptr_t)(int32_t)h, (uint32_t)id, (UINT)ms, NULL);
+}
+
+/* ---- oleaut32 for 32-bit programs: BSTRs in 32-bit memory ---- */
+
+static uint32_t W oa_SysAllocStringLen(uint64_t s, uint64_t n)
+{
+    uint32_t c = (uint32_t)n;
+    if (c > 0x3fff0000u) return 0;
+    uint8_t *m = h32_alloc(4 + (size_t)c * 2 + 2, 0);
+    if (!m) return 0;
+    *(uint32_t *)m = c * 2;
+    WCHAR *b = (WCHAR *)(m + 4);
+    if ((uint32_t)s) memcpy(b, (const void *)(uintptr_t)(uint32_t)s, (size_t)c * 2);
+    else memset(b, 0, (size_t)c * 2);
+    b[c] = 0;
+    return (uint32_t)(uintptr_t)b;
+}
+
+static uint32_t W oa_SysAllocString(uint64_t s)
+{
+    const WCHAR *w = (const WCHAR *)(uintptr_t)(uint32_t)s;
+    if (!w) return 0;
+    uint32_t n = 0;
+    while (w[n]) n++;
+    return oa_SysAllocStringLen(s, n);
+}
+
+static uint32_t W oa_SysAllocStringByteLen(uint64_t s, uint64_t n)
+{
+    uint32_t c = (uint32_t)n;
+    if (c > 0x7fff0000u) return 0;
+    uint8_t *m = h32_alloc(4 + (size_t)c + 2, 0);
+    if (!m) return 0;
+    *(uint32_t *)m = c;
+    if ((uint32_t)s) memcpy(m + 4, (const void *)(uintptr_t)(uint32_t)s, c);
+    else memset(m + 4, 0, c);
+    m[4 + c] = m[5 + c] = 0;
+    return (uint32_t)(uintptr_t)(m + 4);
+}
+
+static uint32_t W oa_SysFreeString(uint64_t b)
+{
+    if ((uint32_t)b) h32_free((uint8_t *)(uintptr_t)(uint32_t)b - 4);
+    return 0;
+}
+
+static uint32_t W oa_SysStringByteLen(uint64_t b)
+{
+    return (uint32_t)b ? ((const uint32_t *)(uintptr_t)(uint32_t)b)[-1] : 0;
+}
+
+static uint32_t W oa_SysStringLen(uint64_t b) { return oa_SysStringByteLen(b) / 2; }
+
+static uint32_t W oa_SysReAllocStringLen(uint64_t pb, uint64_t s, uint64_t n)
+{
+    uint32_t nb = oa_SysAllocStringLen(s, n);
+    if (!nb) return 0;
+    uint32_t *slot = (uint32_t *)(uintptr_t)(uint32_t)pb;
+    oa_SysFreeString(*slot);
+    *slot = nb;
+    return 1;
+}
+
+static uint32_t W oa_SysReAllocString(uint64_t pb, uint64_t s)
+{
+    uint32_t nb = oa_SysAllocString(s);
+    if ((uint32_t)s && !nb) return 0;
+    uint32_t *slot = (uint32_t *)(uintptr_t)(uint32_t)pb;
+    oa_SysFreeString(*slot);
+    *slot = nb;
+    return 1;
+}
+
+/* VARIANT in 32 bits: 16 bytes, vt at 0, the value at 8 */
+static uint32_t W oa_VariantInit(uint64_t v)
+{
+    *(uint16_t *)(uintptr_t)(uint32_t)v = 0;
+    return 0;
+}
+
+static uint32_t W oa_VariantClear(uint64_t v)
+{
+    uint16_t *p = (uint16_t *)(uintptr_t)(uint32_t)v;
+    if (p[0] == 8) oa_SysFreeString(*(uint32_t *)(p + 4));       /* VT_BSTR */
+    p[0] = 0;
+    return 0;
+}
+
+static uint32_t W oa_VariantCopy(uint64_t d, uint64_t s)
+{
+    uint16_t *dst = (uint16_t *)(uintptr_t)(uint32_t)d;
+    const uint16_t *src = (const uint16_t *)(uintptr_t)(uint32_t)s;
+    if (dst == src) return 0;
+    oa_VariantClear(d);
+    memcpy(dst, src, 16);
+    if (src[0] == 8) {
+        uint32_t b = *(const uint32_t *)(src + 4);
+        uint32_t c = b ? oa_SysAllocStringLen(b, oa_SysStringLen(b)) : 0;
+        if (b && !c) {
+            dst[0] = 0;
+            return 0x8007000eu;                         /* E_OUTOFMEMORY */
+        }
+        *(uint32_t *)(dst + 4) = c;
+    }
+    return 0;
+}
+
+static uint32_t W k32_MapViewOfFile32(uint64_t h, uint64_t access, uint64_t hi, uint64_t lo, uint64_t n)
+{
+    return (uint32_t)(uintptr_t)w64_map_view_low((HANDLE)(intptr_t)(int32_t)h, (DWORD)access, (DWORD)hi, (DWORD)lo,
+                                                 (uint32_t)n);
+}
+
+static uint32_t W k32_MapViewOfFileEx32(uint64_t h, uint64_t access, uint64_t hi, uint64_t lo, uint64_t n,
+                                        uint64_t base)
+{
+    if ((uint32_t)base) {
+        set_error(487);                                 /* ERROR_INVALID_ADDRESS: no chosen addresses yet */
+        return 0;
+    }
+    return k32_MapViewOfFile32(h, access, hi, lo, n);
+}
+
+/* ---- CreateProcess: STARTUPINFO and PROCESS_INFORMATION in their 32-bit layouts ---- */
+
+struct si64 {
+    DWORD cb;
+    void *reserved, *desktop, *title;
+    DWORD x, y, xsize, ysize, xchars, ychars, fill, flags;
+    uint16_t show, reserved2_size;
+    void *reserved2;
+    HANDLE in, out, err;
+};
+struct pi64 { HANDLE process, thread; DWORD pid, tid; };
+
+WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
+                               void *env, const WCHAR *dir, void *si, void *pi);
+WINAPI BOOL k32_CreateProcessA(const char *app, char *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
+                               void *env, const char *dir, void *si, void *pi);
+
+static uint32_t create_process32(int wide, uint64_t app, uint64_t cmd, uint64_t psa, uint64_t tsa, uint64_t inherit,
+                                 uint64_t flags, uint64_t env, uint64_t dir, uint64_t si, uint64_t pi)
+{
+    const uint32_t *s32 = (const uint32_t *)(uintptr_t)(uint32_t)si;
+    struct si64 s = { 0 };
+    s.cb = sizeof s;
+    if (s32) {
+        const uint16_t *w = (const uint16_t *)(s32 + 12);
+        s.x = s32[4], s.y = s32[5], s.xsize = s32[6], s.ysize = s32[7];
+        s.xchars = s32[8], s.ychars = s32[9], s.fill = s32[10], s.flags = s32[11];
+        s.show = w[0];
+        s.desktop = (void *)(uintptr_t)s32[2];
+        s.title = (void *)(uintptr_t)s32[3];
+        s.in = (HANDLE)(intptr_t)(int32_t)s32[14];
+        s.out = (HANDLE)(intptr_t)(int32_t)s32[15];
+        s.err = (HANDLE)(intptr_t)(int32_t)s32[16];
+    }
+    struct pi64 p = { 0 };
+    void *a = (void *)(uintptr_t)(uint32_t)app, *c = (void *)(uintptr_t)(uint32_t)cmd,
+         *e = (void *)(uintptr_t)(uint32_t)env, *d = (void *)(uintptr_t)(uint32_t)dir;
+    BOOL ok = wide ? k32_CreateProcessW(a, c, (void *)psa, (void *)tsa, (BOOL)inherit, (DWORD)flags, e, d, &s, &p)
+                   : k32_CreateProcessA(a, c, (void *)psa, (void *)tsa, (BOOL)inherit, (DWORD)flags, e, d, &s, &p);
+    uint32_t *p32 = (uint32_t *)(uintptr_t)(uint32_t)pi;
+    if (ok && p32) {
+        p32[0] = (uint32_t)(uintptr_t)p.process;
+        p32[1] = (uint32_t)(uintptr_t)p.thread;
+        p32[2] = p.pid;
+        p32[3] = p.tid;
+    }
+    return (uint32_t)ok;
+}
+
+static uint32_t W k32_CreateProcess32A(uint64_t app, uint64_t cmd, uint64_t psa, uint64_t tsa, uint64_t inherit,
+                                       uint64_t flags, uint64_t env, uint64_t dir, uint64_t si, uint64_t pi)
+{
+    return create_process32(0, app, cmd, psa, tsa, inherit, flags, env, dir, si, pi);
+}
+
+static uint32_t W k32_CreateProcess32W(uint64_t app, uint64_t cmd, uint64_t psa, uint64_t tsa, uint64_t inherit,
+                                       uint64_t flags, uint64_t env, uint64_t dir, uint64_t si, uint64_t pi)
+{
+    return create_process32(1, app, cmd, psa, tsa, inherit, flags, env, dir, si, pi);
+}
+
+static uint32_t W k32_LoadLibraryExW(uint64_t name, uint64_t file, uint64_t flags) { return k32_LoadLibraryW(name); }
+static uint32_t W k32_LoadLibraryExA(uint64_t name, uint64_t file, uint64_t flags) { return k32_LoadLibraryA(name); }
+
+WINAPI DWORD k32_GetFullPathNameW(const WCHAR *name, DWORD cap, WCHAR *buf, WCHAR **part);
+WINAPI DWORD k32_GetFullPathNameA(const char *name, DWORD cap, char *buf, char **part);
+
+/* the file part comes back as a 64-bit pointer into buf: stored as a 32-bit one */
+static uint32_t W k32_GetFullPathNameW32(uint64_t name, uint64_t cap, uint64_t buf, uint64_t part)
+{
+    WCHAR *fp = NULL;
+    DWORD r = k32_GetFullPathNameW((const WCHAR *)(uintptr_t)(uint32_t)name, (DWORD)cap,
+                                   (WCHAR *)(uintptr_t)(uint32_t)buf, (uint32_t)part ? &fp : NULL);
+    if ((uint32_t)part) *(uint32_t *)(uintptr_t)(uint32_t)part = (uint32_t)(uintptr_t)fp;
+    return r;
+}
+
+static uint32_t W k32_GetFullPathNameA32(uint64_t name, uint64_t cap, uint64_t buf, uint64_t part)
+{
+    char *fp = NULL;
+    DWORD r = k32_GetFullPathNameA((const char *)(uintptr_t)(uint32_t)name, (DWORD)cap,
+                                   (char *)(uintptr_t)(uint32_t)buf, (uint32_t)part ? &fp : NULL);
+    if ((uint32_t)part) *(uint32_t *)(uintptr_t)(uint32_t)part = (uint32_t)(uintptr_t)fp;
+    return r;
+}
+
+/* wsprintf: the subset of printf user32 has (%s %S %c %C %d %i %u %x %X %p, flags, width,
+ * precision, l and h sizes), from a 32-bit argument list, at most 1024 characters. */
+static uint32_t wsprintf32(const uint32_t *args, int wide)
+{
+    void *out = (void *)(uintptr_t)args[0];
+    const void *fmt = (const void *)(uintptr_t)args[1];
+    const uint32_t *ap = args + 2;
+    WCHAR w[1025];
+    int o = 0;
+#define FCH(i) (wide ? ((const WCHAR *)fmt)[i] : (WCHAR)((const unsigned char *)fmt)[i])
+#define PUT(c) do { if (o < 1024) w[o++] = (WCHAR)(c); } while (0)
+    for (int i = 0; FCH(i); i++) {
+        WCHAR c = FCH(i);
+        if (c != '%') { PUT(c); continue; }
+        c = FCH(++i);
+        if (c == '%') { PUT('%'); continue; }
+        int left = 0, zero = 0, width = 0, prec = -1, size = 0, alt = 0;
+        for (;; c = FCH(++i)) {
+            if (c == '-') left = 1;
+            else if (c == '0') zero = 1;
+            else if (c == '#') alt = 1;
+            else break;
+        }
+        while (c >= '0' && c <= '9') { width = width * 10 + (c - '0'); c = FCH(++i); }
+        if (c == '.') {
+            prec = 0;
+            c = FCH(++i);
+            while (c >= '0' && c <= '9') { prec = prec * 10 + (c - '0'); c = FCH(++i); }
+        }
+        if (c == 'l') { size = 1; c = FCH(++i); }
+        else if (c == 'h') { size = -1; c = FCH(++i); }
+        if (c == 'I' && FCH(i + 1) == '6' && FCH(i + 2) == '4') { size = 2; i += 3; c = FCH(i); }
+        WCHAR tmp[64];
+        int tn = 0;
+        const void *str = NULL;
+        int str_wide = 0;
+        switch (c) {
+        case 's': case 'S': {
+            str = (const void *)(uintptr_t)*ap++;
+            str_wide = c == 's' ? (size == 1 || (wide && size != -1)) : !(size == -1 || (wide && size != 1));
+            static const WCHAR wnull[] = { '(', 'n', 'u', 'l', 'l', ')', 0 };
+            if (!str) str = str_wide ? (const void *)wnull : (const void *)"(null)";
+            break;
+        }
+        case 'c': case 'C': tmp[tn++] = (WCHAR)*ap++; break;
+        case 'd': case 'i': case 'u': case 'x': case 'X': case 'p': {
+            uint64_t v = *ap++;
+            if (size == 2) v |= (uint64_t)*ap++ << 32;
+            int neg = 0;
+            if ((c == 'd' || c == 'i') && (size == 2 ? (int64_t)v < 0 : (int32_t)v < 0)) {
+                neg = 1;
+                v = size == 2 ? (uint64_t)-(int64_t)v : (uint64_t)-(int64_t)(int32_t)v;
+            }
+            int base = (c == 'x' || c == 'X' || c == 'p') ? 16 : 10;
+            if (c == 'p') { width = 8; zero = 1; }
+            char d[24];
+            int dn = 0;
+            do { d[dn++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
+            while (prec > dn) d[dn++] = '0', prec--;
+            if (alt && base == 16) { d[dn++] = c == 'X' ? 'X' : 'x'; d[dn++] = '0'; }
+            if (neg) d[dn++] = '-';
+            while (dn) {
+                char ch = d[--dn];
+                tmp[tn++] = (WCHAR)(c == 'X' && ch >= 'a' ? ch - 32 : ch);
+            }
+            break;
+        }
+        default: PUT('%'); PUT(c); continue;
+        }
+        int len = tn;
+        if (str) {
+            len = 0;
+            if (str_wide) while (((const WCHAR *)str)[len] && (prec < 0 || len < prec)) len++;
+            else while (((const char *)str)[len] && (prec < 0 || len < prec)) len++;
+        }
+        int pad = width > len ? width - len : 0;
+        if (!left) while (pad-- > 0) PUT(zero && !str ? '0' : ' ');
+        for (int k = 0; k < len; k++)
+            PUT(str ? (str_wide ? ((const WCHAR *)str)[k] : (WCHAR)((const unsigned char *)str)[k]) : tmp[k]);
+        if (left) while (pad-- > 0) PUT(' ');
+    }
+#undef FCH
+#undef PUT
+    w[o] = 0;
+    if (wide) {
+        memcpy(out, w, (size_t)(o + 1) * sizeof(WCHAR));
+        return (uint32_t)o;
+    }
+    char *u = w2u(w, o);
+    size_t n = u ? strlen(u) : 0;
+    if (n > 1024) n = 1024;
+    memcpy(out, u ? u : "", n);
+    ((char *)out)[n] = 0;
+    free(u);
+    return (uint32_t)n;
+}
+
+static uint32_t W u32_wsprintfW(uint64_t args) { return wsprintf32((const uint32_t *)(uintptr_t)args, 1); }
+static uint32_t W u32_wsprintfA(uint64_t args) { return wsprintf32((const uint32_t *)(uintptr_t)args, 0); }
+
+static uint32_t W ole_CoTaskMemRealloc(uint64_t p, uint64_t n)
+{
+    return (uint32_t)(uintptr_t)h32_realloc((void *)(uintptr_t)(uint32_t)p, (uint32_t)n ? (uint32_t)n : 1);
+}
+
+static uint32_t W ole_CoCreateInstance(uint64_t clsid, uint64_t outer, uint64_t ctx, uint64_t iid, uint64_t out)
+{
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
+    return 0x80040154u;                                 /* REGDB_E_CLASSNOTREG: no COM classes yet */
+}
+
+/* No shell icons or type names yet: an empty answer, as for a file the shell knows nothing of */
+static uint32_t W sh_SHGetFileInfo(uint64_t path, uint64_t attrs, uint64_t info, uint64_t size, uint64_t flags)
+{
+    if ((uint32_t)info && (uint32_t)size) memset((void *)(uintptr_t)(uint32_t)info, 0, (uint32_t)size);
+    return 0;
+}
+
+/* lstrcpyn: at most n-1 characters and a zero; the destination */
+static uint32_t W k32_lstrcpynW32(uint64_t d, uint64_t s, uint64_t n)
+{
+    WCHAR *dst = (WCHAR *)(uintptr_t)(uint32_t)d;
+    const WCHAR *src = (const WCHAR *)(uintptr_t)(uint32_t)s;
+    int c = (int)(uint32_t)n;
+    if (!dst || c <= 0) return 0;
+    int i = 0;
+    for (; src && i < c - 1 && src[i]; i++) dst[i] = src[i];
+    dst[i] = 0;
+    return (uint32_t)d;
+}
+
+static uint32_t W k32_lstrcpynA32(uint64_t d, uint64_t s, uint64_t n)
+{
+    char *dst = (char *)(uintptr_t)(uint32_t)d;
+    const char *src = (const char *)(uintptr_t)(uint32_t)s;
+    int c = (int)(uint32_t)n;
+    if (!dst || c <= 0) return 0;
+    int i = 0;
+    for (; src && i < c - 1 && src[i]; i++) dst[i] = src[i];
+    dst[i] = 0;
+    return (uint32_t)d;
+}
+
+/* ---- small string and number helpers 32-bit programs import from kernel32 and user32 ---- */
+
+static uint32_t W s_lstrcatW(uint64_t d, uint64_t a)
+{
+    WCHAR *dst = (WCHAR *)(uintptr_t)(uint32_t)d;
+    const WCHAR *src = (const WCHAR *)(uintptr_t)(uint32_t)a;
+    if (!dst) return 0;
+    while (*dst) dst++;
+    while (src && *src) *dst++ = *src++;
+    *dst = 0;
+    return (uint32_t)d;
+}
+
+static uint32_t W s_lstrcpyA(uint64_t d, uint64_t a)
+{
+    char *dst = (char *)(uintptr_t)(uint32_t)d;
+    const char *src = str32(a);
+    if (!dst) return 0;
+    strcpy(dst, src ? src : "");
+    return (uint32_t)d;
+}
+
+static uint32_t W s_lstrcmpiA(uint64_t a, uint64_t b)
+{
+    const char *x = str32(a) ? str32(a) : "", *y = str32(b) ? str32(b) : "";
+    int r = strcasecmp(x, y);
+    return (uint32_t)(r < 0 ? -1 : r > 0);
+}
+
+static uint32_t W s_MulDiv(uint64_t a, uint64_t b, uint64_t c)
+{
+    int64_t den = (int32_t)c;
+    if (!den) return (uint32_t)-1;
+    int64_t num = (int64_t)(int32_t)a * (int32_t)b;
+    /* rounded half away from zero, as Windows does */
+    int64_t q = ((num < 0) != (den < 0) ? num - den / 2 : num + den / 2) / den;
+    if (q > 0x7fffffff || q < -0x7fffffffll - 1) return (uint32_t)-1;
+    return (uint32_t)(int32_t)q;
+}
+
+static uint32_t W s_CompareFileTime(uint64_t a, uint64_t b)
+{
+    const uint32_t *x = (const uint32_t *)(uintptr_t)(uint32_t)a, *y = (const uint32_t *)(uintptr_t)(uint32_t)b;
+    uint64_t u = (uint64_t)x[1] << 32 | x[0], v = (uint64_t)y[1] << 32 | y[0];
+    return (uint32_t)(u < v ? -1 : u > v);
+}
+
+static uint32_t W s_CharNextW(uint64_t p)
+{
+    const WCHAR *w = (const WCHAR *)(uintptr_t)(uint32_t)p;
+    if (!w || !*w) return (uint32_t)p;
+    w++;
+    if (*w >= 0xdc00 && *w < 0xe000 && w[-1] >= 0xd800 && w[-1] < 0xdc00) w++;   /* a surrogate pair */
+    return (uint32_t)(uintptr_t)w;
+}
+
+static uint32_t W s_CharNextA(uint64_t p)
+{
+    const unsigned char *c = (const unsigned char *)(uintptr_t)(uint32_t)p;
+    if (!c || !*c) return (uint32_t)p;
+    c++;
+    while ((*c & 0xc0) == 0x80) c++;                    /* UTF-8, winrun's ANSI code page */
+    return (uint32_t)(uintptr_t)c;
+}
+
+static uint32_t W s_CharPrevW(uint64_t start, uint64_t p)
+{
+    const WCHAR *s0 = (const WCHAR *)(uintptr_t)(uint32_t)start, *w = (const WCHAR *)(uintptr_t)(uint32_t)p;
+    if (!w || w <= s0) return (uint32_t)start;
+    w--;
+    if (w > s0 && *w >= 0xdc00 && *w < 0xe000 && w[-1] >= 0xd800 && w[-1] < 0xdc00) w--;
+    return (uint32_t)(uintptr_t)w;
 }

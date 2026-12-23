@@ -27,6 +27,7 @@ PREFIX = {
     "winmm": "winmm",
     "comctl32": "comctl32",
     "ole32": "ole32",
+    "oleaut32": "oleaut32",
     "shlwapi": "shlwapi",
     "psapi": "psapi",
     "vcr": "vcruntime140",

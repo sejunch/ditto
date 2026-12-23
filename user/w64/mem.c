@@ -468,7 +468,20 @@ WINAPI HANDLE k32_CreateFileMappingA(HANDLE file, void *sa, DWORD protect, DWORD
     return k32_CreateFileMappingW(file, sa, protect, hi, lo, NULL);
 }
 
+static void *map_view(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n, int low);
+
 WINAPI void *k32_MapViewOfFile(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n)
+{
+    return map_view(hm, access, off_high, off_low, n, 0);
+}
+
+/* The same below 4 GiB, for 32-bit programs (pe32.c) */
+void *w64_map_view_low(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n)
+{
+    return map_view(hm, access, off_high, off_low, n, 1);
+}
+
+static void *map_view(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n, int low)
 {
     struct mapping *m = h_obj(hm, H_MAPPING);
     if (!m) {
@@ -489,7 +502,18 @@ WINAPI void *k32_MapViewOfFile(HANDLE hm, DWORD access, DWORD off_high, DWORD of
     if (access & 2) prot |= PROT_WRITE;                 /* FILE_MAP_WRITE */
     if (access & 1) { prot |= PROT_WRITE; flags = MAP_PRIVATE; }    /* FILE_MAP_COPY */
     if (access & 0x20) prot |= PROT_EXEC;
-    void *p = mmap(NULL, n, prot, flags, m->fd, off);
+    void *p = MAP_FAILED;
+    if (low) {
+        for (uintptr_t a = 0x40000000; p == MAP_FAILED && a + n < 0xf0000000u; a += 0x01000000) {
+            p = mmap((void *)a, n, prot, flags | MAP_FIXED_NOREPLACE, m->fd, off);
+            if (p != MAP_FAILED && (uintptr_t)p != a) {
+                munmap(p, n);
+                p = MAP_FAILED;
+            }
+        }
+        if (p == MAP_FAILED) errno = ENOMEM;
+    } else
+        p = mmap(NULL, n, prot, flags, m->fd, off);
     if (p == MAP_FAILED) {
         fail_errno();
         return NULL;
