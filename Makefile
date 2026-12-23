@@ -536,7 +536,7 @@ $(BUILD)/host/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
 
 host-tools: $(DFS_HOST) $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
 
-# the TLS code on the build machine, for tools/tlstest.py
+# the TLS code on the build machine, for tools/tlstest.c
 $(BUILD)/host/cryptocheck: user/tls/test/cryptocheck.c user/tls/sha2.c user/tls/aead.c user/tls/x25519.c user/tls/pk.c $(TLS_H)
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -547,17 +547,31 @@ $(BUILD)/host/tlsclient: user/tls/test/tlsclient.c $(TLS_SRCS) $(TLS_H)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 
-# The cryptography against Python's cryptography package, then the TLS
-# client against OpenSSL's server and broken fake servers, on the build
-# machine (tools/tlstest.py).
+# tools/tlstest.c holds the TLS code against OpenSSL: its libcrypto and
+# libssl (with their headers: libssl-dev) and the openssl command.
+HAVE_OPENSSL = printf '%s\n' '\#include <openssl/ssl.h>' | $(HOST_CC) -E -x c - >/dev/null 2>&1
+$(TOOLS_DIR)/tlstest: tools/tlstest.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lssl -lcrypto -lpthread -lm
+
+# The cryptography against OpenSSL's libcrypto, then the TLS client
+# against OpenSSL's server and broken fake servers, on the build machine
+# (tools/tlstest.c).
 check-crypto: $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
-	@timeout 900 python3 tools/tlstest.py crypto $(BUILD)/host/cryptocheck
-	@timeout 900 python3 tools/tlstest.py client $(BUILD)/host/tlsclient
+	@if $(HAVE_OPENSSL) && command -v openssl >/dev/null; then \
+	    { $(MAKE) --no-print-directory -q $(TOOLS_DIR)/tlstest || $(MAKE) --no-print-directory $(TOOLS_DIR)/tlstest; } && \
+	    timeout 900 $(TOOLS_DIR)/tlstest crypto $(BUILD)/host/cryptocheck && \
+	    timeout 900 $(TOOLS_DIR)/tlstest client $(BUILD)/host/tlsclient; \
+	else echo "check-crypto: skipped (needs OpenSSL's headers, libssl-dev, and the openssl command)"; fi
 
 # fetch https:// and tls inside Ditto, against servers on the build
-# machine with a test root (tools/tlstest.py vm).
+# machine with a test root (tools/tlstest.c vm).
 check-tls: kernel $(BUILD)/ditto-initramfs.cpio
-	@QEMU="$(QEMU)" timeout 900 python3 tools/tlstest.py vm $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio
+	@if $(HAVE_OPENSSL); then \
+	    { $(MAKE) --no-print-directory -q $(TOOLS_DIR)/tlstest || $(MAKE) --no-print-directory $(TOOLS_DIR)/tlstest; } && \
+	    QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/tlstest vm $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio; \
+	else echo "check-tls: skipped (needs OpenSSL's headers, libssl-dev)"; fi
 
 # mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.c).
 check-fs: $(DFS_HOST) $(TOOLS_DIR)/dfstest
