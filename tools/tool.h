@@ -70,4 +70,15 @@ bool ends_with(const char *s, const char *suffix);
    order of bytes, as Python sorts str of UTF-8 file names). */
 int cmp_strp(const void *a, const void *b);
 
+/* UTF-8 to UTF-16 units (at most max); the count.  UTF-16 to UTF-8, a
+   lone surrogate read as U+FFFD; a new string. */
+size_t utf8_to_utf16(const char *s, uint16_t *out, size_t max);
+char *utf16_to_utf8(const uint16_t *u, size_t n);
+/* The up-case table of exFAT and NTFS (65536 units): each character's
+   Unicode upper case when that is one character (towupper in a UTF-8
+   locale, without the characters whose full upper case is longer, which
+   upper_is_longer tells); surrogates map to themselves. */
+void unicode_upcase(uint16_t *t);
+bool upper_is_longer(uint32_t c);
+
 #endif

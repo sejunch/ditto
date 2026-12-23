@@ -7,11 +7,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wctype.h>
 
 const char *tool_name = "tool";
 
@@ -195,4 +197,87 @@ bool ends_with(const char *s, const char *suffix)
 int cmp_strp(const void *a, const void *b)
 {
     return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* ---- text ---- */
+
+size_t utf8_to_utf16(const char *s, uint16_t *out, size_t max)
+{
+    const uint8_t *p = (const uint8_t *)s;
+    size_t n = 0;
+    while (*p) {
+        uint32_t c = *p;
+        if (c < 0x80) p++;
+        else if (c < 0xE0 && p[1]) c = (c & 0x1F) << 6 | (p[1] & 0x3F), p += 2;
+        else if (c < 0xF0 && p[1] && p[2]) c = (c & 0x0F) << 12 | (p[1] & 0x3F) << 6 | (p[2] & 0x3F), p += 3;
+        else if (p[1] && p[2] && p[3])
+            c = (c & 0x07) << 18 | (p[1] & 0x3F) << 12 | (p[2] & 0x3F) << 6 | (p[3] & 0x3F), p += 4;
+        else c = 0xFFFD, p++;
+        if (c >= 0x10000) {
+            if (n + 2 > max) break;
+            c -= 0x10000;
+            out[n++] = 0xD800 + (c >> 10);
+            out[n++] = 0xDC00 + (c & 0x3FF);
+        } else {
+            if (n + 1 > max) break;
+            out[n++] = c;
+        }
+    }
+    return n;
+}
+
+char *utf16_to_utf8(const uint16_t *u, size_t n)
+{
+    struct buf b = {0};
+    buf_reserve(&b, 0);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = u[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000)
+            c = 0x10000 + ((c - 0xD800) << 10) + (u[++i] - 0xDC00);
+        else if (c >= 0xD800 && c < 0xE000)
+            c = 0xFFFD;
+        if (c < 0x80) {
+            buf_addc(&b, c);
+        } else if (c < 0x800) {
+            buf_addc(&b, 0xC0 | c >> 6);
+            buf_addc(&b, 0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            buf_addc(&b, 0xE0 | c >> 12);
+            buf_addc(&b, 0x80 | (c >> 6 & 0x3F));
+            buf_addc(&b, 0x80 | (c & 0x3F));
+        } else {
+            buf_addc(&b, 0xF0 | c >> 18);
+            buf_addc(&b, 0x80 | (c >> 12 & 0x3F));
+            buf_addc(&b, 0x80 | (c >> 6 & 0x3F));
+            buf_addc(&b, 0x80 | (c & 0x3F));
+        }
+    }
+    return (char *)b.data;
+}
+
+/* characters whose full upper case (Unicode's SpecialCasing) is more than
+   one character */
+bool upper_is_longer(uint32_t c)
+{
+    static const uint16_t one[] = {0x00DF, 0x0149, 0x01F0, 0x0390, 0x03B0, 0x0587, 0x1E96, 0x1E97, 0x1E98, 0x1E99,
+                                   0x1E9A, 0x1F50, 0x1F52, 0x1F54, 0x1F56, 0x1FB2, 0x1FB3, 0x1FB4, 0x1FB6, 0x1FB7,
+                                   0x1FBC, 0x1FC2, 0x1FC3, 0x1FC4, 0x1FC6, 0x1FC7, 0x1FCC, 0x1FD2, 0x1FD3, 0x1FD6,
+                                   0x1FD7, 0x1FE2, 0x1FE3, 0x1FE4, 0x1FE6, 0x1FE7, 0x1FF2, 0x1FF3, 0x1FF4, 0x1FF6,
+                                   0x1FF7, 0x1FFC};
+    if ((c >= 0x1F80 && c <= 0x1FAF) || (c >= 0xFB00 && c <= 0xFB06) || (c >= 0xFB13 && c <= 0xFB17)) return true;
+    for (size_t i = 0; i < sizeof one / sizeof one[0]; i++)
+        if (one[i] == c) return true;
+    return false;
+}
+
+void unicode_upcase(uint16_t *t)
+{
+    if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "C.utf8") && !setlocale(LC_CTYPE, "en_US.UTF-8"))
+        die("no UTF-8 locale for the up-case table");
+    for (uint32_t i = 0; i < 65536; i++) {
+        t[i] = i;
+        if (i >= 0xD800 && i < 0xE000) continue;
+        wint_t u = towupper(i);
+        if (u != i && u < 0x10000 && !upper_is_longer(i)) t[i] = u;
+    }
 }

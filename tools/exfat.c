@@ -33,60 +33,6 @@ uint32_t exfat_csum32(const uint8_t *data, size_t n, const size_t *skip, size_t 
     return c;
 }
 
-size_t utf8_to_utf16(const char *s, uint16_t *out, size_t max)
-{
-    const uint8_t *p = (const uint8_t *)s;
-    size_t n = 0;
-    while (*p) {
-        uint32_t c = *p;
-        if (c < 0x80) p++;
-        else if (c < 0xE0 && p[1]) c = (c & 0x1F) << 6 | (p[1] & 0x3F), p += 2;
-        else if (c < 0xF0 && p[1] && p[2]) c = (c & 0x0F) << 12 | (p[1] & 0x3F) << 6 | (p[2] & 0x3F), p += 3;
-        else if (p[1] && p[2] && p[3])
-            c = (c & 0x07) << 18 | (p[1] & 0x3F) << 12 | (p[2] & 0x3F) << 6 | (p[3] & 0x3F), p += 4;
-        else c = 0xFFFD, p++;
-        if (c >= 0x10000) {
-            if (n + 2 > max) break;
-            c -= 0x10000;
-            out[n++] = 0xD800 + (c >> 10);
-            out[n++] = 0xDC00 + (c & 0x3FF);
-        } else {
-            if (n + 1 > max) break;
-            out[n++] = c;
-        }
-    }
-    return n;
-}
-
-char *utf16_to_utf8(const uint16_t *u, size_t n)
-{
-    struct buf b = {0};
-    buf_reserve(&b, 0);
-    for (size_t i = 0; i < n; i++) {
-        uint32_t c = u[i];
-        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000)
-            c = 0x10000 + ((c - 0xD800) << 10) + (u[++i] - 0xDC00);
-        else if (c >= 0xD800 && c < 0xE000)
-            c = 0xFFFD;
-        if (c < 0x80) {
-            buf_addc(&b, c);
-        } else if (c < 0x800) {
-            buf_addc(&b, 0xC0 | c >> 6);
-            buf_addc(&b, 0x80 | (c & 0x3F));
-        } else if (c < 0x10000) {
-            buf_addc(&b, 0xE0 | c >> 12);
-            buf_addc(&b, 0x80 | (c >> 6 & 0x3F));
-            buf_addc(&b, 0x80 | (c & 0x3F));
-        } else {
-            buf_addc(&b, 0xF0 | c >> 18);
-            buf_addc(&b, 0x80 | (c >> 12 & 0x3F));
-            buf_addc(&b, 0x80 | (c >> 6 & 0x3F));
-            buf_addc(&b, 0x80 | (c & 0x3F));
-        }
-    }
-    return (char *)b.data;
-}
-
 /* ---- the volume ---- */
 
 bool exfat_open(struct exfat *v, const char *path, char **err)

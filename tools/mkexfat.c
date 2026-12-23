@@ -34,13 +34,11 @@
 #include "exfat.h"
 
 #include <dirent.h>
-#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <wctype.h>
 
 #define SECTOR 512
 
@@ -65,32 +63,7 @@ static struct {
 
 /* ---- the up-case table ---- */
 
-/* characters whose full upper case (Unicode's SpecialCasing) is more than
-   one character: they map to themselves */
-static bool upper_is_longer(uint32_t c)
-{
-    static const uint16_t one[] = {0x00DF, 0x0149, 0x01F0, 0x0390, 0x03B0, 0x0587, 0x1E96, 0x1E97, 0x1E98, 0x1E99,
-                                   0x1E9A, 0x1F50, 0x1F52, 0x1F54, 0x1F56, 0x1FB2, 0x1FB3, 0x1FB4, 0x1FB6, 0x1FB7,
-                                   0x1FBC, 0x1FC2, 0x1FC3, 0x1FC4, 0x1FC6, 0x1FC7, 0x1FCC, 0x1FD2, 0x1FD3, 0x1FD6,
-                                   0x1FD7, 0x1FE2, 0x1FE3, 0x1FE4, 0x1FE6, 0x1FE7, 0x1FF2, 0x1FF3, 0x1FF4, 0x1FF6,
-                                   0x1FF7, 0x1FFC};
-    if ((c >= 0x1F80 && c <= 0x1FAF) || (c >= 0xFB00 && c <= 0xFB06) || (c >= 0xFB13 && c <= 0xFB17)) return true;
-    for (size_t i = 0; i < sizeof one / sizeof one[0]; i++)
-        if (one[i] == c) return true;
-    return false;
-}
-
-static void upcase_map(void)
-{
-    if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "C.utf8") && !setlocale(LC_CTYPE, "en_US.UTF-8"))
-        die("no UTF-8 locale for the up-case table");
-    for (uint32_t i = 0; i < 65536; i++) {
-        v.up[i] = i;
-        if (i >= 0xD800 && i < 0xE000) continue;
-        wint_t u = towupper(i);
-        if (u != i && u < 0x10000 && !upper_is_longer(i)) v.up[i] = u;
-    }
-}
+static void upcase_map(void) { unicode_upcase(v.up); }
 
 static void compress_upcase(struct buf *out)
 {

@@ -17,11 +17,6 @@
 uint16_t exfat_csum16(const uint8_t *data, size_t n);
 uint32_t exfat_csum32(const uint8_t *data, size_t n, const size_t *skip, size_t nskip);
 
-/* UTF-8 to UTF-16 units (at most max); the count.  UTF-16 to UTF-8, a
-   lone surrogate read as U+FFFD; a new string. */
-size_t utf8_to_utf16(const char *s, uint16_t *out, size_t max);
-char *utf16_to_utf8(const uint16_t *u, size_t n);
-
 /* ---- a volume, read whole ---- */
 
 struct exfat {
