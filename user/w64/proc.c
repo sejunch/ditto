@@ -1347,6 +1347,57 @@ WINAPI BOOL advapi32_GetUserNameW(WCHAR *buf, DWORD *size)
     return r;
 }
 
+/* secur32's GetUserNameEx.  A Ditto user is a local account, as on a
+   Windows machine in no domain: the SAM form is COMPUTER\user and the
+   display form the user name; the domain forms are not there. */
+enum { NAME_SAM_COMPATIBLE = 2, NAME_DISPLAY = 3 };
+
+static int user_name_ex(int format, char *out, size_t n)
+{
+    const char *u = getenv("USER");
+    if (!u || !*u) u = "user";
+    if (format == NAME_DISPLAY) {
+        snprintf(out, n, "%s", u);
+        return 1;
+    }
+    if (format == NAME_SAM_COMPATIBLE) {
+        char h[256];
+        if (gethostname(h, sizeof h) < 0) strcpy(h, "ditto");
+        h[sizeof h - 1] = 0;
+        char *dot = strchr(h, '.');
+        if (dot) *dot = 0;
+        for (char *c = h; *c; c++) *c = toupper((unsigned char)*c);
+        snprintf(out, n, "%s\\%s", h, u);
+        return 1;
+    }
+    set_error(1332);                                    /* ERROR_NONE_MAPPED */
+    return 0;
+}
+
+WINAPI BOOL secur32_GetUserNameExW(int format, WCHAR *buf, DWORD *size)
+{
+    char name[600];
+    if (!size) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!user_name_ex(format, name, sizeof name)) return FALSE;
+    return put_wstr(name, buf, size, ERROR_MORE_DATA);
+}
+
+WINAPI BOOL secur32_GetUserNameExA(int format, char *buf, DWORD *size)
+{
+    char name[600];
+    if (!size) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!user_name_ex(format, name, sizeof name)) return FALSE;
+    size_t len = strlen(name);
+    if (!buf || *size < len + 1) {
+        *size = len + 1;
+        set_error(ERROR_MORE_DATA);
+        return FALSE;
+    }
+    memcpy(buf, name, len + 1);
+    *size = len;
+    return TRUE;
+}
+
 WINAPI BOOL advapi32_GetUserNameA(char *buf, DWORD *size)
 {
     const char *u = getenv("USER");
@@ -1459,6 +1510,69 @@ WINAPI BOOL psapi_EnumProcesses(DWORD *ids, DWORD cb, DWORD *needed)
 WINAPI BOOL advapi32_OpenProcessToken(HANDLE p, DWORD access, HANDLE *out)
 {
     *out = (HANDLE)(intptr_t)-4;    /* the current process's token, as a pseudo handle */
+    return TRUE;
+}
+
+/* Tokens.  Ditto has one kind of user and no access lists, so the
+   process's token is an administrator's that is already elevated, as
+   on Windows with UAC off: installers then install where they mean to,
+   without asking to restart themselves elevated. */
+WINAPI BOOL advapi32_OpenThreadToken(HANDLE t, DWORD access, BOOL self, HANDLE *out)
+{
+    if (out) *out = NULL;
+    set_error(1008);                    /* ERROR_NO_TOKEN: the thread impersonates no one */
+    return FALSE;
+}
+
+enum { TOKEN_ELEVATION_TYPE = 18, TOKEN_ELEVATION = 20, TOKEN_INTEGRITY_LEVEL = 25 };
+
+WINAPI BOOL advapi32_GetTokenInformation(HANDLE token, int cls, void *buf, DWORD len, DWORD *ret)
+{
+    DWORD v;
+    switch (cls) {
+    case TOKEN_ELEVATION_TYPE: v = 1; break;            /* TokenElevationTypeDefault: no split token */
+    case TOKEN_ELEVATION: v = 1; break;                 /* TokenIsElevated */
+    default:
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (ret) *ret = sizeof v;
+    if (!buf || len < sizeof v) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, &v, sizeof v);
+    return TRUE;
+}
+
+/* SIDs: revision, count, a 6-byte authority, count 32-bit sub-authorities */
+static size_t sid_len(const uint8_t *sid)
+{
+    return 8 + 4 * (size_t)sid[1];
+}
+
+WINAPI BOOL advapi32_EqualSid(const uint8_t *a, const uint8_t *b)
+{
+    if (!a || !b) return FALSE;
+    return sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a));
+}
+
+WINAPI DWORD advapi32_GetLengthSid(const uint8_t *sid)
+{
+    return sid ? (DWORD)sid_len(sid) : 0;
+}
+
+WINAPI BOOL advapi32_IsValidSid(const uint8_t *sid)
+{
+    return sid && sid[0] == 1 && sid[1] <= 15;
+}
+
+/* Every group the program asks about holds this user: it is the
+   machine's one user, and its administrator. */
+WINAPI BOOL advapi32_CheckTokenMembership(HANDLE token, const uint8_t *sid, BOOL *is)
+{
+    if (!is) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *is = sid != NULL;
     return TRUE;
 }
 

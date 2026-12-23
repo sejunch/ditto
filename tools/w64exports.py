@@ -30,6 +30,7 @@ PREFIX = {
     "oleaut32": "oleaut32",
     "shlwapi": "shlwapi",
     "psapi": "psapi",
+    "secur32": "secur32",
     "vcr": "vcruntime140",
     "crt": "crt",           # the C runtime: msvcrt, ucrtbase, api-ms-win-crt-*, vcruntime140
     "mscrt": "mscrt",       # where old msvcrt.dll differs from ucrt (searched first for msvcrt)

@@ -58,6 +58,8 @@ static const char *const groups[][5] = {
     {"oleaut32", "oleaut32", NULL, NULL},
     {"shlwapi", "shlwapi", NULL, NULL},
     {"psapi", "psapi", "kernel32", NULL},
+    {"secur32", "secur32", NULL, NULL},
+    {"sspicli", "secur32", NULL, NULL},
     {"vcruntime140", "vcruntime140", "crt", "ntdll"},
     {"vcruntime140_1", "vcruntime140", "crt", "ntdll"},
     {"msvcrt", "mscrt", "crt", "ntdll", "vcruntime140"},

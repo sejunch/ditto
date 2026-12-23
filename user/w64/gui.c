@@ -1774,6 +1774,25 @@ WINAPI HANDLE user32_SetActiveWindow(HANDLE hwnd)
     return old;
 }
 
+WINAPI BOOL user32_AllowSetForegroundWindow(DWORD pid)
+{
+    return TRUE;
+}
+
+WINAPI BOOL user32_LockSetForegroundWindow(UINT code)
+{
+    return TRUE;
+}
+
+/* Windows belong to this process; the thread is the one that made them,
+   which for a program's windows here is its main thread. */
+WINAPI DWORD user32_GetWindowThreadProcessId(HANDLE hwnd, DWORD *pid)
+{
+    if (!hwnd) return 0;
+    if (pid) *pid = (DWORD)getpid();
+    return (DWORD)getpid();
+}
+
 WINAPI BOOL user32_SetForegroundWindow(HANDLE hwnd)
 {
     activate(hwnd);

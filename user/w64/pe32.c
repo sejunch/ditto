@@ -277,6 +277,10 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W a32_AllocateAndInitializeSid(uint64_t auth, uint64_t n, uint64_t s0, uint64_t s1, uint64_t s2,
+                                              uint64_t s3, uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7,
+                                              uint64_t out);
+static uint32_t W a32_FreeSid(uint64_t sid);
 static uint32_t W k32_IsWow64Process32(uint64_t h, uint64_t p);
 static uint32_t W k32_IsWow64Process2_32(uint64_t h, uint64_t proc, uint64_t native);
 static uint32_t W k32_GetNativeSystemInfo32(uint64_t p);
@@ -365,6 +369,19 @@ static void command_line(void);
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
+    { "OpenThreadToken", "huuo", NULL },
+    { "GetTokenInformation", "hipup", NULL },
+    { "EqualSid", "pp", NULL },
+    { "GetLengthSid", "p", NULL },
+    { "IsValidSid", "p", NULL },
+    { "CheckTokenMembership", "hpp", NULL },
+    { "AllocateAndInitializeSid", "puuuuuuuuup", (void *)a32_AllocateAndInitializeSid },
+    { "FreeSid", "p", (void *)a32_FreeSid },
+    { "AllowSetForegroundWindow", "u", NULL },
+    { "LockSetForegroundWindow", "u", NULL },
+    { "GetWindowThreadProcessId", "hp", NULL },
+    { "GetUserNameExW", "ipp", NULL },
+    { "GetUserNameExA", "ipp", NULL },
     { "CloseHandle", "h", NULL },
     { "GetModuleHandleA", "p", (void *)k32_GetModuleHandleA },
     { "GetProcAddress", "pp", (void *)k32_GetProcAddress },
@@ -417,7 +434,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "AdjustTokenPrivileges", "huppp" "p", (void *)k32_true1 },
     { "LookupPrivilegeValueW", "ppp", (void *)adv_LookupPrivilegeValue },
     { "SetFileSecurityW", "pup", (void *)k32_true1 },
-    { "OpenProcessToken", "hup", NULL },
+    { "OpenProcessToken", "huo", NULL },
     { "GetTempFileNameW", "ppup", NULL },
     { "GetTempFileNameA", "ppup", NULL },
     { "lstrcatW", "pp", (void *)s_lstrcatW },
@@ -966,7 +983,9 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     }
     uint64_t a[12] = { 0 };
     struct { uint32_t len; uint32_t pad; uint64_t sd; uint32_t inherit; uint32_t pad2; } sa64[2];
-    int n = (int)strlen(im->sig), nsa = 0;
+    uint64_t out64[4] = { 0 };                          /* 'o': a HANDLE written back, 8 bytes in 64 bits, 4 in 32 */
+    uint32_t *out32[4] = { 0 };
+    int n = (int)strlen(im->sig), nsa = 0, nout = 0;
     if (im->sig[0] == 'V') {                            /* varargs: the argument list itself */
         a[0] = (uint64_t)(uintptr_t)(st + 1);
         n = 0;
@@ -983,6 +1002,13 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
                 a[k] = (uint64_t)(uintptr_t)&sa64[nsa++];
             } else a[k] = 0;
             break;
+        case 'o':
+            if (v && nout < 4) {
+                out32[nout] = (uint32_t *)(uintptr_t)v;
+                out64[nout] = *out32[nout] ? (uint64_t)(int64_t)(int32_t)*out32[nout] : 0;
+                a[k] = (uint64_t)(uintptr_t)&out64[nout++];
+            } else a[k] = v;
+            break;
         default: a[k] = v; break;
         }
     }
@@ -996,6 +1022,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
         fprintf(stderr, "[32] %s!%s(%x %x %x %x)\n", im->dll, im->name, n > 0 ? st[1] : 0, n > 1 ? st[2] : 0,
                 n > 2 ? st[3] : 0, n > 3 ? st[4] : 0);
     uint64_t r = ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+    for (int k = 0; k < nout; k++) *out32[k] = (uint32_t)out64[k];
     if (w64_trace) {
         if (im->fn == (void *)k32_GetProcAddress || im->fn == (void *)k32_LoadLibraryA)
             fprintf(stderr, "[32]   %s -> %x\n", st[1 + (im->fn == (void *)k32_GetProcAddress)] >= 0x10000 ?
@@ -1566,8 +1593,16 @@ static uint32_t module_handle(const char *n)
         /* kernel32 and ntdll are loaded in every process */
         char base[64];
         w64_dll_base(n, base, sizeof base);
-        if (!strcmp(base, "kernel32") || !strcmp(base, "ntdll") || !strcmp(base, "kernelbase"))
-            h = mod_handle(n, 1);
+        int loaded = !strcmp(base, "kernel32") || !strcmp(base, "ntdll") || !strcmp(base, "kernelbase");
+        /* a DLL the program (or one of its DLLs) imports from is loaded too */
+        pthread_mutex_lock(&imports_lock);
+        for (int i = 0; !loaded && i < nimports; i++) {
+            char b[64];
+            w64_dll_base(imports[i].dll, b, sizeof b);
+            loaded = !strcmp(b, base);
+        }
+        pthread_mutex_unlock(&imports_lock);
+        if (loaded) h = mod_handle(n, 1);
     }
     if (!h) set_error(126);
     return h;
@@ -3275,5 +3310,37 @@ static uint32_t W k32_GetNativeSystemInfo32(uint64_t p)
     uint8_t *si = (uint8_t *)(uintptr_t)(uint32_t)p;
     *(uint16_t *)si = 9;                                /* PROCESSOR_ARCHITECTURE_AMD64 */
     *(uint32_t *)(si + 24) = 8664;                      /* PROCESSOR_AMD_X8664 */
+    return 0;
+}
+
+/* A SID the program frees with FreeSid: made below 4 GiB, where it can
+ * read it. */
+static uint32_t W a32_AllocateAndInitializeSid(uint64_t auth, uint64_t n, uint64_t s0, uint64_t s1, uint64_t s2,
+                                              uint64_t s3, uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7,
+                                              uint64_t out)
+{
+    uint32_t *o = (uint32_t *)(uintptr_t)(uint32_t)out;
+    const uint8_t *a = (const uint8_t *)(uintptr_t)(uint32_t)auth;
+    if (!o || !a || (uint8_t)n > 8) {
+        set_error(87);                                  /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    uint8_t *sid = h32_alloc(8 + 4 * (uint8_t)n, 1);
+    if (!sid) { set_error(8); return 0; }
+    sid[0] = 1;
+    sid[1] = (uint8_t)n;
+    memcpy(sid + 2, a, 6);
+    const uint64_t sub[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
+    for (int k = 0; k < (uint8_t)n; k++) {
+        uint32_t v = (uint32_t)sub[k];
+        memcpy(sid + 8 + 4 * k, &v, 4);
+    }
+    *o = (uint32_t)(uintptr_t)sid;
+    return 1;
+}
+
+static uint32_t W a32_FreeSid(uint64_t sid)
+{
+    h32_free((void *)(uintptr_t)(uint32_t)sid);
     return 0;
 }
