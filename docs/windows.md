@@ -62,7 +62,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
-| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리, EDIT·LISTBOX·COMBOBOX·BUTTON 98가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리, EDIT·LISTBOX·COMBOBOX·BUTTON, 목록·트리 보기와 공용 컨트롤 109가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 앱 런처에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
@@ -156,6 +156,14 @@ Firefox는 원래대로 여러 프로세스로 돕니다. 부모 프로세스가
     목록은 팝업 창이고, 고르면 `CBN_SELCHANGE`·`CBN_SELENDOK`·`CBN_CLOSEUP`, 입력하면
     `CBN_EDITCHANGE`를 보냅니다.
   - 리치 에디트(`RichEdit20W`, `RICHEDIT50W`): 서식 없는 여러 줄 EDIT로 답합니다.
+  - 공용 컨트롤(`comctl.c`): 목록 보기(`SysListView32`: 자세히·목록 보기, 열과 하위
+    항목, 정렬 삽입, 하나·여럿 고르기, 체크 상자, 격자, `LVM_SORTITEMS`, `LVN_ITEMCHANGED`·
+    `LVN_COLUMNCLICK`·`NM_CLICK`·`NM_DBLCLK`), 트리 보기(`SysTreeView32`: 항목 아래 항목,
+    펼치기·접기, 단추와 선, 키보드, `TVN_SELCHANGED`·`TVN_ITEMEXPANDED`, 부모가 막을 수
+    있는 `TVN_SELCHANGING`), 상태 표시줄(칸, 부모 아래에 붙음), 탭(`TCN_SELCHANGE`,
+    `TCM_ADJUSTRECT`), 트랙 바, 업다운(짝 EDIT에 숫자). 이미지 목록은 그림 수만 셉니다.
+    도구 모음·툴팁 같은 나머지 클래스는 바탕만 칠하는 창이라, 만드는 프로그램이
+    멈추지 않습니다.
   - 자식 창의 `WS_BORDER`와 `WS_EX_CLIENTEDGE` 테두리를 winrun이 그립니다.
 - **입력**: dwin이 보낸 키보드·마우스 입력을 그 창을 가진 스레드의 큐에 넣고,
   `TranslateMessage`가 글자를 만듭니다. `GetKeyState`는 윈도우처럼 지금까지

@@ -77,6 +77,7 @@ void gui_screen_size(int *w, int *h);
 void gui_builtin_class(const char *name, WNDPROC proc, int brush_sys, UINT style);
 void **gui_ctl(HANDLE hwnd);           /* where a control keeps its state */
 void ctl_register(void);                /* controls.c: EDIT, LISTBOX, COMBOBOX... */
+void comctl_register(void);             /* comctl.c: list and tree views, status bars... */
 
 int gui_message_box(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT type);
 /* a dialog from a template; caller, if given, calls proc (a 32-bit program's) */

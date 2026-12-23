@@ -976,6 +976,208 @@ static void control_checks(void)
     pump();
 }
 
+/* ---- common controls: list view, tree view, tabs, status bar, track bar, up-down ---- */
+
+static int ntf[32][2], nntf;
+
+static int ntf_seen(int id, int code)
+{
+    for (int i = 0; i < nntf; i++)
+        if (ntf[i][0] == id && ntf[i][1] == code) return 1;
+    return 0;
+}
+
+static LRESULT WINAPI ccparent_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x004E /* WM_NOTIFY */ && nntf < 32) {
+        const struct {
+            HWND from;
+            ULONG_PTR id;
+            UINT code;
+        } *nm = (const void *)lp;
+        ntf[nntf][0] = (int)nm->id;
+        ntf[nntf++][1] = (int)nm->code;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+typedef struct {
+    UINT mask;
+    int item, sub;
+    UINT state, stateMask;
+    WCHAR *text;
+    int cap, image;
+    LPARAM param;
+    int indent;
+} LVITEMW_;
+typedef struct {
+    UINT mask;
+    int fmt, cx;
+    WCHAR *text;
+    int cap, sub;
+} LVCOLUMNW_;
+typedef struct {
+    UINT mask;
+    void *item;
+    UINT state, stateMask;
+    WCHAR *text;
+    int cap, image, selimage, children;
+    LPARAM param;
+} TVITEMW_;
+typedef struct {
+    void *parent, *after;
+    TVITEMW_ item;
+    BYTE more[16];
+} TVINSERTW_;
+
+static void common_control_checks(void)
+{
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = ccparent_proc;
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"DittoCommon";
+    RegisterClassExW(&wc);
+    HWND p = CreateWindowExW(0, L"DittoCommon", L"common", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 500, 400, NULL,
+                             NULL, NULL, NULL);
+    HWND lv = CreateWindowExW(0, L"SysListView32", NULL, WS_CHILD | WS_VISIBLE | 1 /* LVS_REPORT */ | 4 /* SINGLESEL */,
+                              10, 10, 300, 150, p, (HMENU)(ULONG_PTR)301, NULL, NULL);
+    LVCOLUMNW_ col = {2 | 4, 0, 120, L"이름", 0, 0};
+    SendMessageW(lv, 0x1061 /* LVM_INSERTCOLUMNW */, 0, (LPARAM)&col);
+    col.text = L"크기";
+    col.cx = 80;
+    SendMessageW(lv, 0x1061, 1, (LPARAM)&col);
+    SendMessageW(lv, 0x1036 /* LVM_SETEXTENDEDLISTVIEWSTYLE */, 0x20, 0x20);
+    const WCHAR *names[3] = {L"하나.txt", L"둘.txt", L"셋.txt"};
+    for (int i = 0; i < 3; i++) {
+        LVITEMW_ it = {1 | 4, i, 0, 0, 0, (WCHAR *)names[i], 0, 0, 100 + i, 0};
+        SendMessageW(lv, 0x104D /* LVM_INSERTITEMW */, 0, (LPARAM)&it);
+        LVITEMW_ sub = {1, i, 1, 0, 0, L"1 KB", 0, 0, 0, 0};
+        SendMessageW(lv, 0x1074 /* LVM_SETITEMTEXTW */, i, (LPARAM)&sub);
+    }
+    WCHAR buf[32];
+    LVITEMW_ get = {1 | 4, 1, 1, 0, 0, buf, 32, 0, 0, 0};
+    SendMessageW(lv, 0x104B /* LVM_GETITEMW */, 0, (LPARAM)&get);
+    check(SendMessageW(lv, 0x1004 /* LVM_GETITEMCOUNT */, 0, 0) == 3 && weq(buf, L"1 KB") && get.param == 101,
+          "SysListView32: 열, 항목, 하위 항목, lParam");
+    nntf = 0;
+    click_at(lv, 30, 18 + 18 * 2 + 8);
+    pump();
+    int sel = (int)SendMessageW(lv, 0x100C /* LVM_GETNEXTITEM */, (WPARAM)-1, 2 /* LVNI_SELECTED */);
+    check(sel >= 1 && ntf_seen(301, -101 /* LVN_ITEMCHANGED */) && ntf_seen(301, -2 /* NM_CLICK */),
+          "SysListView32: 클릭으로 고르면 LVN_ITEMCHANGED와 NM_CLICK");
+    SetFocus(lv);
+    nntf = 0;
+    int before = sel;
+    tap(VK_UP);
+    sel = (int)SendMessageW(lv, 0x100C, (WPARAM)-1, 2);
+    check(sel == before - 1 && SendMessageW(lv, 0x1032 /* LVM_GETSELECTEDCOUNT */, 0, 0) == 1,
+          "SysListView32: 위 화살표, 하나만 고름 (LVS_SINGLESEL)");
+    SendMessageW(lv, 0x1008 /* LVM_DELETEITEM */, 0, 0);
+    LVITEMW_ g0 = {1, 0, 0, 0, 0, buf, 32, 0, 0, 0};
+    SendMessageW(lv, 0x1073 /* LVM_GETITEMTEXTW */, 0, (LPARAM)&g0);
+    check(SendMessageW(lv, 0x1004, 0, 0) == 2 && weq(buf, L"둘.txt"), "SysListView32: LVM_DELETEITEM");
+
+    HWND tv = CreateWindowExW(0, L"SysTreeView32", NULL, WS_CHILD | WS_VISIBLE | 1 | 2 | 4, 320, 10, 160, 150, p,
+                              (HMENU)(ULONG_PTR)302, NULL, NULL);
+    TVINSERTW_ ins;
+    memset(&ins, 0, sizeof ins);
+    ins.parent = (void *)(LONG_PTR)-0x10000;            /* TVI_ROOT */
+    ins.after = (void *)(LONG_PTR)-0xFFFE;              /* TVI_LAST */
+    ins.item.mask = 1 | 4;
+    ins.item.text = L"폴더";
+    ins.item.param = 7;
+    void *root = (void *)SendMessageW(tv, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)&ins);
+    ins.parent = root;
+    ins.item.text = L"파일 1";
+    void *c1 = (void *)SendMessageW(tv, 0x1132, 0, (LPARAM)&ins);
+    ins.item.text = L"파일 2";
+    void *c2 = (void *)SendMessageW(tv, 0x1132, 0, (LPARAM)&ins);
+    check(root && c1 && c2 && SendMessageW(tv, 0x1105 /* TVM_GETCOUNT */, 0, 0) == 3 &&
+              (void *)SendMessageW(tv, 0x110A, 4 /* TVGN_CHILD */, (LPARAM)root) == c1 &&
+              (void *)SendMessageW(tv, 0x110A, 1 /* TVGN_NEXT */, (LPARAM)c1) == c2,
+          "SysTreeView32: 항목 아래 항목 (TVM_INSERTITEMW, TVM_GETNEXTITEM)");
+    nntf = 0;
+    SendMessageW(tv, 0x1102 /* TVM_EXPAND */, 2, (LPARAM)root);
+    SendMessageW(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)c2);
+    TVITEMW_ ti;
+    memset(&ti, 0, sizeof ti);
+    ti.mask = 1 | 8 | 0x10;
+    ti.item = root;
+    ti.text = buf;
+    ti.cap = 32;
+    ti.stateMask = 0xff;
+    SendMessageW(tv, 0x113E /* TVM_GETITEMW */, 0, (LPARAM)&ti);
+    check(weq(buf, L"폴더") && (ti.state & 0x20) && (void *)SendMessageW(tv, 0x110A, 9, 0) == c2 &&
+              ntf_seen(302, -455 /* TVN_ITEMEXPANDEDW */) && ntf_seen(302, -451 /* TVN_SELCHANGEDW */),
+          "SysTreeView32: 펼치기와 고르기 (TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW)");
+    SetFocus(tv);
+    tap(VK_UP);
+    int up_ok = (void *)SendMessageW(tv, 0x110A, 9, 0) == c1;
+    tap(VK_LEFT);
+    tap(VK_LEFT);
+    memset(&ti, 0, sizeof ti);
+    ti.mask = 8 | 0x10;
+    ti.item = root;
+    ti.stateMask = 0xff;
+    SendMessageW(tv, 0x113E, 0, (LPARAM)&ti);
+    check(up_ok && (void *)SendMessageW(tv, 0x110A, 9, 0) == root && !(ti.state & 0x20),
+          "SysTreeView32: 위 화살표, 왼쪽 화살표로 부모로 가고 접기");
+
+    HWND tab = CreateWindowExW(0, L"SysTabControl32", NULL, WS_CHILD | WS_VISIBLE, 10, 170, 300, 100, p,
+                               (HMENU)(ULONG_PTR)303, NULL, NULL);
+    struct {
+        UINT mask, state, stateMask;
+        WCHAR *text;
+        int cap, image;
+        LPARAM param;
+    } tci = {1, 0, 0, L"일반", 0, 0, 0};
+    SendMessageW(tab, 0x133E /* TCM_INSERTITEMW */, 0, (LPARAM)&tci);
+    tci.text = L"고급 설정";
+    SendMessageW(tab, 0x133E, 1, (LPARAM)&tci);
+    RECT tr;
+    SendMessageW(tab, 0x130A /* TCM_GETITEMRECT */, 1, (LPARAM)&tr);
+    nntf = 0;
+    click_at(tab, (tr.left + tr.right) / 2, (tr.top + tr.bottom) / 2);
+    pump();
+    check(SendMessageW(tab, 0x1304 /* TCM_GETITEMCOUNT */, 0, 0) == 2 &&
+              SendMessageW(tab, 0x130B /* TCM_GETCURSEL */, 0, 0) == 1 && ntf_seen(303, -551 /* TCN_SELCHANGE */),
+          "SysTabControl32: 탭을 누르면 TCN_SELCHANGE");
+    HWND sb = CreateWindowExW(0, L"msctls_statusbar32", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, p, NULL, NULL, NULL);
+    int parts[2] = {100, -1};
+    SendMessageW(sb, 0x0404 /* SB_SETPARTS */, 2, (LPARAM)parts);
+    SendMessageW(sb, 0x040B /* SB_SETTEXTW */, 1, (LPARAM)L"준비");
+    RECT sr, pr;
+    GetWindowRect(sb, &sr);
+    GetWindowRect(p, &pr);
+    WCHAR st[16];
+    SendMessageW(sb, 0x040D /* SB_GETTEXTW */, 1, (LPARAM)st);
+    check(weq(st, L"준비") && sr.bottom > sr.top && sr.bottom <= pr.bottom && sr.top > pr.top + 300,
+          "msctls_statusbar32: 칸과 글, 부모의 아래에 붙음");
+    HWND trk = CreateWindowExW(0, L"msctls_trackbar32", NULL, WS_CHILD | WS_VISIBLE, 10, 280, 200, 30, p,
+                               (HMENU)(ULONG_PTR)304, NULL, NULL);
+    SendMessageW(trk, 0x0406 /* TBM_SETRANGE */, TRUE, (LPARAM)(0 | (10 << 16)));
+    SendMessageW(trk, 0x0405 /* TBM_SETPOS */, TRUE, 4);
+    SetFocus(trk);
+    tap(VK_RIGHT);
+    HWND buddy = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE, 220, 280, 50, 24, p, NULL, NULL, NULL);
+    HWND ud = CreateWindowExW(0, L"msctls_updown32", NULL, WS_CHILD | WS_VISIBLE | 2 /* UDS_SETBUDDYINT */, 270, 280,
+                              16, 24, p, NULL, NULL, NULL);
+    SendMessageW(ud, 0x0469 /* UDM_SETBUDDY */, (WPARAM)buddy, 0);
+    SendMessageW(ud, 0x046F /* UDM_SETRANGE32 */, 0, 20);
+    SendMessageW(ud, 0x0471 /* UDM_SETPOS32 */, 0, 5);
+    click_at(ud, 8, 4);
+    pump();
+    check(SendMessageW(trk, 0x0400 /* TBM_GETPOS */, 0, 0) == 5 && SendMessageW(ud, 0x0472 /* UDM_GETPOS32 */, 0, 0) == 6 &&
+              text_is(buddy, L"6"),
+          "msctls_trackbar32와 msctls_updown32: 범위 안의 값, 짝 EDIT에 숫자");
+    HWND tb = CreateWindowExW(0, L"ToolbarWindow32", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 100, 20, p, NULL, NULL, NULL);
+    check(tb != NULL, "ToolbarWindow32: 그리지는 않아도 만들어짐");
+    DestroyWindow(p);
+    pump();
+}
+
 void start(void)
 {
     out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -986,6 +1188,7 @@ void start(void)
     ansi_checks();
     frame_checks();
     control_checks();
+    common_control_checks();
     msgbox_checks();
     end_checks();
     put("  guicheck: 검사 ");

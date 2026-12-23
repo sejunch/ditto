@@ -2367,4 +2367,5 @@ void ctl_register(void)
     gui_builtin_class("RichEdit20A", rich_wndproc, COLOR_WINDOW, CS_DBLCLKS);
     gui_builtin_class("RICHEDIT50W", rich_wndproc, COLOR_WINDOW, CS_DBLCLKS);
     gui_builtin_class("RichEdit", rich_wndproc, COLOR_WINDOW, CS_DBLCLKS);
+    comctl_register();
 }
