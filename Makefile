@@ -71,13 +71,16 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest
+# Those that read its screen use tools/screen.c too.
+SCREEN_NAMES := screentest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
 $(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest): tools/dfs.c tools/dfs.h
 $(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest): tools/disks.c tools/disks.h
+$(addprefix $(TOOLS_DIR)/,$(SCREEN_NAMES)): tools/screen.c tools/screen.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -709,8 +712,8 @@ check-sound: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/soundtest
 
 # Type on the screen console through the QEMU monitor and read the screen
 # back by matching each cell against the font (Hangul input end to end).
-check-screen: kernel $(DITTO_CPIO)
-	@timeout 300 python3 tools/screentest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+check-screen: kernel $(DITTO_CPIO) $(TOOLS_DIR)/screentest
+	@timeout 300 $(TOOLS_DIR)/screentest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # The screen on a virtio GPU with no VGA (drivers/virtio_gpu.c).
 check-virtio-gpu: kernel $(DITTO_CPIO)
@@ -723,7 +726,7 @@ check-drm: kernel $(DITTO_CPIO)
 # Windows programs on Ditto: user/w64/test/pecheck.exe, built here with
 # clang and lld-link for Windows (no Windows SDK or C library needed), and
 # the Windows build of ripgrep when the build machine has one (RG_EXE).
-# See tools/petest.py.  Without clang and lld-link the test is skipped.
+# See tools/petest.c.  Without clang and lld-link the test is skipped.
 PE_CC      ?= clang
 PE_LINK    ?= lld-link
 PE_DLLTOOL ?= llvm-dlltool
@@ -882,10 +885,10 @@ $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
 
-check-pe: kernel $(DITTO_CPIO)
+check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
 	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) && \
-	    timeout 900 python3 tools/petest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
+	    timeout 900 $(TOOLS_DIR)/petest $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
 	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 

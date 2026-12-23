@@ -291,6 +291,11 @@ char *ditto_wait(struct vm *vm, const char *tok, double t)
         uint8_t *at = vm->seen.len >= vm->pos + n ? memmem(vm->seen.data + vm->pos, vm->seen.len - vm->pos, tok, n) : NULL;
         if (at) {
             char *out = xstrndup((const char *)vm->seen.data + vm->pos, at - vm->seen.data - vm->pos);
+            /* no NUL bytes: the text is handled as a C string */
+            size_t k = 0;
+            for (size_t i = 0, len = at - vm->seen.data - vm->pos; i < len; i++)
+                if (out[i]) out[k++] = out[i];
+            out[k] = 0;
             vm->pos = at - vm->seen.data + n;
             return out;
         }
