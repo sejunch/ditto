@@ -147,6 +147,16 @@ Ray-Tracing Support For VMs".
   *12월 23일:* 따로 붙이던 리눅스 디스크(`linux.qcow2`)를 없애고, 그 파일을 Ditto 디스크의
   2번 파티션에 넣었습니다(마왕님 결정). 꾸러미는 `ditto.qcow2`(QEMU, 바뀐 대로 저장) 하나와
   USB용 `ditto-usb.img.xz`입니다. 깐 프로그램의 `.desktop`이 시작 메뉴 타일로 뜹니다.
+  같은 날 밤: 리눅스 프로그램은 보통 사용자(uid 1000, `user`)로 돕니다(스팀이 관리자로는
+  안 켜짐). 커널에 리눅스의 파일 권한 검사(주인·그룹·남의 rwx 비트, 보조 그룹, 경로의 모든
+  디렉터리 탐색 권한, /tmp의 sticky 비트, chmod·chown·시간 바꾸기는 주인만, 실제 id로 묻는
+  access, set-user-id 프로그램과 AT_SECURE, 신호를 보낼 권한, unix 소켓 연결 권한)가 들어갔고
+  (`user/tests/perms.c`), 사용자 계정은 리눅스 프로그램 디스크의 `/etc/passwd`·`group`·`shadow`와
+  `/home/user`, 부팅마다 새로 만드는 `/run/user/1000`입니다(`rootfs/lib/ditto/linux-user`).
+  `linux --root`가 관리자로 돌리고, 시작 메뉴의 프로그램도 사용자로 돕니다. 같이 고친 것:
+  apt의 꾸러미 캐시가 커지다 "Dynamic MMap ran out of room"으로 멈추던 것은 커널의 mremap이
+  MAP_SHARED 매핑을 옮기지 못해서였습니다(이제 페이지 표 항목째 옮김, `user/tests/mremap.c`).
+  캐시 시작 크기도 200MB로 두고(`98ditto-cache`), 32비트(i386) 꾸러미와 multiverse를 켰습니다.
 
 ## 장기 목표: 지금까지 나온 리눅스·윈도우 프로그램 전부 (12월 22일 마왕님 결정)
 

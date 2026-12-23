@@ -1,0 +1,136 @@
+#!/bin/sh
+# linux-user setup|name|rename 새이름 디스크: 리눅스 프로그램을 돌리는 사용자.
+#
+# Linux programs run as an ordinary user, uid 1000, as on a Linux desktop
+# (Steam will not run as root at all).  The account lives on the Linux
+# programs' disk, which keeps it across boots: /etc/passwd, /etc/group and
+# /etc/shadow there, a home in /home, the runtime directory /run/user/1000
+# (made anew each boot), and sudo without a password should sudo be
+# installed.  Its name is "user" until the owner picks one (`user rename`);
+# Ditto's own /etc/passwd learns it too, so `ls -l` shows it.
+#   setup  디스크          make the account, or fill in what an older disk lacks
+#   name   디스크          print its name (nothing when there is none)
+#   rename 새이름 디스크   give it another name (and its home and group)
+cmd=$1
+shift
+if [ "$cmd" = rename ]; then
+    new=$1
+    shift
+fi
+R=$1
+P=$R/etc/passwd
+G=$R/etc/group
+S=$R/etc/shadow
+UID_=1000
+
+name_of() {
+    grep "^[^:]*:[^:]*:$UID_:" "$P" 2>/dev/null | head -n 1 | cut -d: -f1
+}
+
+# member GROUP NAME: add NAME to GROUP's members in /etc/group
+member() {
+    grep -q "^$1:" "$G" || return 0
+    grep -Eq "^$1:[^:]*:[0-9]*:(.*,)?$2(,.*)?\$" "$G" && return 0
+    if grep -q "^$1:[^:]*:[0-9]*:\$" "$G"; then
+        sed -i "s/^\\($1:[^:]*:[0-9]*:\\)\$/\\1$2/" "$G"
+    else
+        sed -i "s/^\\($1:[^:]*:[0-9]*:.*\\)\$/\\1,$2/" "$G"
+    fi
+}
+
+# Ditto's own /etc (in memory, from the boot image) gets the same name.
+ditto_etc() {
+    if ! grep -q "^$1:x:$UID_:" /etc/passwd 2>/dev/null; then
+        grep -v "^[^:]*:[^:]*:$UID_:" /etc/passwd > /tmp/.passwd.$$ 2>/dev/null
+        echo "$1:x:$UID_:$UID_:Ditto user:/.linux/home/$1:/bin/sh" >> /tmp/.passwd.$$
+        cat /tmp/.passwd.$$ > /etc/passwd
+        rm -f /tmp/.passwd.$$
+    fi
+    if ! grep -q "^$1:x:$UID_:" /etc/group 2>/dev/null; then
+        grep -v "^[^:]*:[^:]*:$UID_:" /etc/group > /tmp/.group.$$ 2>/dev/null
+        echo "$1:x:$UID_:" >> /tmp/.group.$$
+        cat /tmp/.group.$$ > /etc/group
+        rm -f /tmp/.group.$$
+    fi
+}
+
+runtime_dir() {
+    if [ ! -d "$R/run/user/$UID_" ]; then
+        mkdir -p "$R/run/user/$UID_"
+        chown $UID_:$UID_ "$R/run/user/$UID_"
+        chmod 700 "$R/run/user/$UID_"
+    fi
+}
+
+case "$cmd" in
+name)
+    name_of ;;
+setup)
+    U=$(name_of)
+    if [ -n "$U" ] && [ -e "$R/ditto/user-1" ]; then
+        runtime_dir
+        ditto_etc "$U"
+        exit 0
+    fi
+    if [ -z "$U" ]; then
+        U=user
+        grep -q "^$U:" "$P" && U=ditto
+        echo "$U:x:$UID_:$UID_:Ditto user:/home/$U:/bin/bash" >> "$P"
+    fi
+    # The groups Linux programs look for, with Ubuntu's numbers (input and
+    # render as Ditto's kernel gives its device nodes).
+    for g in adm:4 tty:5 disk:6 lp:7 dialout:20 cdrom:24 floppy:25 sudo:27 audio:29 dip:30 \
+             shadow:42 video:44 plugdev:46 staff:50 games:60 users:100 input:101 render:102 \
+             "$U":$UID_; do
+        n=${g%:*}
+        grep -q "^$n:" "$G" || echo "$n:x:${g#*:}:" >> "$G"
+    done
+    for g in adm cdrom sudo dip plugdev audio video input render users games; do
+        member $g "$U"
+    done
+    # No password: nobody logs in to the disk; sudo needs none (below).
+    if [ ! -e "$S" ]; then
+        grep -v "^#" "$P" | cut -d: -f1 | while read n; do echo "$n:*:20000:0:99999:7:::"; done > "$S"
+        chown 0:42 "$S"
+        chmod 640 "$S"
+    fi
+    grep -q "^$U:" "$S" || echo "$U:!*:20000:0:99999:7:::" >> "$S"
+    if [ ! -d "$R/home/$U" ]; then
+        mkdir -p "$R/home/$U"
+        echo ". /etc/profile" > "$R/home/$U/.bashrc"
+        chown -R $UID_:$UID_ "$R/home/$U"
+        chmod 750 "$R/home/$U"
+    fi
+    mkdir -p "$R/etc/sudoers.d"
+    if [ ! -e "$R/etc/sudoers.d/ditto-user" ]; then
+        echo "$U ALL=(ALL:ALL) NOPASSWD: ALL" > "$R/etc/sudoers.d/ditto-user"
+        chmod 440 "$R/etc/sudoers.d/ditto-user"
+    fi
+    runtime_dir
+    ditto_etc "$U"
+    : > "$R/ditto/user-1" ;;
+rename)
+    U=$(name_of)
+    case "$new" in
+    "" | *[!a-z0-9_-]* | [0-9-]*)
+        echo "user: 이름은 영어 소문자, 숫자, - _ 로 (소문자로 시작)" >&2
+        exit 2 ;;
+    esac
+    [ -n "$U" ] || { echo "user: 사용자가 아직 없습니다" >&2; exit 1; }
+    [ "$U" = "$new" ] && exit 0
+    if grep -q "^$new:" "$P" || grep -q "^$new:" "$G"; then
+        echo "user: $new라는 이름은 이미 있습니다" >&2
+        exit 1
+    fi
+    sed -i "s/^$U:\\([^:]*\\):$UID_:\\([^:]*\\):\\([^:]*\\):\\/home\\/$U:/$new:\\1:$UID_:\\2:\\3:\\/home\\/$new:/" "$P"
+    sed -i "s/^$U:/$new:/" "$S"
+    sed -i "s/^$U:\\([^:]*\\):$UID_:/$new:\\1:$UID_:/" "$G"
+    sed -i -E "s/^([^:]*:[^:]*:[0-9]*:)(.*,)?$U(,.*)?\$/\\1\\2$new\\3/" "$G"
+    [ -d "$R/home/$U" ] && mv "$R/home/$U" "$R/home/$new"
+    [ -e "$R/etc/sudoers.d/ditto-user" ] && echo "$new ALL=(ALL:ALL) NOPASSWD: ALL" > "$R/etc/sudoers.d/ditto-user"
+    ditto_etc "$new"
+    echo "user: 이제 $new입니다" ;;
+*)
+    echo "쓰는 법: linux-user setup|name|rename 새이름 디스크" >&2
+    exit 2 ;;
+esac

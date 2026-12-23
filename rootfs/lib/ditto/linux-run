@@ -1,0 +1,63 @@
+#!/bin/sh
+# linux-run [--root] [--gui] 프로그램 [인자...]: 리눅스 프로그램을 리눅스 프로그램 디스크
+# 안에서 실행합니다. `linux` 명령과 시작 메뉴의 리눅스 프로그램 타일이 부릅니다.
+#
+# Programs run as the disk's user (rootfs/lib/ditto/linux-user), uid 1000,
+# as on a Linux desktop: some (Steam) refuse to run as root, and a program
+# run as root could change any file of the disk.  --root runs one as root
+# (what `pkg` does for apt).  With the window system up, programs get a
+# Wayland display (dwl, user/win/dwl.c; started here when it is not yet
+# running) and an X display, :0, which dwl serves with Xwayland once an X
+# program connects.  --gui starts the program in the background with its
+# output in /tmp/NAME.log on the disk, for programs that open windows.
+R=$(sh /lib/ditto/linux-disk)
+if [ -z "$R" ]; then
+    echo "linux: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
+    exit 1
+fi
+sh /lib/ditto/linux-enter "$R"
+root=
+gui=
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --root) root=1; shift ;;
+    --gui) gui=1; shift ;;
+    *) break ;;
+    esac
+done
+[ $# -gt 0 ] || set -- /bin/bash
+U=
+[ -n "$root" ] || U=$(sh /lib/ditto/linux-user name "$R")
+if [ -n "$U" ]; then
+    H=$(grep "^$U:" "$R/etc/passwd" | head -n 1 | cut -d: -f6)
+    [ -d "$R$H" ] || H=/
+    CH="chroot --user=$U $R"
+    WHO="HOME=$H USER=$U LOGNAME=$U XDG_RUNTIME_DIR=/run/user/1000"
+else
+    CH="chroot $R"
+    WHO="HOME=/root USER=root LOGNAME=root"
+fi
+ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 TERM=${TERM:-linux} SHELL=/bin/bash"
+DISP=
+if [ -S /tmp/dwin.sock ]; then
+    # The window system is up: Wayland through dwl, X through dwl's Xwayland.
+    if [ ! -S "$R/tmp/wayland-0" ]; then
+        dwl "$R/tmp/wayland-0" > "$R/tmp/dwl.log" 2>&1 &
+        n=0
+        while [ ! -S "$R/tmp/wayland-0" ] && [ $n -lt 50 ]; do
+            sleep 0.2
+            n=$((n + 1))
+        done
+    fi
+    DISP="WAYLAND_DISPLAY=/tmp/wayland-0 DISPLAY=:0 GDK_BACKEND=wayland,x11 MOZ_ENABLE_WAYLAND=1 QT_QPA_PLATFORM=wayland;xcb"
+    # Firefox's sandboxes need what Ditto does not have yet
+    DISP="$DISP MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1"
+fi
+if [ -n "$gui" ]; then
+    log=$(basename "$1")
+    [ "$log" = sh ] && log=app
+    $CH /usr/bin/env -i $ENV $WHO $DISP "$@" > "$R/tmp/$log.log" 2>&1 &
+    exit 0
+fi
+cd / 2>/dev/null
+exec $CH /usr/bin/env -i $ENV $WHO $DISP "$@"

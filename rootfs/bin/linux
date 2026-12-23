@@ -1,12 +1,6 @@
 #!/bin/sh
-# linux 프로그램 [인자...]: 리눅스 프로그램 디스크의 프로그램을 실행합니다
+# linux [--root] 프로그램 [인자...]: 리눅스 프로그램 디스크의 프로그램을 실행합니다
 # (pkg install로 깐 것들). 프로그램 없이 부르면 그 안의 bash를 띄웁니다.
-R=$(sh /lib/ditto/linux-disk)
-if [ -z "$R" ]; then
-    echo "linux: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
-    exit 1
-fi
-sh /lib/ditto/linux-enter "$R"
-ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=${TERM:-linux}"
-[ $# -gt 0 ] || set -- /bin/bash
-exec chroot "$R" /usr/bin/env -i $ENV "$@"
+# 프로그램은 리눅스에서처럼 보통 사용자(user 명령으로 이름 보기·바꾸기)로 돌고,
+# --root를 붙이면 관리자(root)로 돕니다. 창 시스템이 켜져 있으면 Wayland와 X 창도 됩니다.
+exec sh /lib/ditto/linux-run "$@"

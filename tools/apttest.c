@@ -182,6 +182,32 @@ int main(int argc, char **argv)
     }
     r = run("linux ditto-hello", &st);
     apt_check("the installed program runs", has(r, "hello from a package, bash 5"), r);
+    /* Programs run as the disk's user, as on Linux; --root as root. */
+    r = run("linux id", &st);
+    apt_check("linux runs programs as the user",
+              has(r, "uid=1000(user) gid=1000(user)") && has(r, "(audio)") && has(r, "(video)") && has(r, "(input)"), r);
+    r = run("linux --root id -u", &st);
+    l = last_line(r);
+    apt_check("linux --root runs them as root", !strcmp(l, "0"), r);
+    r = run("linux sh -c 'echo $HOME; touch ~/made && stat -c %u:%g ~/made; touch /etc/made'", &st);
+    apt_check("the user has a home of its own and no more",
+              has(r, "/home/user\n") && has(r, "1000:1000") && has(r, "Permission denied"), r);
+    r = run("linux sh -c 'grep -E \"^(Uid|Gid|CapEff)\" /proc/self/status; ls -ld $XDG_RUNTIME_DIR'", &st);
+    apt_check("its ids as Linux shows them",
+              has(r, "Uid:\t1000\t1000\t1000\t1000") && has(r, "CapEff:\t0000000000000000") &&
+              has(r, "drwx------") && has(r, "/run/user/1000"), r);
+    /* A program that refuses root, as Steam's launcher does. */
+    run("mkdir -p /.linux/usr/local/bin && printf '#!/bin/sh\\nif [ \"$(id -u)\" = 0 ]; then echo \"Error: Cannot run as root user\"; exit 1; fi\\n"
+        "echo running as $(id -un)\\n' > /.linux/usr/local/bin/noroot && chmod 755 /.linux/usr/local/bin/noroot", NULL);
+    r = run("linux noroot", &st);
+    apt_check("a program that refuses root runs", has(r, "running as user") && st == 0, r);
+    r = run("user rename gamer && linux id -un && ls /.linux/home", &st);
+    apt_check("user rename gives the user another name", st == 0 && has(r, "gamer\ngamer"), r);
+    r = run("user rename user && linux id -un && ls -l /.linux/home", &st);
+    apt_check("and back", st == 0 && has(r, "user\n") && has(r, " user ") && !has(r, "gamer"), r);
+    r = run("cat /.linux/etc/apt/apt.conf.d/98ditto-cache; linux --root dpkg --print-foreign-architectures", &st);
+    apt_check("apt's cache has room for the archive, and i386 packages are known",
+              has(r, "APT::Cache-Start \"209715200\"") && has(r, "i386"), r);
     r = run("dwin --apps", &st);
     apt_check("the start menu shows it, run in a terminal", has(r, "안녕 프로그램\t터미널: ditto-hello"), r);
     r = run("cat /.linux/var/lib/ditto-hello-postinst", &st);
@@ -214,8 +240,8 @@ int main(int argc, char **argv)
         free(cc);
     }
     apt_check("pkg's output names no archive address", !leak.len, (char *)leak.data);
-    static const char *const mps[] = {"/.linux/tmp", "/.linux/proc", "/.linux/dev", "/.linux"};
-    for (int i = 0; i < 4; i++) {
+    static const char *const mps[] = {"/.linux/run", "/.linux/tmp", "/.linux/proc", "/.linux/dev", "/.linux"};
+    for (int i = 0; i < 5; i++) {
         char *u = xasprintf("umount %s", mps[i]);
         run(u, NULL);
         free(u);

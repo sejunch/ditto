@@ -82,9 +82,15 @@ static const char *const X11[] = {
     "libgtk-3-0t64", "libgtk-3-common", "adwaita-icon-theme", "hicolor-icon-theme", "fontconfig",
     "fontconfig-config", "fonts-dejavu-core", "fonts-dejavu-mono", "libglib2.0-0t64", "libglib2.0-data",
     "gsettings-desktop-schemas", "shared-mime-info", "libgdk-pixbuf-2.0-0", "libgdk-pixbuf2.0-common",
+    /* the X server for X programs (Steam): Xwayland, inside Ditto's Wayland,
+       when this machine has it; otherwise `pkg install` brings it */
+    "xwayland",
     /* a font with Hangul, so Korean pages and labels show */
     "fonts-wqy-zenhei", NULL,
 };
+/* apt's package cache: see dpkg_database(). */
+#define APT_CACHE_CONF "APT::Cache-Start \"209715200\";\nAPT::Cache-Grow \"16777216\";\n"
+
 static const char *const SKIP[] = {
     "/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/locale/",
     "/usr/share/lintian/", "/usr/share/bug/", "/usr/share/menu/", NULL,
@@ -897,7 +903,7 @@ static void dpkg_database(void)
     free(p);
     p = dest("/etc/apt/sources.list.d/ditto.sources");
     char *src = xasprintf("Types: deb\nURIs: mirror+file:/etc/apt/ditto-mirrors.txt\n"
-                          "Suites: %s %s-updates %s-security\nComponents: main universe\n"
+                          "Suites: %s %s-updates %s-security\nComponents: main restricted universe multiverse\n"
                           "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
                           code, code, code);
     write_text(p, src);
@@ -905,6 +911,17 @@ static void dpkg_database(void)
     p = dest("/etc/apt/apt.conf.d/99ditto");
     write_text(p, "APT::Sandbox::User \"root\";\nDpkg::Use-Pty \"0\";\nAcquire::Languages \"none\";\n"
                   "APT::Install-Recommends \"false\";\nBinary::apt::Pager \"false\";\n");
+    free(p);
+    /* Room for the whole archive's package cache from the start (Ubuntu's
+       main, universe and multiverse, for two architectures, fill well over
+       the default 24 MiB), growing 16 MiB at a time past that.
+       rootfs/lib/ditto/linux-enter writes the same file on older disks. */
+    p = dest("/etc/apt/apt.conf.d/98ditto-cache");
+    write_text(p, APT_CACHE_CONF);
+    free(p);
+    /* 32-bit programs (Steam) come from the i386 packages. */
+    p = dest("/var/lib/dpkg/arch");
+    write_text(p, "amd64\ni386\n");
     free(p);
     printf("mkrootfs: dpkg knows %zu packages\n", nkeep);
     fflush(stdout);

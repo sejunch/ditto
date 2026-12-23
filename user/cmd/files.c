@@ -1112,6 +1112,85 @@ static int chmod_main(int argc, char **argv)
     return st;
 }
 
+
+/* ---- chown ---- */
+
+/* A user or group: a number, or a name from /etc/passwd or /etc/group. */
+static bool owner_id(const char *s, bool group, unsigned *out)
+{
+    char *end;
+    unsigned long n = strtoul(s, &end, 10);
+    if (*s && !*end) { *out = (unsigned)n; return true; }
+    if (group) {
+        struct group *g = getgrnam(s);
+        if (g) *out = g->gr_gid;
+        return g != NULL;
+    }
+    struct passwd *p = getpwnam(s);
+    if (p) *out = p->pw_uid;
+    return p != NULL;
+}
+
+static int chown_path(uid_t uid, gid_t gid, const char *path, bool recursive, bool nofollow)
+{
+    int r = 0;
+    if ((nofollow ? lchown(path, uid, gid) : chown(path, uid, gid)) < 0) {
+        warne("%s", path);
+        r = 1;
+    }
+    struct stat st;
+    if (recursive && lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (!d) {
+            warne("%s", path);
+            return 1;
+        }
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char *p = join_path(path, de->d_name);
+            r |= chown_path(uid, gid, p, true, true);      /* links in the tree: the link itself */
+            free(p);
+        }
+        closedir(d);
+    }
+    return r;
+}
+
+static int chown_main(int argc, char **argv)
+{
+    bool recursive = false, nofollow = false;
+    struct opts o;
+    opts_init(&o, argc, argv, "Rh");
+    int ch;
+    while ((ch = next_opt(&o)) != -1) {
+        if (ch == 'R') recursive = true;
+        else if (ch == 'h') nofollow = true;
+        else usage();
+    }
+    if (argc - o.ind < 2) usage();
+    char *spec = argv[o.ind++];
+    char *colon = strchr(spec, ':');
+    if (!colon) colon = strchr(spec, '.');
+    uid_t uid = (uid_t)-1;
+    gid_t gid = (gid_t)-1;
+    unsigned v;
+    if (colon) *colon = 0;
+    if (*spec) {
+        if (!owner_id(spec, false, &v)) diex(2, TR("%s라는 사용자가 없습니다", "invalid user: %s"), spec);
+        uid = v;
+    }
+    if (colon && colon[1]) {
+        if (!owner_id(colon + 1, true, &v)) diex(2, TR("%s라는 그룹이 없습니다", "invalid group: %s"), colon + 1);
+        gid = v;
+    } else if (colon && *spec) {
+        struct passwd *p = getpwuid(uid);     /* "user:": the user's own group */
+        if (p) gid = p->pw_gid;
+    }
+    int st = 0;
+    for (int i = o.ind; i < argc; i++) st |= chown_path(uid, gid, argv[i], recursive, nofollow);
+    return st;
+}
 /* ---- stat ---- */
 
 static const char *type_name(mode_t m)
@@ -1937,6 +2016,9 @@ const struct command files_commands[] = {
     { "chmod", chmod_main, "[-Rv] 권한 파일...",
       "파일 권한을 바꿉니다. 권한은 755 같은 8진수나 u+x, go-w 같은 글로 씁니다.\n  -R  디렉터리째",
       "Change file modes (octal or symbolic like u+x).\n  -R recursive  -v verbose" },
+    { "chown", chown_main, "[-Rh] 사용자[:그룹] 파일...",
+      "파일의 주인(과 그룹)을 바꿉니다. 사용자와 그룹은 이름이나 번호로.\n  -R  디렉터리째    -h  링크 자체를",
+      "Change file owner and group.\n  -R recursive  -h the link itself" },
     { "stat", stat_main, "[-L] [-c 형식] 파일...", "파일의 자세한 정보를 보여 줍니다.\n  -L  링크를 따라감    -c  %n %s %a %A %U %G %Y 같은 형식으로",
       "Show file status.\n  -L follow links  -c format (%n %s %a %A %U %G %Y ...)" },
     { "readlink", readlink_main, "[-fn] 링크...", "심볼릭 링크가 가리키는 곳을 보여 줍니다.\n  -f  끝까지 따라간 절대 경로",
