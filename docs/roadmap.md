@@ -118,8 +118,20 @@ Ray-Tracing Support For VMs".
   X 서버 없이 Ditto 창으로 뜹니다(`firefox` 명령의 기본). 한글은 dwin이 조합한
   글자를 text-input-v3로 넘겨 GTK 입력 칸에 들어갑니다. 커서 모양은 이름으로
   받아(cursor-shape-v1) dwin이 I자·손 모양을 그립니다. 클립보드는 Wayland
-  프로그램끼리 됩니다. 다음은 X 프로그램을 Xwayland로 옮기고, Ditto 자체
-  프로그램과 클립보드를 잇는 것입니다.
+  프로그램끼리 됩니다. 
+  *X 프로그램 (12월 23일):* 스팀의 클라이언트 같은 X 프로그램은 Xwayland로 뜹니다. dwl이
+  리눅스 프로그램 디스크 안의 X 디스플레이 `:0`(`/tmp/.X11-unix/X0`)에서 기다리다가 X
+  프로그램이 연결하면 디스크의 Xwayland를 디스크의 사용자로 켭니다(rootless, wl_shm 버퍼).
+  Xwayland가 창마다 내는 wl_surface가 Ditto 창이 되고, X 창 관리자는 dwl 안에 C로 직접
+  쓴 `user/win/xwm.c`입니다(X11 프로토콜을 직접 말함: Composite 리다이렉트, 창 올리기, WM_STATE,
+  제목, 초점, 닫기, 전체 화면 요청, 메뉴·툴팁 같은 override-redirect 창은 주인 창 안에).
+  `linux`와 시작 메뉴로 띄운 프로그램은 `DISPLAY=:0`을 받고, `pkg install`은 X 라이브러리가
+  깔린 디스크에 Xwayland가 없으면 같이 깝니다. `make check-xwayland`가 우분투의 xwayland
+  꾸러미를 넣은 디스크에서 직접 만든 X 프로그램(`tools/x11/xclient.c`)으로 창, 색, 초점,
+  팝업, 크기 바꾸기, 키 입력을 확인합니다(16/16, `XWAYLAND_DEBS`로 꾸러미를 줌). 아직:
+  X 창에 한글 입력(XIM 없음), X와 Wayland 사이 클립보드, 상대 포인터·포인터 잠금(게임),
+  화면 해상도 바꾸기 흉내(viewporter), GPU 가속(glamor). 다음은 Ditto 자체 프로그램과
+  클립보드를 잇는 것입니다.
 
   ![X 서버 없이 Wayland로 뜬 GTK 3 창](img/gtk-wayland.png)
 - **Claude Code:** 12월 23일에 Ditto에서 돕니다. 공식 Node.js 22와 npm의 Claude Code

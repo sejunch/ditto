@@ -2,7 +2,7 @@
  * mkrootfs: an ext4 disk image holding a small Ubuntu, taken from this
  * machine.
  *
- *   mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR]
+ *   mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]
  *
  * The build host's own Debian or Ubuntu packages are copied, file by file
  * (as `dpkg -L` lists them, without manuals and translations), together
@@ -24,6 +24,10 @@
  * download.mozilla.org gives it) into /opt/firefox, links
  * /usr/bin/firefox to it, and copies the libraries it loads (GTK, X,
  * ALSA, D-Bus...) from the host like any other program.
+ *
+ * --deb=FILE (any number of times) unpacks a Debian package that this
+ * machine does not have (Xwayland, for the tests) into the root, and
+ * copies the host libraries its programs load; dpkg's record leaves it out.
  *
  * --node=DIR copies a Node.js folder (bin/node, lib/node_modules with the
  * npm packages installed in it) into /opt/node and links its programs
@@ -1002,7 +1006,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++)
         if (!starts_with(argv[i], "--") && nargs < 2) args[nargs++] = argv[i];
     if (!nargs) {
-        printf("usage: mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR]\n");
+        printf("usage: mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]\n");
         return 2;
     }
     const char *out = args[0];
@@ -1070,6 +1074,30 @@ int main(int argc, char **argv)
         }
         list_add(&todo, node);
         free(node), free(opt), free(dst), free(bindir);
+    }
+    /* Packages given as files, unpacked over the root (directories that are
+       links, /bin and /lib, stay links). */
+    for (int i = 1; i < argc; i++) {
+        if (!starts_with(argv[i], "--deb=")) continue;
+        const char *deb = argv[i] + 6;
+        char *cmd = xasprintf("dpkg-deb --fsys-tarfile '%s' | tar -x --keep-directory-symlink -C '%s'", deb, stage_root);
+        char *sh[] = {"sh", "-c", cmd, NULL};
+        run_checked(sh);
+        free(cmd);
+        struct buf names = {0};
+        char *lcmd = xasprintf("dpkg-deb --fsys-tarfile '%s' | tar -t", deb);
+        char *lsh[] = {"sh", "-c", lcmd, NULL};
+        run(lsh, &names, NULL, false);
+        free(lcmd);
+        for (char *line = (char *)names.data, *next; line && *line; line = next) {
+            next = strchr(line, '\n');
+            if (next) *next++ = 0;
+            const char *rel = line[0] == '.' ? line + 1 : line;
+            char *p = dest(rel);
+            if (is_file(p) && !is_link(p) && is_elf(p)) list_add(&todo, p);
+            free(p);
+        }
+        printf("mkrootfs: %s unpacked\n", deb);
     }
     /* Every shared library a program or library here loads. */
     for (size_t i = 0; i < copied_list.n; i++)
