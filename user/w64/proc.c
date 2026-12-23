@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -1071,16 +1072,50 @@ WINAPI void k32_DeleteProcThreadAttributeList(void *list)
 
 /* ---- modules ---- */
 
-/* Each system DLL a program asks for by name gets a small stand-in image
- * (an MZ and PE header), so code that looks at a module's headers finds
- * something sensible. */
+/* Each system DLL a program asks for by name gets a stand-in image: an
+ * MZ and PE header, one section, and an export directory naming the
+ * functions winrun has for that DLL, so code that reads a module's
+ * headers or walks its exports itself finds something sensible.  Each
+ * export's address is a jump in the image to winrun's function (an
+ * export's address must be within the image's 4 GB). */
 struct fake_module {
     char name[64];
     uint8_t *base;
+    size_t size;
 };
 static struct fake_module fakes[64];
 static int nfakes;
 static pthread_mutex_t fake_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct fake_exports {
+    int n, cap;
+    size_t names;               /* bytes of the names, NULs included */
+    struct fake_export {
+        const char *name;
+        void *fn;
+    } *e;
+};
+
+static void fake_add(void *ctx, const char *name, void *fn)
+{
+    struct fake_exports *x = ctx;
+    if (x->n == x->cap) {
+        int cap = x->cap ? x->cap * 2 : 256;
+        struct fake_export *e = realloc(x->e, (size_t)cap * sizeof *e);
+        if (!e) return;
+        x->e = e;
+        x->cap = cap;
+    }
+    char *copy = strdup(name);     /* the caller's name may be its own buffer */
+    if (!copy) return;
+    x->e[x->n++] = (struct fake_export){copy, fn};
+    x->names += strlen(name) + 1;
+}
+
+static int fake_cmp(const void *a, const void *b)
+{
+    return strcmp(((const struct fake_export *)a)->name, ((const struct fake_export *)b)->name);
+}
 
 static HMODULE fake_module(const char *key)
 {
@@ -1095,20 +1130,87 @@ static HMODULE fake_module(const char *key)
         pthread_mutex_unlock(&fake_lock);
         return NULL;
     }
-    uint8_t *b = aligned_alloc(65536, 4096);
-    memset(b, 0, 4096);
+    struct fake_exports x = {0};
+    w64_dll_exports(key, fake_add, &x);
+    if (x.n) qsort(x.e, (size_t)x.n, sizeof *x.e, fake_cmp);
+    /* the layout: headers, then at 0x1000 the export directory, its
+     * three tables, the names, and the jumps */
+    char dllname[72];
+    snprintf(dllname, sizeof dllname, "%s.dll", key);
+    size_t dir = 0x1000, funcs = dir + 40, names = funcs + 4 * (size_t)x.n, ords = names + 4 * (size_t)x.n;
+    size_t strs = ords + 2 * (size_t)x.n, jumps = (strs + strlen(dllname) + 1 + x.names + 15) & ~(size_t)15;
+    size_t size = (jumps + 16 * (size_t)x.n + 0xfff) & ~(size_t)0xfff;
+    uint8_t *b = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED) {
+        for (int i = 0; i < x.n; i++) free((char *)x.e[i].name);
+        free(x.e);
+        pthread_mutex_unlock(&fake_lock);
+        return NULL;
+    }
     b[0] = 'M';
     b[1] = 'Z';
     *(uint32_t *)(b + 0x3c) = 0x80;
     memcpy(b + 0x80, "PE\0\0", 4);
     *(uint16_t *)(b + 0x84) = 0x8664;           /* machine */
+    *(uint16_t *)(b + 0x86) = 1;                /* one section */
     *(uint16_t *)(b + 0x94) = 240;              /* optional header size */
     *(uint16_t *)(b + 0x96) = 0x2022;           /* a DLL */
-    *(uint16_t *)(b + 0x98) = 0x20b;            /* PE32+ */
-    *(uint64_t *)(b + 0x98 + 24) = (uint64_t)b; /* image base */
-    *(uint32_t *)(b + 0x98 + 56) = 4096;        /* size of image */
+    uint8_t *opt = b + 0x98;
+    *(uint16_t *)opt = 0x20b;                   /* PE32+ */
+    *(uint32_t *)(opt + 20) = 0x1000;           /* base of code */
+    *(uint64_t *)(opt + 24) = (uint64_t)b;      /* image base */
+    *(uint32_t *)(opt + 32) = 0x1000;           /* section alignment */
+    *(uint32_t *)(opt + 36) = 0x1000;           /* file alignment */
+    *(uint16_t *)(opt + 40) = 10;               /* OS version 10.0 */
+    *(uint16_t *)(opt + 48) = 10;               /* subsystem version 10.0 */
+    *(uint32_t *)(opt + 56) = (uint32_t)size;   /* size of image */
+    *(uint32_t *)(opt + 60) = 0x1000;           /* size of headers */
+    *(uint16_t *)(opt + 68) = 3;                /* console subsystem, as ntdll's */
+    *(uint32_t *)(opt + 108) = 16;              /* data directories */
+    if (x.n) {
+        *(uint32_t *)(opt + 112) = (uint32_t)dir;               /* the export directory */
+        *(uint32_t *)(opt + 116) = (uint32_t)(jumps - dir);
+    }
+    uint8_t *sec = opt + 240;
+    memcpy(sec, ".text", 5);
+    *(uint32_t *)(sec + 8) = (uint32_t)(size - 0x1000);         /* virtual size */
+    *(uint32_t *)(sec + 12) = 0x1000;                           /* virtual address */
+    *(uint32_t *)(sec + 16) = (uint32_t)(size - 0x1000);        /* raw size */
+    *(uint32_t *)(sec + 20) = 0x1000;                           /* raw pointer */
+    *(uint32_t *)(sec + 36) = 0x60000020;                       /* code, readable, executable */
+    if (x.n) {
+        uint8_t *d = b + dir;
+        size_t s = strs;
+        memcpy(b + s, dllname, strlen(dllname) + 1);
+        *(uint32_t *)(d + 12) = (uint32_t)s;                    /* the DLL's name */
+        s += strlen(dllname) + 1;
+        *(uint32_t *)(d + 16) = 1;                              /* ordinal base */
+        *(uint32_t *)(d + 20) = (uint32_t)x.n;                  /* functions */
+        *(uint32_t *)(d + 24) = (uint32_t)x.n;                  /* names */
+        *(uint32_t *)(d + 28) = (uint32_t)funcs;
+        *(uint32_t *)(d + 32) = (uint32_t)names;
+        *(uint32_t *)(d + 36) = (uint32_t)ords;
+        for (int i = 0; i < x.n; i++) {
+            size_t l = strlen(x.e[i].name) + 1;
+            memcpy(b + s, x.e[i].name, l);
+            ((uint32_t *)(b + names))[i] = (uint32_t)s;
+            s += l;
+            ((uint16_t *)(b + ords))[i] = (uint16_t)i;
+            uint8_t *j = b + jumps + 16 * (size_t)i;
+            /* jmp [rip+0]; the address */
+            j[0] = 0xff;
+            j[1] = 0x25;
+            memset(j + 2, 0, 4);
+            uint64_t to = (uint64_t)x.e[i].fn;
+            memcpy(j + 6, &to, 8);
+            ((uint32_t *)(b + funcs))[i] = (uint32_t)(jumps + 16 * (size_t)i);
+        }
+    }
+    for (int i = 0; i < x.n; i++) free((char *)x.e[i].name);
+    free(x.e);
     snprintf(fakes[nfakes].name, sizeof fakes[nfakes].name, "%s", key);
-    fakes[nfakes++].base = b;
+    fakes[nfakes].base = b;
+    fakes[nfakes++].size = size;
     pthread_mutex_unlock(&fake_lock);
     return b;
 }
@@ -1144,7 +1246,7 @@ HMODULE w64_module_of(const void *addr)
     struct pe_image *im = w64_module_at(addr);
     if (im) return im->base;
     for (int i = 0; i < nfakes; i++)
-        if ((const uint8_t *)addr >= fakes[i].base && (const uint8_t *)addr < fakes[i].base + 4096) return fakes[i].base;
+        if ((const uint8_t *)addr >= fakes[i].base && (const uint8_t *)addr < fakes[i].base + fakes[i].size) return fakes[i].base;
     extern char __executable_start[], etext[];
     if ((const char *)addr >= __executable_start && (const char *)addr < etext) return fake_module("kernel32");
     return NULL;

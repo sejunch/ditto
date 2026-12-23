@@ -386,3 +386,72 @@ void *w64_export_fn(const char *dll, const char *name)
     return NULL;
 }
 
+
+/* ---- the export directory of a system DLL's stand-in module ---- */
+
+/* the C library functions Windows' ntdll exports too */
+static const char *const ntdll_crt[] = {
+    "_snprintf", "_snwprintf", "_stricmp", "_strnicmp", "_vsnprintf", "_vsnwprintf", "_wcsicmp", "_wcsnicmp",
+    "_wtoi", "abs", "atoi", "bsearch", "isalpha", "isdigit", "isspace", "iswalpha", "iswdigit", "iswspace",
+    "labs", "memchr", "memcmp", "memcpy", "memmove", "memset", "qsort", "sprintf", "strchr", "strcmp", "strcpy_s",
+    "strlen", "strncmp", "strrchr", "strstr", "strtoul", "swprintf_s", "tolower", "toupper", "towlower",
+    "towupper", "wcscat_s", "wcschr", "wcscmp", "wcscpy_s", "wcslen", "wcsncmp", "wcsrchr", "wcsstr", "wcstoul",
+};
+
+/* the prefixes of ntdll's own functions that winrun keeps with kernel32's */
+static int ntdll_name(const char *n)
+{
+    static const char *const pre[] = {"Rtl", "Nt", "Zw", "Ldr", "Etw", "Tp", "Dbg", "Ver", "Wer", "Csr"};
+    for (size_t i = 0; i < sizeof pre / sizeof *pre; i++)
+        if (!strncmp(n, pre[i], strlen(pre[i])) && n[strlen(pre[i])] >= 'A' && n[strlen(pre[i])] <= 'Z') return 1;
+    return 0;
+}
+
+/* Every function winrun has under a system DLL's own name, for the
+ * export directory of the module that stands for that DLL (proc.c), so
+ * a program that reads a DLL's exports itself, as Chromium's sandbox
+ * does with ntdll's, finds them.  cb gets each name once.  ntdll also
+ * gets its functions that live with kernel32's here, their Zw names, and
+ * the C library functions it has on Windows. */
+void w64_dll_exports(const char *dll, void (*cb)(void *ctx, const char *name, void *fn), void *ctx)
+{
+    const char *const *g = group(dll);
+    if (!g || !strncmp(dll, "api-ms", 6) || !strncmp(dll, "ext-ms", 6)) return;
+    pthread_once(&more_once, sort_more);
+    const char *own = g[1];
+    int nt = !strcmp(own, "ntdll");
+    const struct w64_export *tables[2] = {w64_exports, more};
+    long counts[2] = {(long)NEXPORTS, nmore};
+    for (int t = 0; t < 2; t++)
+        for (long i = 0; i < counts[t]; i++) {
+            const struct w64_export *e = &tables[t][i];
+            if (e->data) continue;
+            if (!strcmp(e->dll, own)) {
+                if (t == 1 && find_in(w64_exports, NEXPORTS, own, e->name)) continue;
+                cb(ctx, e->name, e->fn);
+            } else if (nt && !strcmp(e->dll, "kernel32") && ntdll_name(e->name) &&
+                       !find_in(w64_exports, NEXPORTS, "ntdll", e->name) && !find_in(more, nmore, "ntdll", e->name)) {
+                cb(ctx, e->name, e->fn);
+            }
+        }
+    if (!nt) return;
+    /* ZwX for each NtX */
+    for (int t = 0; t < 2; t++)
+        for (long i = 0; i < counts[t]; i++) {
+            const struct w64_export *e = &tables[t][i];
+            if (e->data || strncmp(e->name, "Nt", 2) || (strcmp(e->dll, "ntdll") && strcmp(e->dll, "kernel32"))) continue;
+            if (!strcmp(e->dll, "kernel32") && (find_in(w64_exports, NEXPORTS, "ntdll", e->name) ||
+                                                 find_in(more, nmore, "ntdll", e->name)))
+                continue;
+            if (t == 1 && find_in(w64_exports, NEXPORTS, e->dll, e->name)) continue;
+            char zw[128];
+            snprintf(zw, sizeof zw, "Zw%s", e->name + 2);
+            if (find("ntdll", zw) || find("kernel32", zw)) continue;
+            cb(ctx, zw, e->fn);
+        }
+    for (size_t i = 0; i < sizeof ntdll_crt / sizeof *ntdll_crt; i++) {
+        if (find("ntdll", ntdll_crt[i])) continue;
+        const struct w64_export *e = find("crt", ntdll_crt[i]);
+        if (e && !e->data) cb(ctx, ntdll_crt[i], e->fn);
+    }
+}

@@ -690,6 +690,36 @@ static void check_newer(void)
     if (text) LocalFree(text);
 }
 
+
+/* a function found the way Chromium's sandbox finds ntdll's: by walking
+ * the module's export directory, not through GetProcAddress */
+static void *export_by_walk(HMODULE m, const char *want)
+{
+    const BYTE *b = (const BYTE *)m;
+    const BYTE *nt = b + *(const DWORD *)(b + 0x3c);
+    DWORD rva = *(const DWORD *)(nt + 24 + 112);
+    if (!rva) return NULL;
+    const DWORD *d = (const DWORD *)(b + rva);
+    DWORD n = d[6];
+    const DWORD *names = (const DWORD *)(b + d[8]), *funcs = (const DWORD *)(b + d[7]);
+    const WORD *ords = (const WORD *)(b + d[9]);
+    for (DWORD i = 0; i < n; i++)
+        if (ceq((const char *)(b + names[i]), want)) return (void *)(b + funcs[ords[i]]);
+    return NULL;
+}
+
+typedef NTSTATUS(WINAPI *nt_close_fn)(HANDLE);
+
+static void check_exports(void)
+{
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    nt_close_fn close = (nt_close_fn)export_by_walk(nt, "NtClose");
+    HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(close && close(e) == 0, "ntdll의 내보내기 표를 직접 읽어 찾은 NtClose");
+    check(export_by_walk(nt, "RtlGetVersion") && export_by_walk(nt, "ZwClose") && export_by_walk(nt, "memcpy"),
+          "ntdll의 내보내기 표에 Rtl, Zw, C 라이브러리 함수");
+}
+
 static int child(void)
 {
     int argc;
@@ -731,6 +761,7 @@ void start(void)
     check_system();
     check_process(argv[0]);
     check_newer();
+    check_exports();
     put("검사 ");
     putn(checks);
     put("개 중 실패 ");

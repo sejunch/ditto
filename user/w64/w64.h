@@ -205,6 +205,7 @@ extern struct pe_image w64_image;
 extern struct peb w64_peb;
 extern int w64_trace;
 int w64_has_export(const char *dll, const char *name);   /* exports.c */
+void w64_dll_exports(const char *dll, void (*cb)(void *ctx, const char *name, void *fn), void *ctx);
 int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose);   /* pe32.c */
 int pe32_run(const char *path, const uint8_t *f, size_t fsize);                  /* pe32.c */
 void pe32_args(int argc, char **argv);

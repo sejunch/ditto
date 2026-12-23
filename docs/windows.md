@@ -29,7 +29,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | pnpm의 `fastlist-x64.exe` | C++, MSVC | toolhelp API로 프로세스 목록, 자기 자신 포함 |
 | setuptools의 `cli-64.exe` | C, MSVC | 옆의 `-script.py`를 `#!` 줄의 해석기로 실행하고 종료 상태 전달 |
 | distlib의 `t64.exe` | C, MSVC | 자기 뒤에 붙은 `#!` 명령 실행 |
-| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트 등 85가지 |
+| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 87가지 |
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
@@ -62,15 +62,18 @@ winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·
 창 시스템 없이 돌릴 때 `WINRUN_SHOT=폴더`를 주면 최상위 창의 그림이
 `폴더/window<번호>.ppm`으로 저장되어 무엇이 그려졌는지 볼 수 있습니다.
 
-지금은 한 프로세스로만 돕니다. 자식 프로세스(내용·GPU·소켓 프로세스)는 부모와
-이름 있는 파이프로 이어져야 하는데, winrun의 핸들과 이름 있는 파이프는 프로세스
+환경 변수 없이 그대로 띄우면 브라우저 창과 시작 그림까지 나오고, 탭 내용을
+그릴 내용 프로세스를 띄우지 못해 거기서 멈춥니다. 자식 프로세스(내용·GPU·소켓
+프로세스)는 부모와 이름 있는 파이프로 이어져야 하는데, winrun의 핸들과 이름 있는 파이프는 프로세스
 안에서만 통하고 자식에게는 표준 입출력 말고는 핸들이 넘어가지 않아서, 자식이
-연결에 실패합니다. 그래서 `MOZ_FORCE_DISABLE_E10S=162.0.2`,
+연결에 실패합니다. 그래서 지금은 한 프로세스로 돌립니다:
+`MOZ_FORCE_DISABLE_E10S=162.0.2`,
 샌드박스를 끄는 `MOZ_DISABLE_*_SANDBOX` 환경 변수와, 프로필의 `user.js`에
 `layers.gpu-process.enabled`, `network.process.enabled`,
 `media.rdd-process.enabled`, `media.utility-process.enabled`,
-`extensions.webextensions.remote`를 `false`로 두고 돌립니다. 샌드박스는 ntdll의
-내보내기 표를 직접 읽는데, winrun의 시스템 DLL 자리에는 그 표가 없습니다.
+`extensions.webextensions.remote`를 `false`로 둡니다. 시스템 DLL 자리 모듈에는
+내보내기 표가 있어서(샌드박스는 ntdll의 표를 직접 읽음) 샌드박스를 켠 채로도
+멈추지 않지만, 샌드박스 안의 자식도 부모와 이어지지 못합니다.
 
 ## 어떻게 동작하나
 
