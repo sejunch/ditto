@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -70,10 +70,11 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
+$(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest vgputest drmtest
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest $(SCREEN_NAMES)
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -81,6 +82,7 @@ $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c t
 $(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest usbtest): tools/dfs.c tools/dfs.h
 $(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest usbtest): tools/disks.c tools/disks.h
 $(addprefix $(TOOLS_DIR)/,$(SCREEN_NAMES)): tools/screen.c tools/screen.h
+$(TOOLS_DIR)/exfattest: tools/exfat.c tools/exfat.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -612,9 +614,9 @@ check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/ext4test
 check-fat: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/fattest $(TOOLS_DIR)/fatcheck
 	@timeout 900 $(TOOLS_DIR)/fattest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
-# exFAT read and write, against tools/mkexfat.py and tools/exfatcheck.py.
-check-exfat: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 1500 python3 tools/exfattest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+# exFAT read and write, against tools/mkexfat.c and tools/exfatcheck.c.
+check-exfat: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/exfattest $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck
+	@timeout 1500 $(TOOLS_DIR)/exfattest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # NTFS from tools/mkntfs.py, read-only, cross-checked with tools/ntfsls.py.
 check-ntfs: kernel $(DITTO_CPIO) $(FSSTRESS)
