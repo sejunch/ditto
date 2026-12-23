@@ -193,7 +193,7 @@ static void complete_signal(struct task *t, int sig, bool group)
 
     uint64_t handler = t->sighand->action[sig - 1].handler;
     bool fatal = sig == SIGKILL ||
-                 (handler == SIG_DFL && !(target->blocked & SIGBIT(sig)) &&
+                 (handler == SIG_DFL && !((target->blocked | target->sigwait_set) & SIGBIT(sig)) &&
                   (default_action(sig) == ACT_TERM || default_action(sig) == ACT_CORE));
     /* A traced process stops for its debugger first, which may swallow the
      * signal; only SIGKILL takes the fast path (Linux does the same). */

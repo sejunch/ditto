@@ -11,6 +11,7 @@
  */
 #include "t.h"
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <sys/timerfd.h>
 #include <pthread.h>
@@ -119,5 +120,95 @@ T(timerfd_ticks_every_millisecond)
     close(fd);
 }
 
+/* POSIX timers (timer_create): a signal with SI_TIMER and the value given,
+ * at the interval asked; an absolute realtime deadline; a callback on a
+ * thread (musl's SIGEV_THREAD, over SIGEV_THREAD_ID); none after delete. */
+static volatile int pt_count, pt_code, pt_value, pt_thread;
+
+static void pt_handler(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig; (void)uc;
+    pt_count++;
+    pt_code = si->si_code;
+    pt_value = si->si_value.sival_int;
+}
+
+static void pt_notify(union sigval v)
+{
+    if (v.sival_int == 7) __atomic_add_fetch(&pt_thread, 1, __ATOMIC_SEQ_CST);
+}
+
+T(posix_timers)
+{
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = pt_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    CHECK_EQ(sigaction(SIGUSR1, &sa, NULL), 0);
+    struct sigevent ev = { 0 };
+    ev.sigev_notify = SIGEV_SIGNAL;
+    ev.sigev_signo = SIGUSR1;
+    ev.sigev_value.sival_int = 42;
+    timer_t t;
+    CHECK_EQ(timer_create(CLOCK_MONOTONIC, &ev, &t), 0);
+    struct itimerspec its = { { 0, 2000000 }, { 0, 2000000 } };
+    CHECK_EQ(timer_settime(t, 0, &its, NULL), 0);
+    struct itimerspec cur;
+    CHECK_EQ(timer_gettime(t, &cur), 0);
+    CHECK_EQ(cur.it_interval.tv_nsec, 2000000);
+    CHECK(cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec > 0 && cur.it_value.tv_nsec <= 2000000);
+    long long a = now_ns();
+    while (pt_count < 10 && now_ns() - a < 2000000000LL) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    double ms = (double)(now_ns() - a) / 1e6;
+    printf("      timer_create 2 ms 간격: %d번에 %.1f ms\n", pt_count, ms);
+    CHECK(pt_count >= 10);
+    CHECK(ms < 200);
+    CHECK_EQ(pt_code, SI_TIMER);
+    CHECK_EQ(pt_value, 42);
+    CHECK(timer_getoverrun(t) >= 0);
+    CHECK_EQ(timer_delete(t), 0);
+    int after = pt_count;
+    struct timespec gap = { 0, 20000000 };
+    nanosleep(&gap, NULL);
+    CHECK_EQ(pt_count, after);                          /* deleted: no more signals */
+
+    /* an absolute deadline on the realtime clock, once */
+    CHECK_EQ(timer_create(CLOCK_REALTIME, &ev, &t), 0);
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    now.tv_nsec += 5000000;
+    if (now.tv_nsec >= 1000000000) { now.tv_sec++; now.tv_nsec -= 1000000000; }
+    struct itimerspec abs = { { 0, 0 }, now };
+    pt_count = 0;
+    CHECK_EQ(timer_settime(t, TIMER_ABSTIME, &abs, NULL), 0);
+    a = now_ns();
+    while (!pt_count && now_ns() - a < 1000000000LL) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK_EQ(pt_count, 1);
+    CHECK(now_ns() - a < 100000000LL);
+    CHECK_EQ(timer_delete(t), 0);
+
+    /* a callback on a thread */
+    struct sigevent th = { 0 };
+    th.sigev_notify = SIGEV_THREAD;
+    th.sigev_notify_function = pt_notify;
+    th.sigev_value.sival_int = 7;
+    CHECK_EQ(timer_create(CLOCK_MONOTONIC, &th, &t), 0);
+    struct itimerspec once = { { 0, 0 }, { 0, 3000000 } };
+    CHECK_EQ(timer_settime(t, 0, &once, NULL), 0);
+    a = now_ns();
+    while (!__atomic_load_n(&pt_thread, __ATOMIC_SEQ_CST) && now_ns() - a < 1000000000LL) {
+        struct timespec ts = { 0, 1000000 };
+        nanosleep(&ts, NULL);
+    }
+    CHECK_EQ(__atomic_load_n(&pt_thread, __ATOMIC_SEQ_CST), 1);
+    CHECK_EQ(timer_delete(t), 0);
+}
+
 T_MAIN("timing", TCASE(short_sleeps_are_short), TCASE(frame_pacing_at_60_fps), TCASE(poll_timeout_is_close),
-       TCASE(timerfd_ticks_every_millisecond))
+       TCASE(timerfd_ticks_every_millisecond), TCASE(posix_timers))

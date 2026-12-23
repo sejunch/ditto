@@ -56,6 +56,7 @@ void tgroup_put(struct tgroup *g)
 {
     if (!g || __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     ktimer_cancel(&g->real_timer);
+    ptimers_delete_all(g);
     sigpending_flush(&g->shared_pending);
     kfree(g);
 }
@@ -458,6 +459,7 @@ __noreturn void do_exit(int status)
     if (last && t->tgid == 1) init_exited(g->exit_status);
     if (last) {
         ktimer_cancel(&g->real_timer);
+        ptimers_delete_all(g);
         if (was_session_leader) tty_session_exit(g);
         check_orphaned_pgrp(pgid);
     }

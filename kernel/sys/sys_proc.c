@@ -494,11 +494,12 @@ int64_t sys_rt_sigtimedwait(const sigset_t *uset, struct ksiginfo *uinfo,
     uint64_t deadline = timeout_ns == UINT64_MAX ? UINT64_MAX : clock_monotonic_ns() + timeout_ns;
     struct ksiginfo info;
     int sig;
+    t->sigwait_set = set;               /* a signal waited for here does not kill the process */
     for (;;) {
         sig = signal_dequeue(set, &info);
         if (sig) break;
         uint64_t now = clock_monotonic_ns();
-        if (now >= deadline) { set_blocked(old); return -EAGAIN; }
+        if (now >= deadline) { t->sigwait_set = 0; set_blocked(old); return -EAGAIN; }
         set_blocked(old & ~set);
         cli();
         t->state = TASK_SLEEPING;
@@ -507,8 +508,10 @@ int64_t sys_rt_sigtimedwait(const sigset_t *uset, struct ksiginfo *uinfo,
             sti();
             set_blocked(old);
             /* Pending but outside the set: a handler must run first. */
-            if (!(signal_pending_set() & set) && !((t->pending.set | t->group->shared_pending.set) & set))
+            if (!(signal_pending_set() & set) && !((t->pending.set | t->group->shared_pending.set) & set)) {
+                t->sigwait_set = 0;
                 return -EINTR;
+            }
             continue;
         }
         if (deadline == UINT64_MAX) schedule();
@@ -517,6 +520,7 @@ int64_t sys_rt_sigtimedwait(const sigset_t *uset, struct ksiginfo *uinfo,
         set_blocked(old);
     }
     set_blocked(old);
+    t->sigwait_set = 0;
     if (uinfo && copy_to_user(uinfo, &info, sizeof info)) return -EFAULT;
     return sig;
 }

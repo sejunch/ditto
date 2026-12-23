@@ -307,3 +307,266 @@ int64_t sys_alarm(uint32_t secs)
     int64_t left = old.value.sec + (old.value.usec >= 500000 || (old.value.sec == 0 && old.value.usec) ? 1 : 0);
     return left;
 }
+
+/* ---- POSIX timers (timer_create and the rest) ----
+ *
+ * Up to 32 per process.  Each is a precise timer (hrtimer) on the
+ * monotonic clock; CLOCK_REALTIME timers with TIMER_ABSTIME take their
+ * deadline as an offset from now, as clock_nanosleep does.  When one
+ * expires it sends its signal with si_code SI_TIMER, the timer's id, its
+ * overrun count and the value given at creation, to the process or (for
+ * SIGEV_THREAD_ID, which glibc's SIGEV_THREAD uses) to one thread.
+ * Intervals re-arm from the last deadline; deadlines missed while the
+ * signal was still pending count as overruns.  The CPU-time clocks are
+ * not offered (EINVAL is not given for them: ENOTSUP). */
+
+#define SIGEV_SIGNAL 0
+#define SIGEV_NONE 1
+#define SIGEV_THREAD 2
+#define SIGEV_THREAD_ID 4
+#define MAX_PTIMERS 32
+
+struct ptimer {
+    struct hrtimer hr;
+    struct tgroup *g;
+    int id, clock;
+    uint64_t freed_at;              /* in the pool since (monotonic ns) */
+    struct ptimer *next_free;
+    int signo, notify, tid;
+    uint64_t value;                 /* sigev_value */
+    uint64_t deadline;              /* monotonic ns, 0 when disarmed */
+    uint64_t interval;
+    int overrun, last_overrun;
+    bool queued;                    /* its signal is pending, not yet taken */
+};
+
+struct sigevent_k {
+    uint64_t value;
+    int32_t signo, notify;
+    int32_t tid;
+    int32_t pad[11];
+};
+
+struct itimerspec_k { struct timespec_k interval, value; };
+
+static spinlock_t ptimer_lock = SPINLOCK_INIT("ptimers");
+
+/* Deleted timers are kept for reuse rather than freed: a callback may
+ * already be on its way on another CPU when a timer is deleted, and it
+ * must find memory that is still a timer (disarmed: it does nothing).
+ * One is reused only once it has been deleted for a while. */
+static struct ptimer *ptimer_pool;
+int64_t sys_timer_delete(int id);
+
+static struct ptimer *ptimer_alloc(void)
+{
+    uint64_t now = clock_monotonic_ns();
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    struct ptimer **pp = &ptimer_pool, *p = NULL;
+    for (; *pp; pp = &(*pp)->next_free)
+        if (now - (*pp)->freed_at > 100000000ull) {     /* 100 ms */
+            p = *pp;
+            *pp = p->next_free;
+            break;
+        }
+    spin_unlock_irqrestore(&ptimer_lock, f);
+    if (p) {
+        memset(p, 0, sizeof *p);
+        return p;
+    }
+    return kzalloc(sizeof *p);
+}
+
+static void ptimer_fire(struct hrtimer *h)
+{
+    struct ptimer *p = h->data;
+    uint64_t now = clock_monotonic_ns();
+    int sig = 0, tid = 0, overrun = 0;
+    uint64_t value = 0;
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    if (!p->deadline) {
+        spin_unlock_irqrestore(&ptimer_lock, f);
+        return;
+    }
+    if (p->interval) {
+        uint64_t next = p->deadline + p->interval;
+        int missed = 0;
+        while (next <= now && missed < 1000000) {   /* deadlines that went by unseen */
+            next += p->interval;
+            missed++;
+        }
+        p->overrun += missed;
+        p->deadline = next;
+        hrtimer_arm(&p->hr, next);
+    } else {
+        p->deadline = 0;
+    }
+    if (p->notify != SIGEV_NONE) {
+        p->last_overrun = p->overrun;
+        p->overrun = 0;
+        sig = p->signo;
+        tid = p->notify == SIGEV_THREAD_ID ? p->tid : 0;
+        overrun = p->last_overrun;
+        value = p->value;
+    }
+    struct tgroup *g = p->g;
+    int id = p->id;
+    spin_unlock_irqrestore(&ptimer_lock, f);
+    if (!sig) return;
+    struct ksiginfo info;
+    memset(&info, 0, sizeof info);
+    info.si_signo = sig;
+    info.si_code = SI_TIMER;
+    int32_t t32[2] = { id, overrun };               /* si_tid (the timer), si_overrun */
+    memcpy(info.raw, t32, sizeof t32);
+    memcpy(info.raw + 8, &value, sizeof value);     /* si_value */
+    struct task *t = tid ? get_task_by_tid(tid) : NULL;
+    if (t && t->group == g) send_signal_task(t, sig, &info);
+    else if (!tid && g->leader) send_signal_group(g->leader, sig, &info);
+    if (t) put_task(t);
+}
+
+static struct ptimer *ptimer_of(int id)
+{
+    if (id < 0 || id >= MAX_PTIMERS) return NULL;
+    return current->group->ptimers[id];
+}
+
+int64_t sys_timer_create(int clk, const struct sigevent_k *usev, int *uid)
+{
+    struct timespec_k now;
+    if (clk == CLOCK_PROCESS_CPUTIME_ID || clk == CLOCK_THREAD_CPUTIME_ID || clk < 0) return -ENOTSUP;
+    if (read_clock(clk, &now)) return -EINVAL;
+    struct sigevent_k ev = { 0, SIGALRM, SIGEV_SIGNAL, 0, { 0 } };
+    if (usev && copy_from_user(&ev, usev, sizeof ev)) return -EFAULT;
+    if (ev.notify != SIGEV_SIGNAL && ev.notify != SIGEV_NONE && ev.notify != SIGEV_THREAD_ID) return -EINVAL;
+    if (ev.notify != SIGEV_NONE && (ev.signo < 1 || ev.signo > NSIG)) return -EINVAL;
+    if (ev.notify == SIGEV_THREAD_ID) {
+        struct task *t = task_by_tid(ev.tid);
+        if (!t || t->group != current->group) return -EINVAL;
+    }
+    struct ptimer *p = ptimer_alloc();
+    if (!p) return -ENOMEM;
+    struct tgroup *g = current->group;
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    int id = -1;
+    for (int i = 0; i < MAX_PTIMERS && id < 0; i++)
+        if (!g->ptimers[i]) id = i;
+    if (id >= 0) {
+        hrtimer_init(&p->hr, ptimer_fire, p);
+        p->g = g;
+        p->id = id;
+        p->clock = clk;
+        p->signo = ev.signo;
+        p->notify = ev.notify;
+        p->tid = ev.tid;
+        p->value = usev ? ev.value : (uint64_t)id;
+        g->ptimers[id] = p;
+    }
+    spin_unlock_irqrestore(&ptimer_lock, f);
+    if (id < 0) {
+        kfree(p);                                   /* never armed: no callback can have it */
+        return -EAGAIN;
+    }
+    if (copy_to_user(uid, &id, sizeof id)) {
+        sys_timer_delete(id);
+        return -EFAULT;
+    }
+    return 0;
+}
+
+static void ptimer_left(struct ptimer *p, struct itimerspec_k *v)
+{
+    uint64_t now = clock_monotonic_ns();
+    uint64_t left = p->deadline ? (p->deadline > now ? p->deadline - now : 1) : 0;
+    v->value = ns_to_ts(left);
+    v->interval = ns_to_ts(p->interval);
+}
+
+int64_t sys_timer_settime(int id, int flags, const struct itimerspec_k *unew, struct itimerspec_k *uold)
+{
+    struct itimerspec_k nw, old;
+    if (copy_from_user(&nw, unew, sizeof nw)) return -EFAULT;
+    if (nw.value.sec < 0 || nw.value.nsec < 0 || nw.value.nsec >= (int64_t)NSEC_PER_SEC || nw.interval.sec < 0 ||
+        nw.interval.nsec < 0 || nw.interval.nsec >= (int64_t)NSEC_PER_SEC)
+        return -EINVAL;
+    uint64_t want = ts_ns(&nw.value), deadline = 0, now = clock_monotonic_ns();
+    struct ptimer *q = ptimer_of(id);
+    if (!q) return -EINVAL;
+    if (want) {
+        if (flags & TIMER_ABSTIME) {
+            struct timespec_k cn;
+            read_clock(q->clock, &cn);              /* the timer's own clock, now */
+            int64_t delta = (int64_t)want - (int64_t)ts_ns(&cn);
+            deadline = now + (delta > 0 ? (uint64_t)delta : 0);
+        } else {
+            deadline = now + want;
+        }
+        if (!deadline) deadline = 1;
+    }
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    struct ptimer *p = ptimer_of(id);
+    if (!p) {
+        spin_unlock_irqrestore(&ptimer_lock, f);
+        return -EINVAL;
+    }
+    ptimer_left(p, &old);
+    hrtimer_cancel(&p->hr);
+    p->interval = want ? ts_ns(&nw.interval) : 0;
+    p->deadline = deadline;
+    p->overrun = 0;
+    if (deadline) hrtimer_arm(&p->hr, deadline);
+    spin_unlock_irqrestore(&ptimer_lock, f);
+    if (uold && copy_to_user(uold, &old, sizeof old)) return -EFAULT;
+    return 0;
+}
+
+int64_t sys_timer_gettime(int id, struct itimerspec_k *ucur)
+{
+    struct itimerspec_k v;
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    struct ptimer *p = ptimer_of(id);
+    if (p) ptimer_left(p, &v);
+    spin_unlock_irqrestore(&ptimer_lock, f);
+    if (!p) return -EINVAL;
+    return copy_to_user(ucur, &v, sizeof v) ? -EFAULT : 0;
+}
+
+int64_t sys_timer_getoverrun(int id)
+{
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    struct ptimer *p = ptimer_of(id);
+    int r = p ? p->last_overrun : -EINVAL;
+    spin_unlock_irqrestore(&ptimer_lock, f);
+    return r;
+}
+
+static void ptimer_free(struct tgroup *g, int id)
+{
+    uint64_t f = spin_lock_irqsave(&ptimer_lock);
+    struct ptimer *p = g->ptimers[id];
+    g->ptimers[id] = NULL;
+    if (p) {
+        p->deadline = 0;
+        hrtimer_cancel(&p->hr);
+    }
+    if (p) {
+        p->freed_at = clock_monotonic_ns();
+        p->next_free = ptimer_pool;
+        ptimer_pool = p;
+    }
+    spin_unlock_irqrestore(&ptimer_lock, f);
+}
+
+int64_t sys_timer_delete(int id)
+{
+    if (id < 0 || id >= MAX_PTIMERS || !current->group->ptimers[id]) return -EINVAL;
+    ptimer_free(current->group, id);
+    return 0;
+}
+
+void ptimers_delete_all(struct tgroup *g)
+{
+    for (int i = 0; i < MAX_PTIMERS; i++)
+        if (g->ptimers[i]) ptimer_free(g, i);
+}

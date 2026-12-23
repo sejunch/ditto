@@ -100,6 +100,7 @@ struct task {
     /* -- signals -- */
     struct sighand *sighand;
     sigset_t blocked;
+    sigset_t sigwait_set;           /* in rt_sigtimedwait: these are being waited for, not fatal */
     sigset_t saved_mask;            /* restored after sigsuspend/ppoll */
     bool restore_mask;
     struct sigpending pending;      /* sent to this thread only */

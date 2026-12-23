@@ -641,6 +641,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
         }
     }
     files_close_on_exec(t->files);
+    if (t->group) ptimers_delete_all(t->group);        /* POSIX timers do not survive exec */
     if (t->sighand->refs > 1) {
         struct sighand *nh = sighand_dup(t->sighand);
         if (nh) {

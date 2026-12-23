@@ -54,6 +54,7 @@ struct cred {
 };
 
 /* What one thread group (process) shares. */
+struct ptimer;
 struct tgroup {
     int refs;
     int nr_threads;                 /* threads not yet exited */
@@ -80,6 +81,9 @@ struct tgroup {
     /* ITIMER_REAL / alarm() */
     struct ktimer real_timer;
     uint64_t real_interval_ns;
+
+    /* POSIX timers (timer_create): kernel/sys/sys_time.c */
+    struct ptimer *ptimers[32];
 
     /* accounting */
     uint64_t dead_utime, dead_stime;    /* threads that already exited */
@@ -173,6 +177,7 @@ void notify_parent_stop(struct task *leader, int why, int sig);
 
 struct tgroup *tgroup_new(void);
 void tgroup_put(struct tgroup *g);
+void ptimers_delete_all(struct tgroup *g);    /* timer_delete for each (exit, exec) */
 uint64_t rlimit_cur(int which);
 
 /* futex.c */
