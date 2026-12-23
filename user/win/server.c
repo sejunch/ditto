@@ -388,7 +388,7 @@ static void draw_window(surface *v, struct window *w, int ox, int oy)
 static bool menu_open;          /* the launcher */
 /* DWIN_DEBUG=file: where the pointer is after every mouse packet, and
  * what the clicks did, so a test driving the mouse from outside
- * (tools/wintest.py) can aim and follow. */
+ * (tools/wintest.c) can aim and follow. */
 static int debug_fd = -1;
 static bool hangul_on;
 static char clock_text[32];
@@ -913,7 +913,7 @@ static void draw_pointer(rect r)
 
 /* DWIN_STATS=file: every 2 s, how many screen updates there were, how
  * many pixels they covered and how long putting them together took, for
- * measuring the window system's own cost (tools/dwinbench.py). */
+ * measuring the window system's own cost (tools/dwinbench.c). */
 static int stats_fd = -1;
 
 static uint64_t mono_ns(void)

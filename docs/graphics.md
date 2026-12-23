@@ -93,12 +93,13 @@ QEMU TCG는 CPU를 소프트웨어로 흉내 내므로 호스트보다 열 배 �
 
 ### 창 시스템이 한 장마다 드는 값
 
-`tools/dwinbench.py`는 dwin을 `DWIN_STATS`로 띄우고, 640×480 창 전체를
+`tools/dwinbench.c`는 dwin을 `DWIN_STATS`로 띄우고, 640×480 창 전체를
 초당 60번 다시 그리는 `dwbench`를 돌려 한 장을 화면에 올리는 데 드는 값을
 잽니다. `--verify`를 붙이면 dwin이 빠른 길로 만든 그림을 느린 길로 다시
 만들어 픽셀 하나라도 다르면 실패합니다.
 
-    DITTO_CPUS=4 python3 tools/dwinbench.py build/ditto.bin build/ditto-initramfs.cpio [--verify]
+    make build/host/dwinbench
+    DITTO_CPUS=4 build/host/dwinbench build/ditto.bin build/ditto-initramfs.cpio [--verify]
 
 창 하나가 그 부분을 다 덮으면 배경·그림자·아래 창을 건너뛰고 창 그림만
 복사합니다(아래 둥근 모서리 두 칸만 느린 길). QEMU TCG, 4 CPU에서
@@ -185,5 +186,5 @@ user/3d/game.c, game.h 게임 (화면과 상관없는 부분)
 user/3d/dcave.c        Ditto(dwin)판 바깥 부분
 user/3d/dcave_win.c    윈도우(Win32)판 바깥 부분
 user/3d/dcave_gl.c     윈도우 OpenGL판 바깥 부분 (그리기 백엔드)
-tools/g3dtest.py       make check-3d
+tools/g3dtest.c        make check-3d
 ```

@@ -6,7 +6,7 @@
  *
  * Built with clang for x86_64-pc-windows-msvc and lld-link against
  * msvcrt.dll, with the headers in user/w64/test/inc (GL/gl.h and
- * GL/glu.h are made from user/w64/gl.c by tools/glheaders.py).  It
+ * GL/glu.h are made from user/w64/gl.c by tools/glheaders.c).  It
  * prints a line per check ("통과" or "실패") and exits with the number of
  * failures.  It needs no window system (WINRUN_HEADLESS=1 works).
  *
@@ -1845,7 +1845,7 @@ static void s3tc_checks(void)
  * thread owning bands of rows.  This scene (16 primitives of 60 triangles
  * in perspective, with mipmaps, two units, the blend factors games use,
  * the alpha test and fog) is drawn and its colours and depths hashed: the
- * test (tools/petest.py) runs it on one thread and on several, and the
+ * test (tools/petest.c) runs it on one thread and on several, and the
  * hashes must be the same. */
 
 static unsigned lcg(unsigned *s)

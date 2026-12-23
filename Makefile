@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -74,7 +74,7 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test
+SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
 TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -832,7 +832,7 @@ $(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.l
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
 # glcheck.exe: OpenGL (opengl32, glu32) drawn and read back, against
-# msvcrt.dll with the headers in user/w64/test/inc (GL/*.h: tools/glheaders.py)
+# msvcrt.dll with the headers in user/w64/test/inc (GL/*.h: tools/glheaders.c)
 PE_GLCHECK := $(PE_DIR)/glcheck.exe
 $(PE_DIR)/glcheck.obj: user/w64/test/glcheck.c $(wildcard user/w64/test/inc/*.h user/w64/test/inc/GL/*.h) \
 	    user/w64/test/win.h user/w64/test/wingui.h

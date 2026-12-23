@@ -4,7 +4,7 @@
  * Draws a moving pattern over the whole picture at 60 frames a second (or
  * as fast as it can with -f 0) for some seconds, then prints how many
  * frames it drew and how evenly they came.  With dwin's DWIN_STATS it
- * measures what the window system costs per frame (tools/dwinbench.py).
+ * measures what the window system costs per frame (tools/dwinbench.c).
  *
  *   dwbench [-s 초] [-f 초당장면] [-w 너비] [-h 높이]
  *

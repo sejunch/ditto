@@ -1,5 +1,5 @@
 # GNU Unifont 15.1.01, the blocks Ditto's console uses.
-# Made by tools/fontsubset.py.  License: fonts/README.md.
+# Made by tools/fontsubset.c.  License: fonts/README.md.
 0020:00000000000000000000000000000000
 0021:00000000080808080808080008080000
 0022:00002222222200000000000000000000

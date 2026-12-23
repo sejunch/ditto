@@ -1,5 +1,5 @@
 # The root certificates Ditto trusts for TLS: Mozilla's list
-# (certs/README.md).  Made by tools/mkcabundle.py; do not edit.
+# (certs/README.md).  Made by tools/mkcabundle.c; do not edit.
 
 # ACCVRAIZ1
 -----BEGIN CERTIFICATE-----
