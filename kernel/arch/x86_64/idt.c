@@ -55,6 +55,7 @@ void idt_init(void)
     /* int3 and into may be used from user mode (debuggers). */
     set_gate(VEC_BP, isr_table[VEC_BP], 0, 3);
     set_gate(VEC_OF, isr_table[VEC_OF], 0, 3);
+    set_gate(VEC_IA32, isr_table[VEC_IA32], 0, 3);     /* int $0x80 from user mode */
     idt_load();
 }
 
@@ -134,6 +135,11 @@ void trap_dispatch(struct trap_frame *f)
     if (v == VEC_NMI) {
         if (smp_halting) for (;;) __asm__ volatile("cli; hlt");
         printk("NMI received on CPU %u (rip %#lx)\n", this_cpu()->id, f->rip);
+        return;
+    }
+    /* An i386 program's system call (int $0x80). */
+    if (v == VEC_IA32 && trap_from_user(f)) {
+        ia32_syscall(f);
         return;
     }
     if (v >= 32) {

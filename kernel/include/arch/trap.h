@@ -24,6 +24,7 @@ enum {
     VEC_GP = 13, VEC_PF = 14, VEC_MF = 16, VEC_AC = 17, VEC_MC = 18, VEC_XM = 19,
     VEC_VE = 20, VEC_CP = 21,
     VEC_IRQ0 = 32,          /* legacy PIC / IOAPIC IRQs: 32..55 */
+    VEC_IA32 = 0x80,        /* int $0x80: i386 programs' system calls (sys_ia32.c) */
     VEC_IPI_RESCHED = 0xF0,
     VEC_IPI_HALT = 0xF1,
     VEC_IPI_TLB = 0xF2,
@@ -48,6 +49,8 @@ void trap_exit_to_user(struct trap_frame *f);
 const char *exception_name(int vector);
 void user_exception(struct trap_frame *f);
 void trap_dump(const struct trap_frame *f);
+/* int $0x80 from user mode: an i386 system call (sys_ia32.c). */
+void ia32_syscall(struct trap_frame *f);
 void arch_backtrace(uint64_t rbp);
 
 #endif

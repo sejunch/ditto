@@ -1,3 +1,9 @@
 root:x:0:
+disk:x:6:
 tty:x:5:
+audio:x:29:user
+video:x:44:user
+input:x:101:user
+render:x:102:user
+user:x:1000:
 nogroup:x:65534:

@@ -256,6 +256,7 @@ static void kill_one(struct task *t, void *arg)
     struct kill_all *k = arg;
     if (!t->group || !task_is_leader(t) || t->tgid == 1 || t->tgid == k->self) return;
     if (t->state == TASK_ZOMBIE || t->state == TASK_DEAD) return;
+    if (!may_signal(t, k->sig)) return;
     if (k->sig == 0 || send_signal_group(t, k->sig, k->info) == 0) k->sent++;
 }
 
@@ -269,6 +270,7 @@ int64_t sys_kill(int pid, int sig)
         struct task *t = task_by_tid(pid);
         int r;
         if (!t || !t->group || t->state == TASK_DEAD) r = -ESRCH;
+        else if (!may_signal(t, sig)) r = -EPERM;
         else if (sig == 0) r = 0;
         else r = send_signal_group(t, sig, &info);
         spin_unlock_irqrestore(&tasklist_lock, f);
@@ -303,6 +305,7 @@ int64_t sys_rt_sigqueueinfo(int tgid, int sig, const struct ksiginfo *uinfo)
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
     struct task *t = task_by_tid(tgid);
     if (!t || !t->group || t->state == TASK_DEAD) r = -ESRCH;
+    else if (!may_signal(t, sig)) r = -EPERM;
     else r = sig ? send_signal_group(t, sig, &info) : 0;
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
@@ -317,6 +320,7 @@ int64_t sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const struct ksiginfo 
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
     struct task *t = task_by_tid(tid);
     if (!t || !t->group || t->state == TASK_DEAD || t->tgid != tgid) r = -ESRCH;
+    else if (!may_signal(t, sig)) r = -EPERM;
     else r = sig ? send_signal_task(t, sig, &info) : 0;
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
@@ -398,6 +402,7 @@ int64_t sys_tgkill(int tgid, int tid, int sig)
     struct task *t = task_by_tid(tid);
     int r;
     if (!t || !t->group || t->state == TASK_DEAD || (tgid > 0 && t->tgid != tgid)) r = -ESRCH;
+    else if (!may_signal(t, sig)) r = -EPERM;
     else r = sig ? send_signal_task(t, sig, &info) : 0;
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
@@ -868,6 +873,7 @@ int64_t sys_uname(struct utsname_k *ubuf)
 
 static int64_t set_name(bool domain, const char *usrc, int len)
 {
+    if (current->group->cred.euid != 0) return -EPERM;
     if (len < 0 || len > UTS_LEN) return -EINVAL;
     char k[UTS_LEN + 1];
     if (copy_from_user(k, usrc, (size_t)len)) return -EFAULT;

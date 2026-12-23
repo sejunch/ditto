@@ -859,11 +859,38 @@ static int mount_main(int argc, char **argv)
     return 0;
 }
 
+/* chroot --user=NAME: become NAME (a name or uid in the new root's
+ * /etc/passwd) with its group and the groups /etc/group lists it in, as
+ * login does; a terminal on standard input that root owns becomes the
+ * user's, so programs that open their terminal by name may. */
+static void become(const char *who)
+{
+    char *end;
+    unsigned long n = strtoul(who, &end, 10);
+    struct passwd *pw = *end || !*who ? getpwnam(who) : getpwuid((uid_t)n);
+    if (!pw) diee(125, TR("%s라는 사용자가 없습니다", "no user %s"), who);
+    uid_t uid = pw->pw_uid;
+    gid_t gid = pw->pw_gid;
+    struct stat st;
+    if (isatty(0) && fstat(0, &st) == 0 && st.st_uid == 0 && uid != 0) {
+        if (fchown(0, uid, (gid_t)-1) < 0) { /* the user goes on without it */ }
+    }
+    if (initgroups(pw->pw_name, gid) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
+        diee(125, TR("%s가 될 수 없습니다", "cannot become %s"), who);
+}
+
 static int chroot_main(int argc, char **argv)
 {
+    const char *user = NULL;
+    if (argc > 1 && !strncmp(argv[1], "--user=", 7)) {
+        user = argv[1] + 7;
+        argv++;
+        argc--;
+    }
     if (argc < 2) usage();
     if (chroot(argv[1]) < 0) diee(125, TR("%s를 루트로 삼을 수 없습니다", "cannot change root to %s"), argv[1]);
     if (chdir("/") < 0) diee(125, "/");
+    if (user) become(user);
     char *sh[] = { getenv("SHELL") ? getenv("SHELL") : "/bin/sh", "-i", NULL };
     char **cmd = argc > 2 ? argv + 2 : sh;
     execvp(cmd[0], cmd);
@@ -1267,10 +1294,11 @@ const struct command sys_commands[] = {
     { "mount", mount_main, "[-t 종류] [-o 옵션] [-r] [원본 위치]",
       "파일 시스템을 붙이거나, 붙어 있는 목록을 보여 줍니다.\n  mount -t tmpfs tmpfs /mnt    -o ro,nosuid 같은 옵션    -r  읽기 전용",
       "Mount a file system, or list mounts.\n  -t type  -o options  -r read only" },
-    { "chroot", chroot_main, "디렉터리 [명령 [인자...]]",
+    { "chroot", chroot_main, "[--user=사용자] 디렉터리 [명령 [인자...]]",
       "디렉터리를 루트(/)로 삼아 명령을 실행합니다. 명령이 없으면 셸을 띄웁니다.\n"
+      "  --user=사용자  그 안의 /etc/passwd에 있는 사용자(와 그룹)로 실행\n"
       "  예: 리눅스 프로그램 디스크를 /mnt에 붙인 뒤 chroot /mnt /bin/bash",
-      "Run a command with DIR as the root directory (default: a shell)." },
+      "Run a command with DIR as the root directory (default: a shell).\n  --user=NAME  as that user of DIR's /etc/passwd" },
     { "umount", umount_main, "[-l] 위치...", "붙어 있는 파일 시스템을 뗍니다.\n  -l  쓰는 프로그램이 있어도 지금 떼기 (그들이 끝나면 정리)",
       "Unmount file systems.\n  -l lazy detach" },
     { "df", df_main, "[-hTa] [경로...]", "파일 시스템별 남은 공간을 보여 줍니다.\n  -h  K, M, G로    -T  종류도    -a  크기가 0인 것도",

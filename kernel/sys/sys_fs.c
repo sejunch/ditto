@@ -168,7 +168,7 @@ int64_t sys_openat(int dirfd, const char *upath, uint32_t flags, uint32_t mode)
     int r = patharg_get(&pa, dirfd, upath, false);
     if (r) return r;
     struct file *f;
-    r = vfs_open_at(pa.base, pa.path, flags & ~O_CLOEXEC, mode, &f);
+    r = vfs_open_at(pa.base, pa.path, flags & ~(O_CLOEXEC | O_KEXEC), mode, &f);
     patharg_put(&pa);
     if (r) return r;
     r = fd_install(current->files, f, 0, flags & O_CLOEXEC);
@@ -336,9 +336,13 @@ int64_t sys_faccessat2(int dirfd, const char *upath, int mode, int flags)
     struct dentry *d;
     int how = lookup_for_stat(dirfd, upath, flags & ~0x200, &ino, &d);
     if (how < 0) return how;
+    /* access() asks with the real ids (a set-user-id program checking
+     * for its caller); AT_EACCESS with the effective ones. */
+    const struct cred *me = caller_cred();
+    struct cred as = me ? *me : (struct cred){ 0 };
+    if (me && !(flags & 0x200)) { as.fsuid = me->uid; as.fsgid = me->gid; }
     int r = 0;
-    /* Everyone is root for now: only execute needs a permission bit. */
-    if ((mode & X_OK) && !S_ISDIR(ino->mode) && !(ino->mode & 0111)) r = -EACCES;
+    if (mode && me) r = inode_permission_cred(&as, ino, mode & 7);
     stat_release(d, ino, how);
     return r;
 }
@@ -364,7 +368,8 @@ int64_t sys_getcwd(char *ubuf, uint64_t size)
 static int set_dir(struct dentry *d, bool root)
 {
     if (!S_ISDIR(d->inode->mode)) { dput(d); return -ENOTDIR; }
-    if (!(d->inode->mode & 0111)) { dput(d); return -EACCES; }
+    int r = inode_permission(d->inode, MAY_EXEC);
+    if (r) { dput(d); return r; }
     fs_ctx_set_dir(current->fs, root, d);
     return 0;
 }
@@ -391,6 +396,7 @@ int64_t sys_fchdir(int fd)
 
 int64_t sys_chroot(const char *upath)
 {
+    if (!capable()) return -EPERM;
     struct patharg pa;
     int r = patharg_get(&pa, AT_FDCWD, upath, false);
     if (r) return r;
@@ -421,6 +427,7 @@ int64_t sys_mknodat(int dirfd, const char *upath, uint32_t mode, uint32_t dev)
     if (type == 0) mode |= S_IFREG;
     else if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO &&
              type != S_IFSOCK) return -EINVAL;
+    if ((type == S_IFCHR || type == S_IFBLK) && !capable()) return -EPERM;
     struct patharg pa;
     int r = patharg_get(&pa, dirfd, upath, false);
     if (r) return r;
@@ -705,6 +712,7 @@ int64_t sys_truncate(const char *upath, int64_t len)
     if (r) return r;
     if (S_ISDIR(d->inode->mode)) r = -EISDIR;
     else if (!S_ISREG(d->inode->mode)) r = -EINVAL;
+    else if ((r = inode_permission(d->inode, MAY_WRITE))) ;
     else r = vfs_truncate(d->inode, (uint64_t)len);
     if (r == 0) fsnotify_dentry(d, IN_MODIFY);
     dput(d);
@@ -757,6 +765,11 @@ static void attrib_changed(struct dentry *d, struct inode *ino)
 static int set_mode(struct inode *ino, uint32_t mode)
 {
     if (on_readonly(ino)) return -EROFS;
+    /* Only the owner (or root) changes a mode; set-group-id on a file
+     * whose group the caller is not in is dropped, as on Linux. */
+    if (!owner_or_capable(ino)) return -EPERM;
+    const struct cred *c = caller_cred();
+    if (c && c->fsuid != 0 && !S_ISDIR(ino->mode) && !cred_in_group(c, ino->gid)) mode &= ~(uint32_t)S_ISGID;
     mutex_lock(&ino->lock);
     ino->mode = (ino->mode & S_IFMT) | (mode & 07777);
     mutex_unlock(&ino->lock);
@@ -806,9 +819,23 @@ int64_t sys_fchmodat2(int dirfd, const char *upath, uint32_t mode, int flags)
 static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
 {
     if (on_readonly(ino)) return -EROFS;
+    /* Root gives files away; an owner may only move one to a group of
+     * its own.  A new owner or group takes set-user-id and set-group-id
+     * off a file, as on Linux. */
+    const struct cred *c = caller_cred();
+    if (c && c->fsuid != 0 && !(ino->sb && ino->sb->no_owners)) {
+        if (uid != (uint32_t)-1 && uid != ino->uid) return -EPERM;
+        if (c->fsuid != ino->uid && (uid != (uint32_t)-1 || gid != (uint32_t)-1)) return -EPERM;
+        if (gid != (uint32_t)-1 && gid != ino->gid && !cred_in_group(c, gid)) return -EPERM;
+    }
     mutex_lock(&ino->lock);
+    bool changed = (uid != (uint32_t)-1 && uid != ino->uid) || (gid != (uint32_t)-1 && gid != ino->gid);
     if (uid != (uint32_t)-1) ino->uid = uid;
     if (gid != (uint32_t)-1) ino->gid = gid;
+    if (changed && !S_ISDIR(ino->mode)) {
+        ino->mode &= ~(uint32_t)S_ISUID;
+        if (ino->mode & 0010) ino->mode &= ~(uint32_t)S_ISGID;
+    }
     mutex_unlock(&ino->lock);
     inode_touch(ino, false, true);
     return 0;
@@ -880,6 +907,14 @@ static int64_t do_utimens(int dirfd, const char *upath, struct timespec_k *tsin,
         if (how < 0) return how;
     }
     if (on_readonly(ino)) { stat_release(d, ino, how); return -EROFS; }
+    /* Times of one's choosing are the owner's to set; "now" also anyone
+     * who may write the file. */
+    bool to_now = !tsin || ((tsin[0].nsec == UTIME_NOW || tsin[0].nsec == UTIME_OMIT) &&
+                            (tsin[1].nsec == UTIME_NOW || tsin[1].nsec == UTIME_OMIT));
+    if (!owner_or_capable(ino)) {
+        int pr = to_now ? inode_permission(ino, MAY_WRITE) : -EPERM;
+        if (pr) { stat_release(d, ino, how); return pr; }
+    }
     mutex_lock(&ino->lock);
     if (ts[0].nsec != UTIME_OMIT) { ino->atime = ts[0].sec; ino->atime_ns = (uint32_t)ts[0].nsec; }
     if (ts[1].nsec != UTIME_OMIT) { ino->mtime = ts[1].sec; ino->mtime_ns = (uint32_t)ts[1].nsec; }
@@ -996,6 +1031,7 @@ int64_t sys_fstatfs(int fd, struct statfs_k *ubuf)
 int64_t sys_mount(const char *usource, const char *utarget, const char *utype, uint64_t flags,
                   const void *data)
 {
+    if (!capable()) return -EPERM;
     char src[64] = "none", type[32];
     if (usource && strncpy_from_user(src, usource, sizeof src) < 0) return -EFAULT;
     src[sizeof src - 1] = 0;

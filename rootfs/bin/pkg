@@ -30,7 +30,15 @@ install)
     if [ ! -s "$R/var/lib/apt/lists/lock" ] && [ -z "$(ls $R/var/lib/apt/lists 2>/dev/null | grep -v -e lock -e partial)" ]; then
         run apt-get -q update
     fi
-    run apt-get -y -q install "$@" ;;
+    run apt-get -y -q install "$@"
+    # X programs (Steam's client) need an X server: Xwayland, which dwl
+    # starts when one connects.  It comes along once X's library is there.
+    if [ ! -x "$R/usr/bin/Xwayland" ] &&
+        chroot "$R" /usr/bin/dpkg-query -W -f '${Status}\n' libx11-6 2>/dev/null | grep -q "ok installed" &&
+        chroot "$R" /usr/bin/env -i $ENV apt-cache show xwayland > /dev/null 2>&1; then
+        echo "X 프로그램이 창을 열 수 있도록 Xwayland도 깝니다."
+        run apt-get -y -q install xwayland
+    fi ;;
 remove)
     shift
     run apt-get -y -q remove "$@" ;;

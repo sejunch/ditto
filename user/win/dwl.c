@@ -33,13 +33,23 @@
  * .set_cursor) are not shown: dwin's arrow stays.
  * The clipboard works between Wayland programs (data sources, offers,
  * transfers through the program's own pipe); no drag and drop yet.
+ * X programs: dwl listens on X's display :0 next to its Wayland socket
+ * (ROOT/tmp/.X11-unix/X0 for ROOT/tmp/wayland-0) and starts ROOT's Xwayland,
+ * rootless, as uid 1000, when an X program connects; xwm.c is the X window
+ * manager, and each X window's wl_surface becomes a Ditto window (menus and
+ * tooltips are drawn into the window they belong to).
  *
  * SPDX-License-Identifier: MIT
  */
 #include "dwin.h"
+#include "xwm.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +58,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -114,6 +125,8 @@ struct surface {
     int gx, gy, gw, gh;             /* xdg window geometry (gw 0: all of it): shadows outside it are cut */
     int win_gx, win_gy;             /* where the window's (0, 0) is in the surface, as last shown */
     bool fitted;                    /* asked once to fit the screen */
+    uint32_t xwin;                  /* the X window it shows (Xwayland), 0 for none */
+    uint32_t xcolor;                /* DWL_DEBUG: the colour last reported at its middle */
 };
 
 /* A region: only whether anything was added (input regions: all or nothing). */
@@ -141,6 +154,7 @@ struct client {
     uint32_t offer_id;              /* the clipboard offer we made it (a server id), 0 none */
     uint32_t next_server_id;
     bool dead;
+    bool xwayland;                  /* the Xwayland we started: its surfaces show X windows */
 };
 
 /* The clipboard: the data source of the last set_selection. */
@@ -154,6 +168,7 @@ static struct { struct client *c; uint32_t id; struct source *src; } selection;
 static struct client *clients[MAX_CLIENTS];
 static int listen_fd = -1;
 static uint32_t next_serial = 1;
+static bool debug;                  /* DWL_DEBUG: more to stderr, for the tests */
 static int screen_w = 1024, screen_h = 768;
 
 /* The XKB keymap programs get with the keyboard (a US layout compiled by
@@ -485,6 +500,13 @@ static void send_configure(struct surface *s, int w, int h, bool active)
     msg_send(c, &m);
 }
 
+/* The size Ditto wants a toplevel at: a configure for Wayland, ConfigureWindow for X. */
+static void ask_size(struct surface *s, int w, int h)
+{
+    if (s->xwin) xwm_resize(s->xwin, w, h);
+    else send_configure(s, w, h, true);
+}
+
 /* Copy the damaged part of the buffer into the surface's own picture. */
 static void store(struct surface *s, struct buffer *b, int x0, int y0, int x1, int y1)
 {
@@ -545,7 +567,7 @@ static void draw_kid(surface *pic, struct surface *k, int ox, int oy)
 static void present(struct surface *s, int x0, int y0, int x1, int y1)
 {
     struct client *c = s->c;
-    if (!s->toplevel) return;
+    if (!s->toplevel && !s->xwin) return;
     if (!s->img) {
         if (s->win) { dw_destroy(s->win); s->win = NULL; }
         return;
@@ -568,19 +590,25 @@ static void present(struct surface *s, int x0, int y0, int x1, int y1)
     }
     bool all = s->nkids > 0;
     if (!s->win) {
-        s->win = dw_create(ww, wh, s->title[0] ? s->title : "Wayland", 0);
+        const char *name = s->title[0] ? s->title : s->xwin ? "X" : "Wayland";
+        struct xwm_info xi;
+        /* an X window of its own place (a splash, a menu with no owner): there */
+        if (s->xwin && xwm_info(s->xwin, &xi) && xi.popup)
+            s->win = dw_create_at(xi.x, xi.y, ww, wh, name, 0);
+        else
+            s->win = dw_create(ww, wh, name, 0);
         if (!s->win) {
             post_error(c, s->id, 0, "dwl: no window");
             return;
         }
         s->win->user = s;
         all = true;
-        fprintf(stderr, "dwl: 창 \"%s\" %dx%d\n", s->title[0] ? s->title : "Wayland", ww, wh);
+        fprintf(stderr, s->xwin ? "dwl: X 창 \"%s\" %dx%d\n" : "dwl: 창 \"%s\" %dx%d\n", name, ww, wh);
         /* Bigger than the screen (Firefox's first guess on a small one): ask for a size that fits. */
         int fw = screen_w - 40, fh = screen_h - 44 - 32 - 40;
         if (!s->fitted && (ww > fw || wh > fh)) {
             s->fitted = true;
-            send_configure(s, ww > fw ? fw : ww, wh > fh ? fh : wh, true);
+            ask_size(s, ww > fw ? fw : ww, wh > fh ? fh : wh);
         }
         uint32_t out = find_output(c);
         if (out && !s->entered_output) {
@@ -607,6 +635,14 @@ static void present(struct surface *s, int x0, int y0, int x1, int y1)
                s->img + (size_t)(y + gy) * (size_t)s->iw + gx + x0, (size_t)(x1 - x0) * 4);
     for (int i = 0; i < s->nkids; i++) draw_kid(pic, s->kids[i], -gx, -gy);
     dw_damage(s->win, mkrect(x0, y0, x1 - x0, y1 - y0));
+    if (debug && s->xwin) {
+        /* for the tests: what the middle of an X window shows */
+        uint32_t mid = pic->px[(size_t)(pic->h / 2) * (size_t)pic->stride + (size_t)(pic->w / 2)] & 0xFFFFFF;
+        if (mid != s->xcolor) {
+            s->xcolor = mid;
+            fprintf(stderr, "dwl: X 창 \"%s\" 가운데 %06x\n", s->title, mid);
+        }
+    }
 }
 
 static void commit(struct surface *s)
@@ -934,6 +970,7 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             if (!s || a->bad || !new_obj(c, sid, T_SURFACE, o->version, s)) { free(s); return; }
             s->c = c;
             s->id = sid;
+            if (debug && c->xwayland) fprintf(stderr, "dwl: Xwayland 표면 %u\n", sid);
         } else if (op == 1) {               /* create_region */
             struct region *r = calloc(1, sizeof *r);
             if (!r) return;
@@ -1365,20 +1402,25 @@ static void read_client(struct client *c)
     c->inlen -= pos;
 }
 
-static void accept_client(void)
+static struct client *add_client(int fd)
 {
-    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (fd < 0) return;
     int slot = -1;
     for (int i = 0; i < MAX_CLIENTS && slot < 0; i++)
         if (!clients[i]) slot = i;
     struct client *c = slot >= 0 ? calloc(1, sizeof *c) : NULL;
-    if (!c) { close(fd); return; }
+    if (!c) { close(fd); return NULL; }
     int big = 1 << 20;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
     c->fd = fd;
     c->obj[1] = (struct obj){ T_DISPLAY, 1, NULL };
     clients[slot] = c;
+    return c;
+}
+
+static void accept_client(void)
+{
+    int fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd >= 0) add_client(fd);
 }
 
 /* ---- dwin's events ---- */
@@ -1507,19 +1549,283 @@ static void dwin_event(const dw_event *ev)
         ti_text(s->c, t, NULL);
         break;
     }
-    case DW_EV_FOCUS: key_focus(s, ev->u.focus.focused); break;
+    case DW_EV_FOCUS:
+        key_focus(s, ev->u.focus.focused);
+        if (s->xwin) xwm_focus(s->xwin, ev->u.focus.focused);
+        break;
     case DW_EV_RESIZE:
         /* the window's picture is already the new size (dwin.c); ask for a matching buffer */
-        send_configure(s, (int)ev->u.resize.w, (int)ev->u.resize.h, true);
+        ask_size(s, (int)ev->u.resize.w, (int)ev->u.resize.h);
         break;
     case DW_EV_CLOSE:
-        if (s->toplevel) {
+        if (s->xwin) {
+            xwm_close(s->xwin);
+        } else if (s->toplevel) {
             msg_start(&m, s->toplevel, 1);
             msg_send(s->c, &m);
         }
         break;
     default: break;
     }
+}
+
+/* ---- X programs: Xwayland, started when one connects ----
+ *
+ * dwl listens on X's socket for display :0 in the Linux programs' root
+ * (ROOT/tmp/.X11-unix/X0, the root being where the Wayland socket's /tmp
+ * is).  When an X program connects, dwl starts ROOT/usr/bin/Xwayland
+ * there, as the disk's user (uid 1000), rootless, with that listening
+ * socket, a Wayland connection of its own (WAYLAND_SOCKET) and a second
+ * socket for its window manager, xwm.c.  Xwayland then takes the
+ * program's connection.  Each X window Xwayland maps gets a wl_surface on
+ * that Wayland connection; xwm.c says which window it shows, and the
+ * surface becomes a Ditto window (a menu or tooltip is drawn into the
+ * window it belongs to, like a Wayland popup).  Xwayland draws into
+ * wl_shm buffers (-shm).  When Xwayland ends, the next X program starts
+ * another. */
+
+static char xroot[PATH_MAX];               /* where Xwayland runs ("" for none) */
+static int x_listen = -1;
+static pid_t x_pid;
+static struct client *xw;                  /* Xwayland's Wayland connection */
+static bool x_missing_said;
+/* WL_SURFACE_ID messages whose surface was not yet created */
+static struct { uint32_t win, sid; } x_pending[64];
+static int n_pending;
+
+static struct surface *x_surface_of(uint32_t win)
+{
+    if (!xw || !win) return NULL;
+    for (uint32_t i = 1; i < MAX_OBJS; i++)
+        if (xw->obj[i].type == T_SURFACE && ((struct surface *)xw->obj[i].p)->xwin == win) return xw->obj[i].p;
+    return NULL;
+}
+
+/* Where an X popup goes in the window of its owner: its place in X's
+ * coordinates less the owner's. */
+static void x_place(struct surface *s)
+{
+    struct xwm_info xi, pi;
+    struct surface *p = s->parent;
+    if (!p || !p->xwin || !xwm_info(s->xwin, &xi) || !xwm_info(p->xwin, &pi)) return;
+    s->sx = xi.x - pi.x;
+    s->sy = xi.y - pi.y;
+}
+
+static void x_attach(struct surface *s, uint32_t win)
+{
+    struct xwm_info xi;
+    if (!xwm_info(win, &xi)) return;
+    s->xwin = win;
+    snprintf(s->title, sizeof s->title, "%s", xi.title);
+    if (xi.popup) {
+        struct surface *p = x_surface_of(xi.parent);
+        while (p && p->parent) p = p->parent;
+        if (p && p != s && !s->parent && p->nkids < MAX_KIDS) {
+            s->parent = p;
+            p->kids[p->nkids++] = s;
+            x_place(s);
+            if (debug) fprintf(stderr, "dwl: X 팝업 0x%x, 0x%x 창의 (%d, %d)에\n", win, p->xwin, s->sx, s->sy);
+        }
+    }
+    struct surface *r = root_of(s);
+    if (r->img) present(r, 0, 0, r->iw, r->ih);
+}
+
+void dwl_x_surface(uint32_t win, uint32_t sid)
+{
+    struct obj *o = xw ? get(xw, sid, T_SURFACE) : NULL;
+    if (debug) fprintf(stderr, "dwl: X 창 0x%x은 표면 %u%s\n", win, sid, o ? "" : " (아직 없음)");
+    if (o) {
+        struct surface *old = x_surface_of(win);
+        if (old && old != o->p) old->xwin = 0;     /* mapped again: a new surface */
+        x_attach(o->p, win);
+        return;
+    }
+    if (n_pending < (int)(sizeof x_pending / sizeof x_pending[0]))
+        x_pending[n_pending++] = (typeof(x_pending[0])){ win, sid };
+}
+
+/* After Xwayland's requests: surfaces that were announced early. */
+static void x_retry_pending(void)
+{
+    int k = 0;
+    for (int i = 0; i < n_pending; i++) {
+        struct obj *o = xw ? get(xw, x_pending[i].sid, T_SURFACE) : NULL;
+        if (o && !((struct surface *)o->p)->xwin) x_attach(o->p, x_pending[i].win);
+        else if (xw) x_pending[k++] = x_pending[i];
+    }
+    n_pending = k;
+}
+
+void dwl_x_changed(uint32_t win)
+{
+    struct surface *s = x_surface_of(win);
+    struct xwm_info xi;
+    if (!s || !xwm_info(win, &xi)) return;
+    if (strcmp(s->title, xi.title)) {
+        snprintf(s->title, sizeof s->title, "%s", xi.title);
+        if (s->win) dw_set_title(s->win, s->title);
+    }
+    if (s->parent) x_place(s);
+    for (int i = 0; i < s->nkids; i++) x_place(s->kids[i]);
+    struct surface *r = root_of(s);
+    if (r->img && (s->parent || s->nkids)) present(r, 0, 0, r->iw, r->ih);
+}
+
+void dwl_x_gone(uint32_t win)
+{
+    int k = 0;
+    for (int i = 0; i < n_pending; i++)
+        if (x_pending[i].win != win) x_pending[k++] = x_pending[i];
+    n_pending = k;
+    struct surface *s = x_surface_of(win);
+    if (!s) return;
+    unparent(s);
+    if (s->win) { dw_destroy(s->win); s->win = NULL; }
+    if (xw && xw->key_focus == s->id) key_focus(s, false);
+    s->xwin = 0;
+}
+
+/* xwm.c waits for X's answers; meanwhile Xwayland's Wayland requests are
+ * served, which is what it may be waiting for. */
+void dwl_serve_xwayland(int timeout_ms)
+{
+    if (!xw || xw->dead) return;
+    struct pollfd p = { xw->fd, POLLIN, 0 };
+    if (poll(&p, 1, timeout_ms) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+        read_client(xw);
+        x_retry_pending();
+    }
+}
+
+static void x_socket(const char *wl_path)
+{
+    /* ROOT/tmp/wayland-0: X's socket goes in ROOT/tmp too */
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", wl_path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;                                 /* ROOT/tmp */
+    char *t = strrchr(dir, '/');
+    if (!t || strcmp(t, "/tmp")) return;
+    snprintf(xroot, sizeof xroot, "%.*s", (int)(t - dir), dir);
+    char xdir[PATH_MAX + 16], sock[PATH_MAX + 32], lock[PATH_MAX + 16];
+    snprintf(xdir, sizeof xdir, "%s/.X11-unix", dir);
+    snprintf(sock, sizeof sock, "%s/X0", xdir);
+    snprintf(lock, sizeof lock, "%s/.X0-lock", dir);
+    mkdir(xdir, 01777);
+    chmod(xdir, 01777);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (strlen(sock) >= sizeof a.sun_path) { xroot[0] = 0; return; }
+    strcpy(a.sun_path, sock);
+    /* another X server on :0 keeps it */
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (probe >= 0 && connect(probe, (struct sockaddr *)&a, sizeof a) == 0) {
+        close(probe);
+        fprintf(stderr, "dwl: X 디스플레이 :0은 다른 X 서버가 씁니다\n");
+        xroot[0] = 0;
+        return;
+    }
+    if (probe >= 0) close(probe);
+    unlink(sock);
+    x_listen = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (x_listen < 0 || bind(x_listen, (struct sockaddr *)&a, sizeof a) < 0 || listen(x_listen, 16) < 0) {
+        perror(sock);
+        if (x_listen >= 0) close(x_listen);
+        x_listen = -1;
+        xroot[0] = 0;
+        return;
+    }
+    chmod(sock, 0777);
+    /* the lock other X servers look at before they take :0 */
+    FILE *f = fopen(lock, "w");
+    if (f) {
+        fprintf(f, "%10d\n", (int)getpid());
+        fclose(f);
+        chmod(lock, 0444);
+    }
+    fprintf(stderr, "dwl: X 디스플레이 :0 준비됨 (%s, Xwayland는 X 프로그램이 오면)\n", sock);
+}
+
+static void x_start(void)
+{
+    char exe[PATH_MAX + 32];
+    snprintf(exe, sizeof exe, "%s/usr/bin/Xwayland", xroot);
+    if (access(exe, X_OK) != 0) {
+        /* no X server to give it: the program hears so at once */
+        int fd = accept4(x_listen, NULL, NULL, SOCK_CLOEXEC);
+        if (fd >= 0) close(fd);
+        if (!x_missing_said) {
+            fprintf(stderr, "dwl: X 프로그램이 왔지만 Xwayland가 없습니다 (pkg install xwayland)\n");
+            x_missing_said = true;
+        }
+        return;
+    }
+    int wl[2], wm[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, wl) < 0) return;
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, wm) < 0) { close(wl[0]); close(wl[1]); return; }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(wl[0]); close(wl[1]); close(wm[0]); close(wm[1]);
+        return;
+    }
+    if (pid == 0) {
+        setsid();
+        fcntl(wl[1], F_SETFD, 0);
+        fcntl(wm[1], F_SETFD, 0);
+        fcntl(x_listen, F_SETFD, 0);
+        int fl = fcntl(x_listen, F_GETFL);
+        fcntl(x_listen, F_SETFL, fl & ~O_NONBLOCK);
+        if (xroot[0] && (chroot(xroot) < 0 || chdir("/") < 0)) _exit(126);
+        /* the disk's user, as the programs it serves */
+        struct passwd *pw = getpwuid(1000);
+        const char *home = "/", *rt = "/tmp";
+        if (pw) {
+            if (initgroups(pw->pw_name, pw->pw_gid) < 0 || setgid(pw->pw_gid) < 0 || setuid(pw->pw_uid) < 0) _exit(126);
+            home = pw->pw_dir;
+            if (access("/run/user/1000", W_OK) == 0) rt = "/run/user/1000";
+        }
+        char ws[16], lf[16], wf[16];
+        snprintf(ws, sizeof ws, "%d", wl[1]);
+        snprintf(lf, sizeof lf, "%d", x_listen);
+        snprintf(wf, sizeof wf, "%d", wm[1]);
+        clearenv();
+        setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1);
+        setenv("HOME", home, 1);
+        setenv("XDG_RUNTIME_DIR", rt, 1);
+        setenv("WAYLAND_SOCKET", ws, 1);
+        execl("/usr/bin/Xwayland", "Xwayland", ":0", "-rootless", "-shm", "-nolock", "-listenfd", lf,
+              "-wm", wf, (char *)NULL);
+        _exit(127);
+    }
+    close(wl[1]);
+    close(wm[1]);
+    fcntl(wl[0], F_SETFL, fcntl(wl[0], F_GETFL) | O_NONBLOCK);
+    xw = add_client(wl[0]);
+    if (!xw) { close(wm[0]); kill(pid, SIGTERM); return; }
+    xw->xwayland = true;
+    x_pid = pid;
+    fprintf(stderr, "dwl: Xwayland를 켭니다 (pid %d)\n", (int)pid);
+    if (!xwm_start(wm[0], screen_w, screen_h)) {
+        kill(pid, SIGTERM);
+        xw->dead = true;
+    }
+}
+
+/* Xwayland ended (or its connections did): ready for the next X program. */
+static void x_stopped(void)
+{
+    int st;
+    if (x_pid > 0 && waitpid(x_pid, &st, WNOHANG) == 0) {
+        kill(x_pid, SIGTERM);
+        waitpid(x_pid, &st, 0);
+    }
+    if (x_pid) fprintf(stderr, "dwl: Xwayland가 끝났습니다\n");
+    x_pid = 0;
+    xwm_stop();
+    if (xw) xw->dead = true;
+    n_pending = 0;
 }
 
 /* ---- main ---- */
@@ -1533,6 +1839,7 @@ int main(int argc, char **argv)
                "프로그램 쪽: WAYLAND_DISPLAY=소켓 경로\n");
         return 0;
     }
+    debug = getenv("DWL_DEBUG") != NULL;
     signal(SIGPIPE, SIG_IGN);
     if (dw_connect() < 0) {
         fprintf(stderr, "dwl: 창 시스템(dwin)에 연결하지 못했습니다\n");
@@ -1552,10 +1859,12 @@ int main(int argc, char **argv)
         perror(path);
         return 1;
     }
+    chmod(path, 0777);                  /* the disk's user connects too */
     fprintf(stderr, "dwl: Wayland 준비됨 (%s)\n", path);
+    x_socket(path);
 
     for (;;) {
-        struct pollfd p[2 + MAX_CLIENTS];
+        struct pollfd p[4 + MAX_CLIENTS];
         int idx[MAX_CLIENTS];
         int n = 0;
         p[n++] = (struct pollfd){ listen_fd, POLLIN, 0 };
@@ -1565,6 +1874,9 @@ int main(int argc, char **argv)
                 idx[n - 2] = i;
                 p[n++] = (struct pollfd){ clients[i]->fd, POLLIN, 0 };
             }
+        int nc = n, px = -1, pw = -1;
+        if (x_listen >= 0 && !x_pid) { px = n; p[n++] = (struct pollfd){ x_listen, POLLIN, 0 }; }
+        if (xwm_fd() >= 0) { pw = n; p[n++] = (struct pollfd){ xwm_fd(), POLLIN, 0 }; }
         int timeout = -1;
         uint64_t now = now_ns();
         if (nframes) {
@@ -1579,9 +1891,16 @@ int main(int argc, char **argv)
             while ((r = dw_poll(&ev)) > 0) dwin_event(&ev);
             if (r < 0) break;                       /* dwin is gone */
         }
-        for (int k = 2; k < n; k++) {
+        for (int k = 2; k < nc; k++) {
             struct client *c = clients[idx[k - 2]];
             if (p[k].revents & (POLLIN | POLLHUP | POLLERR)) read_client(c);
+        }
+        if (xw) x_retry_pending();
+        if (pw >= 0 && (p[pw].revents & (POLLIN | POLLHUP | POLLERR)) && !xwm_dispatch()) x_stopped();
+        if (px >= 0 && (p[px].revents & POLLIN)) x_start();
+        if (x_pid > 0) {
+            int st;
+            if (waitpid(x_pid, &st, WNOHANG) == x_pid) { x_pid = -1; x_stopped(); }
         }
         now = now_ns();
         if (nframes && now >= next_tick) {
@@ -1599,6 +1918,10 @@ int main(int argc, char **argv)
         }
         for (int i = 0; i < MAX_CLIENTS; i++)
             if (clients[i] && clients[i]->dead) {
+                if (clients[i] == xw) {
+                    if (x_pid) x_stopped();
+                    xw = NULL;
+                }
                 client_free(clients[i]);
                 clients[i] = NULL;
             }

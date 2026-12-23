@@ -166,6 +166,7 @@ void sighand_reset_for_exec(struct sighand *h);
 int send_signal_task(struct task *t, int sig, const struct ksiginfo *info);  /* one thread */
 int send_signal_group(struct task *t, int sig, const struct ksiginfo *info); /* its process */
 int kill_pgrp(int pgid, int sig, const struct ksiginfo *info);
+bool may_signal(struct task *t, int sig);  /* the caller may send t sig (Linux's rule) */
 /* A fault in user mode: deliver now, even if blocked or ignored. */
 void force_sig_fault(int sig, int code, uint64_t addr);
 
@@ -173,6 +174,10 @@ bool signal_pending(struct task *t);
 /* Run default actions and set up handlers before returning to user mode. */
 void signal_deliver(struct trap_frame *f);
 int64_t sys_rt_sigreturn(struct trap_frame *f);
+/* i386 programs (signal.c): their sigreturns, and siginfo in their layout. */
+int64_t sys_ia32_sigreturn(struct trap_frame *f);
+int64_t sys_ia32_rt_sigreturn(struct trap_frame *f);
+void siginfo_to32(const struct ksiginfo *k, uint8_t out[128]);
 
 /* Change the blocked mask (SIGKILL/SIGSTOP can never be blocked). */
 void set_blocked(sigset_t mask);

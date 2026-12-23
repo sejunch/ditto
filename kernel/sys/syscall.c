@@ -149,3 +149,18 @@ done:
     trap_exit_to_user(f);
     if (t->rr) rr_exit_point(t, false);
 }
+
+/* A 64-bit system call by number, for the i386 layer (sys_ia32.c): the
+ * same handlers, with the arguments it has made ready.  t->sysno is set
+ * as for a call of the program's own. */
+int64_t syscall_native(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+{
+    syscall_fn fn = nr < NR_SYSCALLS ? table[nr] : NULL;
+    if (!fn) return -ENOSYS;
+    struct task *t = current;
+    int32_t was = t->sysno;
+    t->sysno = (int32_t)nr;
+    int64_t r = fn(a, b, c, d, e, f);
+    t->sysno = was;
+    return r;
+}

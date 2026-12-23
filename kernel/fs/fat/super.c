@@ -376,6 +376,7 @@ static int fat_mount(const char *source, const void *data, uint32_t flags, struc
     sb->readonly = ro;
     sb->exact_blocks = true;
     sb->fold_case = true;
+    sb->no_owners = true;           /* everyone is the owner (perm.c) */
     fs->sb = sb;
 
     fat_lock(fs);

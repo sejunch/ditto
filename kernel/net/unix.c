@@ -234,6 +234,11 @@ static int lookup_addr(const void *addr, int len, int type, struct unix_sock **o
         dput(d);
         return -ECONNREFUSED;
     }
+    /* Connecting is writing to the socket file (Linux). */
+    if (inode_permission(ino, MAY_WRITE)) {
+        dput(d);
+        return -EACCES;
+    }
     bool wrong = false;
     struct unix_sock *u = find_ino(ino, type, &wrong);
     dput(d);

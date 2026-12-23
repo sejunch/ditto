@@ -13,6 +13,7 @@
 #include <kernel/slab.h>
 #include <kernel/syscall.h>
 #include <kernel/uaccess.h>
+#include <kernel/vm.h>
 #include <kernel/wait.h>
 #include <arch/cpu.h>
 #include <arch/fpu.h>
@@ -292,6 +293,19 @@ int send_signal_group(struct task *t, int sig, const struct ksiginfo *info)
     return r;
 }
 
+/* Linux's rule for who may signal whom: root anyone; others a process
+ * whose real or saved user id is their real or effective one; SIGCONT
+ * anyone in the same session. */
+bool may_signal(struct task *t, int sig)
+{
+    struct tgroup *me = current ? current->group : NULL;
+    if (!me || !t->group || me == t->group) return true;
+    const struct cred *a = &me->cred, *b = &t->group->cred;
+    if (a->euid == 0) return true;
+    if (a->euid == b->uid || a->euid == b->suid || a->uid == b->uid || a->uid == b->suid) return true;
+    return sig == SIGCONT && t->group->sid == me->sid;
+}
+
 struct pgrp_kill { int pgid, sig, sent, err; const struct ksiginfo *info; };
 
 static void kill_one_in_pgrp(struct task *t, void *arg)
@@ -299,6 +313,8 @@ static void kill_one_in_pgrp(struct task *t, void *arg)
     struct pgrp_kill *k = arg;
     if (!t->group || !task_is_leader(t) || t->group->pgid != k->pgid) return;
     if (t->state == TASK_ZOMBIE || t->state == TASK_DEAD) return;
+    /* the kernel's own signals (the terminal's) come without info */
+    if (k->info && !may_signal(t, k->sig)) { k->err = -EPERM; return; }
     int r = send_signal_group(t, k->sig, k->info);
     if (r == 0) k->sent++;
     else k->err = r;
@@ -524,6 +540,9 @@ static bool setup_frame(int sig, struct ksiginfo *info, struct k_sigaction *ka,
 
 /* Decide what an interrupted system call returns, now that we know
  * whether a handler runs (ka) or not (NULL). */
+static bool setup_frame32(int sig, struct ksiginfo *info, struct k_sigaction *ka,
+                          struct trap_frame *f, sigset_t oldmask);
+
 static void syscall_restart(struct trap_frame *f, struct k_sigaction *ka)
 {
     if ((int64_t)f->error != -1) return;            /* not a syscall frame, or done */
@@ -546,8 +565,9 @@ static void syscall_restart(struct trap_frame *f, struct k_sigaction *ka)
         return;
     }
     if (restart) {
-        f->rax = r == -ERESTART_RESTARTBLOCK ? SYS_restart_syscall : f->vector;
-        f->rip -= 2;                                /* back onto the SYSCALL instruction */
+        /* i386 programs restart through number 0 */
+        f->rax = r == -ERESTART_RESTARTBLOCK ? (f->cs == SEL_UCODE32 ? 0 : SYS_restart_syscall) : f->vector;
+        f->rip -= 2;                                /* back onto SYSCALL (or int $0x80) */
     }
     f->error = (uint64_t)-2;                        /* handled */
 }
@@ -640,7 +660,9 @@ void signal_deliver(struct trap_frame *f)
         spin_unlock_irqrestore(&h->lock, fl);
 
         syscall_restart(f, &ka);
-        if (!(ka.flags & SA_RESTORER) || !setup_frame(sig, &info, &ka, f, old)) {
+        bool framed = t->mm && t->mm->ia32 ? setup_frame32(sig, &info, &ka, f, old)
+                                         : (ka.flags & SA_RESTORER) && setup_frame(sig, &info, &ka, f, old);
+        if (!framed) {
             force_sig_fault(SIGSEGV, SI_KERNEL, 0);
             continue;
         }
@@ -761,4 +783,265 @@ sigset_t signal_pending_set(void)
     sigset_t s = (t->pending.set | t->group->shared_pending.set) & t->blocked;
     spin_unlock_irqrestore(&t->sighand->lock, f);
     return s;
+}
+
+/* ---- i386 programs' signal frames ----
+ * Linux's ia32 frames: a handler gets the signal number (and with
+ * SA_SIGINFO the siginfo and ucontext) on the stack, returns into the
+ * restorer (glibc's, or the two instructions kept in the frame) which
+ * calls sigreturn (119) or rt_sigreturn (173).  The FPU state follows the
+ * frame: Linux's 112-byte i387 header, then the FXSAVE/XSAVE image. */
+
+struct sigcontext32 {
+    uint16_t gs, gsh, fs, fsh, es, esh, ds, dsh;
+    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax;
+    uint32_t trapno, err, eip;
+    uint16_t cs, csh;
+    uint32_t eflags, esp_at_signal;
+    uint16_t ss, ssh;
+    uint32_t fpstate, oldmask, cr2;
+};
+_Static_assert(sizeof(struct sigcontext32) == 88, "sigcontext32");
+
+struct ucontext32 {
+    uint32_t uc_flags, uc_link;
+    uint32_t ss_sp;
+    int32_t ss_flags;
+    uint32_t ss_size;
+    struct sigcontext32 uc_mcontext;
+    uint32_t uc_sigmask[2];
+};
+
+struct rt_sigframe32 {
+    uint32_t pretcode;
+    int32_t sig;
+    uint32_t pinfo, puc;
+    uint8_t info[128];
+    struct ucontext32 uc;
+    uint8_t retcode[8];
+};
+
+struct sigframe32 {
+    uint32_t pretcode;
+    int32_t sig;
+    struct sigcontext32 sc;
+    uint8_t fpstate_unused[112];        /* where the old i387 state went */
+    uint32_t extramask;
+    uint8_t retcode[8];
+};
+
+#define FPSTATE32_HEADER 112
+
+/* siginfo in the i386 layout: the same 3 ints, then 32-bit fields. */
+void siginfo_to32(const struct ksiginfo *k, uint8_t out[128])
+{
+    memset(out, 0, 128);
+    int32_t h[3] = { k->si_signo, k->si_errno, k->si_code };
+    memcpy(out, h, 12);
+    int sig = k->si_signo;
+    uint32_t v[5] = { 0 };
+    int n = 0;
+    if (sig == SIGCHLD) {
+        v[0] = (uint32_t)k->chld.pid; v[1] = k->chld.uid; v[2] = (uint32_t)k->chld.status;
+        v[3] = (uint32_t)k->chld.utime; v[4] = (uint32_t)k->chld.stime;
+        n = 5;
+    } else if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) {
+        v[0] = (uint32_t)k->fault.addr;
+        n = 1;
+    } else if (sig == SIGIO) {
+        v[0] = (uint32_t)k->poll.band; v[1] = (uint32_t)k->poll.fd;
+        n = 2;
+    } else {
+        v[0] = (uint32_t)k->kill.pid; v[1] = k->kill.uid; v[2] = (uint32_t)k->kill.value;
+        n = 3;
+    }
+    memcpy(out + 12, v, (size_t)n * 4);
+}
+
+static bool fill_sc32(struct sigcontext32 *sc, const struct trap_frame *f, sigset_t oldmask,
+                      int sig, const struct ksiginfo *info, uint32_t fpaddr)
+{
+    struct task *t = current;
+    uint16_t ds, es, fs, gs;
+    __asm__ volatile("movw %%ds, %0\n\tmovw %%es, %1\n\tmovw %%fs, %2\n\tmovw %%gs, %3"
+                     : "=r"(ds), "=r"(es), "=r"(fs), "=r"(gs));
+    (void)t;
+    sc->gs = gs; sc->fs = fs; sc->es = es; sc->ds = ds;
+    sc->edi = (uint32_t)f->rdi; sc->esi = (uint32_t)f->rsi; sc->ebp = (uint32_t)f->rbp;
+    sc->esp = (uint32_t)f->rsp; sc->ebx = (uint32_t)f->rbx; sc->edx = (uint32_t)f->rdx;
+    sc->ecx = (uint32_t)f->rcx; sc->eax = (uint32_t)f->rax;
+    bool syscall_frame = (int64_t)f->error < 0;
+    sc->trapno = syscall_frame ? 0 : (uint32_t)f->vector;
+    sc->err = syscall_frame ? 0 : (uint32_t)f->error;
+    sc->eip = (uint32_t)f->rip;
+    sc->cs = (uint16_t)f->cs;
+    sc->eflags = (uint32_t)f->rflags;
+    sc->esp_at_signal = (uint32_t)f->rsp;
+    sc->ss = (uint16_t)f->ss;
+    sc->fpstate = fpaddr;
+    sc->oldmask = (uint32_t)oldmask;
+    sc->cr2 = (sig == SIGSEGV || sig == SIGBUS) ? (uint32_t)info->fault.addr : 0;
+    return true;
+}
+
+static bool setup_frame32(int sig, struct ksiginfo *info, struct k_sigaction *ka,
+                   struct trap_frame *f, sigset_t oldmask)
+{
+    struct task *t = current;
+    uint64_t sp = (uint32_t)f->rsp;
+    if ((ka->flags & SA_ONSTACK) && t->altstack_size && !(t->altstack_flags & SS_DISABLE) &&
+        !on_altstack(t, sp))
+        sp = t->altstack_sp + t->altstack_size;
+    bool rt = ka->flags & SA_SIGINFO;
+    /* the FPU state: header, then the image 64-byte aligned */
+    size_t fpsize = fpu_state_size();
+    bool xsave = fpu_xcr0() != 0;
+    size_t fpspace = fpsize + (xsave ? 4 : 0);
+    sp = (sp - fpspace) & ~63ULL;
+    uint64_t fximage = sp;
+    uint64_t fpaddr = sp - FPSTATE32_HEADER;
+    size_t fsize = rt ? sizeof(struct rt_sigframe32) : sizeof(struct sigframe32);
+    sp = ((fpaddr - fsize) & ~15ULL) - 4;          /* as after a call: (sp + 4) % 16 == 0 */
+    if (sp < 0x1000) return false;
+
+    void *fpbuf = fpu_buffer();
+    if (!fpbuf) return false;
+    fpu_save(fpbuf);
+    if (xsave) {
+        struct fpx_sw_bytes *sw = (struct fpx_sw_bytes *)((uint8_t *)fpbuf + 464);
+        memset(sw, 0, sizeof *sw);
+        sw->magic1 = FP_XSTATE_MAGIC1;
+        sw->extended_size = (uint32_t)fpspace;
+        sw->xfeatures = fpu_xcr0();
+        sw->xstate_size = (uint32_t)fpsize;
+    }
+    uint8_t header[FPSTATE32_HEADER] = { 0 };       /* the i387 part: magic 0 says FXSR follows */
+    /* restorer: glibc's, or "mov $nr, %eax; int $0x80" in the frame */
+    uint8_t code_rt[8] = { 0xb8, 173, 0, 0, 0, 0xcd, 0x80, 0 };
+    uint8_t code[8] = { 0x58, 0xb8, 119, 0, 0, 0, 0xcd, 0x80 };     /* pop %eax first */
+    bool ok;
+    if (rt) {
+        struct rt_sigframe32 *k = kzalloc(sizeof *k);
+        if (!k) { kfree(fpbuf); return false; }
+        k->sig = sig;
+        k->pinfo = (uint32_t)(sp + offsetof(struct rt_sigframe32, info));
+        k->puc = (uint32_t)(sp + offsetof(struct rt_sigframe32, uc));
+        siginfo_to32(info, k->info);
+        k->uc.uc_flags = xsave ? UC_FP_XSTATE : 0;
+        k->uc.ss_sp = (uint32_t)t->altstack_sp;
+        k->uc.ss_size = (uint32_t)t->altstack_size;
+        k->uc.ss_flags = t->altstack_size ? (on_altstack(t, f->rsp) ? SS_ONSTACK : 0) : SS_DISABLE;
+        fill_sc32(&k->uc.uc_mcontext, f, oldmask, sig, info, (uint32_t)fpaddr);
+        memcpy(k->uc.uc_sigmask, &oldmask, 8);
+        memcpy(k->retcode, code_rt, 8);
+        k->pretcode = (ka->flags & SA_RESTORER) ? (uint32_t)ka->restorer
+                                                : (uint32_t)(sp + offsetof(struct rt_sigframe32, retcode));
+        ok = copy_to_user((void *)sp, k, sizeof *k) == 0;
+        kfree(k);
+    } else {
+        struct sigframe32 *k = kzalloc(sizeof *k);
+        if (!k) { kfree(fpbuf); return false; }
+        k->sig = sig;
+        fill_sc32(&k->sc, f, oldmask, sig, info, (uint32_t)fpaddr);
+        k->extramask = (uint32_t)(oldmask >> 32);
+        memcpy(k->retcode, code, 8);
+        k->pretcode = (ka->flags & SA_RESTORER) ? (uint32_t)ka->restorer
+                                                : (uint32_t)(sp + offsetof(struct sigframe32, retcode));
+        ok = copy_to_user((void *)sp, k, sizeof *k) == 0;
+        kfree(k);
+    }
+    ok = ok && copy_to_user((void *)fpaddr, header, sizeof header) == 0 &&
+         copy_to_user((void *)fximage, fpbuf, fpsize) == 0;
+    if (ok && xsave) {
+        uint32_t m2 = FP_XSTATE_MAGIC2;
+        ok = copy_to_user((uint8_t *)fximage + fpsize, &m2, 4) == 0;
+    }
+    kfree(fpbuf);
+    if (!ok) return false;
+
+    f->rsp = sp;
+    f->rip = (uint32_t)ka->handler;
+    /* regparm(3) handlers find the arguments in eax, edx, ecx too (Linux) */
+    f->rax = (uint64_t)sig;
+    f->rdx = rt ? sp + offsetof(struct rt_sigframe32, info) : 0;
+    f->rcx = rt ? sp + offsetof(struct rt_sigframe32, uc) : 0;
+    f->cs = SEL_UCODE32;
+    f->ss = SEL_UDATA;
+    f->rflags &= ~(RFLAGS_TF | RFLAGS_DF | RFLAGS_RF | RFLAGS_AC);
+    f->error = 0;
+    __asm__ volatile("movw %w0, %%ds\n\tmovw %w0, %%es" :: "r"(SEL_UDATA));
+    void *clean = fpu_buffer();
+    if (clean) { fpu_state_init(clean); fpu_restore(clean); kfree(clean); }
+    return true;
+}
+
+static bool restore_sc32(struct trap_frame *f, const struct sigcontext32 *sc)
+{
+    f->rdi = sc->edi; f->rsi = sc->esi; f->rbp = sc->ebp; f->rsp = sc->esp;
+    f->rbx = sc->ebx; f->rdx = sc->edx; f->rcx = sc->ecx; f->rax = sc->eax;
+    f->rip = sc->eip;
+    f->rflags = (f->rflags & ~FIX_EFLAGS) | (sc->eflags & FIX_EFLAGS) | RFLAGS_IF;
+    f->cs = SEL_UCODE32;
+    f->ss = SEL_UDATA;
+    f->error = (uint64_t)-2;
+    /* GS and FS as the handler left them: TLS selectors, or none */
+    struct task *t = current;
+    uint16_t gs = sc->gs, fs = sc->fs;
+    if (gs && ((gs & 3) != 3 || tls_base(t, gs) == 0) && gs != SEL_UDATA) gs = t->user_gs;
+    if (gs != t->user_gs) {
+        set_user_gs(t, gs);
+        wrmsr(MSR_KERNEL_GS_BASE, gs ? tls_base(t, gs) : 0);
+    }
+    if (fs == 0 || fs == SEL_UDATA || ((fs & 3) == 3 && tls_base(t, fs))) {
+        t->user_fs = fs;
+        __asm__ volatile("movw %w0, %%fs" :: "r"(fs));
+    }
+    if (sc->fpstate) {
+        void *buf = fpu_buffer();
+        if (!buf) return false;
+        size_t n = fpu_state_size();
+        if (copy_from_user(buf, (void *)((uint64_t)sc->fpstate + FPSTATE32_HEADER), n)) { kfree(buf); return false; }
+        uint32_t *mxcsr = (uint32_t *)((uint8_t *)buf + 24);
+        *mxcsr &= 0xFFFF;
+        if (fpu_xcr0()) {
+            uint64_t *hdr = (uint64_t *)((uint8_t *)buf + 512);
+            hdr[0] &= fpu_xcr0();
+            for (int i = 1; i < 8; i++) hdr[i] = 0;
+            struct fpx_sw_bytes *sw = (struct fpx_sw_bytes *)((uint8_t *)buf + 464);
+            if (sw->magic1 != FP_XSTATE_MAGIC1) hdr[0] &= 3;
+        }
+        fpu_restore(buf);
+        kfree(buf);
+    }
+    return true;
+}
+
+int64_t sys_ia32_rt_sigreturn(struct trap_frame *f)
+{
+    uint64_t at = (uint32_t)f->rsp - 4;             /* the handler's ret took the return address */
+    struct rt_sigframe32 *k = kmalloc(sizeof *k);
+    if (!k || copy_from_user(k, (void *)at, sizeof *k) || !restore_sc32(f, &k->uc.uc_mcontext)) {
+        kfree(k);
+        force_sig_fault(SIGSEGV, SI_KERNEL, 0);
+        return 0;
+    }
+    sigset_t m;
+    memcpy(&m, k->uc.uc_sigmask, 8);
+    set_blocked(m);
+    kfree(k);
+    return (int64_t)f->rax;
+}
+
+int64_t sys_ia32_sigreturn(struct trap_frame *f)
+{
+    uint64_t at = (uint32_t)f->rsp - 8;             /* ret, and the restorer's pop of the number */
+    struct sigframe32 *k = kmalloc(sizeof *k);
+    if (!k || copy_from_user(k, (void *)at, sizeof *k) || !restore_sc32(f, &k->sc)) {
+        kfree(k);
+        force_sig_fault(SIGSEGV, SI_KERNEL, 0);
+        return 0;
+    }
+    set_blocked((sigset_t)k->sc.oldmask | (sigset_t)k->extramask << 32);
+    kfree(k);
+    return (int64_t)f->rax;
 }

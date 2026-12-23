@@ -128,6 +128,18 @@ int devfs_add(const char *name, uint32_t mode, uint64_t rdev)
     return vfs_mknod_exact(path, mode, rdev);
 }
 
+/* Give /dev/NAME a mode (permission bits) and a group, as udev would. */
+void devfs_set_owner(const char *name, uint32_t perm, uint32_t gid)
+{
+    char path[NAME_MAX + 8];
+    snprintf(path, sizeof path, "/dev/%s", name);
+    struct dentry *d;
+    if (vfs_lookup_at(vfs_root(), path, LOOKUP_NOPERM, &d, NULL)) return;
+    d->inode->mode = (d->inode->mode & S_IFMT) | (perm & 07777);
+    d->inode->gid = gid;
+    dput(d);
+}
+
 void devfs_init(void)
 {
     int r = vfs_mkdir_at(vfs_root(), "/dev", 0755);
@@ -143,4 +155,5 @@ void devfs_init(void)
         devfs_add(nodes[i].name, S_IFCHR | nodes[i].perm, MKDEV(MEM_MAJOR, nodes[i].minor));
     vfs_symlink_at(vfs_root(), "/proc/self/fd", "/dev/fd");
     vfs_mkdir_at(vfs_root(), "/dev/shm", 01777);
+    devfs_set_owner("shm", 01777, 0);        /* mkdir took the umask off */
 }

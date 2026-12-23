@@ -155,6 +155,10 @@ void proc_start_init(const char *path, char *const argv[], char *const envp[]);
 int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
                  uint64_t tls, struct trap_frame *f);
 /* execve from kernel strings or user pointers. */
+/* i386 programs (sys_ia32.c): a clone's TLS from a user_desc, and the
+ * thread's scratch area going with it. */
+int ia32_clone_tls(struct task *child, uint64_t udesc);
+void ia32_scratch_free(struct task *t, struct mm *mm);
 int do_execve(const char *path, char *const *argv, char *const *envp, bool user,
               struct trap_frame *f);
 /* exit of this thread; `status` is a wait status. */

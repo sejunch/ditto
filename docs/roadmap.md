@@ -118,8 +118,20 @@ Ray-Tracing Support For VMs".
   X 서버 없이 Ditto 창으로 뜹니다(`firefox` 명령의 기본). 한글은 dwin이 조합한
   글자를 text-input-v3로 넘겨 GTK 입력 칸에 들어갑니다. 커서 모양은 이름으로
   받아(cursor-shape-v1) dwin이 I자·손 모양을 그립니다. 클립보드는 Wayland
-  프로그램끼리 됩니다. 다음은 X 프로그램을 Xwayland로 옮기고, Ditto 자체
-  프로그램과 클립보드를 잇는 것입니다.
+  프로그램끼리 됩니다. 
+  *X 프로그램 (12월 23일):* 스팀의 클라이언트 같은 X 프로그램은 Xwayland로 뜹니다. dwl이
+  리눅스 프로그램 디스크 안의 X 디스플레이 `:0`(`/tmp/.X11-unix/X0`)에서 기다리다가 X
+  프로그램이 연결하면 디스크의 Xwayland를 디스크의 사용자로 켭니다(rootless, wl_shm 버퍼).
+  Xwayland가 창마다 내는 wl_surface가 Ditto 창이 되고, X 창 관리자는 dwl 안에 C로 직접
+  쓴 `user/win/xwm.c`입니다(X11 프로토콜을 직접 말함: Composite 리다이렉트, 창 올리기, WM_STATE,
+  제목, 초점, 닫기, 전체 화면 요청, 메뉴·툴팁 같은 override-redirect 창은 주인 창 안에).
+  `linux`와 시작 메뉴로 띄운 프로그램은 `DISPLAY=:0`을 받고, `pkg install`은 X 라이브러리가
+  깔린 디스크에 Xwayland가 없으면 같이 깝니다. `make check-xwayland`가 우분투의 xwayland
+  꾸러미를 넣은 디스크에서 직접 만든 X 프로그램(`tools/x11/xclient.c`)으로 창, 색, 초점,
+  팝업, 크기 바꾸기, 키 입력을 확인합니다(16/16, `XWAYLAND_DEBS`로 꾸러미를 줌). 아직:
+  X 창에 한글 입력(XIM 없음), X와 Wayland 사이 클립보드, 상대 포인터·포인터 잠금(게임),
+  화면 해상도 바꾸기 흉내(viewporter), GPU 가속(glamor). 다음은 Ditto 자체 프로그램과
+  클립보드를 잇는 것입니다.
 
   ![X 서버 없이 Wayland로 뜬 GTK 3 창](img/gtk-wayland.png)
 - **Claude Code:** 12월 23일에 Ditto에서 돕니다. 공식 Node.js 22와 npm의 Claude Code
@@ -147,6 +159,16 @@ Ray-Tracing Support For VMs".
   *12월 23일:* 따로 붙이던 리눅스 디스크(`linux.qcow2`)를 없애고, 그 파일을 Ditto 디스크의
   2번 파티션에 넣었습니다(마왕님 결정). 꾸러미는 `ditto.qcow2`(QEMU, 바뀐 대로 저장) 하나와
   USB용 `ditto-usb.img.xz`입니다. 깐 프로그램의 `.desktop`이 시작 메뉴 타일로 뜹니다.
+  같은 날 밤: 리눅스 프로그램은 보통 사용자(uid 1000, `user`)로 돕니다(스팀이 관리자로는
+  안 켜짐). 커널에 리눅스의 파일 권한 검사(주인·그룹·남의 rwx 비트, 보조 그룹, 경로의 모든
+  디렉터리 탐색 권한, /tmp의 sticky 비트, chmod·chown·시간 바꾸기는 주인만, 실제 id로 묻는
+  access, set-user-id 프로그램과 AT_SECURE, 신호를 보낼 권한, unix 소켓 연결 권한)가 들어갔고
+  (`user/tests/perms.c`), 사용자 계정은 리눅스 프로그램 디스크의 `/etc/passwd`·`group`·`shadow`와
+  `/home/user`, 부팅마다 새로 만드는 `/run/user/1000`입니다(`rootfs/lib/ditto/linux-user`).
+  `linux --root`가 관리자로 돌리고, 시작 메뉴의 프로그램도 사용자로 돕니다. 같이 고친 것:
+  apt의 꾸러미 캐시가 커지다 "Dynamic MMap ran out of room"으로 멈추던 것은 커널의 mremap이
+  MAP_SHARED 매핑을 옮기지 못해서였습니다(이제 페이지 표 항목째 옮김, `user/tests/mremap.c`).
+  캐시 시작 크기도 200MB로 두고(`98ditto-cache`), 32비트(i386) 꾸러미와 multiverse를 켰습니다.
 
 ## 장기 목표: 지금까지 나온 리눅스·윈도우 프로그램 전부 (12월 22일 마왕님 결정)
 
@@ -158,8 +180,18 @@ Ray-Tracing Support For VMs".
   `docs/compat.md`에 남깁니다. 고칠 순서는 막힌 이유가 많은 것부터 정합니다.
 - **리눅스:**
   - 64비트 syscall: 지금 245개. 시험에서 나온 빠진 호출과 잘못된 동작부터 채웁니다.
-  - 32비트(i386) 프로그램: `int 0x80`과 32비트 syscall 표, 32비트 ELF 적재, 32비트
-    신호 프레임. 스팀과 옛 게임이 필요로 합니다.
+  - 32비트(i386) 프로그램: 첫 단계가 들어갔습니다(12월 23일). 32비트 ELF 적재(정적,
+    동적, PIE, `ld-linux.so.2`), `int 0x80`과 리눅스 32비트 번호 표(`kernel/sys/sys_ia32.c`),
+    set_thread_area와 GS로 닿는 TLS, 스레드마다 자기 TLS 서술자(clone CLONE_SETTLS), 32비트
+    신호 프레임 두 가지(sigreturn, rt_sigreturn), 구조체가 다른 호출의 변환(stat64, statfs64,
+    timespec/timeval/rusage 32비트, sigaction, sigaltstack, iovec, msghdr와 SCM_RIGHTS,
+    socketcall, ipc의 공유 메모리, fcntl64 잠금, 두 레지스터로 나눈 64비트 오프셋).
+    시험: `user/tests32/ia32.c`(C 라이브러리 없는 32비트 프로그램, `make test`)와, 우분투의
+    i386 glibc 2.39로 정적 BusyBox와 동적 프로그램(스레드, TLS, malloc, 신호, fork·exec)이
+    돌았습니다. 남은 것: vDSO(지금은 없어서 glibc가 `int 0x80`으로 부름), 32비트 robust
+    futex 목록과 rseq(ENOSYS로 두면 glibc가 알아서 비켜 감), 세마포어·메시지 큐, ptrace,
+    16비트 옛 호출 일부와 옛 stat·getdents. 변환은 스레드마다 4GiB 위에 둔 64KiB 작업 영역을
+    거칩니다(프로그램은 못 보고 `/proc/self/maps`에도 안 나옴).
   - 아주 옛 바이너리(a.out, libc5)는 마지막에 봅니다.
   - namespaces·seccomp, `/proc`·`/sys` 항목, inotify·fanotify, io_uring은 시험에서
     필요한 순서대로.

@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-claude check-wayland check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: dist winrun check-claude check-xwayland check-wayland check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -75,7 +75,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES)
+TEST_NAMES := boottest linuxtest claudetest apttest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -129,6 +129,9 @@ USER_DEBUG  := $(shell [ "$(GCC_MAJOR)" -ge 16 ] 2>/dev/null && echo -g0 || echo
 USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 $(USER_DEBUG) -Wall -Wextra $(WERROR) -Wno-unused-parameter \
 	-Wno-sign-compare -Iuser/lib -Ikernel/include/uapi $(call cc-option,$(USER_CC),-fno-link-libatomic)
 USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
+# i386 test programs (user/tests32): freestanding, built by clang for i386.
+USER_TESTS32 := $(patsubst user/tests32/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests32/*.c)))
+USER_TESTS  += $(USER_TESTS32)
 USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
 USER_LIB_H  := $(wildcard user/lib/*.h)
 # Code shared by dsh and ditto-cmd (echo, printf, test).
@@ -346,7 +349,7 @@ $(BUILD)/user/win/dwin: $(BUILD)/user/win/server.o $(BUILD)/user/win/gfx.o $(BUI
 $(BUILD)/user/win/dterm: $(BUILD)/user/win/dterm.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o \
 	$(BUILD)/user/win/k/term.o $(BUILD)/user/win/k/utf8.o
 $(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
-$(BUILD)/user/win/dwl: $(BUILD)/user/win/dwl.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+$(BUILD)/user/win/dwl: $(BUILD)/user/win/dwl.o $(BUILD)/user/win/xwm.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/wltest: $(BUILD)/user/win/wltest.o
 $(BUILD)/user/win/kmstest: $(BUILD)/user/win/kmstest.o
 $(BUILD)/user/win/dwbench: $(BUILD)/user/win/dwbench.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
@@ -475,6 +478,12 @@ $(DSH): $(DSH_OBJS) $(USER_LIB_OBJS)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
+
+$(USER_TESTS32): $(BUILD)/user/test/%: user/tests32/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,CC32,$<)
+	$(Q)$(CC) --target=i386-linux-gnu -m32 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -nostdlib -static \
+	    -fno-pic -fno-stack-protector -mno-sse -fuse-ld=lld $< -o $@
 
 $(BUILD)/user/test/%: user/tests/%.c $(USER_LIB_H)
 	@mkdir -p $(dir $@)
@@ -636,6 +645,18 @@ check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
 check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/apttest
 	@timeout 2400 $(TOOLS_DIR)/apttest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
+
+# X programs through dwl and Xwayland (tools/xwltest.c).  XWAYLAND_DEBS names
+# Ubuntu's xwayland package and libxcvt0 (the build host does not have
+# them); without it the test is skipped.  The X program, tools/x11/xclient.c,
+# is built here for the Linux disk.
+XCLIENT := $(TOOLS_DIR)/xclient
+$(XCLIENT): tools/x11/xclient.c
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)gcc -O2 -Wall -static $< -o $@
+check-xwayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/xwltest $(XCLIENT)
+	@timeout 1200 $(TOOLS_DIR)/xwltest $(BUILD)/ditto.bin $(DITTO_CPIO) $(XCLIENT)
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
 # applet.  Optional; without it those cases are skipped.  It is used only

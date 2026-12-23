@@ -67,6 +67,7 @@ struct mm {
     uint64_t hiwater_rss;           /* peak resident pages (VmHWM) */
     uint64_t start_code, end_code, start_data, end_data;
     struct file *exe_file;          /* the program this address space runs */
+    bool ia32;                      /* an i386 program: 32-bit system calls, below 4 GiB */
 };
 
 #define USER_STACK_TOP   0x00007FFFFF000000ULL
@@ -86,6 +87,10 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
                uint32_t mflags, struct file *file, uint64_t off);
 int mm_unmap(struct mm *mm, uint64_t addr, uint64_t len);
 int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot);
+/* mremap: move [old, old + oldlen) to a newlen-byte mapping at newaddr
+ * (fixed) or anywhere free, page table entries and all; mm->lock held. */
+int64_t mm_move(struct mm *mm, uint64_t old, uint64_t oldlen, uint64_t newlen,
+                uint64_t newaddr, bool fixed);
 uint64_t mm_brk(struct mm *mm, uint64_t want);
 
 /* Resolve a fault; 0, -EFAULT (bad access: SIGSEGV) or -ENOMEM. */

@@ -14,6 +14,7 @@
 #include <arch/percpu.h>
 #include <arch/cpu.h>
 #include <kernel/printk.h>
+#include <kernel/task.h>
 #include <lib/string.h>
 
 struct cpu cpus[MAX_CPUS];
@@ -79,4 +80,36 @@ void gdt_init_cpu(struct cpu *c)
     c->self = c;
     wrmsr(MSR_GS_BASE, (uint64_t)c);
     wrmsr(MSR_KERNEL_GS_BASE, 0);
+}
+
+/* ---- i386 thread-local storage ----
+ * An i386 program's threads each have three TLS descriptors
+ * (set_thread_area); while one runs they are entries GDT_TLS.. of its
+ * CPU's GDT, and its GS selects one of them. */
+
+void tls_load(struct task *t)
+{
+    struct cpu *c = this_cpu();
+    for (int i = 0; i < GDT_TLS_N; i++) c->gdt[GDT_TLS + i] = t->tls[i];
+}
+
+uint32_t tls_base(const struct task *t, uint16_t sel)
+{
+    int i = (sel >> 3) - GDT_TLS;
+    if (!(sel & 4) && i >= 0 && i < GDT_TLS_N) {
+        uint64_t d = t->tls[i];
+        return (uint32_t)(((d >> 16) & 0xFFFFFF) | ((d >> 32) & 0xFF000000));
+    }
+    return 0;
+}
+
+void set_user_gs(struct task *t, uint16_t sel)
+{
+    t->user_gs = sel;
+    /* In the kernel the user's GS base waits in KERNEL_GS_BASE: swap it in
+     * for the load, so the kernel's own GS base is not touched. */
+    uint64_t f;
+    __asm__ volatile("pushfq\n\tpopq %0\n\tcli" : "=r"(f) :: "memory");
+    __asm__ volatile("swapgs\n\tmovw %w0, %%gs\n\tswapgs" :: "r"(sel) : "memory");
+    if (f & 0x200) __asm__ volatile("sti" ::: "memory");
 }

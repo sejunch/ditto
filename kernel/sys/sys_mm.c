@@ -161,7 +161,10 @@ int64_t sys_mremap(uint64_t old, uint64_t oldlen, uint64_t newlen, uint32_t flag
     int64_t r;
     struct vma *v = vma_find(mm, old);
     if (!v || old + oldlen > v->end) { r = -EFAULT; goto out; }
-    if (flags & MREMAP_FIXED) goto move;
+    if (flags & MREMAP_FIXED) {
+        r = mm_move(mm, old, oldlen, newlen, newaddr, true);
+        goto out;
+    }
     if (newlen <= oldlen) {
         if (newlen < oldlen) mm_unmap(mm, old + newlen, oldlen - newlen);
         r = (int64_t)old;
@@ -172,37 +175,16 @@ int64_t sys_mremap(uint64_t old, uint64_t oldlen, uint64_t newlen, uint32_t flag
         int64_t m = mm_map(mm, old + oldlen, newlen - oldlen, v->prot,
                            ((v->flags & VM_MAYSHARE) ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED_NOREPLACE | (v->file ? 0 : MAP_ANONYMOUS),
                            v->file, v->file ? v->pgoff + (old + oldlen - v->start) : 0);
-        if (m >= 0) { r = (int64_t)old; goto out; }
+        if (m >= 0) {
+            struct vma *nv = vma_find(mm, old + oldlen);
+            if (nv) nv->file_limit = v->file_limit;
+            r = (int64_t)old;
+            goto out;
+        }
     }
     if (!(flags & MREMAP_MAYMOVE)) { r = -ENOMEM; goto out; }
-move: ;
-    /* Move: a new mapping, the contents copied over, the old one removed.
-     * Pages are copied rather than moved; mremap is rare enough. */
-    uint32_t prot = v->prot;
-    struct file *file = v->file ? file_get(v->file) : NULL;
-    uint64_t pgoff = v->file ? v->pgoff + (old - v->start) : 0;
-    uint32_t mf = MAP_PRIVATE | (file ? 0 : MAP_ANONYMOUS) | ((flags & MREMAP_FIXED) ? MAP_FIXED : 0);
-    if (v->flags & VM_SHARED) { r = -EINVAL; if (file) file_put(file); goto out; }
-    int64_t na = mm_map(mm, (flags & MREMAP_FIXED) ? newaddr : 0, newlen, prot | PROT_READ | PROT_WRITE,
-                        mf, file, pgoff);
-    if (file) file_put(file);
-    if (na < 0) { r = na; goto out; }
-    mutex_unlock(&mm->lock);
-    /* Copy through a kernel page; the fault handler fills both sides. */
-    void *buf = kmalloc(PG);
-    int err = buf ? 0 : -ENOMEM;
-    uint64_t n = oldlen < newlen ? oldlen : newlen;
-    for (uint64_t o = 0; !err && o < n; o += PG) {
-        if (copy_from_user(buf, (void *)(old + o), PG) ||
-            copy_to_user((void *)((uint64_t)na + o), buf, PG))
-            err = -EFAULT;
-    }
-    kfree(buf);
-    mutex_lock(&mm->lock);
-    if (err) { mm_unmap(mm, (uint64_t)na, newlen); r = err; goto out; }
-    mm_unmap(mm, old, oldlen);
-    if (!(prot & PROT_WRITE) || !(prot & PROT_READ)) mm_protect(mm, (uint64_t)na, newlen, prot);
-    r = na;
+    /* Move: the pages go along with their page table entries (vm.c). */
+    r = mm_move(mm, old, oldlen, newlen, 0, false);
 out:
     mutex_unlock(&mm->lock);
     return r;

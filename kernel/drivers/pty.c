@@ -231,7 +231,7 @@ int ptmx_open(struct inode *ino, struct file *f)
     if (r == 0) {
         snprintf(path, sizeof path, "/dev/pts/%d", idx);
         struct dentry *d;
-        if (vfs_lookup(path, 0, &d) == 0) {
+        if (vfs_lookup_at(vfs_root(), path, LOOKUP_NOPERM, &d, NULL) == 0) {
             d->inode->uid = current->group->cred.fsuid;
             d->inode->gid = TTY_GID;
             dput(d);

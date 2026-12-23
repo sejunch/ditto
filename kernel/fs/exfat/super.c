@@ -397,6 +397,7 @@ static int ex_mount(const char *source, const void *data, uint32_t flags, struct
     sb->readonly = true;
     sb->exact_blocks = true;
     sb->fold_case = true;
+    sb->no_owners = true;           /* everyone is the owner (perm.c) */
     fs->sb = sb;
 
     ex_lock(fs);

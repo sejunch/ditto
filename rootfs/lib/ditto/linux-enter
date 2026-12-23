@@ -1,14 +1,63 @@
 #!/bin/sh
-# linux-enter 디스크: 리눅스 프로그램이 디스크 안에서 돌 준비 (/dev, /proc, /tmp,
-# 그리고 Ditto가 DHCP로 받은 이름 서버). 여러 번 불러도 됩니다.
+# linux-enter 디스크: 리눅스 프로그램이 디스크 안에서 돌 준비 (/dev, /proc, /tmp, /run,
+# Ditto가 DHCP로 받은 이름 서버, 프로그램을 돌리는 사용자). 여러 번 불러도 됩니다.
 R=$1
 [ -e "$R/dev/null" ] || mount --bind /dev "$R/dev"
 [ -e "$R/proc/self" ] || mount -t proc proc "$R/proc"
 if [ ! -e "$R/tmp/.ditto-tmpfs" ]; then
     mount -t tmpfs tmpfs "$R/tmp" && : > "$R/tmp/.ditto-tmpfs"
 fi
+# /run is in memory, as on Linux: sockets and the user's runtime directory
+# start afresh each boot.
+if [ ! -e "$R/run/.ditto-tmpfs" ]; then
+    mkdir -p "$R/run"
+    if mount -t tmpfs tmpfs "$R/run"; then
+        chmod 755 "$R/run"
+        mkdir -p "$R/run/lock"
+        chmod 1777 "$R/run/lock"
+        : > "$R/run/.ditto-tmpfs"
+    fi
+fi
 if [ -s /etc/resolv.conf ]; then
     rm -f "$R/etc/resolv.conf"
     cp /etc/resolv.conf "$R/etc/resolv.conf"
 fi
+# Settings newer than the disk (each once; the disk keeps a note).
+if [ ! -e "$R/ditto/setup-1" ] && [ -d "$R/ditto" ]; then
+    # apt's package cache: the whole archive, two architectures, does not
+    # fit the default 24 MiB (tools/mkrootfs.c writes the same)
+    if [ -d "$R/etc/apt/apt.conf.d" ]; then
+        printf 'APT::Cache-Start "209715200";\nAPT::Cache-Grow "16777216";\n' > "$R/etc/apt/apt.conf.d/98ditto-cache"
+    fi
+    # multiverse (Steam) and restricted, and 32-bit packages (Steam's own libraries)
+    if [ -e "$R/etc/apt/sources.list.d/ditto.sources" ]; then
+        sed -i 's/^Components: main universe$/Components: main restricted universe multiverse/' \
+            "$R/etc/apt/sources.list.d/ditto.sources"
+    fi
+    if [ -d "$R/var/lib/dpkg" ] && ! grep -q i386 "$R/var/lib/dpkg/arch" 2>/dev/null; then
+        printf 'amd64\ni386\n' > "$R/var/lib/dpkg/arch"
+        # the package lists must be read again for the new architecture
+        rm -f "$R"/var/lib/apt/lists/*_Packages* "$R"/var/lib/apt/lists/*Release* 2>/dev/null
+    fi
+    : > "$R/ditto/setup-1"
+fi
+# A disk made by a user other than root (mkfs.ext4 -d keeps the owners
+# it finds) has its system files owned by that user, who may be uid 1000:
+# hand them to root, once, keeping set-user-id bits (chown drops them).
+if [ ! -e "$R/ditto/owners-1" ] && [ -d "$R/ditto" ]; then
+    own=$(chroot "$R" /usr/bin/stat -c %u /usr/bin 2>/dev/null)
+    if [ -n "$own" ] && [ "$own" != 0 ]; then
+        echo "linux: 디스크의 시스템 파일 주인을 root로 바로잡습니다 (한 번만)..." >&2
+        chroot "$R" /bin/sh -c '
+            x=$1
+            find / -xdev \( -path /home -o -path /proc -o -path /dev -o -path /tmp -o -path /run \) -prune -o \
+                \( -uid "$x" -o -gid "$x" \) -perm /6000 -printf "%m %p\n" > /tmp/.ditto-modes
+            find / -xdev \( -path /home -o -path /proc -o -path /dev -o -path /tmp -o -path /run \) -prune -o \
+                \( -uid "$x" -o -gid "$x" \) -print0 | xargs -0 -r chown -h 0:0
+            while read -r m p; do chmod "$m" "$p"; done < /tmp/.ditto-modes
+            rm -f /tmp/.ditto-modes' sh "$own"
+    fi
+    : > "$R/ditto/owners-1"
+fi
+sh /lib/ditto/linux-user setup "$R"
 exit 0

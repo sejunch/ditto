@@ -2,7 +2,7 @@
  * mkrootfs: an ext4 disk image holding a small Ubuntu, taken from this
  * machine.
  *
- *   mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR]
+ *   mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]
  *
  * The build host's own Debian or Ubuntu packages are copied, file by file
  * (as `dpkg -L` lists them, without manuals and translations), together
@@ -24,6 +24,10 @@
  * download.mozilla.org gives it) into /opt/firefox, links
  * /usr/bin/firefox to it, and copies the libraries it loads (GTK, X,
  * ALSA, D-Bus...) from the host like any other program.
+ *
+ * --deb=FILE (any number of times) unpacks a Debian package that this
+ * machine does not have (Xwayland, for the tests) into the root, and
+ * copies the host libraries its programs load; dpkg's record leaves it out.
  *
  * --node=DIR copies a Node.js folder (bin/node, lib/node_modules with the
  * npm packages installed in it) into /opt/node and links its programs
@@ -82,9 +86,15 @@ static const char *const X11[] = {
     "libgtk-3-0t64", "libgtk-3-common", "adwaita-icon-theme", "hicolor-icon-theme", "fontconfig",
     "fontconfig-config", "fonts-dejavu-core", "fonts-dejavu-mono", "libglib2.0-0t64", "libglib2.0-data",
     "gsettings-desktop-schemas", "shared-mime-info", "libgdk-pixbuf-2.0-0", "libgdk-pixbuf2.0-common",
+    /* the X server for X programs (Steam): Xwayland, inside Ditto's Wayland,
+       when this machine has it; otherwise `pkg install` brings it */
+    "xwayland",
     /* a font with Hangul, so Korean pages and labels show */
     "fonts-wqy-zenhei", NULL,
 };
+/* apt's package cache: see dpkg_database(). */
+#define APT_CACHE_CONF "APT::Cache-Start \"209715200\";\nAPT::Cache-Grow \"16777216\";\n"
+
 static const char *const SKIP[] = {
     "/usr/share/doc/", "/usr/share/man/", "/usr/share/info/", "/usr/share/locale/",
     "/usr/share/lintian/", "/usr/share/bug/", "/usr/share/menu/", NULL,
@@ -897,7 +907,7 @@ static void dpkg_database(void)
     free(p);
     p = dest("/etc/apt/sources.list.d/ditto.sources");
     char *src = xasprintf("Types: deb\nURIs: mirror+file:/etc/apt/ditto-mirrors.txt\n"
-                          "Suites: %s %s-updates %s-security\nComponents: main universe\n"
+                          "Suites: %s %s-updates %s-security\nComponents: main restricted universe multiverse\n"
                           "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n",
                           code, code, code);
     write_text(p, src);
@@ -905,6 +915,17 @@ static void dpkg_database(void)
     p = dest("/etc/apt/apt.conf.d/99ditto");
     write_text(p, "APT::Sandbox::User \"root\";\nDpkg::Use-Pty \"0\";\nAcquire::Languages \"none\";\n"
                   "APT::Install-Recommends \"false\";\nBinary::apt::Pager \"false\";\n");
+    free(p);
+    /* Room for the whole archive's package cache from the start (Ubuntu's
+       main, universe and multiverse, for two architectures, fill well over
+       the default 24 MiB), growing 16 MiB at a time past that.
+       rootfs/lib/ditto/linux-enter writes the same file on older disks. */
+    p = dest("/etc/apt/apt.conf.d/98ditto-cache");
+    write_text(p, APT_CACHE_CONF);
+    free(p);
+    /* 32-bit programs (Steam) come from the i386 packages. */
+    p = dest("/var/lib/dpkg/arch");
+    write_text(p, "amd64\ni386\n");
     free(p);
     printf("mkrootfs: dpkg knows %zu packages\n", nkeep);
     fflush(stdout);
@@ -950,6 +971,34 @@ static char *os_release(void)
     return (char *)b.data;
 }
 
+static FILE *own_script;
+
+static int own_one(const char *p, const struct stat *st, int flag, struct FTW *ftw)
+{
+    (void)st, (void)flag, (void)ftw;
+    const char *rel = p + strlen(stage_root);
+    if (!*rel) rel = "/";
+    if (strchr(rel, '"') || strchr(rel, '\n')) return 0;
+    fprintf(own_script, "sif \"%s\" uid 0\nsif \"%s\" gid 0\n", rel, rel);
+    return 0;
+}
+
+/* Every file of the image root's (debugfs, one script). */
+static void root_owned(const char *img)
+{
+    char *script = xasprintf("%s.own", img);
+    own_script = fopen(script, "w");
+    if (!own_script) die_errno("%s", script);
+    nftw(stage_root, own_one, 64, FTW_PHYS);
+    fclose(own_script);
+    char *argv[] = {"debugfs", "-w", "-f", script, (char *)img, NULL};
+    struct buf o = {0};
+    run(argv, &o, NULL, true);
+    buf_free(&o);
+    unlink(script);
+    free(script);
+}
+
 static bool skipped(const char *f)
 {
     for (int i = 0; SKIP[i]; i++)
@@ -985,7 +1034,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++)
         if (!starts_with(argv[i], "--") && nargs < 2) args[nargs++] = argv[i];
     if (!nargs) {
-        printf("usage: mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR]\n");
+        printf("usage: mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]\n");
         return 2;
     }
     const char *out = args[0];
@@ -1053,6 +1102,30 @@ int main(int argc, char **argv)
         }
         list_add(&todo, node);
         free(node), free(opt), free(dst), free(bindir);
+    }
+    /* Packages given as files, unpacked over the root (directories that are
+       links, /bin and /lib, stay links). */
+    for (int i = 1; i < argc; i++) {
+        if (!starts_with(argv[i], "--deb=")) continue;
+        const char *deb = argv[i] + 6;
+        char *cmd = xasprintf("dpkg-deb --fsys-tarfile '%s' | tar -x --keep-directory-symlink -C '%s'", deb, stage_root);
+        char *sh[] = {"sh", "-c", cmd, NULL};
+        run_checked(sh);
+        free(cmd);
+        struct buf names = {0};
+        char *lcmd = xasprintf("dpkg-deb --fsys-tarfile '%s' | tar -t", deb);
+        char *lsh[] = {"sh", "-c", lcmd, NULL};
+        run(lsh, &names, NULL, false);
+        free(lcmd);
+        for (char *line = (char *)names.data, *next; line && *line; line = next) {
+            next = strchr(line, '\n');
+            if (next) *next++ = 0;
+            const char *rel = line[0] == '.' ? line + 1 : line;
+            char *p = dest(rel);
+            if (is_file(p) && !is_link(p) && is_elf(p)) list_add(&todo, p);
+            free(p);
+        }
+        printf("mkrootfs: %s unpacked\n", deb);
     }
     /* Every shared library a program or library here loads. */
     for (size_t i = 0; i < copied_list.n; i++)
@@ -1150,6 +1223,10 @@ int main(int argc, char **argv)
     if (fd < 0 || ftruncate(fd, (off_t)size_mb << 20) || close(fd)) die_errno("%s", out);
     char *mkfs[] = {"mkfs.ext4", "-q", "-F", "-L", "ditto-linux", "-d", stage_root, (char *)out, NULL};
     run_checked(mkfs);
+    /* mkfs.ext4 -d gives each file its owner here; run by someone other than
+       root, that would make the disk's system files that user's, so they
+       are handed to root afterwards (modes, set-user-id included, stay). */
+    if (geteuid() != 0) root_owned(out);
     char *du[] = {"du", "-sm", stage_root, NULL};
     struct buf used = {0};
     run(du, &used, NULL, false);
