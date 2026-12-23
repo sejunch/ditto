@@ -1,7 +1,7 @@
 /*
  * kallsyms.c: address -> function name, for backtraces and oops reports.
  *
- * The table is generated after a first link (tools/gen_kallsyms.py) and
+ * The table is generated after a first link (tools/gen_kallsyms.c) and
  * linked into a section that sits after every function, so it does not
  * move them.  Lookup is a binary search over the sorted addresses.
  *

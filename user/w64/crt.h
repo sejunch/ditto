@@ -23,7 +23,7 @@
 /* a recursive mutex, statically initialised (musl keeps the type in the first word) */
 #define CRT_RECURSIVE_MUTEX { { { PTHREAD_MUTEX_RECURSIVE } } }
 
-/* marks a variable the table of exports lists (tools/w64exports.py) */
+/* marks a variable the table of exports lists (tools/w64exports.c) */
 #define W64_DATA
 
 /* ---- errno (crt_rt.c) ---- */

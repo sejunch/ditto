@@ -58,6 +58,16 @@ Q := @
 msg = @printf '  %-8s %s\n' $(1) $(2)
 endif
 
+# Build tools (tools/*.c): C programs for the build machine, in build/host.
+# HOST_CC and HOST_CFLAGS are set with the other host programs below.
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test
+TOOLS_DIR  := $(BUILD)/host
+$(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c tools/tool.h
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+$(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
+
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(call msg,CC,$<)
@@ -70,21 +80,21 @@ $(BUILD)/%.o: %.S
 
 # The system-call table lists every sys_* handler; regenerate it when any
 # kernel source changes (the file is only rewritten if its contents change).
-kernel/sys/syscall_list.inc: $(filter-out kernel/sys/syscall.c,$(KERNEL_C)) tools/syscall_names.txt tools/gen_syscall_list.py
-	$(Q)python3 tools/gen_syscall_list.py tools/syscall_names.txt $@ $(KERNEL_C)
+kernel/sys/syscall_list.inc: $(filter-out kernel/sys/syscall.c,$(KERNEL_C)) tools/syscall_names.txt $(TOOLS_DIR)/gen_syscall_list
+	$(Q)$(TOOLS_DIR)/gen_syscall_list tools/syscall_names.txt $@ $(KERNEL_C)
 $(BUILD)/kernel/sys/syscall.o: kernel/sys/syscall_list.inc
 
 KLD := $(LD) -nostdlib -z max-page-size=4096 -T kernel/arch/x86_64/kernel.ld
 
 # Two-pass link: pass 1 with an empty symbol table, then the real table.
 # The table section comes after all code, so pass 1 addresses are final.
-$(BUILD)/ditto.elf: $(KERNEL_OBJ) kernel/arch/x86_64/kernel.ld tools/gen_kallsyms.py
+$(BUILD)/ditto.elf: $(KERNEL_OBJ) kernel/arch/x86_64/kernel.ld $(TOOLS_DIR)/gen_kallsyms
 	$(call msg,LD,$@)
-	$(Q)python3 tools/gen_kallsyms.py > $(BUILD)/kallsyms0.S
+	$(Q)$(TOOLS_DIR)/gen_kallsyms > $(BUILD)/kallsyms0.S
 	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/kallsyms0.S -o $(BUILD)/kallsyms0.o
 	$(Q)$(KLD) -o $(BUILD)/ditto.pass1.elf $(KERNEL_OBJ) $(BUILD)/kallsyms0.o
 	$(Q)$(NM) -n $(BUILD)/ditto.pass1.elf > $(BUILD)/ditto.pass1.nm
-	$(Q)python3 tools/gen_kallsyms.py $(BUILD)/ditto.pass1.nm > $(BUILD)/kallsyms.S
+	$(Q)$(TOOLS_DIR)/gen_kallsyms $(BUILD)/ditto.pass1.nm > $(BUILD)/kallsyms.S
 	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/kallsyms.S -o $(BUILD)/kallsyms.o
 	$(Q)$(KLD) -o $@ $(KERNEL_OBJ) $(BUILD)/kallsyms.o
 	$(Q)$(NM) -n $@ | grep -i ' t ' > $(BUILD)/ditto.nm.check; \
@@ -460,15 +470,15 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 
 # Windows programs (user/w64): winrun loads a 64-bit Windows .exe and
 # answers its calls into kernel32, ntdll and the other system DLLs.  The
-# table of those functions is made from the sources by tools/w64exports.py.
+# table of those functions is made from the sources by tools/w64exports.c.
 W64_SRCS   := $(sort $(wildcard user/w64/*.c))
 W64_OBJS   := $(patsubst user/w64/%.c,$(BUILD)/user/w64/%.o,$(W64_SRCS))
 W64_H      := $(wildcard user/w64/*.h)
 
-$(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) tools/w64exports.py
+$(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) $(TOOLS_DIR)/w64exports
 	@mkdir -p $(dir $@)
 	$(call msg,GEN,$@)
-	$(Q)python3 tools/w64exports.py $(filter %.c,$^) > $@.tmp && mv $@.tmp $@
+	$(Q)$(TOOLS_DIR)/w64exports $(filter %.c,$^) > $@.tmp && mv $@.tmp $@
 
 $(BUILD)/user/w64/exports.o: $(BUILD)/user/w64/exports.inc
 
@@ -612,9 +622,9 @@ ROOTFS_DIRS := lib/ lib/ditto/ usr/ usr/share/ usr/share/doc/ usr/share/doc/ditt
 # loaded by the kernel from the root file system (kernel/drivers/fbcon.c).
 FONT := $(BUILD)/ditto-16.font
 FONT_SRC := $(sort $(wildcard fonts/*.hex))
-$(FONT): $(FONT_SRC) tools/mkfont.py
+$(FONT): $(FONT_SRC) $(TOOLS_DIR)/mkfont
 	$(call msg,FONT,$@)
-	$(Q)mkdir -p $(dir $@) && python3 tools/mkfont.py $@ $(FONT_SRC) >/dev/null
+	$(Q)mkdir -p $(dir $@) && $(TOOLS_DIR)/mkfont $@ $(FONT_SRC) >/dev/null
 FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FONT) \
 	usr/share/fonts/README.md=fonts/README.md usr/share/fonts/COPYING.GPL-2=fonts/COPYING.GPL-2
 
@@ -622,9 +632,9 @@ CA_CPIO := etc/ssl/ etc/ssl/certs/ etc/ssl/certs/ca-certificates.crt=$(CA_BUNDLE
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
+	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -637,9 +647,9 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
+	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -969,9 +979,9 @@ $(BUILD)/boot/BOOTX64-copy.EFI: $(BUILD)/boot/efi-copy.obj
 efi: $(BOOT_EFI)
 
 disk: $(DISK_IMG)
-$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/mkdisk.py tools/fat32.py \
+$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) $(TOOLS_DIR)/mkdisk \
              $(if $(HAVE_EFI),$(BOOT_EFI))
-	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
+	@$(TOOLS_DIR)/mkdisk --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) \
 	    $(if $(HAVE_EFI),--efi $(BOOT_EFI)) -o $@
 
@@ -999,14 +1009,14 @@ check-boot-disk: $(DISK_IMG)
 OVMF_CODE ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd))
 OVMF_VARS ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/edk2/ovmf/OVMF_VARS.fd))
 UEFI_COPY_IMG := $(BUILD)/ditto-uefi-copy.img
-$(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio tools/mkdisk.py \
-                  tools/fat32.py $(BUILD)/boot/BOOTX64-copy.EFI
-	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
+$(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(TOOLS_DIR)/mkdisk \
+                  $(BUILD)/boot/BOOTX64-copy.EFI
+	@$(TOOLS_DIR)/mkdisk --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(BUILD)/ditto-initramfs.cpio --timeout 1 --efi $(BUILD)/boot/BOOTX64-copy.EFI -o $@
-check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG)
+check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test
 	@if [ -z "$(HAVE_EFI)" ] || [ -z "$(OVMF_CODE)" ] || [ -z "$(OVMF_VARS)" ]; then \
 	    echo "check-boot-uefi: skipped (needs clang, lld-link and OVMF)"; exit 0; fi; \
-	python3 tools/fat32.py && python3 tools/fatcheck.py check $(DISK_IMG) && \
+	$(TOOLS_DIR)/fat32test && python3 tools/fatcheck.py check $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=q35 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
 	    python3 tools/boottest.py --uefi $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=pc UEFI_COPY=1 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \

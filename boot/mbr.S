@@ -7,7 +7,7 @@
  * the first partition) to 0x8000 with the BIOS's LBA read (INT 13h,
  * AH=42h) and jump there, still with DL = the drive.
  *
- * Bytes 446..509 are the partition table, which tools/mkdisk.py writes;
+ * Bytes 446..509 are the partition table, which tools/mkdisk.c writes;
  * this code must stay out of them.
  *
  * SPDX-License-Identifier: MIT
