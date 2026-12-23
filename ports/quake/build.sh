@@ -7,9 +7,10 @@
 # WINQUAKE_SOURCE is the WinQuake directory of id Software's Quake source
 # release; without it the script clones github.com/id-Software/quake at
 # the commit below.  Run `make build/user/w64/winrun` in the Ditto tree
-# first: the import libraries are made from winrun's export table.
+# and `make build/host/mkimports` first: the import libraries are made
+# from winrun's export table.
 #
-# Needs git, patch, python3, clang, lld-link, llvm-nm and llvm-dlltool.
+# Needs git, patch, clang, lld-link, llvm-nm and llvm-dlltool.
 # The result is OUT_DIR/glquake.exe (with OUT_DIR/glquake.map).
 #
 # Steps:
@@ -17,7 +18,7 @@
 #      limits, FitzQuake protocol 666 and RMQ 999, fog, -benchmark);
 #   2. compile the files in files.txt with clang for x86_64-pc-windows-msvc
 #      against ports/sdk's headers;
-#   3. make import libraries for the names the objects use (mkimports.py);
+#   3. make import libraries for the names the objects use (tools/mkimports.c);
 #   4. link with lld-link.
 #
 # The script is MIT; the patch, like Quake, is GPL version 2 or later.
@@ -30,6 +31,8 @@ DITTO=$(cd "$HERE/../.." && pwd)
 OUT=$(mkdir -p "${1:?output dir}" && cd "$1" && pwd)
 EXPORTS="$DITTO/build/user/w64/exports.inc"
 [ -f "$EXPORTS" ] || { echo "build.sh: $EXPORTS is missing: run make build/user/w64/winrun first" >&2; exit 1; }
+MKIMPORTS="$DITTO/build/host/mkimports"
+[ -x "$MKIMPORTS" ] || { echo "build.sh: $MKIMPORTS is missing: run make build/host/mkimports first" >&2; exit 1; }
 
 if [ $# -ge 2 ]; then
     SRC=$(cd "$2" && pwd)
@@ -63,7 +66,7 @@ clang $CFLAGS -c "$DITTO/ports/sdk/lib/crt0.c" -o "$OUT/obj/crt0.obj" &
 pids="$pids $!"
 for p in $pids; do wait $p; done
 
-python3 "$HERE/mkimports.py" "$EXPORTS" "$OUT/obj" "$OUT/lib"
+"$MKIMPORTS" "$EXPORTS" "$OUT/obj" "$OUT/lib"
 echo "  LINK     glquake.exe"
 lld-link /nologo /entry:WinMainCRTStartup /subsystem:windows /nodefaultlib \
     /map:"$OUT/glquake.map" /out:"$OUT/glquake.exe" "$OUT"/obj/*.obj "$OUT"/lib/*.lib

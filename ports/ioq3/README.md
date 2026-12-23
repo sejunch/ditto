@@ -58,7 +58,7 @@ QEMU는 KVM 없이 명령을 번역해 돌리므로(TCG) Ditto 안의 숫자는 
 make check-q3 Q3_GAME=DIR     # DIR 안에 baseoa/ (ports/ioq3/data.sh가 만듦)
 ```
 
-[`tools/q3test.py`](../../tools/q3test.py)가 하는 일:
+[`tools/q3test.c`](../../tools/q3test.c)가 하는 일:
 
 1. **이 컴퓨터, winrun**: oasago2 맵에서 봇 셋(Sarge, Angelyss, Grism)과
    자유 대전을 열고, 셋이 게임에 들어오는지 보고, 그 게임을 데모로 녹화합니다.
@@ -154,19 +154,19 @@ Quake III의 게임 코드는 보통 QVM(가상 머신 바이트코드)으로 �
   기본값을 씀), `CryptAcquireContextA/W`·`CryptGenRandom`·`CryptReleaseContext`
   (커널 난수), `SHGetFolderPathA`(APPDATA 등), `ShellExecuteA/W`(연결 프로그램
   없음으로 답함), `EnumProcesses`(`/proc`의 프로세스 번호), psapi.dll.
-- `ports/quake/mkimports.py`: advapi32·shell32·psapi를 알게 하고, 한 파일 안의
+- `tools/mkimports.c`: advapi32·shell32·psapi를 알게 하고, 한 파일 안의
   `static` 함수(예: ioquake3 허프만 코드의 `send`)를 같은 이름의 윈도우 함수로
   착각하지 않게 고침.
 
 ## 빌드
 
 ```sh
-make build/user/w64/winrun
+make build/user/w64/winrun build/host/mkimports
 sh ports/ioq3/build.sh build/ioq3          # ioquake3와 게임 코드를 받아 빌드
 sh ports/ioq3/data.sh build/ioq3           # OpenArena 데이터(약 0.8GB)
 ```
 
-필요한 것: git, patch, python3, clang, lld-link, llvm-nm, llvm-dlltool.
+필요한 것: git, patch, clang, lld-link, llvm-nm, llvm-dlltool.
 
 ## 실행
 

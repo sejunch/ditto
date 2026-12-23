@@ -60,12 +60,13 @@ Quake의 엔진 소스는 GPL로 공개됐지만 게임 데이터(맵, 모델, �
 ## 빌드
 
 ```sh
+make build/user/w64/winrun build/host/mkimports
 sh ports/quake/build.sh OUT        # OUT/glquake.exe (이 컴퓨터에서 4초쯤)
 ```
 
 `build.sh`는 id의 저장소를 정해진 커밋으로 받고(`git clone`), 필요한
 파일을 `OUT/src`로 복사해 패치를 대고, clang으로 컴파일합니다.
-`mkimports.py`가 실행 파일이 부르는 함수를 모아 winrun의 함수 목록
+`tools/mkimports.c`가 실행 파일이 부르는 함수를 모아 winrun의 함수 목록
 (`user/w64/exports.inc`)에서 각각 어느 DLL에 있는지 찾아 가져오기
 라이브러리를 만듭니다. Ditto에 없는 함수가 하나라도 있으면 링크 전에
 이름을 대고 멈춥니다. 소스가 이미 있으면 두 번째 인자로 줍니다.
@@ -80,10 +81,12 @@ MAPS='lq_e1m.*' sh ports/quake/data.sh WORK  # 일부 맵만 (나머지는 WORK/
 
 모두 소스에서 빌드합니다. 정해진 커밋으로 받는 것: LibreQuake, 맵 컴파일러
 ericw-tools(qbsp, vis, light)와 그것이 쓰는 Intel Embree, QuakeC 컴파일러
-fteqcc(FTEQW), pak 도구 qpakman. 맵은 LibreQuake의 `compile_maps.py`가 맵마다
-정한 옵션으로 컴파일하고(`lqmap.py`), 가시성 계산(vis)은 맵에 구멍이 있으면
-경고만 하고 넘어갑니다(`lqdm3`이 그렇습니다). 맵 57개와 상자·탄약 같은 작은 모델
-18개를 모두 빌드하는 데 이 컴퓨터(4코어)에서 몇 시간 걸립니다. 거의 vis입니다.
+fteqcc(FTEQW), pak 도구 qpakman. LibreQuake 자체의 빌드 단계(게임 코드,
+텍스처 wad, 배포판 만들기)는 `lqbuild.sh`가 그대로 따라 하고(JSON은 jq로
+읽음), 맵은 LibreQuake가 맵마다 정한 옵션으로 여러 개씩 동시에 컴파일하고
+(`lqbuild.sh map`), 가시성 계산(vis)은 맵에 구멍이 있으면 경고만 하고
+넘어갑니다(`lqdm3`이 그렇습니다). 맵 57개와 상자·탄약 같은 작은 모델 18개를
+모두 빌드하는 데 이 컴퓨터(4코어)에서 몇 시간 걸립니다. 거의 vis입니다.
 
 원래 Quake가 있으면 `id1/pak0.pak`과 `pak1.pak`을 그대로 쓰면 됩니다.
 
@@ -153,7 +156,7 @@ x86 명령을 하나하나 번역해 실행하고(TCG), 그래서 같은 프로�
 ## 시험
 
 ```sh
-make check-quake QUAKE_GAME=WORK/game        # tools/quaketest.py
+make check-quake QUAKE_GAME=WORK/game        # tools/quaketest.c
 ```
 
 1. 이 컴퓨터: 데이터에 든 데모 세 개가 끝까지 재생되고 프레임 수가 맞는지,
@@ -176,7 +179,7 @@ make check-quake QUAKE_GAME=WORK/game        # tools/quaketest.py
 ## 라이선스
 
 - `glquake-ditto.patch`: GPL 2판 이상 (Quake와 같음).
-- `build.sh`, `data.sh`, `mkimports.py`, `lqmap.py`, `tools/quaketest.py`: MIT.
+- `build.sh`, `data.sh`, `lqbuild.sh`, `tools/mkimports.c`, `tools/quaketest.c`: MIT.
 - 빌드해 받는 것들은 각자의 라이선스를 따릅니다: Quake 엔진 GPL-2.0,
   LibreQuake BSD-3-Clause, ericw-tools GPL, Embree Apache-2.0,
   FTEQW GPL-2.0, qpakman GPL-2.0 이상.

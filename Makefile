@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls glsltest
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -408,7 +408,7 @@ check-3d: kernel $(DITTO_CPIO) $(TOOLS_DIR)/g3dtest
 # is not in the tree: QUAKE_GAME=DIR names a directory with id1/ in it
 # (ports/quake/data.sh builds LibreQuake's).  See ports/quake/README.md.
 QUAKE_OUT ?= $(BUILD)/quake
-check-quake: kernel $(DITTO_CPIO) $(WINRUN)
+check-quake: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/mkimports
 	@if [ -z "$(QUAKE_GAME)" ]; then echo "check-quake: skipped (set QUAKE_GAME=DIR with id1/ in it, see ports/quake/README.md)"; \
 	elif ! command -v $(PE_CC) >/dev/null || ! command -v $(PE_LINK) >/dev/null || ! command -v $(PE_DLLTOOL) >/dev/null; then \
 	    echo "check-quake: skipped (needs clang, lld-link and llvm-dlltool)"; \
@@ -425,7 +425,7 @@ check-quake: kernel $(DITTO_CPIO) $(WINRUN)
 # The data is not in the tree: Q3_GAME=DIR names a directory with baseoa/
 # in it (ports/ioq3/data.sh fetches OpenArena's).  See ports/ioq3/README.md.
 Q3_OUT ?= $(BUILD)/ioq3
-check-q3: kernel $(DITTO_CPIO) $(WINRUN)
+check-q3: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/mkimports
 	@if [ -z "$(Q3_GAME)" ]; then echo "check-q3: skipped (set Q3_GAME=DIR with baseoa/ in it, see ports/ioq3/README.md)"; \
 	elif ! command -v $(PE_CC) >/dev/null || ! command -v $(PE_LINK) >/dev/null || ! command -v $(PE_DLLTOOL) >/dev/null; then \
 	    echo "check-q3: skipped (needs clang, lld-link and llvm-dlltool)"; \

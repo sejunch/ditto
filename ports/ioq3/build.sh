@@ -6,10 +6,11 @@
 #
 # IOQ3_SOURCE is an ioquake3 checkout and GAMECODE_SOURCE an OpenArena
 # gamecode checkout; without them the script clones both from GitHub at
-# the commits below.  Run `make build/user/w64/winrun` in the Ditto tree
-# first: the import libraries are made from winrun's export table.
+# the commits below.  Run `make build/user/w64/winrun build/host/mkimports`
+# in the Ditto tree first: the import libraries are made from winrun's
+# export table.
 #
-# Needs git, patch, python3, clang, lld-link, llvm-nm and llvm-dlltool.
+# Needs git, patch, clang, lld-link, llvm-nm and llvm-dlltool.
 # Results, in OUT_DIR:
 #   ioquake3.exe                the engine, with the OpenGL 1 renderer built in
 #   baseoa/qagamex86_64.dll     the server game  } OpenArena's rules, bots,
@@ -21,7 +22,7 @@
 #      ioquake3 carries, sdl_ditto.c (the SDL 2 functions ioquake3 calls,
 #      over Win32) and the SDK's crt0.c, with clang for
 #      x86_64-pc-windows-msvc against ports/sdk's headers;
-#   2. make import libraries for the names they use (mkimports.py) and
+#   2. make import libraries for the names they use (tools/mkimports.c) and
 #      link ioquake3.exe;
 #   3. apply oa-gamecode-ditto.patch (64-bit Windows in q_platform.h, a
 #      pointer-sized syscall in the menus) and build the three game modules
@@ -42,8 +43,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 DITTO=$(cd "$HERE/../.." && pwd)
 OUT=$(mkdir -p "${1:?output dir}" && cd "$1" && pwd)
 EXPORTS="$DITTO/build/user/w64/exports.inc"
-MKIMPORTS="$DITTO/ports/quake/mkimports.py"
+MKIMPORTS="$DITTO/build/host/mkimports"
 [ -f "$EXPORTS" ] || { echo "build.sh: $EXPORTS is missing: run make build/user/w64/winrun first" >&2; exit 1; }
+[ -x "$MKIMPORTS" ] || { echo "build.sh: $MKIMPORTS is missing: run make build/host/mkimports first" >&2; exit 1; }
 
 fetch() {   # dir repo commit
     if [ ! -d "$1/.git" ]; then
@@ -79,7 +81,7 @@ for f in $SRCS; do
     if [ $((n % 16)) = 0 ]; then for p in $pids; do wait $p; done; pids=""; fi
 done
 for p in $pids; do wait $p; done
-python3 "$MKIMPORTS" "$EXPORTS" "$OUT/obj" "$OUT/lib"
+"$MKIMPORTS" "$EXPORTS" "$OUT/obj" "$OUT/lib"
 echo "  LINK     ioquake3.exe"
 lld-link /nologo /entry:WinMainCRTStartup /subsystem:windows /nodefaultlib \
     /map:"$OUT/ioquake3.map" /out:"$OUT/ioquake3.exe" "$OUT"/obj/*.obj "$OUT"/lib/*.lib
@@ -119,7 +121,7 @@ module() {  # name define dir:file...
     done
     clang $BASE -c "$OUT/gsrc/fltused.c" -o "$OUT/gobj/$name/zz_fltused.obj"
     for p in $pids; do wait $p; done
-    python3 "$MKIMPORTS" "$EXPORTS" "$OUT/gobj/$name" "$OUT/gobj/lib_$name"
+    "$MKIMPORTS" "$EXPORTS" "$OUT/gobj/$name" "$OUT/gobj/lib_$name"
     lld-link /nologo /dll /noentry /nodefaultlib /export:dllEntry /export:vmMain \
         /out:"$OUT/baseoa/${name}x86_64.dll" "$OUT/gobj/$name"/*.obj "$OUT/gobj/lib_$name"/*.lib
     echo "  LINK     baseoa/${name}x86_64.dll"

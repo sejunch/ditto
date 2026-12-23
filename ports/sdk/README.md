@@ -8,7 +8,7 @@
   `dinput.h`, `commctrl.h`와 C 런타임 헤더(`stdio.h`, `io.h`, `direct.h` 등).
   winrun이 실제로 내놓는 함수와 그 함수가 쓰는 형, 상수만 적었습니다. 함수는
   가져오는 DLL(kernel32, user32, msvcrt 등)에서 오고, 어느 DLL인지는 링크할 때
-  `ports/quake/mkimports.py`가 winrun의 함수 목록(`user/w64/exports.inc`)에서
+  `tools/mkimports.c`가 winrun의 함수 목록(`user/w64/exports.inc`)에서
   찾습니다.
 - `lib/crt0.c`: GUI 프로그램의 시작점. 명령줄을 MSVC 시작 코드처럼 나눠
   `WinMain`을 부릅니다.

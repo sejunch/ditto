@@ -9,7 +9,7 @@
 # demos demo1-3) and id1/maps (the deathmatch maps), the files GLQuake
 # looks for next to glquake.exe.
 #
-# Needs git, cmake, ninja, make, a C and C++ compiler and python3.  It
+# Needs git, cmake, ninja, make, a C and C++ compiler and jq.  It
 # takes hours: vis and light on 75 maps (all processors are used).
 # MAPS=REGEX compiles only the maps whose path matches (for trying it out;
 # the release step then wants the rest from an earlier run).
@@ -18,10 +18,11 @@
 #   1. clone the sources at the commits below;
 #   2. build Embree 2.17.7 (the ray tracer light uses), ericw-tools
 #      (qbsp, vis, light), fteqcc (QuakeC) and qpakman;
-#   3. LibreQuake's own build.py: the game code (progs.dat) and textures;
+#   3. the game code (progs.dat) and the texture wads, as LibreQuake's
+#      own build does them (lqbuild.sh);
 #   4. every map: qbsp, full vis and light with Embree, with the flags of
-#      LibreQuake's compile_maps.py, several at once (lqmap.py);
-#   5. build.py -b: the "full" release with its two paks.
+#      LibreQuake's map build, several at once (lqbuild.sh map);
+#   5. the "full" release with its two paks (lqbuild.sh release).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(mkdir -p "${1:?work dir}" && cd "$1" && pwd)
@@ -72,18 +73,18 @@ PATH="$W/bin:$PATH"; export PATH
 LQ="$W/src/librequake"
 cd "$LQ"
 echo "  LQ       progs.dat and textures"
-python3 build.py -p > "$W/logs/progs.log" 2>&1
-python3 build.py -w > "$W/logs/wads.log" 2>&1
+sh "$HERE/lqbuild.sh" progs > "$W/logs/progs.log" 2>&1
+sh "$HERE/lqbuild.sh" wads > "$W/logs/wads.log" 2>&1
 
 cd "$LQ/lq1/maps"
 find ./src -name '*.map' | grep -v -e skip -e archive -e autosave | grep -e "${MAPS:-.}" | sort > "$W/maps.txt"
 echo "  MAPS     $(wc -l < "$W/maps.txt") maps, $JOBS at a time"
-xargs -P "$JOBS" -I{} python3 "$HERE/lqmap.py" "$LQ/lq1/maps" {} "$W/logs" < "$W/maps.txt"
+xargs -P "$JOBS" -I{} sh "$HERE/lqbuild.sh" map {} "$W/logs" < "$W/maps.txt"
 find ./src \( -name '*.bsp' -o -name '*.lit' \) -exec mv -f {} ./ \;
 
 cd "$LQ"
 echo "  LQ       releases/full"
-python3 build.py -b > "$W/logs/release.log" 2>&1
+sh "$HERE/lqbuild.sh" release full > "$W/logs/release.log" 2>&1
 rm -rf "$W/game"
 cp -r "$LQ/releases/full" "$W/game"
 ls -l "$W/game/id1"
