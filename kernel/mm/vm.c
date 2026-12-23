@@ -352,6 +352,84 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
     return (int64_t)addr;
 }
 
+/* mremap's move.  The page table entries of [old, old + oldlen) go to the
+ * new place as they are, so private pages keep their contents without a
+ * copy and shared ones (MAP_SHARED anonymous memory, shared file pages)
+ * stay shared with every process that maps them, which a copy would
+ * break (apt's package cache is such a mapping).  The range must lie
+ * inside one VMA.  Returns the new address or -errno. */
+int64_t mm_move(struct mm *mm, uint64_t old, uint64_t oldlen, uint64_t newlen,
+                uint64_t newaddr, bool fixed)
+{
+    if (!IS_ALIGNED(old, PG) || !oldlen || !newlen) return -EINVAL;
+    oldlen = ALIGN_UP(oldlen, PG);
+    newlen = ALIGN_UP(newlen, PG);
+    struct vma *v = vma_find(mm, old);
+    if (!v || old + oldlen > v->end) return -EFAULT;
+    uint64_t na;
+    if (fixed) {
+        if (!IS_ALIGNED(newaddr, PG)) return -EINVAL;
+        if (newaddr < USER_BASE || newaddr + newlen > USER_TOP || newaddr + newlen < newaddr) return -EINVAL;
+        if (newaddr < old + oldlen && old < newaddr + newlen) return -EINVAL;
+        if (!range_free(mm, newaddr, newaddr + newlen)) {
+            int r = mm_unmap(mm, newaddr, newlen);
+            if (r) return r;
+        }
+        na = newaddr;
+        v = vma_find(mm, old);          /* the unmap may have split it */
+        if (!v || old + oldlen > v->end) return -EFAULT;
+    } else {
+        na = find_gap(mm, newlen, mm->mmap_base);
+        if (!na) return -ENOMEM;
+    }
+    uint64_t n = oldlen < newlen ? oldlen : newlen;
+    /* Page tables for the new place first, so the move cannot fail halfway. */
+    for (uint64_t o = 0; o < n; o += PG) {
+        pte_t *e = pte_of(mm, old + o, false);
+        if (!e) {
+            uint64_t next = ALIGN_UP(old + o + 1, 2ULL << 20) - old;
+            if (next > o + PG) o = next - PG;
+            continue;
+        }
+        if (pte_has_page(*e) && !pte_of(mm, na + o, true)) return -ENOMEM;
+    }
+    struct vma *nv = kmalloc(sizeof *nv);
+    if (!nv) return -ENOMEM;
+    /* The old range becomes a VMA of its own. */
+    if (v->start < old) {
+        v = vma_split(mm, v, old);
+        if (!v) { kfree(nv); return -ENOMEM; }
+    }
+    if (v->end > old + oldlen && !vma_split(mm, v, old + oldlen)) { kfree(nv); return -ENOMEM; }
+    *nv = *v;
+    deck_node_init(&nv->node);
+    nv->start = na;
+    nv->end = na + newlen;
+    nv->flags &= ~VM_HEAP;              /* brk no longer ends there */
+    if (nv->file) file_get(nv->file);
+    if (v->file_limit) nv->file_limit = v->file_limit > old ? v->file_limit - old + na : na;
+    for (uint64_t o = 0; o < n; o += PG) {
+        pte_t *e = pte_of(mm, old + o, false);
+        if (!e) {
+            uint64_t next = ALIGN_UP(old + o + 1, 2ULL << 20) - old;
+            if (next > o + PG) o = next - PG;
+            continue;
+        }
+        if (!pte_has_page(*e)) continue;
+        pte_t *ne = pte_of(mm, na + o, true);
+        *ne = *e;
+        *e = 0;
+        flush_page_local(mm, old + o);
+    }
+    tlb_shootdown(mm->root, old, old + oldlen);
+    if (n < oldlen) zap_range(mm, old + n, old + oldlen);   /* shrunk: the tail goes */
+    deck_remove(&mm->vmas, &v->node);
+    vma_free(v);
+    vma_insert(mm, nv);
+    note_size(mm);
+    return (int64_t)na;
+}
+
 int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
 {
     if (!IS_ALIGNED(addr, PG)) return -EINVAL;
