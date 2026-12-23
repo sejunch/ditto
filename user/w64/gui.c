@@ -262,6 +262,7 @@ WINAPI BOOL user32_DestroyWindow(HANDLE hwnd);
 WINAPI BOOL user32_ShowWindow(HANDLE hwnd, int cmd);
 static LRESULT WINAPI static_proc(HANDLE, UINT, WPARAM, LPARAM);
 static LRESULT WINAPI msgbox_proc(HANDLE, UINT, WPARAM, LPARAM);
+static LRESULT WINAPI progress_proc(HANDLE, UINT, WPARAM, LPARAM);
 
 static ATOM class_add(const WNDCLASSEXW *wc, int unicode)
 {
@@ -330,7 +331,8 @@ static void builtins(void)
     done = 1;
     builtin_class("BUTTON", button_proc, 15);   /* COLOR_BTNFACE */
     builtin_class("STATIC", static_proc, 15);
-    builtin_class("#32770", msgbox_proc, 15);   /* the dialog class: MessageBox */
+    builtin_class("#32770", msgbox_proc, 15);   /* the dialog class: MessageBox and dialogs */
+    builtin_class("msctls_progress32", progress_proc, 15);
 }
 
 WINAPI ATOM user32_RegisterClassExW(const WNDCLASSEXW *wc)
@@ -3270,34 +3272,6 @@ WINAPI LONG user32_ChangeDisplaySettingsExA(const char *dev, BYTE *dm, HANDLE hw
     return user32_ChangeDisplaySettingsA(dm, flags);
 }
 
-/* Dialogs come from a program's resources, which aren't read yet: the
- * template is not found, as Windows says when it isn't there */
-#define ERROR_RESOURCE_NAME_NOT_FOUND 1814
-
-WINAPI HANDLE user32_CreateDialogParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
-{
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return NULL;
-}
-
-WINAPI HANDLE user32_CreateDialogParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
-{
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return NULL;
-}
-
-WINAPI intptr_t user32_DialogBoxParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
-{
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return -1;
-}
-
-WINAPI intptr_t user32_DialogBoxParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
-{
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return -1;
-}
-
 /* comctl32: the common controls are drawn by the window system's own
  * classes, which need no setting up */
 WINAPI void comctl32_InitCommonControls(void)
@@ -3521,10 +3495,15 @@ static void box_icon(HANDLE dc, int kind, int x, int y)
     user32_DrawTextW(dc, signs[kind], 1, &r, 0x25 | DT_NOPREFIX);
 }
 
+static LRESULT dialog_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp, int *handled);
+
 static LRESULT WINAPI msgbox_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     msgbox *b = box_now;
     wnd *w = W(hwnd);
+    int handled = 0;
+    LRESULT dr = dialog_proc(hwnd, msg, wp, lp, &handled);   /* a dialog from a template */
+    if (handled) return dr;
     if (!b || !w) return user32_DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
     case WM_PAINT: {
@@ -3710,4 +3689,411 @@ int gui_message_box(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT 
 WINAPI DWORD user32_WaitForInputIdle(HANDLE process, DWORD ms)
 {
     return 0;
+}
+
+/* ---- dialogs from templates ----
+ *
+ * DLGTEMPLATE and DLGTEMPLATEEX (the same in 32- and 64-bit programs):
+ * a #32770 window sized in dialog units, its controls made from the
+ * items, the dialog procedure called for each message before the
+ * defaults (Enter: the default button or IDOK, Esc and the close box:
+ * IDCANCEL).  DialogBox* runs its own message loop until EndDialog.
+ * A 32-bit program's dialog procedure is called through the caller
+ * the 32-bit layer passes in (pe32.c).
+ */
+
+#define WM_INITDIALOG 0x0110
+#define DS_SETFONT 0x40
+#define DIALOG_MAX 32
+
+typedef struct {
+    HANDLE hwnd;
+    void *proc;
+    intptr_t (*caller)(void *proc, HANDLE, UINT, WPARAM, LPARAM);
+    int ended;
+    intptr_t result;
+    LONG_PTR msgresult, user;
+} dialog;
+
+static dialog dialogs[DIALOG_MAX];
+static pthread_mutex_t dialogs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static dialog *dialog_of(HANDLE hwnd)
+{
+    if (!hwnd) return NULL;
+    pthread_mutex_lock(&dialogs_lock);
+    dialog *d = NULL;
+    for (int i = 0; i < DIALOG_MAX && !d; i++)
+        if (dialogs[i].hwnd == hwnd) d = &dialogs[i];
+    pthread_mutex_unlock(&dialogs_lock);
+    return d;
+}
+
+static intptr_t call_dlgproc(dialog *d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (!d->proc) return 0;
+    if (d->caller) return d->caller(d->proc, d->hwnd, msg, wp, lp);
+    return ((intptr_t(WINAPI *)(HANDLE, UINT, WPARAM, LPARAM))d->proc)(d->hwnd, msg, wp, lp);
+}
+
+static LRESULT dialog_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp, int *handled)
+{
+    dialog *d = dialog_of(hwnd);
+    if (!d) return 0;
+    *handled = 1;
+    d->msgresult = 0;
+    intptr_t r = call_dlgproc(d, msg, wp, lp);
+    if (r) {
+        /* handled by the program: these messages answer with the value itself */
+        if (msg == WM_INITDIALOG || msg == WM_CTLCOLORBTN || msg == WM_CTLCOLORSTATIC ||
+            (msg >= 0x0132 && msg <= 0x0138))
+            return r;
+        return d->msgresult;
+    }
+    switch (msg) {
+    case WM_CLOSE:
+        user32_PostMessageW(hwnd, WM_COMMAND, IDCANCEL, (LPARAM)user32_GetDlgItem(hwnd, IDCANCEL));
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) user32_PostMessageW(hwnd, WM_COMMAND, IDOK, (LPARAM)user32_GetDlgItem(hwnd, IDOK));
+        else if (wp == VK_ESCAPE) user32_PostMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
+        return 0;
+    case WM_ERASEBKGND: {
+        wnd *w = W(hwnd);
+        if (w) {
+            RECT rc = { 0, 0, w->cw, w->ch };
+            gdi_fill_rect((HANDLE)wp, &rc, gdi_sys_brush(15));
+        }
+        return 1;
+    }
+    }
+    return user32_DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* an item's class, title or the menu: none, an ordinal, or a string */
+static const uint16_t *sz_or_ord(const uint16_t *p, const WCHAR **str, int *ord)
+{
+    *str = NULL;
+    *ord = -1;
+    if (*p == 0) return p + 1;
+    if (*p == 0xffff) {
+        *ord = p[1];
+        return p + 2;
+    }
+    *str = (const WCHAR *)p;
+    while (*p) p++;
+    return p + 1;
+}
+
+static const uint16_t *align4(const uint16_t *p) { return (const uint16_t *)(((uintptr_t)p + 3) & ~(uintptr_t)3); }
+
+/* dialog units: the system font's average character, 4 x and 8 y units */
+#define DLU_X(v) ((int)(v) * 6 / 4)
+#define DLU_Y(v) ((int)(v) * 13 / 8)
+
+WINAPI LONG user32_GetDialogBaseUnits(void) { return (13 << 16) | 6; }
+
+WINAPI BOOL user32_MapDialogRect(HANDLE dlg, RECT *r)
+{
+    r->left = DLU_X(r->left);
+    r->right = DLU_X(r->right);
+    r->top = DLU_Y(r->top);
+    r->bottom = DLU_Y(r->bottom);
+    return TRUE;
+}
+
+static HANDLE dialog_create(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+                            intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM))
+{
+    if (!tmpl) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    gui_lock();
+    builtins();
+    gui_unlock();
+    const uint16_t *p = tmpl;
+    int ex = p[0] == 1 && p[1] == 0xffff;
+    DWORD style, exstyle;
+    int n;
+    short x, y, cx, cy;
+    if (ex) {
+        exstyle = *(const DWORD *)(p + 4);
+        style = *(const DWORD *)(p + 6);
+        n = p[8];
+        x = (short)p[9], y = (short)p[10], cx = (short)p[11], cy = (short)p[12];
+        p += 13;
+    } else {
+        style = *(const DWORD *)p;
+        exstyle = *(const DWORD *)(p + 2);
+        n = p[4];
+        x = (short)p[5], y = (short)p[6], cx = (short)p[7], cy = (short)p[8];
+        p += 9;
+    }
+    const WCHAR *menu, *cls, *title;
+    int menu_ord, cls_ord, title_ord;
+    p = sz_or_ord(p, &menu, &menu_ord);
+    p = sz_or_ord(p, &cls, &cls_ord);
+    p = sz_or_ord(p, &title, &title_ord);
+    if (style & DS_SETFONT) {
+        p += ex ? 3 : 1;                            /* point size (weight, italic, charset) */
+        while (*p) p++;                             /* the typeface: winrun's own font */
+        p++;
+    }
+    /* the window: the client area in dialog units, centred on the parent or the screen */
+    static const WCHAR dlg_cls[] = { '#', '3', '2', '7', '7', '0', 0 };
+    DWORD wstyle = (style & ~(DWORD)0xffff) | (style & 0x0f00 ? 0 : 0);
+    if (!(wstyle & WS_CHILD)) wstyle |= WS_POPUP;
+    RECT wr = { 0, 0, DLU_X(cx), DLU_Y(cy) };
+    user32_AdjustWindowRectEx(&wr, wstyle, FALSE, exstyle);
+    int sw, sh;
+    gui_screen_size(&sw, &sh);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    int px = (sw - ww) / 2, py = (sh - wh) / 2;
+    if (wstyle & WS_CHILD) px = DLU_X(x), py = DLU_Y(y);
+    HANDLE hwnd = create_window(exstyle, dlg_cls, title, wstyle & ~WS_VISIBLE, px, py, ww, wh, parent, NULL, NULL, NULL);
+    if (!hwnd) return NULL;
+    pthread_mutex_lock(&dialogs_lock);
+    dialog *d = NULL;
+    for (int i = 0; i < DIALOG_MAX && !d; i++)
+        if (!dialogs[i].hwnd || !user32_IsWindow(dialogs[i].hwnd)) d = &dialogs[i];   /* or a destroyed one's */
+    if (d) *d = (dialog){ hwnd, proc, caller, 0, 0, 0, 0 };
+    pthread_mutex_unlock(&dialogs_lock);
+    if (!d) {
+        user32_DestroyWindow(hwnd);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    /* the controls */
+    static const char *const ordinal_cls[] = { "BUTTON", "EDIT", "STATIC", "LISTBOX", "SCROLLBAR", "COMBOBOX" };
+    for (int i = 0; i < n; i++) {
+        p = align4(p);
+        DWORD is, iex;
+        short ix, iy, icx, icy;
+        uint32_t id;
+        if (ex) {
+            iex = *(const DWORD *)(p + 2);
+            is = *(const DWORD *)(p + 4);
+            ix = (short)p[6], iy = (short)p[7], icx = (short)p[8], icy = (short)p[9];
+            id = *(const DWORD *)(p + 10);
+            p += 12;
+        } else {
+            is = *(const DWORD *)p;
+            iex = *(const DWORD *)(p + 2);
+            ix = (short)p[4], iy = (short)p[5], icx = (short)p[6], icy = (short)p[7];
+            id = p[8];
+            p += 9;
+        }
+        const WCHAR *icls, *ititle;
+        int icls_ord, ititle_ord;
+        p = sz_or_ord(p, &icls, &icls_ord);
+        p = sz_or_ord(p, &ititle, &ititle_ord);
+        uint16_t extra = *p++;
+        p = (const uint16_t *)((const uint8_t *)p + extra);
+        WCHAR cbuf[32];
+        if (!icls && icls_ord >= 0x80 && icls_ord <= 0x85) {
+            const char *c = ordinal_cls[icls_ord - 0x80];
+            int k = 0;
+            for (; c[k]; k++) cbuf[k] = (WCHAR)c[k];
+            cbuf[k] = 0;
+            icls = cbuf;
+        }
+        if (!icls) continue;
+        /* a class winrun lacks (EDIT, LISTBOX and the rest for now) shows its text as a label */
+        gui_lock();
+        int known = class_find_w(icls) != NULL;
+        gui_unlock();
+        static const WCHAR static_cls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
+        create_window(iex, known ? icls : static_cls, ititle, (is | WS_CHILD) & ~(DWORD)WS_POPUP,
+                      DLU_X(ix), DLU_Y(iy), DLU_X(icx), DLU_Y(icy), hwnd, (HANDLE)(uintptr_t)id, NULL, NULL);
+    }
+    intptr_t r = call_dlgproc(d, WM_INITDIALOG, 0, init);
+    (void)r;
+    if (style & WS_VISIBLE) user32_ShowWindow(hwnd, 5);
+    return hwnd;
+}
+
+static void dialog_forget(HANDLE hwnd)
+{
+    pthread_mutex_lock(&dialogs_lock);
+    for (int i = 0; i < DIALOG_MAX; i++)
+        if (dialogs[i].hwnd == hwnd) dialogs[i].hwnd = NULL;
+    pthread_mutex_unlock(&dialogs_lock);
+}
+
+intptr_t gui_dialog_box(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+                        intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM))
+{
+    HANDLE hwnd = dialog_create(tmpl, parent, proc, init, caller);
+    if (!hwnd) return -1;
+    dialog *d = dialog_of(hwnd);
+    int owner_on = parent && user32_IsWindowEnabled(parent);
+    if (owner_on) user32_EnableWindow(parent, FALSE);
+    if (!d->ended) {
+        user32_ShowWindow(hwnd, 5);
+        user32_SetFocus(hwnd);
+    }
+    MSG m;
+    while (!d->ended) {
+        BOOL r = user32_GetMessageW(&m, NULL, 0, 0);
+        if (r == 0) {                               /* WM_QUIT: pass it on */
+            user32_PostQuitMessage((int)m.wParam);
+            break;
+        }
+        if (r < 0) break;
+        if (m.message == WM_KEYDOWN && (m.wParam == VK_RETURN || m.wParam == VK_ESCAPE) && m.hwnd != hwnd &&
+            user32_GetParent(m.hwnd) == hwnd)
+            m.hwnd = hwnd;                          /* Enter and Esc in a control are the dialog's */
+        user32_TranslateMessage(&m);
+        user32_DispatchMessageW(&m);
+    }
+    intptr_t result = d->result;
+    if (owner_on) user32_EnableWindow(parent, TRUE);
+    dialog_forget(hwnd);
+    user32_DestroyWindow(hwnd);
+    return result;
+}
+
+HANDLE gui_create_dialog(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+                         intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM))
+{
+    return dialog_create(tmpl, parent, proc, init, caller);
+}
+
+/* A dialog's own longs, by the 32-bit indices (DWL_MSGRESULT 0, DWL_DLGPROC 4,
+ * DWL_USER 8) or the 64-bit ones (0, 8, 16): 1 if it is a dialog's. */
+int gui_dialog_long(HANDLE hwnd, int i, int bits32, LONG_PTR *v, int set)
+{
+    dialog *d = dialog_of(hwnd);
+    if (!d) return 0;
+    LONG_PTR *slot = i == 0 ? &d->msgresult : i == (bits32 ? 8 : 16) ? &d->user : NULL;
+    if (i == (bits32 ? 4 : 8)) {                        /* the dialog procedure: read only here */
+        LONG_PTR old = (LONG_PTR)(uintptr_t)d->proc;
+        if (set) set_error(ERROR_ACCESS_DENIED);
+        *v = set ? 0 : old;
+        return 1;
+    }
+    if (!slot) return 0;
+    LONG_PTR old = *slot;
+    if (set) *slot = *v;
+    *v = old;
+    return 1;
+}
+
+WINAPI BOOL user32_EndDialog(HANDLE hwnd, intptr_t result)
+{
+    dialog *d = dialog_of(hwnd);
+    if (!d) {
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    d->result = result;
+    d->ended = 1;
+    user32_PostMessageW(hwnd, WM_NULL, 0, 0);       /* wake the loop */
+    return TRUE;
+}
+
+WINAPI LRESULT user32_DefDlgProcW(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    return user32_DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+WINAPI intptr_t user32_DialogBoxIndirectParamW(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    return gui_dialog_box(tmpl, parent, proc, lp, NULL);
+}
+
+WINAPI intptr_t user32_DialogBoxIndirectParamA(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    return gui_dialog_box(tmpl, parent, proc, lp, NULL);
+}
+
+WINAPI HANDLE user32_CreateDialogIndirectParamW(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    return gui_create_dialog(tmpl, parent, proc, lp, NULL);
+}
+
+/* by name: from a 64-bit program's resources, which winrun does not read yet */
+#define ERROR_RESOURCE_NAME_NOT_FOUND 1814
+
+WINAPI HANDLE user32_CreateDialogParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI HANDLE user32_CreateDialogParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI intptr_t user32_DialogBoxParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return -1;
+}
+
+WINAPI intptr_t user32_DialogBoxParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
+{
+    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    return -1;
+}
+
+/* msctls_progress32: a bar from the range's low end to the position */
+typedef struct { int lo, hi, pos, step; } progress;
+static progress progress_of[64];
+static HANDLE progress_hwnd[64];
+
+static progress *progress_get(HANDLE hwnd)
+{
+    int fr = -1;
+    for (int i = 0; i < 64; i++) {
+        if (progress_hwnd[i] == hwnd) return &progress_of[i];
+        if (fr < 0 && (!progress_hwnd[i] || !user32_IsWindow(progress_hwnd[i]))) fr = i;
+    }
+    if (fr < 0) return NULL;
+    progress_hwnd[fr] = hwnd;
+    progress_of[fr] = (progress){ 0, 100, 0, 10 };
+    return &progress_of[fr];
+}
+
+static LRESULT WINAPI progress_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    wnd *w = W(hwnd);
+    progress *g = progress_get(hwnd);
+    if (!w || !g) return user32_DefWindowProcW(hwnd, msg, wp, lp);
+    int old = g->pos;
+    switch (msg) {
+    case 0x0401: g->lo = (int)(lp & 0xffff), g->hi = (int)((lp >> 16) & 0xffff); return 0;   /* PBM_SETRANGE */
+    case 0x0406: g->lo = (int)wp, g->hi = (int)lp; return 0;                                    /* PBM_SETRANGE32 */
+    case 0x0402: g->pos = (int)wp; break;                                                      /* PBM_SETPOS */
+    case 0x0403: g->pos += (int)wp; break;                                                     /* PBM_DELTAPOS */
+    case 0x0404: { int s = g->step; g->step = (int)wp; return s; }                             /* PBM_SETSTEP */
+    case 0x0405: g->pos += g->step; break;                                                     /* PBM_STEPIT */
+    case 0x0408: return g->pos;                                                                /* PBM_GETPOS */
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HANDLE dc = user32_BeginPaint(hwnd, &ps);
+        RECT r = { 0, 0, w->cw, w->ch };
+        gdi_fill_rect(dc, &r, gdi_stock_brush(0));
+        int span = g->hi - g->lo, at = g->pos - g->lo;
+        if (span > 0 && at > 0) {
+            if (at > span) at = span;
+            RECT f = { 1, 1, 1 + (int)((long long)(w->cw - 2) * at / span), w->ch - 1 };
+            HANDLE br = gdi32_CreateSolidBrush(0x00b04a06);                 /* a green bar */
+            gdi_fill_rect(dc, &f, br);
+            gdi32_DeleteObject(br);
+        }
+        frame3d(dc, r, 0x808080, 0xffffff);
+        user32_EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    default: return user32_DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (g->pos < g->lo) g->pos = g->lo;
+    if (g->pos > g->hi) g->pos = g->hi;
+    user32_InvalidateRect(hwnd, NULL, FALSE);
+    return old;
 }

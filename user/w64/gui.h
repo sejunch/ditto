@@ -75,6 +75,12 @@ void gui_screen_size(int *w, int *h);
 /* gui.c, for user32.c: MessageBox in a window of its own; -1 when there
  * is no way to show one (a console program without a window system) */
 int gui_message_box(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT type);
+/* a dialog from a template; caller, if given, calls proc (a 32-bit program's) */
+intptr_t gui_dialog_box(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+                        intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM));
+int gui_dialog_long(HANDLE hwnd, int i, int bits32, LONG_PTR *v, int set);
+HANDLE gui_create_dialog(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+                         intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM));
 
 /* gdi.c, for gui.c */
 HANDLE gdi_window_dc(HANDLE hwnd, int whole, const RECT *paint);    /* paint: clip to it (BeginPaint) */

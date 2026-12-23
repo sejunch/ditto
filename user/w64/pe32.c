@@ -22,6 +22,7 @@
 #include <setjmp.h>
 #include "pe.h"
 #include "w64.h"
+#include "gui.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -273,6 +274,15 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W u32_SetTimer(uint64_t h, uint64_t id, uint64_t ms, uint64_t proc);
+static uint32_t W u32_SetWindowLong(uint64_t h, uint64_t i, uint64_t v);
+static uint32_t W u32_GetWindowLong(uint64_t h, uint64_t i);
+static uint32_t W u32_DialogBoxParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp);
+static uint32_t W u32_DialogBoxParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp);
+static uint32_t W u32_DialogBoxIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp);
+static uint32_t W u32_CreateDialogParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp);
+static uint32_t W u32_CreateDialogParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp);
+static uint32_t W u32_CreateDialogIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp);
 static uint32_t W crt_qsort(uint64_t base, uint64_t n, uint64_t size, uint64_t cmp);
 static uint32_t W k32_ExitThread32(uint64_t code);
 static uint32_t W k32_EndThread32(void);
@@ -308,6 +318,75 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "VirtualFree", "uuu", (void *)k32_VirtualFree },
     { "VirtualProtect", "uuup", (void *)k32_VirtualProtect },
     { "LoadLibraryW", "p", (void *)k32_LoadLibraryW },
+    { "DialogBoxParamW", "mpupu", (void *)u32_DialogBoxParamW },
+    { "DialogBoxParamA", "mpupu", (void *)u32_DialogBoxParamA },
+    { "DialogBoxIndirectParamW", "mpupu", (void *)u32_DialogBoxIndirectParam },
+    { "DialogBoxIndirectParamA", "mpupu", (void *)u32_DialogBoxIndirectParam },
+    { "CreateDialogParamW", "mpupu", (void *)u32_CreateDialogParamW },
+    { "CreateDialogParamA", "mpupu", (void *)u32_CreateDialogParamA },
+    { "CreateDialogIndirectParamW", "mpupu", (void *)u32_CreateDialogIndirectParam },
+    { "CreateDialogIndirectParamA", "mpupu", (void *)u32_CreateDialogIndirectParam },
+    /* user32: handles and 32-bit values as they are */
+    { "EndDialog", "hi", NULL },
+    { "SetTimer", "huup", (void *)u32_SetTimer },
+    { "LoadIconA", "mp", NULL },
+    { "LoadIconW", "mp", NULL },
+    { "LoadCursorA", "mp", NULL },
+    { "LoadCursorW", "mp", NULL },
+    { "SetCursor", "h", NULL },
+    { "IsIconic", "h", NULL },
+    { "GetSysColor", "i", NULL },
+    { "GetSysColorBrush", "i", NULL },
+    { "GetDesktopWindow", "", NULL },
+    { "GetForegroundWindow", "", NULL },
+    { "GetActiveWindow", "", NULL },
+    { "SetActiveWindow", "h", NULL },
+    { "BringWindowToTop", "h", NULL },
+    { "RedrawWindow", "hppu", NULL },
+    { "SetDlgItemInt", "hiui", NULL },
+    { "GetDlgItemInt", "hipi", NULL },
+    { "SetWindowLongA", "hiu", (void *)u32_SetWindowLong },
+    { "SetWindowLongW", "hiu", (void *)u32_SetWindowLong },
+    { "GetWindowLongA", "hi", (void *)u32_GetWindowLong },
+    { "GetWindowLongW", "hi", (void *)u32_GetWindowLong },
+    { "GetDlgItem", "hi", NULL },
+    { "GetDlgCtrlID", "h", NULL },
+    { "SetDlgItemTextW", "hip", NULL },
+    { "SetDlgItemTextA", "hip", NULL },
+    { "GetDlgItemTextW", "hipi", NULL },
+    { "GetDlgItemTextA", "hipi", NULL },
+    { "SendDlgItemMessageW", "hiuuu", NULL },
+    { "SendDlgItemMessageA", "hiuuu", NULL },
+    { "CheckDlgButton", "hiu", NULL },
+    { "IsDlgButtonChecked", "hi", NULL },
+    { "SendMessageW", "huuu", NULL },
+    { "SendMessageA", "huuu", NULL },
+    { "PostMessageW", "huuu", NULL },
+    { "PostMessageA", "huuu", NULL },
+    { "SetWindowTextW", "hp", NULL },
+    { "SetWindowTextA", "hp", NULL },
+    { "GetWindowTextW", "hpi", NULL },
+    { "GetWindowTextA", "hpi", NULL },
+    { "ShowWindow", "hi", NULL },
+    { "EnableWindow", "hu", NULL },
+    { "IsWindow", "h", NULL },
+    { "IsWindowVisible", "h", NULL },
+    { "DestroyWindow", "h", NULL },
+    { "SetFocus", "h", NULL },
+    { "GetParent", "h", NULL },
+    { "SetForegroundWindow", "h", NULL },
+    { "UpdateWindow", "h", NULL },
+    { "InvalidateRect", "hpu", NULL },
+    { "GetClientRect", "hp", NULL },
+    { "GetWindowRect", "hp", NULL },
+    { "MoveWindow", "hiiiiu", NULL },
+    { "SetWindowPos", "hhiiiiu", NULL },
+    { "GetSystemMetrics", "i", NULL },
+    { "MapDialogRect", "hp", NULL },
+    { "GetDialogBaseUnits", "", NULL },
+    { "KillTimer", "hu", NULL },
+    { "PostQuitMessage", "i", NULL },
+    { "MessageBeep", "u", NULL },
     { "CreateThread", "suppup", (void *)k32_CreateThread32 },
     { "ExitThread", "u", (void *)k32_ExitThread32 },
     { "WaitForMultipleObjects", "upuu", (void *)k32_WaitForMultipleObjects32 },
@@ -408,6 +487,32 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     /* winrun's own: arguments as they are (handles, values, pointers to
      * structures that look the same in 32 and 64 bits) */
     { "AreFileApisANSI", "", NULL },
+    { "GlobalMemoryStatusEx", "p", NULL },
+    { "GetTickCount64", "", NULL },
+    { "GetDiskFreeSpaceExW", "pppp", NULL },
+    { "GetDiskFreeSpaceExA", "pppp", NULL },
+    { "GetFileSizeEx", "hp", NULL },
+    { "SetFilePointerEx", "hiipu", NULL },
+    { "MoveFileW", "pp", NULL },
+    { "MoveFileExW", "ppu", NULL },
+    { "CopyFileW", "ppu", NULL },
+    { "GetLocalTime", "p", NULL },
+    { "GetSystemTime", "p", NULL },
+    { "FileTimeToSystemTime", "pp", NULL },
+    { "SystemTimeToFileTime", "pp", NULL },
+    { "FileTimeToLocalFileTime", "pp", NULL },
+    { "LocalFileTimeToFileTime", "pp", NULL },
+    { "GetUserDefaultLCID", "", NULL },
+    { "GetUserDefaultUILanguage", "", NULL },
+    { "GetSystemDefaultLCID", "", NULL },
+    { "GetEnvironmentVariableW", "ppu", NULL },
+    { "SetEnvironmentVariableW", "pp", NULL },
+    { "ExpandEnvironmentStringsW", "ppu", NULL },
+    { "lstrlenW", "p", NULL },
+    { "lstrcpyW", "pp", NULL },
+    { "lstrcmpiW", "pp", NULL },
+    { "CharUpperW", "p", NULL },
+    { "wsprintfW", NULL, NULL },
     { "MessageBoxA", "hppu", NULL },
     { "MessageBoxW", "hppu", NULL },
     { "CreateDirectoryA", "ps", NULL },
@@ -512,6 +617,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
 struct import32 { const char *dll, *name; void *fn; const char *sig; int cdecl; };
 static struct import32 imports[MAX_IMPORTS];
 static int nimports;
+static pthread_mutex_t imports_lock = PTHREAD_MUTEX_INITIALIZER;   /* GetProcAddress from threads */
 
 /* the low page: stubs, the dispatcher and its variables */
 #define LOW_SIZE 0x20000
@@ -667,7 +773,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     *(uint32_t *)(vars + V_CUR) = (uint32_t)esp32;      /* a callback's frame goes below this call's */
     w64_teb()->last_error = teb[0x34 / 4];   /* the program may set it itself (fs:[0x34]) */
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
-    if (idx >= (uint32_t)nimports) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
+    if (idx >= (uint32_t)__atomic_load_n(&nimports, __ATOMIC_ACQUIRE)) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
     struct import32 *im = &imports[idx];
     if (!im->fn || !im->sig) {
         fprintf(stderr, "winrun: 32비트 프로그램이 %s!%s를 불렀는데, %s\n", im->dll, im->name,
@@ -1250,27 +1356,37 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
     const char *dll = mods[i], *fname = str32(name);
     uint32_t nat = native_of(fname);
     if (nat) return nat;
+    pthread_mutex_lock(&imports_lock);
     for (int k = 0; k < nimports; k++) {
         char base[64];
         w64_dll_base(imports[k].dll, base, sizeof base);
-        if (!strcmp(base, dll) && !strcmp(imports[k].name, fname)) return stub(k);
+        if (!strcmp(base, dll) && !strcmp(imports[k].name, fname)) {
+            pthread_mutex_unlock(&imports_lock);
+            return stub(k);
+        }
     }
     void *fn = fn_of(dll, fname);
     if (!fn) {
+        pthread_mutex_unlock(&imports_lock);
         set_error(127);
         return 0;
     }
     if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+        pthread_mutex_unlock(&imports_lock);
         set_error(8);                       /* ERROR_NOT_ENOUGH_MEMORY */
         return 0;
     }
     char *keep = strdup(fname);
     if (!keep) {
+        pthread_mutex_unlock(&imports_lock);
         set_error(8);
         return 0;
     }
     imports[nimports] = (struct import32){ dll, keep, fn, sig_of(fname), is_cdecl(dll) };
-    return stub(nimports++);
+    uint32_t at = stub(nimports);
+    __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);   /* the entry first, then the count */
+    pthread_mutex_unlock(&imports_lock);
+    return at;
 }
 
 static int prot_of(uint32_t p)
@@ -2049,4 +2165,102 @@ static uint32_t W crt_qsort(uint64_t base, uint64_t n, uint64_t size, uint64_t c
     qsort_r((void *)(uintptr_t)(uint32_t)base, (uint32_t)n, (uint32_t)size, qsort_cmp,
             (void *)(uintptr_t)(uint32_t)cmp);
     return 0;
+}
+
+/* ---- dialogs (gui.c) with the program's 32-bit dialog procedure ---- */
+
+/* Messages whose parameters are 64-bit pointers (structures winrun made)
+ * are not passed to a 32-bit procedure: it gets the default handling. */
+static intptr_t call_dlgproc32(void *proc, HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if ((uint64_t)wp >> 32 || (int64_t)lp > 0xffffffffll || (int64_t)lp < -0x80000000ll) return 0;
+    if ((uint64_t)(uintptr_t)hwnd >> 32) return 0;
+    uint32_t args[4] = { (uint32_t)(uintptr_t)hwnd, msg, (uint32_t)wp, (uint32_t)lp };
+    return (intptr_t)(int32_t)call32((uint32_t)(uintptr_t)proc, args, 4);
+}
+
+static const void *dialog_template(uint32_t m, uint32_t name, int wide)
+{
+    uint32_t r = find_resource(m, name, 5, wide);       /* RT_DIALOG */
+    return r ? (const void *)(uintptr_t)k32_LoadResource(m, r) : NULL;
+}
+
+static uint32_t dialog_box32(const void *tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    if (!tmpl) return 0xffffffffu;
+    return (uint32_t)gui_dialog_box(tmpl, (HANDLE)(uintptr_t)(uint32_t)parent, (void *)(uintptr_t)(uint32_t)proc,
+                                    (LPARAM)(uint32_t)lp, call_dlgproc32);
+}
+
+static uint32_t create_dialog32(const void *tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    if (!tmpl) return 0;
+    return (uint32_t)(uintptr_t)gui_create_dialog(tmpl, (HANDLE)(uintptr_t)(uint32_t)parent,
+                                                   (void *)(uintptr_t)(uint32_t)proc, (LPARAM)(uint32_t)lp,
+                                                   call_dlgproc32);
+}
+
+static uint32_t W u32_DialogBoxParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    return dialog_box32(dialog_template((uint32_t)m, (uint32_t)name, 1), parent, proc, lp);
+}
+
+static uint32_t W u32_DialogBoxParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    return dialog_box32(dialog_template((uint32_t)m, (uint32_t)name, 0), parent, proc, lp);
+}
+
+static uint32_t W u32_DialogBoxIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    return dialog_box32((const void *)(uintptr_t)(uint32_t)tmpl, parent, proc, lp);
+}
+
+static uint32_t W u32_CreateDialogParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    return create_dialog32(dialog_template((uint32_t)m, (uint32_t)name, 1), parent, proc, lp);
+}
+
+static uint32_t W u32_CreateDialogParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    return create_dialog32(dialog_template((uint32_t)m, (uint32_t)name, 0), parent, proc, lp);
+}
+
+static uint32_t W u32_CreateDialogIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
+{
+    return create_dialog32((const void *)(uintptr_t)(uint32_t)tmpl, parent, proc, lp);
+}
+
+WINAPI LONG_PTR user32_SetWindowLongPtrW(HANDLE hwnd, int i, LONG_PTR v);
+WINAPI LONG_PTR user32_GetWindowLongPtrW(HANDLE hwnd, int i);
+
+/* Window longs: the 32-bit values as they are.  A window or dialog
+ * procedure (GWL_WNDPROC -4, DWL_DLGPROC 4 on a dialog) is 32-bit code
+ * winrun cannot call as a window procedure yet: refused. */
+static uint32_t W u32_SetWindowLong(uint64_t h, uint64_t i, uint64_t v)
+{
+    int idx = (int)(uint32_t)i;
+    if (idx == -4) {
+        set_error(5);                                   /* ERROR_ACCESS_DENIED */
+        return 0;
+    }
+    LONG_PTR dv = (LONG_PTR)(int32_t)v;
+    if (idx >= 0 && gui_dialog_long((HANDLE)(intptr_t)(int32_t)h, idx, 1, &dv, 1)) return (uint32_t)dv;
+    return (uint32_t)user32_SetWindowLongPtrW((HANDLE)(intptr_t)(int32_t)h, idx, (LONG_PTR)(int32_t)v);
+}
+
+static uint32_t W u32_GetWindowLong(uint64_t h, uint64_t i)
+{
+    LONG_PTR dv = 0;
+    if ((int)(uint32_t)i >= 0 && gui_dialog_long((HANDLE)(intptr_t)(int32_t)h, (int)(uint32_t)i, 1, &dv, 0))
+        return (uint32_t)dv;
+    return (uint32_t)user32_GetWindowLongPtrW((HANDLE)(intptr_t)(int32_t)h, (int)(uint32_t)i);
+}
+
+WINAPI uintptr_t user32_SetTimer(HANDLE hwnd, uintptr_t id, UINT ms, void *proc);
+
+/* A 32-bit TIMERPROC cannot be called from the message loop yet: the
+ * timer posts WM_TIMER to the window instead, which dialogs handle too. */
+static uint32_t W u32_SetTimer(uint64_t h, uint64_t id, uint64_t ms, uint64_t proc)
+{
+    return (uint32_t)user32_SetTimer((HANDLE)(intptr_t)(int32_t)h, (uint32_t)id, (UINT)ms, NULL);
 }
