@@ -57,11 +57,12 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | pnpm의 `fastlist-x64.exe` | C++, MSVC | toolhelp API로 프로세스 목록, 자기 자신 포함 |
 | setuptools의 `cli-64.exe` | C, MSVC | 옆의 `-script.py`를 `#!` 줄의 해석기로 실행하고 종료 상태 전달 |
 | distlib의 `t64.exe` | C, MSVC | 자기 뒤에 붙은 `#!` 명령 실행 |
-| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 87가지 |
+| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, APC, 스레드 풀, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 99가지 |
+| `xproccheck.exe` (Ditto 것) | C, clang | 자기 자신을 자식으로 띄워 상속, 이름 있는 객체, 프로세스 사이의 `DuplicateHandle`, 다른 프로세스의 이름 있는 파이프 34가지 |
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
-| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리 74가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리, EDIT·LISTBOX·COMBOBOX·BUTTON, 목록·트리 보기와 공용 컨트롤, GDI+ 120가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 앱 런처에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
@@ -83,25 +84,43 @@ winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·
 - **창**: `WM_NCCALCSIZE`로 창이 스스로 테두리를 정하고(Firefox는 제목 줄을 직접
   그림), `SetWindowPos`가 `WM_WINDOWPOSCHANGING`·`WM_WINDOWPOSCHANGED`를 보내며
   `DefWindowProc`가 그것을 `WM_SIZE`·`WM_MOVE`로 바꿉니다.
+- **WinHTTP(winhttp.dll)**: HTTP/1.1을 Ditto의 소켓과 Ditto의 TLS 클라이언트
+  (`user/tls`: TLS 1.3과 1.2, 시스템 루트 인증서로 확인; `SSL_CERT_FILE`이 있으면 그 파일)
+  위에 짰습니다(`winhttp.c`). 요청 헤더 더하기, 본문을 나눠 보내기(`WinHttpWriteData`),
+  Content-Length·청크·연결이 닫힐 때까지 읽기, 윈도우처럼 리디렉션 따라가기(https에서 http로는
+  기본으로 안 감), `WinHttpQueryHeaders`(번호, 이름, 원본 헤더), `WinHttpCrackUrl`, Basic 인증.
+  `WINHTTP_FLAG_ASYNC` 세션은 단계마다 스레드 풀에서 하고 상태 콜백에 알립니다. 프록시는 세션의
+  것, 기본·자동이면 환경의 `HTTPS_PROXY`·`HTTP_PROXY`(`NO_PROXY` 따름)이고, https는 CONNECT로
+  지나갑니다. 인증서 오류를 무시하라는 옵션은 받기만 하고 확인은 그대로 합니다.
+- **GDI+(gdiplus.dll)**: 평면 API의 기본(`gdiplus.c`): DC·창·비트맵 위의 그래픽, 단색 브러시와
+  펜, 사각형·타원·선·다각형(짝홀·감김), 이동과 크기 바꾸기 변환, 32비트 ARGB 비트맵(만들기,
+  픽셀, `LockBits` 24·32비트), PNG(모든 색 형식, 인터레이스, 투명도)와 BMP 파일 읽기, 그림
+  그리기(창에는 `AlphaBlend`로 반투명하게), 글꼴과 `DrawString`·`MeasureString`(GDI 글자를
+  가림막으로 써서 비트맵에 섞음). 안티에일리어싱, 그러데이션, 경로, 영역, JPEG와 저장은 아직
+  없습니다.
 - **그 밖에**: OLE 끌어놓기·클립보드·메모리 스트림, CryptoAPI와 CNG의
   MD5·SHA-1·SHA-2·HMAC, 완료 포트(IOCP), 스레드 풀, 이름 있는 이벤트·뮤텍스,
   보안 식별자(SID)·ACL·토큰, 알려진 폴더, `OpenThread` 등.
+- **APC**: 스레드마다 APC 큐가 있어서 `QueueUserAPC`가 다른 스레드에도 넣습니다.
+  경보 가능한 대기(`SleepEx`, `WaitForSingleObjectEx` 등)는 APC가 들어오면 바로 깨어나
+  `WAIT_IO_COMPLETION`을 돌려주고, 멈춘 채 만든 스레드는 시작 함수보다 먼저 APC를
+  돌립니다. 대기 타이머의 완료 루틴은 타이머를 건 스레드의 APC로 돕니다.
 
 창 시스템 없이 돌릴 때 `WINRUN_SHOT=폴더`를 주면 최상위 창의 그림이
 `폴더/window<번호>.ppm`으로 저장되어 무엇이 그려졌는지 볼 수 있습니다.
 
-환경 변수 없이 그대로 띄우면 브라우저 창과 시작 그림까지 나오고, 탭 내용을
-그릴 내용 프로세스를 띄우지 못해 거기서 멈춥니다. 자식 프로세스(내용·GPU·소켓
-프로세스)는 부모와 이름 있는 파이프로 이어져야 하는데, winrun의 핸들과 이름 있는 파이프는 프로세스
-안에서만 통하고 자식에게는 표준 입출력 말고는 핸들이 넘어가지 않아서, 자식이
-연결에 실패합니다. 그래서 지금은 한 프로세스로 돌립니다:
-`MOZ_FORCE_DISABLE_E10S=162.0.2`,
-샌드박스를 끄는 `MOZ_DISABLE_*_SANDBOX` 환경 변수와, 프로필의 `user.js`에
-`layers.gpu-process.enabled`, `network.process.enabled`,
-`media.rdd-process.enabled`, `media.utility-process.enabled`,
-`extensions.webextensions.remote`를 `false`로 둡니다. 시스템 DLL 자리 모듈에는
-내보내기 표가 있어서(샌드박스는 ntdll의 표를 직접 읽음) 샌드박스를 켠 채로도
-멈추지 않지만, 샌드박스 안의 자식도 부모와 이어지지 못합니다.
+Firefox는 원래대로 여러 프로세스로 돕니다. 부모 프로세스가 내용 프로세스와 유틸리티
+프로세스를 띄우고, 상속된 핸들(IPC 파이프, 환경 설정을 담은 파일 매핑)과
+`DuplicateHandle`로 넘긴 핸들로 이야기하며, 내용 프로세스가 `file:///` 페이지를
+그려 부모의 창에 보입니다(아래 "프로세스 사이의 객체"). 지금은 샌드박스를 꺼야
+합니다: 샌드박스를 켜면 브로커가 제한된 토큰과 작업 개체로 멈춘 자식을 만들고 그
+메모리에 가로채기 코드를 써 넣는데(`SpawnTarget`), 그것이 아직 없어서 자식을 띄우지
+못합니다(`0x80070006`). 내용 프로세스를 켤 때는 `MOZ_DISABLE_CONTENT_SANDBOX=1`
+같은 `MOZ_DISABLE_*_SANDBOX` 환경 변수를 줍니다. 시험할 때는 처음 실행 화면과
+이용 약관 창이 나오지 않게 미리 값을 적은 시험용 프로필(`user.js`에
+`browser.aboutwelcome.enabled`, `browser.preonboarding.enabled` 등)을 썼습니다.
+프로세스 설정은 기본값 그대로 두면 내용 프로세스 둘과 유틸리티 프로세스 하나가
+뜹니다(GPU 가속이 없으니 GPU 프로세스는 Firefox가 띄우지 않습니다).
 
 ## 어떻게 동작하나
 
@@ -132,7 +151,34 @@ winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·
 - **창과 메시지**: 창 클래스, 창 만들기·옮기기·크기 바꾸기·숨기기, 스레드마다
   메시지 큐, `GetMessage`/`PeekMessage`/`DispatchMessage`/`SendMessage`,
   `WM_PAINT`와 `WM_TIMER`를 윈도우처럼 큐가 빌 때 만들기, 타이머, 포커스와
-  캡처, 버튼·글상자(STATIC) 같은 기본 컨트롤.
+  캡처.
+- **기본 컨트롤** (`gui.c`, `controls.c`): 프로그램이 스스로 짤 수 있는 것과 같은
+  재료(창에 매단 상태, GDI 그리기, 부모에게 가는 `WM_COMMAND`)로 짰습니다.
+  - BUTTON: 누름 단추(기본 단추는 진한 테두리), 체크 상자, 세 상태 상자, 라디오
+    단추(자동이면 `WS_GROUP` 무리 안에서 하나만), 무리 상자, 주인이 그리는 단추
+    (`WM_DRAWITEM`), 스페이스 바, 포커스 테두리.
+  - EDIT: 한 줄과 여러 줄(줄 바꿈, `ES_AUTOHSCROLL`이 없으면 너비에서 감음), 고르기
+    (Shift·마우스 끌기·두 번 눌러 낱말), 화살표·Home·End·PgUp·PgDn·Ctrl 낱말 이동,
+    클립보드(Ctrl+C·X·V, `WM_COPY`·`WM_CUT`·`WM_PASTE`), 한 단계 되돌리기, 암호
+    (`ES_PASSWORD`, `EM_SETPASSWORDCHAR`), `ES_NUMBER`, 대·소문자, 읽기 전용, 글자 수
+    제한(`EN_MAXTEXT`), 안내 글(`EM_SETCUEBANNER`), `EM_GETLINE`·`EM_LINEINDEX` 등 줄
+    메시지, `EN_CHANGE`·`EN_UPDATE`·`EN_SETFOCUS`. 입력기로 친 한글은 `WM_CHAR`로
+    와서 그대로 들어갑니다.
+  - LISTBOX: 정렬, 항목 데이터, 찾기, 여러 항목 고르기(`LBS_MULTIPLESEL`,
+    `LBS_EXTENDEDSEL`), 주인이 그리는 목록, 키보드·마우스·휠, `LBN_SELCHANGE`·`LBN_DBLCLK`.
+  - COMBOBOX: `CBS_SIMPLE`, 입력 칸이 있는 `CBS_DROPDOWN`, `CBS_DROPDOWNLIST`. 펼친
+    목록은 팝업 창이고, 고르면 `CBN_SELCHANGE`·`CBN_SELENDOK`·`CBN_CLOSEUP`, 입력하면
+    `CBN_EDITCHANGE`를 보냅니다.
+  - 리치 에디트(`RichEdit20W`, `RICHEDIT50W`): 서식 없는 여러 줄 EDIT로 답합니다.
+  - 공용 컨트롤(`comctl.c`): 목록 보기(`SysListView32`: 자세히·목록 보기, 열과 하위
+    항목, 정렬 삽입, 하나·여럿 고르기, 체크 상자, 격자, `LVM_SORTITEMS`, `LVN_ITEMCHANGED`·
+    `LVN_COLUMNCLICK`·`NM_CLICK`·`NM_DBLCLK`), 트리 보기(`SysTreeView32`: 항목 아래 항목,
+    펼치기·접기, 단추와 선, 키보드, `TVN_SELCHANGED`·`TVN_ITEMEXPANDED`, 부모가 막을 수
+    있는 `TVN_SELCHANGING`), 상태 표시줄(칸, 부모 아래에 붙음), 탭(`TCN_SELCHANGE`,
+    `TCM_ADJUSTRECT`), 트랙 바, 업다운(짝 EDIT에 숫자). 이미지 목록은 그림 수만 셉니다.
+    도구 모음·툴팁 같은 나머지 클래스는 바탕만 칠하는 창이라, 만드는 프로그램이
+    멈추지 않습니다.
+  - 자식 창의 `WS_BORDER`와 `WS_EX_CLIENTEDGE` 테두리를 winrun이 그립니다.
 - **입력**: dwin이 보낸 키보드·마우스 입력을 그 창을 가진 스레드의 큐에 넣고,
   `TranslateMessage`가 글자를 만듭니다. `GetKeyState`는 윈도우처럼 지금까지
   꺼낸 메시지 기준의 키 상태입니다. `SendInput`도 됩니다.
@@ -449,6 +495,14 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   소켓 옵션(시간 제한과 `SO_LINGER`는 윈도우 형식으로 바꿈), `getaddrinfo`와
   `gethostbyname`(64비트 윈도우의 `hostent`, `addrinfo` 배치)이 있습니다. 오류는
   `WSAE...` 번호로 돌려줍니다. 옛 게임이 쓰는 wsock32도 같은 함수입니다.
+  **겹친(overlapped) 소켓**: `WSARecv`·`WSASend`·`WSARecvFrom`·`WSASendTo`와
+  `WSAIoctl`로 얻는 `AcceptEx`·`ConnectEx`·`DisconnectEx`·`GetAcceptExSockaddrs`
+  (mswsock.dll에서도). 바로 끝날 수 있는 것은 바로 끝내되 윈도우처럼 이벤트,
+  완료 포트의 패킷, 완료 루틴을 다 거치고, 못 끝나는 것은 `WSA_IO_PENDING`으로
+  돌려준 뒤 winrun의 `poll` 스레드가 소켓이 준비되면 마칩니다. 0바이트 `WSARecv`는
+  읽을 것이 생길 때 끝나고(libuv가 이렇게 기다림), `SIO_BASE_HANDLE`은 소켓 자신,
+  `SIO_KEEPALIVE_VALS`는 TCP keep-alive 시간입니다. 소켓을 닫으면 기다리던
+  작업은 취소로 끝납니다.
 - **winmm**: `timeGetTime`, 주기 타이머(`timeSetEvent`), 그리고 소리 출력
   `waveOut...`. 사운드 카드가 있으면([sound.md](sound.md)) 장치마다 `/dev/dsp`를
   열어 16비트 스테레오로 바꿔 보냅니다. 8·16·24·32비트 정수, 32비트 실수,
@@ -468,8 +522,10 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   `PulseEvent`, `ChangeDisplaySettings`(창 모드로 남음), `InitCommonControls`.
 
 `netcheck.exe`(`user/w64/test/netcheck.c`)가 루프백으로 UDP와 TCP(10만 바이트
-왕복), `select`, 이름 풀이, 타이머, 소리 버퍼, 콘솔 입력 레코드를 55가지로
-확인합니다.
+왕복), `select`, 이름 풀이, 완료 포트로 받는 `AcceptEx`·`ConnectEx`·`WSARecv`, 자기 서버에 대는
+WinHTTP(청크, 리디렉션, POST, 비동기), 타이머, 소리 버퍼, 콘솔 입력 레코드를 73가지로 확인합니다.
+HTTPS는 빌드 머신에서 시험 루트로 서명한 OpenSSL `s_server`에 대어 TLS 1.3과 1.2, 모르는 루트의
+거절을 손으로 확인했습니다.
 
 ## 32비트 프로그램
 
@@ -507,10 +563,49 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 파일로 Ditto에 넣고 `./t32api.exe`로 돌립니다. 함수는 모두 NSIS의 System 플러그인처럼
 `GetProcAddress`로 찾습니다.
 
-아직 없는 것: 32비트 구조적 예외(SEH)와 C++ 예외를 던지는 일(`RaiseException`,
-`RtlUnwind`), 32비트 UCRT DLL(api-ms-win-crt-*)의 함수, 완료 포트와 스레드 풀·타이머 큐
-콜백, 대기 타이머의 APC 루틴, `WSAIoctl`과
-겹친 소켓 입출력.
+**예외**: 32비트 프로그램의 예외 처리기는 `fs:[0]`이 가리키는 스택 위의 사슬입니다.
+CPU의 오류(널 포인터, 0으로 나누기, `int3`)는 32비트 코드가 도는 중에 시그널로
+오는데, winrun의 시그널 처리기가 예외 기록과 32비트 `CONTEXT`를 프로그램의 스택에
+만들고 `KiUserExceptionDispatcher` 자리의 32비트 코드로 돌아갑니다. 거기서 다른
+가져온 함수처럼 winrun을 불러, 벡터 처리기(`AddVectoredExceptionHandler`)부터
+사슬의 처리기를 하나씩 부릅니다. `RaiseException`, `RtlUnwind`, C 런타임의
+`__try` 처리기(`_except_handler3`, Visual C++ 2005 이후의 `_except_handler4_common`,
+`_global_unwind2`, `_local_unwind2`·`_local_unwind4`)와 C++의
+`_CxxThrowException`·`__CxxFrameHandler3`(FuncInfo를 eax로 받음: 형식으로 catch
+찾기, 기반 클래스, 복사 생성자, 되감으며 지역 변수의 소멸자, `throw;`)를 winrun이
+짰습니다. 필터·`__finally`·catch 블록은 함수의 ebp로 부르고, `__except` 블록과
+catch 다음으로는 함수 자신의 esp로 건너갑니다. 처리기가 돌아오지 않고 건너가서
+버려지는 64비트 스택은 그때 돌려받아서, 예외를 수천 번 던져도 스택이 줄지 않습니다.
+아무도 처리하지 않으면 `SetUnhandledExceptionFilter`의 필터를 부르고, 없으면
+64비트처럼 `처리되지 않은 예외 0x... 위치 프로그램.exe+0x...`를 알리고 끝납니다.
+`make check-pe`가 `t32seh.c`(13가지)와 `t32cxx.cpp`(12가지)로 시험합니다.
+
+**콜백**: 스레드 풀(`QueueUserWorkItem`, `TrySubmitThreadpoolCallback`,
+`CreateThreadpoolWork`·`Timer`·`Wait`), `RegisterWaitForSingleObject`, 타이머 큐 타이머의
+콜백은 winrun의 64비트 작업 스레드가 32비트로 들어가 부릅니다. 작업 스레드마다 32비트
+스택과 스레드 블록을 하나 만들어 두고, 함수를 인자 넷까지로 부르고 `ExitThread`로
+돌아오는 작은 32비트 발판에서 시작합니다. 프로그램이 받는 `PTP_WORK` 같은 값은 4GiB
+아래의 칸으로, winrun 객체가 풀릴 때 함께 풀립니다. `QueueUserAPC`, 대기 타이머의 완료
+루틴, `ReadFileEx`·`WriteFileEx`의 완료 루틴도 32비트로 부릅니다. `t32tp.c`(12가지)가
+시험합니다.
+
+**UCRT**: Visual C++ 2015 이후로 빌드한 프로그램은 C 런타임을 api-ms-win-crt-\* DLL과
+vcruntime140.dll에서 가져옵니다. 프로그램에 링크된 시작 코드가 부르는 것
+(`_configure_narrow_argv`, `__p___argc`·`__p___argv`, `_get_initial_narrow_environment`,
+`_initialize_onexit_table`·`_register_onexit_function`·`_execute_onexit_table`,
+`_crt_atexit`, `exit`, `_seh_filter_exe` 등)과 vcruntime140의 `__std_exception_copy`,
+`__current_exception` 등을 32비트로 짰습니다. printf 계열은 모두
+`__stdio_common_vfprintf`·`__stdio_common_vsprintf`·`__stdio_common_vswprintf` 등을
+지나는데, 32비트 `va_list`의 인자를 형식 문자열대로 winrun의 64비트 형식기가 읽는
+꼴(인자마다 8바이트, double은 그대로, 정수는 변환에 맞게 부호 확장)로 넓혀서
+넘깁니다. msvcrt의 `printf`, `sprintf`, `_snprintf`, `swprintf`, `vfprintf` 등도 같은
+길입니다. `FILE`은 winrun의 FILE에 짝지은 32비트 자리(`__acrt_iob_func`, msvcrt의
+`_iob`)이고 `fopen`, `fwrite`, `fgets`, `fclose` 등이 그것을 받습니다. `t32ucrt.c`(18가지)가
+시험합니다.
+
+아직 없는 것: 실수를 돌려주는 C 런타임 함수(`strtod`, `sqrt` 같은 것은 32비트에서 x87의
+st(0)로 돌려줘야 함), 32비트 완료 포트(겹친 입출력의 `OVERLAPPED`가 호출 동안만
+옮겨짐), 32비트 프로그램의 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
 
@@ -529,6 +624,47 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 - **toolhelp와 작업 개체**: 프로세스·스레드 목록은 Ditto의 `/proc`에서
   읽습니다. 작업 개체(job object)에 넣은 자식은 함께 끝낼 수 있습니다.
 - **언어**: winrun의 메시지는 한국어이고, `LANG`이 `en`으로 시작하면 영어입니다.
+
+## 프로세스 사이의 객체
+
+윈도우 프로그램 하나는 winrun 프로세스 하나이고, 핸들 표도 따로입니다. 여러
+프로세스로 도는 프로그램(브라우저와 내용 프로세스, 설치 프로그램과 도우미)이
+객체를 넘기는 세 가지 길을 `user/w64/xproc.c`가 맡습니다.
+
+- **상속**: `bInheritHandles`로 만든 자식은 상속 표시(`SECURITY_ATTRIBUTES`의
+  `bInheritHandle`, `SetHandleInformation`, `DuplicateHandle`의 인자)가 있는 핸들을,
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`가 있으면 거기 적힌 것만, **같은 값으로**
+  받습니다. 파일·파이프·소켓·파일 매핑의 fd는 exec를 건너가고, 목록은
+  `WINRUN_HANDLES`로 가서 자식의 winrun이 프로그램보다 먼저 같은 자리에 넣습니다.
+  `STARTUPINFO`의 표준 핸들이 상속되는 것이면 자식의 표준 핸들도 그 값입니다.
+- **다른 프로세스로, 다른 프로세스에서 `DuplicateHandle`**: winrun 프로세스마다
+  "대리인" 스레드가 자기 pid 이름의 유닉스 소켓을 듣습니다. 다른 프로세스가
+  핸들의 객체를 달라고 하면(fd는 `SCM_RIGHTS`로, `DUPLICATE_CLOSE_SOURCE`면 거기
+  핸들은 닫음) 주고, 객체를 받아 넣으라고 하면 새 핸들의 값을 답합니다. 막 띄운
+  자식에 대리인이 아직 없으면 생길 때까지 기다립니다. Chromium과 Firefox의 IPC가
+  메시지에 핸들을 실어 보내는 방식입니다. `NtQueryObject`는 객체 종류 이름
+  ("File", "Section", "Event" 등)을 알려 줍니다.
+- **이름**: 이름 있는 이벤트·뮤텍스·세마포어·파일 매핑과 이름 있는 파이프는 어느
+  프로세스에서든 이름으로 열립니다(`Local\`은 빼고 봅니다). 같은 이름의 다른 종류는
+  `ERROR_INVALID_HANDLE`, 마지막 핸들이 닫히면 이름도 사라집니다.
+
+이름과 공유 상태는 모든 winrun 프로세스가 매핑하는 등록부 파일
+(`WINRUN_OBJDIR`, 없으면 `/tmp/winrun-UID/objects`)에 있습니다. 다른 프로세스가 볼
+수 있는 이벤트·뮤텍스·세마포어(이름이 있거나, 넘겨진 것)는 상태를 거기 두고
+프로세스들이 함께 쓰는 잠금 아래에서 바꾸며, 바꾸면 그 객체를 쓰는 다른 프로세스의
+"종"(공유 futex)을 울립니다. 종이 울린 프로세스의 감시 스레드가 기다리던 스레드들을
+깨워 다시 보게 합니다. 주인 스레드가 끝난 뮤텍스는 다른 프로세스에서도
+`WAIT_ABANDONED`입니다. 알리지 않고 끝난 프로세스는 다음에 붙는 프로세스(나 감시
+스레드)가 찾아 지우고, 그 프로세스만 쓰던 객체도 지웁니다. fd가 있는 객체는
+fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적힙니다.
+
+이름 있는 파이프는 인스턴스를 여러 개 만들 수 있고, `ConnectNamedPipe`는 클라이언트를
+기다리며(겹친 입출력이면 `ERROR_IO_PENDING`으로 돌아가 클라이언트가 오면 이벤트와
+완료 포트로 끝남), `DisconnectNamedPipe`는 같은 핸들에 다음 클라이언트를 위한 새
+파이프를 줍니다.
+
+`xproccheck.exe`(`user/w64/test/xproccheck.c`)가 자기 자신을 자식으로 띄워 이것들을
+34가지로 시험합니다(`make check-pe`).
 
 ## 아직 안 되는 것
 
@@ -553,10 +689,11 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 - **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),
   MIDI(`midiOut`)는 없습니다. 한 번에 한 프로그램만 카드를 쓰고, 둘째부터는
   무음 장치로 갑니다.
-- **프로세스 사이의 핸들**: 자식에게 넘어가는 핸들은 표준 입출력 셋뿐이고, 이름 있는
-  파이프와 `DuplicateHandle`은 한 프로세스 안에서만 통합니다. 그래서 자식과
-  파이프로 이야기하는 프로그램(Firefox의 여러 프로세스 등)은 한 프로세스로만
-  돕니다.
+- **다른 프로세스의 메모리**: `ReadProcessMemory`, `WriteProcessMemory`,
+  `VirtualAllocEx`, `CreateRemoteThread`는 자기 프로세스에만 됩니다. 그래서
+  Chromium·Firefox의 샌드박스 브로커처럼 자식의 메모리를 고치는 것은 아직 안 되고,
+  그 샌드박스는 꺼야 합니다. 완료 포트와 스레드 핸들은 다른 프로세스로 넘어가지
+  않습니다.
 - **ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다. 32비트 프로그램은 위의 "32비트 프로그램"을 보세요.
 - **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
   변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).
@@ -574,7 +711,7 @@ make check-pe
 ```
 
 빌드한 컴퓨터의 clang, lld-link, llvm-dlltool로 `pecheck.exe`, `cxxcheck.exe`,
-`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`, `netcheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
+`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`, `netcheck.exe`, `xproccheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
 `user/w64/test/win.h`에 직접 적었습니다), ext4 디스크에 담아 Ditto를 부팅한 뒤
 Ditto의 셸에서 실행합니다. winrun은 정적 링크된 ELF이므로 리눅스 호스트에서도
 `build/user/w64/winrun 프로그램.exe`로 바로 돌려 볼 수 있습니다.

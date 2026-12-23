@@ -323,6 +323,67 @@ static void WINAPI apc(ULONG_PTR v)
     apc_ran = (LONG)v;
 }
 
+static DWORD WINAPI alert_sleeper(void *arg)
+{
+    (void)arg;
+    return SleepEx(INFINITE, TRUE);
+}
+
+static DWORD WINAPI report_apc(void *arg)
+{
+    (void)arg;
+    return (DWORD)apc_ran;          /* set by an APC queued while it was suspended */
+}
+
+static volatile LONG timer_runs;
+static volatile int timer_arg_ok = 1;
+static void WINAPI timer_apc(void *arg, DWORD low, DWORD high)
+{
+    (void)low;
+    if (arg != (void *)&timer_runs || !high) timer_arg_ok = 0;
+    timer_runs++;
+}
+
+static volatile LONG pool_sum, legacy_timeouts;
+static volatile DWORD wait_result;
+
+static DWORD WINAPI legacy_work(void *ev)
+{
+    pool_sum = 1;
+    SetEvent(ev);
+    return 0;
+}
+
+static void WINAPI simple_work(PTP_CALLBACK_INSTANCE in, void *ev)
+{
+    pool_sum += 2;
+    SetEventWhenCallbackReturns(in, ev);
+}
+
+static void WINAPI object_work(PTP_CALLBACK_INSTANCE in, void *sum, PTP_WORK w)
+{
+    (void)in, (void)w;
+    __atomic_add_fetch((volatile LONG *)sum, 10, __ATOMIC_SEQ_CST);
+}
+
+static void WINAPI timer_work(PTP_CALLBACK_INSTANCE in, void *ev, PTP_TIMER t)
+{
+    (void)in, (void)t;
+    SetEvent(ev);
+}
+
+static void WINAPI wait_work(PTP_CALLBACK_INSTANCE in, void *ev, PTP_WAIT w, DWORD result)
+{
+    (void)in, (void)w;
+    wait_result = result;
+    SetEvent(ev);
+}
+
+static void WINAPI legacy_wait(void *ev, BYTE timed_out)
+{
+    if (timed_out && !legacy_timeouts++) SetEvent(ev);
+}
+
 static void check_threads(void)
 {
     InitializeCriticalSection(&cs);
@@ -369,6 +430,86 @@ static void check_threads(void)
     check(me != NULL && QueueUserAPC(apc, me, 7) && SleepEx(0, TRUE) == 0xC0 /* WAIT_IO_COMPLETION */ &&
           apc_ran == 7, "QueueUserAPC와 SleepEx(경보 가능)");
     if (me) CloseHandle(me);
+
+    DWORD code = 0;
+    /* an APC from another thread wakes an alertable wait; one queued to a
+     * thread made suspended runs before its start routine */
+    apc_ran = 0;
+    HANDLE sleeper = CreateThread(NULL, 0, alert_sleeper, NULL, 0, NULL);
+    Sleep(50);
+    check(sleeper && QueueUserAPC(apc, sleeper, 11) && WaitForSingleObject(sleeper, 5000) == 0 &&
+          GetExitCodeThread(sleeper, &code) && code == 0xC0 && apc_ran == 11,
+          "다른 스레드가 넣은 APC가 SleepEx(INFINITE, TRUE)를 깨움");
+    if (sleeper) CloseHandle(sleeper);
+    apc_ran = 0;
+    HANDLE late = CreateThread(NULL, 0, report_apc, NULL, 4 /* CREATE_SUSPENDED */, NULL);
+    check(late && QueueUserAPC(apc, late, 12) && ResumeThread(late) == 1 && WaitForSingleObject(late, 5000) == 0 &&
+          GetExitCodeThread(late, &code) && code == 12, "멈춘 채 만든 스레드의 APC는 시작 함수보다 먼저");
+    if (late) CloseHandle(late);
+
+    /* a waitable timer's completion routine: an APC of the thread that set it */
+    HANDLE tm = CreateWaitableTimerW(NULL, FALSE, NULL);
+    LONGLONG due = -200000;                     /* 20 ms */
+    timer_runs = 0;
+    int woke = 0;
+    if (tm && SetWaitableTimer(tm, &due, 10, timer_apc, (void *)&timer_runs, FALSE))
+        for (int i = 0; i < 50 && timer_runs < 3; i++) woke += SleepEx(1000, TRUE) == 0xC0;
+    check(timer_runs >= 3 && woke >= 1 && timer_arg_ok, "대기 타이머의 완료 루틴 (주기 10ms, 세 번)");
+    if (tm) {
+        CancelWaitableTimer(tm);
+        LONG runs = timer_runs;
+        SleepEx(50, TRUE);
+        check(timer_runs == runs, "CancelWaitableTimer 뒤로는 완료 루틴이 없음");
+        CloseHandle(tm);
+    }
+
+    /* the thread pool */
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    pool_sum = 0;
+    check(QueueUserWorkItem(legacy_work, (void *)done, 0) && WaitForSingleObject(done, 5000) == 0 && pool_sum == 1,
+          "QueueUserWorkItem");
+    check(TrySubmitThreadpoolCallback(simple_work, (void *)done, NULL) && WaitForSingleObject(done, 5000) == 0 &&
+          pool_sum == 3, "TrySubmitThreadpoolCallback과 SetEventWhenCallbackReturns");
+    PTP_WORK w = CreateThreadpoolWork(object_work, (void *)&pool_sum, NULL);
+    if (w) {
+        for (int i = 0; i < 5; i++) SubmitThreadpoolWork(w);
+        WaitForThreadpoolWorkCallbacks(w, FALSE);
+        CloseThreadpoolWork(w);
+    }
+    check(w && pool_sum == 3 + 5 * 10, "CreateThreadpoolWork를 다섯 번 내고 다 기다림");
+    PTP_TIMER pt = CreateThreadpoolTimer(timer_work, (void *)done, NULL);
+    LONGLONG soon = -100000;                    /* 10 ms */
+    if (pt) SetThreadpoolTimer(pt, &soon, 0, 0);
+    check(pt && WaitForSingleObject(done, 5000) == 0, "스레드 풀 타이머");
+    if (pt) {
+        SetThreadpoolTimer(pt, NULL, 0, 0);
+        WaitForThreadpoolTimerCallbacks(pt, TRUE);
+        CloseThreadpoolTimer(pt);
+    }
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    wait_result = 99;
+    PTP_WAIT pw = CreateThreadpoolWait(wait_work, (void *)done, NULL);
+    if (pw) SetThreadpoolWait(pw, go, NULL);
+    Sleep(20);
+    SetEvent(go);
+    check(pw && WaitForSingleObject(done, 5000) == 0 && wait_result == 0, "스레드 풀 대기 (이벤트에 신호)");
+    if (pw) {
+        WaitForThreadpoolWaitCallbacks(pw, FALSE);
+        CloseThreadpoolWait(pw);
+    }
+    ResetEvent(go);
+    HANDLE rw = NULL;
+    legacy_timeouts = 0;
+    check(RegisterWaitForSingleObject(&rw, go, legacy_wait, (void *)done, 10, 0) &&
+          WaitForSingleObject(done, 5000) == 0 && legacy_timeouts > 0 && UnregisterWaitEx(rw, (HANDLE)-1),
+          "RegisterWaitForSingleObject (시간 초과로 부름)");
+    HANDLE q = CreateTimerQueue(), qt = NULL;
+    legacy_timeouts = 0;
+    check(q && CreateTimerQueueTimer(&qt, q, legacy_wait, (void *)done, 10, 0, 0) &&
+          WaitForSingleObject(done, 5000) == 0 && legacy_timeouts == 1 && DeleteTimerQueueTimer(q, qt, (HANDLE)-1) &&
+          DeleteTimerQueueEx(q, NULL), "타이머 큐 타이머");
+    CloseHandle(go);
+    CloseHandle(done);
 }
 
 /* ---- structured exception handling ---- */

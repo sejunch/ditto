@@ -6,7 +6,8 @@
  * lld-link, with no C library: it registers a window class, makes a
  * window with a button in it, sends itself keys and mouse clicks with
  * SendInput, waits for timers, paints, and reads the pixels back to see
- * that what it drew is there.  It prints a line per check ("통과" or
+ * that what it drew is there; then it types into EDIT controls, picks from
+ * LISTBOX and COMBOBOX controls and clicks BUTTON's kinds.  It prints a line per check ("통과" or
  * "실패") and exits with the number of failures.
  *
  * It needs no window system: with WINRUN_HEADLESS=1, or with none
@@ -659,6 +660,729 @@ static void frame_checks(void)
     DestroyWindow(h);
 }
 
+/* ---- the standard controls: EDIT, LISTBOX, COMBOBOX, rich edit ---- */
+
+#define EM_GETSEL 0x00B0
+#define WM_GETTEXTLENGTH 0x000E
+#ifndef VK_HOME
+#define VK_HOME 0x24
+#endif
+#ifndef VK_UP
+#define VK_UP 0x26
+#endif
+#ifndef VK_DOWN
+#define VK_DOWN 0x28
+#endif
+#ifndef VK_LEFT
+#define VK_LEFT 0x25
+#endif
+#ifndef VK_BACK
+#define VK_BACK 0x08
+#endif
+#ifndef VK_RETURN
+#define VK_RETURN 0x0D
+#endif
+#define EM_SETSEL 0x00B1
+#define EM_GETLINECOUNT 0x00BA
+#define EM_LINEINDEX 0x00BB
+#define EM_LINELENGTH 0x00C1
+#define EM_REPLACESEL 0x00C2
+#define EM_GETLINE 0x00C4
+#define EM_LIMITTEXT 0x00C5
+#define EM_UNDO 0x00C7
+#define EM_LINEFROMCHAR 0x00C9
+#define EM_GETPASSWORDCHAR 0x00D2
+#define EM_EXLIMITTEXT 0x0435
+#define WM_COPY 0x0301
+#define WM_PASTE 0x0302
+#define ES_MULTILINE 0x0004
+#define ES_PASSWORD 0x0020
+#define ES_AUTOHSCROLL 0x0080
+#define ES_NUMBER 0x2000
+#define EN_CHANGE 0x0300
+#define EN_MAXTEXT 0x0501
+#define LBS_NOTIFY 0x0001
+#define LBS_SORT 0x0002
+#define LBS_EXTENDEDSEL 0x0800
+#define LB_ADDSTRING 0x0180
+#define LB_DELETESTRING 0x0182
+#define LB_SELITEMRANGEEX 0x0183
+#define LB_SETCURSEL 0x0186
+#define LB_GETCURSEL 0x0188
+#define LB_GETTEXT 0x0189
+#define LB_GETCOUNT 0x018B
+#define LB_FINDSTRING 0x018F
+#define LB_GETSELCOUNT 0x0190
+#define LB_GETSELITEMS 0x0191
+#define LB_GETITEMDATA 0x0199
+#define LB_SETITEMDATA 0x019A
+#define LB_GETITEMHEIGHT 0x01A1
+#define LBN_SELCHANGE 1
+#define CBS_DROPDOWN 0x0002
+#define CBS_DROPDOWNLIST 0x0003
+#define CB_ADDSTRING 0x0143
+#define CB_GETCOUNT 0x0146
+#define CB_GETCURSEL 0x0147
+#define CB_GETLBTEXT 0x0148
+#define CB_SETCURSEL 0x014E
+#define CB_SHOWDROPDOWN 0x014F
+#define CB_GETDROPPEDSTATE 0x0157
+#define CB_GETCOMBOBOXINFO 0x0164
+#define CBN_SELCHANGE 1
+#define CBN_EDITCHANGE 5
+#define CBN_DROPDOWN 7
+#define CBN_CLOSEUP 8
+#define WS_GROUP 0x00020000u
+
+static int ctl_cmds[16][2], ctl_ncmds;
+
+static int ctl_seen(int id, int code)
+{
+    for (int i = 0; i < ctl_ncmds; i++)
+        if (ctl_cmds[i][0] == id && ctl_cmds[i][1] == code) return 1;
+    return 0;
+}
+
+static LRESULT WINAPI ctlparent_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_COMMAND && ctl_ncmds < 16) {
+        ctl_cmds[ctl_ncmds][0] = LOWORD(wp);
+        ctl_cmds[ctl_ncmds++][1] = HIWORD(wp);
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void type_text(const WCHAR *s)
+{
+    for (; *s; s++) {
+        INPUT u;
+        memset(&u, 0, sizeof u);
+        u.type = INPUT_KEYBOARD;
+        u.u.ki.wScan = *s;
+        u.u.ki.dwFlags = KEYEVENTF_UNICODE;
+        SendInput(1, &u, sizeof u);
+    }
+    pump();
+}
+
+static void tap(WORD vk)
+{
+    key(vk, 0);
+    key(vk, 1);
+    pump();
+}
+
+static int text_is(HWND w, const WCHAR *want)
+{
+    WCHAR b[128];
+    GetWindowTextW(w, b, 128);
+    return weq(b, want);
+}
+
+static void control_checks(void)
+{
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = ctlparent_proc;
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"DittoControls";
+    RegisterClassExW(&wc);
+    HWND p = CreateWindowExW(0, L"DittoControls", L"controls", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 420, 300, NULL,
+                             NULL, NULL, NULL);
+    HWND e = CreateWindowExW(0, L"EDIT", L"abc", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 10, 10, 200, 24,
+                             p, (HMENU)(ULONG_PTR)201, NULL, NULL);
+    check(e && text_is(e, L"abc") && SendMessageW(e, WM_GETTEXTLENGTH, 0, 0) == 3, "EDIT: 만들 때의 글");
+    SetFocus(e);
+    SendMessageW(e, EM_SETSEL, 3, 3);
+    ctl_ncmds = 0;
+    type_text(L"x한글");
+    check(text_is(e, L"abcx한글") && ctl_seen(201, EN_CHANGE), "EDIT: 타자와 한글 입력, 부모에 EN_CHANGE");
+    tap(VK_BACK);
+    tap(VK_LEFT);
+    key(VK_SHIFT, 0);
+    tap(VK_HOME);
+    key(VK_SHIFT, 1);
+    pump();
+    DWORD a = 0, z = 0;
+    SendMessageW(e, EM_GETSEL, (WPARAM)&a, (LPARAM)&z);
+    check(text_is(e, L"abcx한") && a == 0 && z == 4, "EDIT: Backspace, 왼쪽 화살표, Shift+Home으로 고르기 (EM_GETSEL)");
+    SendMessageW(e, EM_REPLACESEL, TRUE, (LPARAM)L"Z");
+    check(text_is(e, L"Z한"), "EDIT: EM_REPLACESEL");
+    SendMessageW(e, EM_UNDO, 0, 0);
+    check(text_is(e, L"abcx한"), "EDIT: EM_UNDO");
+    SendMessageW(e, EM_LIMITTEXT, 6, 0);
+    SendMessageW(e, EM_SETSEL, 5, 5);
+    ctl_ncmds = 0;
+    type_text(L"12");
+    check(text_is(e, L"abcx한1") && ctl_seen(201, EN_MAXTEXT), "EDIT: EM_LIMITTEXT 너머는 받지 않고 EN_MAXTEXT");
+    SendMessageW(e, EM_SETSEL, 0, 3);
+    SendMessageW(e, WM_COPY, 0, 0);
+
+    HWND num = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_NUMBER, 10, 40, 100, 24, p, NULL, NULL,
+                               NULL);
+    SetFocus(num);
+    type_text(L"4a2");
+    SendMessageW(num, WM_PASTE, 0, 0);
+    check(text_is(num, L"42abc"), "EDIT: ES_NUMBER는 숫자만 타자로 받고, WM_PASTE는 클립보드의 글");
+    HWND pw = CreateWindowExW(0, L"EDIT", L"secret", WS_CHILD | WS_VISIBLE | ES_PASSWORD, 120, 40, 100, 24, p, NULL,
+                              NULL, NULL);
+    check(SendMessageW(pw, EM_GETPASSWORDCHAR, 0, 0) != 0 && text_is(pw, L"secret"), "EDIT: ES_PASSWORD");
+
+    HWND m = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOHSCROLL, 10, 70, 200, 80,
+                             p, NULL, NULL, NULL);
+    SetWindowTextW(m, L"one\r\ntwo\r\nthree");
+    WCHAR line[16];
+    line[0] = 15;
+    LRESULT got = SendMessageW(m, EM_GETLINE, 2, (LPARAM)line);
+    line[got > 0 && got < 16 ? got : 0] = 0;
+    check(SendMessageW(m, EM_GETLINECOUNT, 0, 0) == 3 && SendMessageW(m, EM_LINEINDEX, 1, 0) == 5 &&
+              SendMessageW(m, EM_LINELENGTH, 5, 0) == 3 && SendMessageW(m, EM_LINEFROMCHAR, 11, 0) == 2 &&
+              got == 5 && weq(line, L"three"),
+          "EDIT: 여러 줄 (EM_GETLINECOUNT, EM_LINEINDEX, EM_LINELENGTH, EM_LINEFROMCHAR, EM_GETLINE)");
+    SetFocus(m);
+    SendMessageW(m, EM_SETSEL, 3, 3);
+    tap(VK_RETURN);
+    tap(VK_DOWN);
+    type_text(L"!");
+    check(text_is(m, L"one\r\n\r\n!two\r\nthree"), "EDIT: Enter는 줄을 나누고 아래 화살표는 다음 줄로");
+    pump();
+    UpdateWindow(p);
+    pump();
+    int dark = 0;
+    for (int y = 12; y < 32; y++)
+        for (int x = 12; x < 60; x++)
+            if ((pixel(e, x - 10, y - 10) & 0xffffff) < 0x606060) dark++;
+    check(pixel(e, 150, 12) == RGB(255, 255, 255) && dark > 10, "EDIT: 흰 바탕에 검은 글자를 그림");
+
+    /* LISTBOX */
+    HWND lb = CreateWindowExW(0, L"LISTBOX", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | LBS_NOTIFY | LBS_SORT, 220, 10,
+                              150, 100, p, (HMENU)(ULONG_PTR)202, NULL, NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"pear");
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"apple");
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"fig");
+    WCHAR it[16];
+    SendMessageW(lb, LB_GETTEXT, 0, (LPARAM)it);
+    check(SendMessageW(lb, LB_GETCOUNT, 0, 0) == 3 && weq(it, L"apple") &&
+              SendMessageW(lb, LB_FINDSTRING, (WPARAM)-1, (LPARAM)L"fi") == 1,
+          "LISTBOX: LBS_SORT로 정렬, LB_FINDSTRING");
+    SendMessageW(lb, LB_SETITEMDATA, 2, 77);
+    SendMessageW(lb, LB_SETCURSEL, 2, 0);
+    check(SendMessageW(lb, LB_GETCURSEL, 0, 0) == 2 && SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 77,
+          "LISTBOX: LB_SETCURSEL, 항목 데이터");
+    int ih = (int)SendMessageW(lb, LB_GETITEMHEIGHT, 0, 0);
+    ctl_ncmds = 0;
+    click_at(lb, 20, ih / 2);
+    pump();
+    int clicked = SendMessageW(lb, LB_GETCURSEL, 0, 0) == 0 && ctl_seen(202, LBN_SELCHANGE);
+    ctl_ncmds = 0;
+    tap(VK_DOWN);
+    check(clicked && SendMessageW(lb, LB_GETCURSEL, 0, 0) == 1 && ctl_seen(202, LBN_SELCHANGE),
+          "LISTBOX: 클릭과 아래 화살표로 고르면 LBN_SELCHANGE");
+    SendMessageW(lb, LB_DELETESTRING, 0, 0);
+    check(SendMessageW(lb, LB_GETCOUNT, 0, 0) == 2, "LISTBOX: LB_DELETESTRING");
+    HWND ml = CreateWindowExW(0, L"LISTBOX", NULL, WS_CHILD | WS_VISIBLE | LBS_EXTENDEDSEL, 220, 120, 150, 60, p, NULL,
+                              NULL, NULL);
+    for (int i = 0; i < 5; i++) SendMessageW(ml, LB_ADDSTRING, 0, (LPARAM)L"item");
+    SendMessageW(ml, LB_SELITEMRANGEEX, 1, 3);
+    int items[8] = {0};
+    check(SendMessageW(ml, LB_GETSELCOUNT, 0, 0) == 3 && SendMessageW(ml, LB_GETSELITEMS, 8, (LPARAM)items) == 3 &&
+              items[0] == 1 && items[2] == 3,
+          "LISTBOX: 여러 항목 고르기 (LB_SELITEMRANGEEX, LB_GETSELITEMS)");
+
+    /* COMBOBOX */
+    HWND cb = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 10, 160, 150, 200, p,
+                              (HMENU)(ULONG_PTR)203, NULL, NULL);
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"빨강");
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"초록");
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"파랑");
+    SendMessageW(cb, CB_SETCURSEL, 1, 0);
+    RECT cr;
+    GetClientRect(cb, &cr);
+    check(SendMessageW(cb, CB_GETCOUNT, 0, 0) == 3 && text_is(cb, L"초록") && cr.bottom < 40,
+          "COMBOBOX: 항목, CB_SETCURSEL, 닫힌 상자는 한 줄 높이");
+    ctl_ncmds = 0;
+    click_at(cb, 20, cr.bottom / 2);
+    pump();
+    int dropped = SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0) == 1 && ctl_seen(203, CBN_DROPDOWN);
+    struct {
+        DWORD size;
+        RECT item, button;
+        DWORD state;
+        HWND combo, item_w, list;
+    } ci;
+    memset(&ci, 0, sizeof ci);
+    ci.size = sizeof ci;
+    SendMessageW(cb, CB_GETCOMBOBOXINFO, 0, (LPARAM)&ci);
+    int lih = ci.list ? (int)SendMessageW(ci.list, LB_GETITEMHEIGHT, 0, 0) : 16;
+    ctl_ncmds = 0;
+    if (ci.list) click_at(ci.list, 20, lih * 2 + lih / 2);
+    pump();
+    check(dropped && ci.list && SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0) == 0 &&
+              SendMessageW(cb, CB_GETCURSEL, 0, 0) == 2 && ctl_seen(203, CBN_SELCHANGE) &&
+              ctl_seen(203, CBN_CLOSEUP) && text_is(cb, L"파랑"),
+          "COMBOBOX: 눌러서 펼치고 목록에서 고르면 CBN_SELCHANGE·CBN_CLOSEUP");
+    SetFocus(cb);
+    ctl_ncmds = 0;
+    tap(VK_UP);
+    check(SendMessageW(cb, CB_GETCURSEL, 0, 0) == 1 && ctl_seen(203, CBN_SELCHANGE), "COMBOBOX: 닫힌 채 위 화살표");
+    HWND cd = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWN, 170, 160, 150, 200, p,
+                              (HMENU)(ULONG_PTR)204, NULL, NULL);
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"one");
+    SetFocus(cd);
+    ctl_ncmds = 0;
+    type_text(L"새것");
+    check(text_is(cd, L"새것") && ctl_seen(204, CBN_EDITCHANGE), "COMBOBOX: CBS_DROPDOWN의 입력 칸, CBN_EDITCHANGE");
+
+    /* BUTTON's kinds */
+    HWND r1 = CreateWindowExW(0, L"BUTTON", L"하나", WS_CHILD | WS_VISIBLE | WS_GROUP | 9 /* BS_AUTORADIOBUTTON */, 10, 250,
+                              80, 20, p, (HMENU)(ULONG_PTR)211, NULL, NULL);
+    HWND r2 = CreateWindowExW(0, L"BUTTON", L"둘", WS_CHILD | WS_VISIBLE | 9, 100, 250, 80, 20, p,
+                              (HMENU)(ULONG_PTR)212, NULL, NULL);
+    HWND r3 = CreateWindowExW(0, L"BUTTON", L"다른 무리", WS_CHILD | WS_VISIBLE | WS_GROUP | 9, 190, 250, 80, 20, p,
+                              (HMENU)(ULONG_PTR)213, NULL, NULL);
+    SendMessageW(r3, 0x00F1 /* BM_SETCHECK */, 1, 0);
+    click_at(r1, 5, 10);
+    pump();
+    int first = SendMessageW(r1, BM_GETCHECK, 0, 0) == 1;
+    click_at(r2, 5, 10);
+    pump();
+    check(first && SendMessageW(r1, BM_GETCHECK, 0, 0) == 0 && SendMessageW(r2, BM_GETCHECK, 0, 0) == 1 &&
+              SendMessageW(r3, BM_GETCHECK, 0, 0) == 1,
+          "BUTTON: 자동 라디오 버튼은 WS_GROUP 무리 안에서 하나만");
+    HWND t3 = CreateWindowExW(0, L"BUTTON", L"세 상태", WS_CHILD | WS_VISIBLE | 6 /* BS_AUTO3STATE */, 280, 250, 100, 20,
+                              p, NULL, NULL, NULL);
+    SendMessageW(t3, 0x00F5 /* BM_CLICK */, 0, 0);
+    SendMessageW(t3, 0x00F5, 0, 0);
+    int two = (int)SendMessageW(t3, BM_GETCHECK, 0, 0);
+    SendMessageW(t3, 0x00F5, 0, 0);
+    check(two == 2 && SendMessageW(t3, BM_GETCHECK, 0, 0) == 0, "BUTTON: BS_AUTO3STATE는 꺼짐, 켜짐, 중간으로 돎");
+    HWND gb = CreateWindowExW(0, L"BUTTON", L"무리", WS_CHILD | WS_VISIBLE | 7 /* BS_GROUPBOX */, 300, 200, 100, 40, p,
+                              (HMENU)(ULONG_PTR)214, NULL, NULL);
+    HWND pb = CreateWindowExW(0, L"BUTTON", L"확인", WS_CHILD | WS_VISIBLE, 300, 120, 80, 24, p, (HMENU)(ULONG_PTR)215,
+                              NULL, NULL);
+    ctl_ncmds = 0;
+    click_at(gb, 50, 30);
+    pump();
+    SetFocus(pb);
+    tap(VK_SPACE);
+    check(!ctl_seen(214, 0) && ctl_seen(215, 0) && SendMessageW(gb, 0x0087 /* WM_GETDLGCODE */, 0, 0) == 0x100,
+          "BUTTON: 무리 상자는 눌리지 않고, 스페이스 바가 버튼을 누름");
+    HWND re = CreateWindowExW(0, L"RichEdit20W", L"rich", WS_CHILD | WS_VISIBLE | ES_MULTILINE, 10, 200, 150, 40, p,
+                              NULL, NULL, NULL);
+    SendMessageW(re, EM_EXLIMITTEXT, 0, 100);
+    check(re && text_is(re, L"rich"), "RichEdit20W: 여러 줄 편집 칸으로");
+    DestroyWindow(p);
+    pump();
+}
+
+/* ---- common controls: list view, tree view, tabs, status bar, track bar, up-down ---- */
+
+static int ntf[32][2], nntf;
+
+static int ntf_seen(int id, int code)
+{
+    for (int i = 0; i < nntf; i++)
+        if (ntf[i][0] == id && ntf[i][1] == code) return 1;
+    return 0;
+}
+
+static LRESULT WINAPI ccparent_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x004E /* WM_NOTIFY */ && nntf < 32) {
+        const struct {
+            HWND from;
+            ULONG_PTR id;
+            UINT code;
+        } *nm = (const void *)lp;
+        ntf[nntf][0] = (int)nm->id;
+        ntf[nntf++][1] = (int)nm->code;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+typedef struct {
+    UINT mask;
+    int item, sub;
+    UINT state, stateMask;
+    WCHAR *text;
+    int cap, image;
+    LPARAM param;
+    int indent;
+} LVITEMW_;
+typedef struct {
+    UINT mask;
+    int fmt, cx;
+    WCHAR *text;
+    int cap, sub;
+} LVCOLUMNW_;
+typedef struct {
+    UINT mask;
+    void *item;
+    UINT state, stateMask;
+    WCHAR *text;
+    int cap, image, selimage, children;
+    LPARAM param;
+} TVITEMW_;
+typedef struct {
+    void *parent, *after;
+    TVITEMW_ item;
+    BYTE more[16];
+} TVINSERTW_;
+
+static void common_control_checks(void)
+{
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = ccparent_proc;
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"DittoCommon";
+    RegisterClassExW(&wc);
+    HWND p = CreateWindowExW(0, L"DittoCommon", L"common", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 500, 400, NULL,
+                             NULL, NULL, NULL);
+    HWND lv = CreateWindowExW(0, L"SysListView32", NULL, WS_CHILD | WS_VISIBLE | 1 /* LVS_REPORT */ | 4 /* SINGLESEL */,
+                              10, 10, 300, 150, p, (HMENU)(ULONG_PTR)301, NULL, NULL);
+    LVCOLUMNW_ col = {2 | 4, 0, 120, L"이름", 0, 0};
+    SendMessageW(lv, 0x1061 /* LVM_INSERTCOLUMNW */, 0, (LPARAM)&col);
+    col.text = L"크기";
+    col.cx = 80;
+    SendMessageW(lv, 0x1061, 1, (LPARAM)&col);
+    SendMessageW(lv, 0x1036 /* LVM_SETEXTENDEDLISTVIEWSTYLE */, 0x20, 0x20);
+    const WCHAR *names[3] = {L"하나.txt", L"둘.txt", L"셋.txt"};
+    for (int i = 0; i < 3; i++) {
+        LVITEMW_ it = {1 | 4, i, 0, 0, 0, (WCHAR *)names[i], 0, 0, 100 + i, 0};
+        SendMessageW(lv, 0x104D /* LVM_INSERTITEMW */, 0, (LPARAM)&it);
+        LVITEMW_ sub = {1, i, 1, 0, 0, L"1 KB", 0, 0, 0, 0};
+        SendMessageW(lv, 0x1074 /* LVM_SETITEMTEXTW */, i, (LPARAM)&sub);
+    }
+    WCHAR buf[32];
+    LVITEMW_ get = {1 | 4, 1, 1, 0, 0, buf, 32, 0, 0, 0};
+    SendMessageW(lv, 0x104B /* LVM_GETITEMW */, 0, (LPARAM)&get);
+    check(SendMessageW(lv, 0x1004 /* LVM_GETITEMCOUNT */, 0, 0) == 3 && weq(buf, L"1 KB") && get.param == 101,
+          "SysListView32: 열, 항목, 하위 항목, lParam");
+    nntf = 0;
+    click_at(lv, 30, 18 + 18 * 2 + 8);
+    pump();
+    int sel = (int)SendMessageW(lv, 0x100C /* LVM_GETNEXTITEM */, (WPARAM)-1, 2 /* LVNI_SELECTED */);
+    check(sel >= 1 && ntf_seen(301, -101 /* LVN_ITEMCHANGED */) && ntf_seen(301, -2 /* NM_CLICK */),
+          "SysListView32: 클릭으로 고르면 LVN_ITEMCHANGED와 NM_CLICK");
+    SetFocus(lv);
+    nntf = 0;
+    int before = sel;
+    tap(VK_UP);
+    sel = (int)SendMessageW(lv, 0x100C, (WPARAM)-1, 2);
+    check(sel == before - 1 && SendMessageW(lv, 0x1032 /* LVM_GETSELECTEDCOUNT */, 0, 0) == 1,
+          "SysListView32: 위 화살표, 하나만 고름 (LVS_SINGLESEL)");
+    SendMessageW(lv, 0x1008 /* LVM_DELETEITEM */, 0, 0);
+    LVITEMW_ g0 = {1, 0, 0, 0, 0, buf, 32, 0, 0, 0};
+    SendMessageW(lv, 0x1073 /* LVM_GETITEMTEXTW */, 0, (LPARAM)&g0);
+    check(SendMessageW(lv, 0x1004, 0, 0) == 2 && weq(buf, L"둘.txt"), "SysListView32: LVM_DELETEITEM");
+
+    HWND tv = CreateWindowExW(0, L"SysTreeView32", NULL, WS_CHILD | WS_VISIBLE | 1 | 2 | 4, 320, 10, 160, 150, p,
+                              (HMENU)(ULONG_PTR)302, NULL, NULL);
+    TVINSERTW_ ins;
+    memset(&ins, 0, sizeof ins);
+    ins.parent = (void *)(LONG_PTR)-0x10000;            /* TVI_ROOT */
+    ins.after = (void *)(LONG_PTR)-0xFFFE;              /* TVI_LAST */
+    ins.item.mask = 1 | 4;
+    ins.item.text = L"폴더";
+    ins.item.param = 7;
+    void *root = (void *)SendMessageW(tv, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)&ins);
+    ins.parent = root;
+    ins.item.text = L"파일 1";
+    void *c1 = (void *)SendMessageW(tv, 0x1132, 0, (LPARAM)&ins);
+    ins.item.text = L"파일 2";
+    void *c2 = (void *)SendMessageW(tv, 0x1132, 0, (LPARAM)&ins);
+    check(root && c1 && c2 && SendMessageW(tv, 0x1105 /* TVM_GETCOUNT */, 0, 0) == 3 &&
+              (void *)SendMessageW(tv, 0x110A, 4 /* TVGN_CHILD */, (LPARAM)root) == c1 &&
+              (void *)SendMessageW(tv, 0x110A, 1 /* TVGN_NEXT */, (LPARAM)c1) == c2,
+          "SysTreeView32: 항목 아래 항목 (TVM_INSERTITEMW, TVM_GETNEXTITEM)");
+    nntf = 0;
+    SendMessageW(tv, 0x1102 /* TVM_EXPAND */, 2, (LPARAM)root);
+    SendMessageW(tv, 0x110B /* TVM_SELECTITEM */, 9 /* TVGN_CARET */, (LPARAM)c2);
+    TVITEMW_ ti;
+    memset(&ti, 0, sizeof ti);
+    ti.mask = 1 | 8 | 0x10;
+    ti.item = root;
+    ti.text = buf;
+    ti.cap = 32;
+    ti.stateMask = 0xff;
+    SendMessageW(tv, 0x113E /* TVM_GETITEMW */, 0, (LPARAM)&ti);
+    check(weq(buf, L"폴더") && (ti.state & 0x20) && (void *)SendMessageW(tv, 0x110A, 9, 0) == c2 &&
+              ntf_seen(302, -455 /* TVN_ITEMEXPANDEDW */) && ntf_seen(302, -451 /* TVN_SELCHANGEDW */),
+          "SysTreeView32: 펼치기와 고르기 (TVN_ITEMEXPANDEDW, TVN_SELCHANGEDW)");
+    SetFocus(tv);
+    tap(VK_UP);
+    int up_ok = (void *)SendMessageW(tv, 0x110A, 9, 0) == c1;
+    tap(VK_LEFT);
+    tap(VK_LEFT);
+    memset(&ti, 0, sizeof ti);
+    ti.mask = 8 | 0x10;
+    ti.item = root;
+    ti.stateMask = 0xff;
+    SendMessageW(tv, 0x113E, 0, (LPARAM)&ti);
+    check(up_ok && (void *)SendMessageW(tv, 0x110A, 9, 0) == root && !(ti.state & 0x20),
+          "SysTreeView32: 위 화살표, 왼쪽 화살표로 부모로 가고 접기");
+
+    HWND tab = CreateWindowExW(0, L"SysTabControl32", NULL, WS_CHILD | WS_VISIBLE, 10, 170, 300, 100, p,
+                               (HMENU)(ULONG_PTR)303, NULL, NULL);
+    struct {
+        UINT mask, state, stateMask;
+        WCHAR *text;
+        int cap, image;
+        LPARAM param;
+    } tci = {1, 0, 0, L"일반", 0, 0, 0};
+    SendMessageW(tab, 0x133E /* TCM_INSERTITEMW */, 0, (LPARAM)&tci);
+    tci.text = L"고급 설정";
+    SendMessageW(tab, 0x133E, 1, (LPARAM)&tci);
+    RECT tr;
+    SendMessageW(tab, 0x130A /* TCM_GETITEMRECT */, 1, (LPARAM)&tr);
+    nntf = 0;
+    click_at(tab, (tr.left + tr.right) / 2, (tr.top + tr.bottom) / 2);
+    pump();
+    check(SendMessageW(tab, 0x1304 /* TCM_GETITEMCOUNT */, 0, 0) == 2 &&
+              SendMessageW(tab, 0x130B /* TCM_GETCURSEL */, 0, 0) == 1 && ntf_seen(303, -551 /* TCN_SELCHANGE */),
+          "SysTabControl32: 탭을 누르면 TCN_SELCHANGE");
+    HWND sb = CreateWindowExW(0, L"msctls_statusbar32", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, p, NULL, NULL, NULL);
+    int parts[2] = {100, -1};
+    SendMessageW(sb, 0x0404 /* SB_SETPARTS */, 2, (LPARAM)parts);
+    SendMessageW(sb, 0x040B /* SB_SETTEXTW */, 1, (LPARAM)L"준비");
+    RECT sr, pr;
+    GetWindowRect(sb, &sr);
+    GetWindowRect(p, &pr);
+    WCHAR st[16];
+    SendMessageW(sb, 0x040D /* SB_GETTEXTW */, 1, (LPARAM)st);
+    check(weq(st, L"준비") && sr.bottom > sr.top && sr.bottom <= pr.bottom && sr.top > pr.top + 300,
+          "msctls_statusbar32: 칸과 글, 부모의 아래에 붙음");
+    HWND trk = CreateWindowExW(0, L"msctls_trackbar32", NULL, WS_CHILD | WS_VISIBLE, 10, 280, 200, 30, p,
+                               (HMENU)(ULONG_PTR)304, NULL, NULL);
+    SendMessageW(trk, 0x0406 /* TBM_SETRANGE */, TRUE, (LPARAM)(0 | (10 << 16)));
+    SendMessageW(trk, 0x0405 /* TBM_SETPOS */, TRUE, 4);
+    SetFocus(trk);
+    tap(VK_RIGHT);
+    HWND buddy = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE, 220, 280, 50, 24, p, NULL, NULL, NULL);
+    HWND ud = CreateWindowExW(0, L"msctls_updown32", NULL, WS_CHILD | WS_VISIBLE | 2 /* UDS_SETBUDDYINT */, 270, 280,
+                              16, 24, p, NULL, NULL, NULL);
+    SendMessageW(ud, 0x0469 /* UDM_SETBUDDY */, (WPARAM)buddy, 0);
+    SendMessageW(ud, 0x046F /* UDM_SETRANGE32 */, 0, 20);
+    SendMessageW(ud, 0x0471 /* UDM_SETPOS32 */, 0, 5);
+    click_at(ud, 8, 4);
+    pump();
+    check(SendMessageW(trk, 0x0400 /* TBM_GETPOS */, 0, 0) == 5 && SendMessageW(ud, 0x0472 /* UDM_GETPOS32 */, 0, 0) == 6 &&
+              text_is(buddy, L"6"),
+          "msctls_trackbar32와 msctls_updown32: 범위 안의 값, 짝 EDIT에 숫자");
+    HWND tb = CreateWindowExW(0, L"ToolbarWindow32", NULL, WS_CHILD | WS_VISIBLE, 0, 0, 100, 20, p, NULL, NULL, NULL);
+    check(tb != NULL, "ToolbarWindow32: 그리지는 않아도 만들어짐");
+    DestroyWindow(p);
+    pump();
+}
+
+/* ---- GDI+: a bitmap drawn on and read back, images from files, a window's DC ---- */
+
+typedef struct {
+    UINT version;
+    void *debug_cb;
+    BOOL no_thread, no_codecs;
+} GdiplusStartupInput;
+typedef struct {
+    UINT w, h;
+    int stride, format;
+    void *scan0;
+    ULONG_PTR reserved;
+} BitmapData;
+typedef struct {
+    float x, y, w, h;
+} RectF;
+IMP int WINAPI GdiplusStartup(ULONG_PTR *, const GdiplusStartupInput *, void *);
+IMP void WINAPI GdiplusShutdown(ULONG_PTR);
+IMP int WINAPI GdipCreateBitmapFromScan0(int, int, int, int, BYTE *, void **);
+IMP int WINAPI GdipCreateBitmapFromFile(const WCHAR *, void **);
+IMP int WINAPI GdipDisposeImage(void *);
+IMP int WINAPI GdipGetImageWidth(void *, UINT *);
+IMP int WINAPI GdipGetImageHeight(void *, UINT *);
+IMP int WINAPI GdipGetImageGraphicsContext(void *, void **);
+IMP int WINAPI GdipCreateFromHDC(HDC, void **);
+IMP int WINAPI GdipDeleteGraphics(void *);
+IMP int WINAPI GdipGraphicsClear(void *, DWORD);
+IMP int WINAPI GdipCreateSolidFill(DWORD, void **);
+IMP int WINAPI GdipDeleteBrush(void *);
+IMP int WINAPI GdipCreatePen1(DWORD, float, int, void **);
+IMP int WINAPI GdipDeletePen(void *);
+IMP int WINAPI GdipFillRectangleI(void *, void *, int, int, int, int);
+IMP int WINAPI GdipFillEllipse(void *, void *, float, float, float, float);
+IMP int WINAPI GdipDrawLineI(void *, void *, int, int, int, int);
+IMP int WINAPI GdipDrawRectangleI(void *, void *, int, int, int, int);
+IMP int WINAPI GdipBitmapGetPixel(void *, int, int, DWORD *);
+IMP int WINAPI GdipBitmapLockBits(void *, const int *, UINT, int, BitmapData *);
+IMP int WINAPI GdipBitmapUnlockBits(void *, BitmapData *);
+IMP int WINAPI GdipDrawImageI(void *, void *, int, int);
+IMP int WINAPI GdipTranslateWorldTransform(void *, float, float, int);
+IMP int WINAPI GdipCreateFontFamilyFromName(const WCHAR *, void *, void **);
+IMP int WINAPI GdipCreateFont(void *, float, int, int, void **);
+IMP int WINAPI GdipDeleteFont(void *);
+IMP int WINAPI GdipDeleteFontFamily(void *);
+IMP int WINAPI GdipDrawString(void *, const WCHAR *, int, void *, const RectF *, void *, void *);
+IMP int WINAPI GdipCreateHBITMAPFromBitmap(void *, HBITMAP *, DWORD);
+#define GetRValue(c) ((BYTE)(c))
+#define GetBValue(c) ((BYTE)((c) >> 16))
+typedef struct {
+    LONG bmType, bmWidth, bmHeight, bmWidthBytes;
+    WORD bmPlanes, bmBitsPixel;
+    void *bmBits;
+} BITMAP;
+IMP int WINAPI GetObjectW(HANDLE, int, void *);
+
+/* small images made with ImageMagick: a 6x4 RGBA PNG (left three columns red, the rest
+ * blue at half alpha), a 9x7 interlaced palette PNG (white, green from 3,2), a 5x3 BMP */
+static const BYTE a_png[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xad, 0x04, 0x4e,
+    0x43, 0x00, 0x00, 0x00, 0x20, 0x63, 0x48, 0x52, 0x4d, 0x00, 0x00, 0x7a, 0x26, 0x00, 0x00, 0x80,
+    0x84, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0x80, 0xe8, 0x00, 0x00, 0x75, 0x30, 0x00, 0x00, 0xea,
+    0x60, 0x00, 0x00, 0x3a, 0x98, 0x00, 0x00, 0x17, 0x70, 0x9c, 0xba, 0x51, 0x3c, 0x00, 0x00, 0x00,
+    0x06, 0x62, 0x4b, 0x47, 0x44, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0xa0, 0xbd, 0xa7, 0x93, 0x00,
+    0x00, 0x00, 0x07, 0x74, 0x49, 0x4d, 0x45, 0x07, 0xea, 0x0c, 0x17, 0x13, 0x13, 0x3a, 0xca, 0xb6,
+    0x95, 0x6a, 0x00, 0x00, 0x00, 0x1b, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xfc, 0xcf, 0xc0,
+    0xf0, 0x9f, 0x01, 0x0a, 0x18, 0x19, 0xfe, 0x37, 0xc0, 0xd8, 0x4c, 0x0c, 0x38, 0x00, 0xe9, 0x12,
+    0x00, 0x43, 0x42, 0x03, 0x86, 0xb7, 0xa6, 0x27, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+};
+static const BYTE b_png[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x07, 0x08, 0x03, 0x00, 0x00, 0x01, 0x9a, 0x42, 0xa7,
+    0xc4, 0x00, 0x00, 0x00, 0x20, 0x63, 0x48, 0x52, 0x4d, 0x00, 0x00, 0x7a, 0x26, 0x00, 0x00, 0x80,
+    0x84, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0x80, 0xe8, 0x00, 0x00, 0x75, 0x30, 0x00, 0x00, 0xea,
+    0x60, 0x00, 0x00, 0x3a, 0x98, 0x00, 0x00, 0x17, 0x70, 0x9c, 0xba, 0x51, 0x3c, 0x00, 0x00, 0x00,
+    0x06, 0x50, 0x4c, 0x54, 0x45, 0xff, 0xff, 0xff, 0x00, 0xff, 0x00, 0xc6, 0xe6, 0x2e, 0x0c, 0x00,
+    0x00, 0x00, 0x01, 0x62, 0x4b, 0x47, 0x44, 0x00, 0x88, 0x05, 0x1d, 0x48, 0x00, 0x00, 0x00, 0x07,
+    0x74, 0x49, 0x4d, 0x45, 0x07, 0xea, 0x0c, 0x17, 0x13, 0x13, 0x3b, 0xbd, 0xb1, 0xa5, 0xfc, 0x00,
+    0x00, 0x00, 0x1c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x60, 0x00, 0x03, 0x46, 0x46, 0x08,
+    0x05, 0x66, 0x22, 0x48, 0x06, 0x18, 0x0b, 0x41, 0x20, 0x03, 0x46, 0x30, 0x40, 0xb0, 0x00, 0x04,
+    0x14, 0x00, 0x1f, 0xde, 0xb6, 0x25, 0x93, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+};
+static const BYTE c_bmp[] = {
+    0x42, 0x4d, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00, 0x28, 0x00,
+    0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56,
+    0x34, 0x12, 0x00, 0x88, 0xff, 0x00, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56,
+    0x34, 0x12, 0x56, 0x34, 0x12, 0x00, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56,
+    0x34, 0x12, 0x56, 0x34, 0x12, 0x00,
+};
+
+static void *load_bytes(const BYTE *d, DWORD n, const WCHAR *name)
+{
+    HANDLE f = CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD put = 0;
+    WriteFile(f, d, n, &put, NULL);
+    CloseHandle(f);
+    void *img = NULL;
+    GdipCreateBitmapFromFile(name, &img);
+    DeleteFileW(name);
+    return img;
+}
+
+static DWORD px_of(void *img, int x, int y)
+{
+    DWORD c = 0;
+    GdipBitmapGetPixel(img, x, y, &c);
+    return c;
+}
+
+static void gdiplus_checks(void)
+{
+    GdiplusStartupInput in = {1, NULL, FALSE, FALSE};
+    ULONG_PTR token = 0;
+    check(GdiplusStartup(&token, &in, NULL) == 0 && token, "GDI+: GdiplusStartup");
+    void *bmp = NULL, *g = NULL, *red = NULL, *blue = NULL, *pen = NULL;
+    GdipCreateBitmapFromScan0(64, 64, 0, 0x26200A /* PixelFormat32bppARGB */, NULL, &bmp);
+    GdipGetImageGraphicsContext(bmp, &g);
+    GdipGraphicsClear(g, 0xFFFFFFFF);
+    GdipCreateSolidFill(0xFFFF0000, &red);
+    GdipCreateSolidFill(0x800000FF, &blue);
+    GdipFillRectangleI(g, red, 10, 10, 20, 20);
+    check(px_of(bmp, 10, 10) == 0xFFFF0000 && px_of(bmp, 29, 29) == 0xFFFF0000 && px_of(bmp, 30, 30) == 0xFFFFFFFF &&
+              px_of(bmp, 9, 15) == 0xFFFFFFFF,
+          "GDI+: Clear와 FillRectangle을 비트맵에서 다시 읽음");
+    GdipFillEllipse(g, blue, 40, 40, 20, 20);
+    DWORD mix = px_of(bmp, 50, 50);
+    check(px_of(bmp, 41, 41) == 0xFFFFFFFF && (mix >> 24) == 0xFF && (mix & 0xFF) == 0xFF && ((mix >> 16) & 0xFF) > 0x70 &&
+              ((mix >> 16) & 0xFF) < 0x90,
+          "GDI+: 반투명 타원은 바탕과 섞임");
+    GdipCreatePen1(0xFF00FF00, 1.0f, 2 /* UnitPixel */, &pen);
+    GdipDrawLineI(g, pen, 0, 5, 63, 5);
+    GdipTranslateWorldTransform(g, 2, 0, 0);
+    GdipDrawRectangleI(g, pen, 0, 34, 4, 4);
+    check(px_of(bmp, 30, 5) == 0xFF00FF00 && px_of(bmp, 30, 6) == 0xFFFFFFFF && px_of(bmp, 2, 36) == 0xFF00FF00 &&
+              px_of(bmp, 1, 36) == 0xFFFFFFFF,
+          "GDI+: 선과 사각형 테두리, 이동한 세계 변환");
+    BitmapData bd;
+    int r[4] = {10, 10, 2, 2};
+    int ok = GdipBitmapLockBits(bmp, r, 3 /* read | write */, 0x21808 /* PixelFormat24bppRGB */, &bd) == 0;
+    BYTE *p = bd.scan0;
+    ok = ok && p[0] == 0 && p[1] == 0 && p[2] == 0xFF;
+    if (ok) p[3] = 0x11, p[4] = 0x22, p[5] = 0x33;
+    ok = ok && GdipBitmapUnlockBits(bmp, &bd) == 0;
+    check(ok && px_of(bmp, 11, 10) == 0xFF332211, "GDI+: LockBits로 24비트로 읽고 쓰기");
+
+    void *fam = NULL, *font = NULL, *black = NULL;
+    GdipCreateFontFamilyFromName(L"Noto Sans CJK KR", NULL, &fam);
+    GdipCreateFont(fam, 14, 0, 2, &font);
+    GdipCreateSolidFill(0xFF000000, &black);
+    RectF lay = {0, 40, 40, 24};
+    GdipGraphicsClear(g, 0xFFFFFFFF);
+    GdipDrawString(g, L"글자 A", -1, font, &lay, NULL, black);
+    int dark = 0;
+    for (int y = 40; y < 64; y++)
+        for (int x = 0; x < 40; x++) dark += (px_of(bmp, x, y) & 0xFF) < 0x80;
+    check(dark > 10 && px_of(bmp, 60, 20) == 0xFFFFFFFF, "GDI+: DrawString으로 비트맵에 글자");
+
+    void *a = load_bytes(a_png, sizeof a_png, L"gp_a.png"), *b = load_bytes(b_png, sizeof b_png, L"gp_b.png"),
+         *c = load_bytes(c_bmp, sizeof c_bmp, L"gp_c.bmp");
+    UINT w = 0, h = 0;
+    if (a) GdipGetImageWidth(a, &w), GdipGetImageHeight(a, &h);
+    check(a && w == 6 && h == 4 && px_of(a, 0, 0) == 0xFFFF0000 && px_of(a, 2, 3) == 0xFFFF0000 &&
+              (px_of(a, 5, 3) & 0xFFFFFF) == 0x0000FF && (px_of(a, 5, 3) >> 24) > 0x70 && (px_of(a, 5, 3) >> 24) < 0x90,
+          "GDI+: PNG (RGBA, 반투명) 읽기");
+    check(b && px_of(b, 0, 0) == 0xFFFFFFFF && px_of(b, 4, 3) == 0xFF00FF00 && px_of(b, 8, 6) == 0xFF00FF00 &&
+              px_of(b, 2, 2) == 0xFFFFFFFF,
+          "GDI+: PNG (팔레트, 인터레이스) 읽기");
+    check(c && px_of(c, 0, 0) == 0xFF123456 && px_of(c, 4, 2) == 0xFFFF8800, "GDI+: BMP 읽기");
+
+    /* on a window's DC */
+    HDC dc = GetDC(main_wnd);
+    void *wg = NULL;
+    GdipCreateFromHDC(dc, &wg);
+    GdipFillRectangleI(wg, red, 200, 10, 10, 10);
+    if (a) GdipDrawImageI(wg, a, 220, 10);
+    GdipDeleteGraphics(wg);
+    ReleaseDC(main_wnd, dc);
+    COLORREF blended = pixel(main_wnd, 225, 12);
+    check(pixel(main_wnd, 205, 15) == RGB(255, 0, 0) && pixel(main_wnd, 220, 10) == RGB(255, 0, 0) &&
+              GetBValue(blended) > 0xC0 && GetRValue(blended) > 0x60 && GetRValue(blended) < 0xA0,
+          "GDI+: 창의 DC에 채우기와 반투명 그림");
+    HBITMAP hb = NULL;
+    BITMAP bm;
+    memset(&bm, 0, sizeof bm);
+    check(GdipCreateHBITMAPFromBitmap(bmp, &hb, 0xFF000000) == 0 && GetObjectW(hb, sizeof bm, &bm) && bm.bmWidth == 64,
+          "GDI+: GdipCreateHBITMAPFromBitmap");
+    DeleteObject(hb);
+    GdipDeleteFont(font);
+    GdipDeleteFontFamily(fam);
+    GdipDeleteBrush(black);
+    GdipDeleteBrush(red);
+    GdipDeleteBrush(blue);
+    GdipDeletePen(pen);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(bmp);
+    if (a) GdipDisposeImage(a);
+    if (b) GdipDisposeImage(b);
+    if (c) GdipDisposeImage(c);
+    GdiplusShutdown(token);
+}
+
 void start(void)
 {
     out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -666,8 +1390,11 @@ void start(void)
     timer_checks();
     input_checks();
     memory_dc_checks();
+    gdiplus_checks();
     ansi_checks();
     frame_checks();
+    control_checks();
+    common_control_checks();
     msgbox_checks();
     end_checks();
     put("  guicheck: 검사 ");

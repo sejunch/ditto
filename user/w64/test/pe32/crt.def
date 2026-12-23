@@ -12,3 +12,8 @@ memset
 _beginthreadex
 _endthreadex
 qsort
+_except_handler3
+_except_handler4_common
+_CxxThrowException
+__CxxFrameHandler3
+_purecall

@@ -27,6 +27,7 @@
 
 #include "w64.h"
 #include "handle.h"
+#include "xproc.h"
 
 #define WAIT_OBJECT_0 0
 #define WAIT_ABANDONED 0x80
@@ -230,6 +231,7 @@ static void g_init(void)
 struct event {
     struct wobj o;
     int manual, signaled;
+    int sh;         /* shared with other processes: its registry slot + 1 (its state is there) */
 };
 
 struct mutex {
@@ -237,11 +239,13 @@ struct mutex {
     long owner;     /* thread id, 0 when free */
     int count;
     int abandoned;
+    int sh;
 };
 
 struct semaphore {
     struct wobj o;
     long count, max;
+    int sh;
 };
 
 struct thread {
@@ -265,7 +269,16 @@ struct timer {
     int manual, signaled;
     uint64_t due;           /* CLOCK_MONOTONIC ns; 0 when not set */
     uint64_t period;        /* ns */
+    /* a completion routine, queued to the thread that set the timer */
+    void *apc_fn, *apc_arg;
+    struct teb *apc_teb;
+    uint64_t apc_due;       /* 0: none to come */
+    int apc_linked;
+    struct timer *apc_next; /* apc_timers */
 };
+static void apc_timer_unlink(struct timer *t);
+static int apc_waiting(struct teb *self, uint64_t *next);
+static struct timer *apc_timers;          /* the timers with a completion routine (below) */
 
 static void plain_destroy(struct wobj *o)
 {
@@ -288,11 +301,171 @@ static HANDLE new_obj(enum h_kind k, struct wobj *o)
 }
 
 
-/* ---- named objects ----
- * An event, mutex or semaphore made with a name can be opened again by
- * that name, by this process: the name stays with the object for as
- * long as the process lives.  Another process is another winrun and
- * doesn't see it. */
+/* ---- objects other processes see ----
+ * An event, mutex or semaphore made with a name, or passed to another
+ * process (inherited by a child, duplicated into another process),
+ * keeps its state in the registry that every winrun process maps
+ * (xproc.c), where `sh` (slot + 1) finds it.  Changing it takes the
+ * registry's lock inside g_lock, and rings the other processes that use
+ * it; their watcher threads wake their waiters, who look again.  When
+ * the registry can't be used, a name is known in this process only. */
+
+static void sync_poke(void)
+{
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    changed();
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int shared_ok(void)
+{
+    if (!xs_ready()) return 0;
+    xs_set_poke(sync_poke);
+    return 1;
+}
+
+static int *sh_of(struct handle *e)
+{
+    switch (e->kind) {
+    case H_EVENT: return &((struct event *)e->obj)->sh;
+    case H_MUTEX: return &((struct mutex *)e->obj)->sh;
+    case H_SEMAPHORE: return &((struct semaphore *)e->obj)->sh;
+    default: return NULL;
+    }
+}
+
+static void event_destroy(struct wobj *o)
+{
+    struct event *e = (struct event *)o;
+    if (e->sh) xs_unuse(e->sh - 1);
+    free(e);
+}
+
+static void mutex_destroy(struct wobj *o)
+{
+    struct mutex *m = (struct mutex *)o;
+    if (m->sh) xs_unuse(m->sh - 1);
+    free(m);
+}
+
+static void semaphore_destroy(struct wobj *o)
+{
+    struct semaphore *s = (struct semaphore *)o;
+    if (s->sh) xs_unuse(s->sh - 1);
+    free(s);
+}
+
+/* this process's object for a registry slot it uses already */
+static struct wobj *shared_obj(enum h_kind k, int slot)
+{
+    struct wobj *o = NULL;
+    if (k == H_EVENT) {
+        struct event *e = calloc(1, sizeof *e);
+        if (e) e->sh = slot + 1, e->o.destroy = event_destroy, o = &e->o;
+    } else if (k == H_MUTEX) {
+        struct mutex *m = calloc(1, sizeof *m);
+        if (m) m->sh = slot + 1, m->o.destroy = mutex_destroy, o = &m->o;
+    } else if (k == H_SEMAPHORE) {
+        struct semaphore *s = calloc(1, sizeof *s);
+        if (s) s->sh = slot + 1, s->o.destroy = semaphore_destroy, o = &s->o;
+    }
+    if (o) o->refs = 1;
+    else xs_unuse(slot);
+    return o;
+}
+
+static HANDLE shared_handle(enum h_kind k, int slot)
+{
+    struct wobj *o = shared_obj(k, slot);
+    if (!o) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    pthread_once(&g_once, g_init);
+    HANDLE h = h_new(k, o, -1);
+    if (!h) o->destroy(o);
+    return h;
+}
+
+/* Create*: 1 when the registry answered (*h is the handle, or NULL with
+ * the error set), 0 to make the object in this process only */
+static int create_shared(enum h_kind k, const WCHAR *name, const int32_t *init, void *sa, HANDLE *h)
+{
+    if (!name || !*name || !shared_ok()) return 0;
+    int existed;
+    uint32_t gen;
+    int slot = xs_create(k, XS_CLS_OBJECT, name, &existed, &gen, init);
+    if (slot == -1) return 0;
+    if (slot == -2) {
+        *h = NULL;
+        set_error(ERROR_INVALID_HANDLE);    /* the name is another kind's */
+        return 1;
+    }
+    *h = shared_handle(k, slot);
+    if (*h) {
+        h_inherit_sa(*h, sa);
+        set_error(existed ? ERROR_ALREADY_EXISTS : 0);
+    }
+    return 1;
+}
+
+/* the object passed to another process: its state moves to the registry */
+int w64_sync_export(struct handle *e, struct xfer *x)
+{
+    pthread_once(&g_once, g_init);
+    if (!shared_ok()) return ERROR_NOT_SUPPORTED;
+    pthread_mutex_lock(&g_lock);
+    int *sh = sh_of(e);
+    if (!sh) {
+        pthread_mutex_unlock(&g_lock);
+        return ERROR_INVALID_HANDLE;
+    }
+    if (!*sh) {
+        int32_t init[4] = {0};
+        if (e->kind == H_EVENT) {
+            struct event *ev = e->obj;
+            init[0] = ev->manual, init[1] = ev->signaled;
+        } else if (e->kind == H_MUTEX) {
+            struct mutex *m = e->obj;
+            if (m->owner) init[0] = m->count, init[1] = (int32_t)m->owner, init[2] = getpid();
+        } else {
+            struct semaphore *s = e->obj;
+            init[0] = (int32_t)s->count, init[1] = (int32_t)s->max;
+        }
+        int existed;
+        uint32_t gen;
+        int slot = xs_create(e->kind, 0, NULL, &existed, &gen, init);
+        if (slot < 0) {
+            pthread_mutex_unlock(&g_lock);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        *sh = slot + 1;
+    }
+    x->a = *sh - 1;
+    xs_lock();
+    x->b = xs_obj(*sh - 1)->gen;
+    xs_unlock();
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+struct wobj *w64_sync_import(const struct xfer *x)
+{
+    pthread_once(&g_once, g_init);
+    if (!shared_ok() || xs_use((int)x->a, (uint32_t)x->b)) return NULL;
+    return shared_obj((enum h_kind)x->kind, (int)x->a);
+}
+
+/* Is the thread that holds a shared mutex still there? */
+static int thread_alive(pid_t pid, long tid)
+{
+    return syscall(SYS_tgkill, pid, tid, 0) == 0 || errno != ESRCH;
+}
+
+/* ---- named objects in this process only ----
+ * Without the registry, an event, mutex or semaphore made with a name can
+ * be opened again by that name by this process. */
 
 #define NNAMED 256
 static struct {
@@ -358,51 +531,70 @@ static HANDLE named_existing(enum h_kind k, const WCHAR *name, int *bad)
     return h;
 }
 
-static HANDLE open_named(enum h_kind k, const WCHAR *name)
+static HANDLE open_named(enum h_kind k, const WCHAR *name, BOOL inherit)
 {
+    if (name && *name && shared_ok()) {
+        uint32_t gen;
+        int slot = xs_open(k, XS_CLS_OBJECT, name, &gen);
+        if (slot == -2) {
+            set_error(ERROR_INVALID_HANDLE);
+            return NULL;
+        }
+        if (slot >= 0) {
+            HANDLE h = shared_handle(k, slot);
+            if (h && inherit) h_get(h, H_FREE)->flags |= HF_INHERIT;
+            return h;
+        }
+    }
     pthread_mutex_lock(&named_lock);
     int other;
     HANDLE h = named_open(k, name, &other);
     pthread_mutex_unlock(&named_lock);
     if (!h) set_error(other ? ERROR_INVALID_HANDLE : ERROR_FILE_NOT_FOUND);
+    else if (inherit) h_get(h, H_FREE)->flags |= HF_INHERIT;
     return h;
 }
 
-static HANDLE open_named_a(enum h_kind k, const char *name)
+static HANDLE open_named_a(enum h_kind k, const char *name, BOOL inherit)
 {
     WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
-    HANDLE h = open_named(k, w);
+    HANDLE h = open_named(k, w, inherit);
     free(w);
     return h;
 }
 
-WINAPI HANDLE k32_OpenEventW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_EVENT, name); }
-WINAPI HANDLE k32_OpenEventA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_EVENT, name); }
-WINAPI HANDLE k32_OpenMutexW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_MUTEX, name); }
-WINAPI HANDLE k32_OpenMutexA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_MUTEX, name); }
+WINAPI HANDLE k32_OpenEventW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_EVENT, name, inherit); }
+WINAPI HANDLE k32_OpenEventA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_EVENT, name, inherit); }
+WINAPI HANDLE k32_OpenMutexW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_MUTEX, name, inherit); }
+WINAPI HANDLE k32_OpenMutexA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_MUTEX, name, inherit); }
 WINAPI HANDLE k32_OpenSemaphoreW(DWORD access, BOOL inherit, const WCHAR *name)
 {
-    return open_named(H_SEMAPHORE, name);
+    return open_named(H_SEMAPHORE, name, inherit);
 }
 WINAPI HANDLE k32_OpenSemaphoreA(DWORD access, BOOL inherit, const char *name)
 {
-    return open_named_a(H_SEMAPHORE, name);
+    return open_named_a(H_SEMAPHORE, name, inherit);
 }
 
 WINAPI HANDLE k32_CreateEventW(void *sa, BOOL manual, BOOL initial, const WCHAR *name)
 {
+    HANDLE h;
+    int32_t init[4] = {manual != 0, initial != 0};
+    if (create_shared(H_EVENT, name, init, sa, &h)) return h;
     int bad;
     pthread_mutex_lock(&named_lock);
-    HANDLE h = named_existing(H_EVENT, name, &bad);
+    h = named_existing(H_EVENT, name, &bad);
     if (!h && !bad) {
         struct event *e = calloc(1, sizeof *e);
         e->manual = manual;
         e->signaled = initial;
+        e->o.destroy = event_destroy;
         h = new_obj(H_EVENT, &e->o);
         named_keep(H_EVENT, name, h);
         set_error(0);
     }
     pthread_mutex_unlock(&named_lock);
+    h_inherit_sa(h, sa);
     return h;
 }
 
@@ -427,7 +619,14 @@ static BOOL event_op(HANDLE h, int v)
         return FALSE;
     }
     pthread_mutex_lock(&g_lock);
-    e->signaled = v;
+    if (e->sh) {
+        xs_lock();
+        xs_obj(e->sh - 1)->v[1] = v;
+        if (v) xs_ring_locked(e->sh - 1);
+        xs_unlock();
+    } else {
+        e->signaled = v;
+    }
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -459,20 +658,29 @@ WINAPI BOOL k32_PulseEvent(HANDLE h)
 
 WINAPI HANDLE k32_CreateMutexW(void *sa, BOOL owned, const WCHAR *name)
 {
+    HANDLE h;
+    int32_t init[4] = {0};
+    if (owned) init[0] = 1, init[1] = (int32_t)syscall(SYS_gettid), init[2] = getpid();
+    if (create_shared(H_MUTEX, name, init, sa, &h)) {
+        /* an existing mutex is not taken, as on Windows */
+        return h;
+    }
     int bad;
     pthread_mutex_lock(&named_lock);
-    HANDLE h = named_existing(H_MUTEX, name, &bad);
+    h = named_existing(H_MUTEX, name, &bad);
     if (!h && !bad) {
         struct mutex *m = calloc(1, sizeof *m);
         if (owned) {
             m->owner = syscall(SYS_gettid);
             m->count = 1;
         }
+        m->o.destroy = mutex_destroy;
         h = new_obj(H_MUTEX, &m->o);
         named_keep(H_MUTEX, name, h);
         set_error(0);
     }
     pthread_mutex_unlock(&named_lock);
+    h_inherit_sa(h, sa);
     return h;
 }
 
@@ -496,13 +704,30 @@ WINAPI BOOL k32_ReleaseMutex(HANDLE h)
         set_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    long me = syscall(SYS_gettid);
     pthread_mutex_lock(&g_lock);
-    if (m->owner != syscall(SYS_gettid)) {
-        pthread_mutex_unlock(&g_lock);
-        set_error(ERROR_NOT_OWNER);
-        return FALSE;
+    if (m->sh) {
+        xs_lock();
+        struct xs_obj *s = xs_obj(m->sh - 1);
+        int mine = s->v[1] == me && s->v[2] == getpid();
+        if (mine && !--s->v[0]) {
+            s->v[1] = s->v[2] = 0;
+            xs_ring_locked(m->sh - 1);
+        }
+        xs_unlock();
+        if (!mine) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(ERROR_NOT_OWNER);
+            return FALSE;
+        }
+    } else {
+        if (m->owner != me) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(ERROR_NOT_OWNER);
+            return FALSE;
+        }
+        if (!--m->count) m->owner = 0;
     }
-    if (!--m->count) m->owner = 0;
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -514,18 +739,23 @@ WINAPI HANDLE k32_CreateSemaphoreW(void *sa, LONG initial, LONG max, const WCHAR
         set_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+    HANDLE h;
+    int32_t init[4] = {initial, max};
+    if (create_shared(H_SEMAPHORE, name, init, sa, &h)) return h;
     int bad;
     pthread_mutex_lock(&named_lock);
-    HANDLE h = named_existing(H_SEMAPHORE, name, &bad);
+    h = named_existing(H_SEMAPHORE, name, &bad);
     if (!h && !bad) {
         struct semaphore *s = calloc(1, sizeof *s);
         s->count = initial;
         s->max = max;
+        s->o.destroy = semaphore_destroy;
         h = new_obj(H_SEMAPHORE, &s->o);
         named_keep(H_SEMAPHORE, name, h);
         set_error(0);
     }
     pthread_mutex_unlock(&named_lock);
+    h_inherit_sa(h, sa);
     return h;
 }
 
@@ -550,22 +780,53 @@ WINAPI BOOL k32_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
         return FALSE;
     }
     pthread_mutex_lock(&g_lock);
-    if (n <= 0 || s->count + n > s->max) {
-        pthread_mutex_unlock(&g_lock);
-        set_error(298);     /* ERROR_TOO_MANY_POSTS */
-        return FALSE;
+    if (s->sh) {
+        xs_lock();
+        struct xs_obj *o = xs_obj(s->sh - 1);
+        int ok = n > 0 && (long)o->v[0] + n <= o->v[1];
+        if (ok) {
+            if (prev) *prev = o->v[0];
+            o->v[0] += n;
+            xs_ring_locked(s->sh - 1);
+        }
+        xs_unlock();
+        if (!ok) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(298);     /* ERROR_TOO_MANY_POSTS */
+            return FALSE;
+        }
+    } else {
+        if (n <= 0 || s->count + n > s->max) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(298);     /* ERROR_TOO_MANY_POSTS */
+            return FALSE;
+        }
+        if (prev) *prev = s->count;
+        s->count += n;
     }
-    if (prev) *prev = s->count;
-    s->count += n;
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
 }
 
+static void timer_destroy(struct wobj *o)
+{
+    struct timer *t = (struct timer *)o;
+    pthread_mutex_lock(&g_lock);
+    if (t->apc_linked) apc_timer_unlink(t);
+    pthread_mutex_unlock(&g_lock);
+    free(t);
+}
+
 WINAPI HANDLE k32_CreateWaitableTimerExW(void *sa, const WCHAR *name, DWORD flags, DWORD access)
 {
     struct timer *t = calloc(1, sizeof *t);
+    if (!t) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     t->manual = flags & 1;
+    t->o.destroy = timer_destroy;
     set_error(0);
     return new_obj(H_TIMER, &t->o);
 }
@@ -582,6 +843,7 @@ WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void
         set_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    pthread_once(&g_once, g_init);
     uint64_t when;
     if (*due < 0) {
         when = now_ns() + (uint64_t)(-*due) * 100;
@@ -596,6 +858,19 @@ WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void
     t->due = when ? when : 1;
     t->period = period > 0 ? (uint64_t)period * 1000000 : 0;
     t->signaled = 0;
+    if (fn) {
+        t->apc_fn = fn;
+        t->apc_arg = arg;
+        t->apc_teb = w64_teb();
+        t->apc_due = t->due;
+        if (!t->apc_linked) {
+            t->apc_next = apc_timers;
+            apc_timers = t;
+            t->apc_linked = 1;
+        }
+    } else if (t->apc_linked) {
+        apc_timer_unlink(t);
+    }
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -613,6 +888,7 @@ WINAPI BOOL k32_CancelWaitableTimer(HANDLE h)
     if (!t) return FALSE;
     pthread_mutex_lock(&g_lock);
     t->due = 0;
+    if (t->apc_linked) apc_timer_unlink(t);
     pthread_mutex_unlock(&g_lock);
     return TRUE;
 }
@@ -625,6 +901,12 @@ static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandone
     switch (e->kind) {
     case H_EVENT: {
         struct event *ev = e->obj;
+        if (ev->sh) {
+            struct xs_obj *s = xs_obj(ev->sh - 1);
+            if (!s->v[1]) return 0;
+            if (take && !s->v[0]) s->v[1] = 0;
+            return 1;
+        }
         if (!ev->signaled) return 0;
         if (take && !ev->manual) ev->signaled = 0;
         return 1;
@@ -632,6 +914,20 @@ static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandone
     case H_MUTEX: {
         struct mutex *m = e->obj;
         long me = syscall(SYS_gettid);
+        if (m->sh) {
+            struct xs_obj *s = xs_obj(m->sh - 1);
+            if (s->v[1] && !(s->v[1] == me && s->v[2] == getpid())) {
+                if (thread_alive(s->v[2], s->v[1])) return 0;
+                if (abandoned) *abandoned = 1;
+                s->v[0] = s->v[1] = s->v[2] = 0;
+            }
+            if (take) {
+                s->v[0]++;
+                s->v[1] = (int32_t)me;
+                s->v[2] = getpid();
+            }
+            return 1;
+        }
         if (m->owner && m->owner != me) {
             /* a thread that ended while holding it abandons it */
             if (syscall(SYS_tgkill, getpid(), m->owner, 0) == 0 || errno != ESRCH) return 0;
@@ -647,6 +943,12 @@ static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandone
     }
     case H_SEMAPHORE: {
         struct semaphore *s = e->obj;
+        if (s->sh) {
+            struct xs_obj *o = xs_obj(s->sh - 1);
+            if (!o->v[0]) return 0;
+            if (take) o->v[0]--;
+            return 1;
+        }
         if (!s->count) return 0;
         if (take) s->count--;
         return 1;
@@ -691,6 +993,7 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
     }
     struct handle *e[64];
     struct handle self_thread;
+    int shared = 0;         /* some are in the registry: look at them under its lock */
     for (DWORD i = 0; i < n; i++) {
         if (hs[i] == PSEUDO_THREAD || hs[i] == PSEUDO_PROCESS) {
             /* waiting on oneself never ends */
@@ -703,6 +1006,8 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
             set_error(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         }
+        int *sh = sh_of(e[i]);
+        if (sh && *sh) shared = 1;
     }
     uint64_t deadline = ms == INFINITE ? 0 : now_ns() + (uint64_t)ms * 1000000;
     pthread_mutex_lock(&g_lock);
@@ -712,6 +1017,14 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
             if (w64_run_apcs()) return WAIT_IO_COMPLETION;
             pthread_mutex_lock(&g_lock);
         }
+        if (!shared) {
+            /* one may have become shared since (passed to another process) */
+            for (DWORD i = 0; i < n && !shared; i++) {
+                int *sh = e[i] != &self_thread ? sh_of(e[i]) : NULL;
+                if (sh && *sh) shared = 1;
+            }
+        }
+        if (shared) xs_lock();
         uint64_t wake_at = 0;
         int abandoned = 0;
         if (all) {
@@ -723,6 +1036,7 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
             }
             if (ready == n) {
                 for (DWORD i = 0; i < n; i++) try_take(e[i], 1, &wake_at, &abandoned);
+                if (shared) xs_unlock();
                 changed();
                 pthread_mutex_unlock(&g_lock);
                 return abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0;
@@ -732,11 +1046,13 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
                 int r = try_take(e[i], 1, &wake_at, &abandoned);
                 if (r < 0) goto bad;
                 if (r) {
+                    if (shared) xs_unlock();
                     pthread_mutex_unlock(&g_lock);
                     return (abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0) + i;
                 }
             }
         }
+        if (shared) xs_unlock();
         uint64_t now = now_ns();
         if (deadline && now >= deadline) {
             pthread_mutex_unlock(&g_lock);
@@ -748,10 +1064,16 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
          * and an APC may have been queued */
         uint64_t poll = now + (alertable ? 20000000ULL : 200000000ULL);
         if (!until || poll < until) until = poll;
+        if (alertable) {
+            uint64_t next;
+            if (apc_waiting(w64_teb(), &next)) continue;        /* queued since it looked */
+            if (next && next < until) until = next;
+        }
         struct timespec ts = {until / 1000000000ULL, until % 1000000000ULL};
         pthread_cond_timedwait(&g_cond, &g_lock, &ts);
     }
 bad:
+    if (shared) xs_unlock();
     pthread_mutex_unlock(&g_lock);
     set_error(ERROR_INVALID_HANDLE);
     return WAIT_FAILED;
@@ -777,61 +1099,156 @@ WINAPI DWORD k32_WaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, BOOL all, D
     return wait_many(n, hs, all, ms, alertable);
 }
 
-/* ---- APCs (completion routines of ReadFileEx and WriteFileEx) ---- */
+/* ---- APCs ----
+ * Each thread's queue (in its TEB, under g_lock) holds the completion
+ * routines of ReadFileEx and WriteFileEx, the functions QueueUserAPC
+ * gives it, and a waitable timer's routine once that timer has gone off.
+ * They run when the thread waits alertably; a wait going on is woken
+ * (g_cond) when one is queued. */
 
 typedef void (WINAPI *completion_fn)(DWORD err, DWORD n, void *ov);
 typedef void (WINAPI *papcfunc)(ULONG_PTR);
+typedef void (WINAPI *timer_apc_fn)(void *arg, DWORD low, DWORD high);
 
 struct apc {
     completion_fn io;
     papcfunc user;
-    DWORD err, n;
+    timer_apc_fn timer;
+    DWORD err, n;           /* timer: the time it went off, low and high */
     void *ov;
     ULONG_PTR arg;
     struct apc *next;
 };
 
+static void apc_append(struct teb *t, struct apc *a)       /* g_lock held */
+{
+    struct apc **pp = &TP(t)->apcs;
+    while (*pp) pp = &(*pp)->next;
+    *pp = a;
+    changed();
+}
+
+/* The timers with a completion routine, under g_lock: the routine is
+ * queued to the thread that set the timer when it looks for its APCs
+ * after the time has come. */
+static void apc_timer_unlink(struct timer *t)               /* g_lock held */
+{
+    for (struct timer **pp = &apc_timers; *pp; pp = &(*pp)->apc_next)
+        if (*pp == t) {
+            *pp = t->apc_next;
+            break;
+        }
+    t->apc_due = 0;
+    t->apc_linked = 0;
+}
+
+/* g_lock held: queue the routines of self's timers that have gone off;
+ * the time the next one goes off comes back (0: none) */
+static uint64_t apc_timers_due(struct teb *self)
+{
+    uint64_t now = now_ns(), next = 0;
+    for (struct timer *t = apc_timers, *n; t; t = n) {
+        n = t->apc_next;
+        if (t->apc_teb != self || !t->apc_due) continue;
+        if (t->apc_due <= now) {
+            struct apc *a = calloc(1, sizeof *a);
+            if (a) {
+                struct timespec rt;
+                clock_gettime(CLOCK_REALTIME, &rt);
+                uint64_t ft = (uint64_t)unix_to_filetime(rt.tv_sec, rt.tv_nsec);
+                a->timer = t->apc_fn;
+                a->ov = t->apc_arg;
+                a->err = (DWORD)ft;
+                a->n = (DWORD)(ft >> 32);
+                apc_append(self, a);
+            }
+            if (t->period) t->apc_due = now + t->period;
+            else {
+                apc_timer_unlink(t);
+                continue;
+            }
+        }
+        if (!next || t->apc_due < next) next = t->apc_due;
+    }
+    return next;
+}
+
+static int apc_waiting(struct teb *self, uint64_t *next)    /* g_lock held */
+{
+    uint64_t n = apc_timers_due(self);
+    if (next) *next = n;
+    return TP(self)->apcs != NULL;
+}
+
 void w64_queue_apc_io(completion_fn fn, DWORD err, DWORD n, void *ov)
 {
     if (!fn) return;
-    struct apc *a = calloc(1, sizeof *a), **pp = &TP(w64_teb())->apcs;
+    struct apc *a = calloc(1, sizeof *a);
+    if (!a) return;
     a->io = fn;
     a->err = err;
     a->n = n;
     a->ov = ov;
-    while (*pp) pp = &(*pp)->next;
-    *pp = a;
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    apc_append(w64_teb(), a);
+    pthread_mutex_unlock(&g_lock);
 }
 
 int w64_run_apcs(void)
 {
-    struct teb_private *p = TP(w64_teb());
+    struct teb *self = w64_teb();
+    struct teb_private *p = TP(self);
     int ran = 0;
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    apc_timers_due(self);
     while (p->apcs) {
         struct apc *a = p->apcs;
         p->apcs = a->next;
+        pthread_mutex_unlock(&g_lock);
         if (a->io) a->io(a->err, a->n, a->ov);
+        else if (a->timer) a->timer(a->ov, a->err, a->n);
         else a->user(a->arg);
         free(a);
         ran = 1;
+        pthread_mutex_lock(&g_lock);
     }
+    pthread_mutex_unlock(&g_lock);
     return ran;
 }
 
+/* To this thread or another of the process's; a thread made suspended
+ * runs its APCs before its start routine, as on Windows. */
 WINAPI DWORD k32_QueueUserAPC(papcfunc fn, HANDLE thread, ULONG_PTR arg)
 {
-    if (thread != PSEUDO_THREAD) {
-        struct thread *t = h_obj(thread, H_THREAD);
-        if (!t || t->tid != syscall(SYS_gettid)) {
-            set_error(ERROR_NOT_SUPPORTED);
-            return 0;
-        }
+    struct thread *th = NULL;
+    if (thread != PSEUDO_THREAD && !(th = h_obj(thread, H_THREAD))) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
     }
-    struct apc *a = calloc(1, sizeof *a), **pp = &TP(w64_teb())->apcs;
+    if (!fn) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    struct apc *a = calloc(1, sizeof *a);
+    if (!a) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     a->user = fn;
     a->arg = arg;
-    while (*pp) pp = &(*pp)->next;
-    *pp = a;
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    struct teb *t = th ? th->teb : w64_teb();
+    if (!t || (th && th->done)) {
+        pthread_mutex_unlock(&g_lock);
+        free(a);
+        set_error(31);                  /* ERROR_GEN_FAILURE: the thread has ended */
+        return 0;
+    }
+    apc_append(t, a);
+    pthread_mutex_unlock(&g_lock);
     return 1;
 }
 
@@ -853,10 +1270,27 @@ WINAPI void k32_Sleep(DWORD ms)
 
 WINAPI DWORD k32_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (alertable && w64_run_apcs()) return WAIT_IO_COMPLETION;
-    k32_Sleep(ms);
-    if (alertable && w64_run_apcs()) return WAIT_IO_COMPLETION;
-    return 0;
+    if (!alertable) {
+        k32_Sleep(ms);
+        return 0;
+    }
+    pthread_once(&g_once, g_init);
+    uint64_t deadline = ms == INFINITE ? 0 : now_ns() + (uint64_t)ms * 1000000ULL;
+    if (!ms) sched_yield();
+    for (;;) {
+        if (w64_run_apcs()) return WAIT_IO_COMPLETION;
+        uint64_t now = now_ns();
+        if (deadline && now >= deadline) return 0;
+        pthread_mutex_lock(&g_lock);
+        uint64_t next, until = deadline, poll = now + 200000000ULL;
+        if (!apc_waiting(w64_teb(), &next)) {
+            if (next && (!until || next < until)) until = next;
+            if (!until || poll < until) until = poll;
+            struct timespec ts = {until / 1000000000ULL, until % 1000000000ULL};
+            pthread_cond_timedwait(&g_cond, &g_lock, &ts);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
 }
 
 WINAPI BOOL k32_SwitchToThread(void)
@@ -1234,6 +1668,7 @@ static void *thread_main(void *p)
     while (th->suspended) pthread_cond_wait(&g_cond, &g_lock);
     pthread_mutex_unlock(&g_lock);
     w64_thread_attach(t);
+    if (TP(t)->apcs) w64_run_apcs();    /* queued before it started */
     DWORD code = th->fn(th->arg);
     WINAPI void k32_ExitThread(DWORD);
     k32_ExitThread(code);
@@ -1456,7 +1891,7 @@ WINAPI WORD k32_QueryDepthSList(uint64_t *head)
 /* A real handle for the calling thread, for DuplicateHandle(GetCurrentThread()).
  * Threads made by CreateThread have an object already; the first thread
  * gets one the first time it is asked for. */
-HANDLE w64_current_thread_handle(void)
+static struct thread *self_thread(void)
 {
     pthread_once(&g_once, g_init);
     struct teb *t = w64_teb();
@@ -1478,6 +1913,38 @@ HANDLE w64_current_thread_handle(void)
         live_threads = th;
         pthread_mutex_unlock(&g_lock);
     }
+    return th;
+}
+
+/* For an APC to the calling thread from another one later (an I/O
+ * operation's completion routine): its id, and the queueing by it.
+ * 0 when the thread has ended. */
+long w64_apc_tid(void)
+{
+    struct thread *th = self_thread();
+    return th ? th->tid : 0;
+}
+
+int w64_queue_apc_tid(long tid, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+{
+    struct apc *a = calloc(1, sizeof *a);
+    if (!a) return 0;
+    a->user = fn;
+    a->arg = arg;
+    pthread_mutex_lock(&g_lock);
+    struct thread *th = live_threads;
+    while (th && (th->tid != tid || th->done)) th = th->live_next;
+    int ok = th && th->teb;
+    if (ok) apc_append(th->teb, a);
+    pthread_mutex_unlock(&g_lock);
+    if (!ok) free(a);
+    return ok;
+}
+
+HANDLE w64_current_thread_handle(void)
+{
+    struct thread *th = self_thread();
+    if (!th) return NULL;
     __atomic_add_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
     HANDLE h = h_new(H_THREAD, th, -1);
     if (!h) __atomic_sub_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);

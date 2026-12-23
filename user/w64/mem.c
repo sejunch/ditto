@@ -24,6 +24,7 @@
 
 #include "w64.h"
 #include "handle.h"
+#include "xproc.h"
 
 #define HEAP_ZERO_MEMORY 0x8
 #define HEAP_REALLOC_IN_PLACE_ONLY 0x10
@@ -445,13 +446,20 @@ WINAPI BOOL k32_FlushInstructionCache(HANDLE p, const void *a, SIZE_T n)
     return TRUE;
 }
 
-/* ---- file mappings ---- */
+/* ---- file mappings ----
+ * A mapping is an fd: the file's, or a memory file (memfd) for one
+ * backed by the paging file.  Passing it to another process passes the
+ * fd, so both map the same pages.  A mapping made with a name is listed
+ * in the registry (xproc.c); another process opening the name asks one
+ * of the processes that hold it for the fd. */
 
 struct mapping {
     struct wobj o;
     int fd;
     uint64_t size;
     DWORD protect;
+    int sh;                     /* named: its registry slot + 1 */
+    struct mapping *next;       /* the named ones, which other processes may ask for */
 };
 
 struct view {
@@ -461,12 +469,112 @@ struct view {
 };
 
 static struct view *views;
+static struct mapping *named_maps;
+static pthread_mutex_t maps_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void mapping_destroy(struct wobj *o)
 {
     struct mapping *m = (struct mapping *)o;
+    if (m->sh) {
+        pthread_mutex_lock(&maps_lock);
+        for (struct mapping **pp = &named_maps; *pp; pp = &(*pp)->next) {
+            if (*pp == m) {
+                *pp = m->next;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&maps_lock);
+        xs_unuse(m->sh - 1);
+    }
     if (m->fd >= 0) close(m->fd);
     free(m);
+}
+
+static struct mapping *mapping_new(int fd, uint64_t size, DWORD protect, int sh)
+{
+    struct mapping *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->o.refs = 1;
+    m->o.destroy = mapping_destroy;
+    m->fd = fd;
+    m->size = size;
+    m->protect = protect;
+    m->sh = sh;
+    if (sh) {
+        pthread_mutex_lock(&maps_lock);
+        m->next = named_maps;
+        named_maps = m;
+        pthread_mutex_unlock(&maps_lock);
+    }
+    return m;
+}
+
+int w64_mapping_export(void *obj, struct xfer *x, int *fd)
+{
+    struct mapping *m = obj;
+    x->a = (int64_t)m->size;
+    x->b = m->protect;
+    *fd = fcntl(m->fd, F_DUPFD_CLOEXEC, 3);
+    return *fd < 0 ? errno_to_win(errno) : 0;
+}
+
+struct wobj *w64_mapping_import(const struct xfer *x, int fd)
+{
+    struct mapping *m = mapping_new(fd, (uint64_t)x->a, (DWORD)x->b, 0);
+    return m ? &m->o : NULL;
+}
+
+/* another process asks for the named mapping in this registry slot */
+int w64_mapping_by_slot(int slot, struct xfer *x, int *fd)
+{
+    int err = ERROR_FILE_NOT_FOUND;
+    pthread_mutex_lock(&maps_lock);
+    for (struct mapping *m = named_maps; m; m = m->next) {
+        if (m->sh == slot + 1) {
+            x->kind = H_MAPPING;
+            err = w64_mapping_export(m, x, fd);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&maps_lock);
+    return err;
+}
+
+/* A handle to the named mapping in a slot this process now uses: its
+ * own, or one another process holds (ERROR_FILE_NOT_FOUND if none can
+ * give it). */
+static HANDLE mapping_of_slot(int slot, uint32_t gen)
+{
+    struct mapping *mine = NULL;
+    pthread_mutex_lock(&maps_lock);
+    for (struct mapping *m = named_maps; m && !mine; m = m->next)
+        if (m->sh == slot + 1) mine = m;
+    if (mine) __atomic_add_fetch(&mine->o.refs, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&maps_lock);
+    if (mine) {
+        xs_unuse(slot);         /* this process used it already */
+        HANDLE h = h_new(H_MAPPING, mine, -1);
+        if (!h) mine->o.destroy(&mine->o);
+        return h;
+    }
+    pid_t pids[16];
+    int n = xs_holders(slot, pids, 16);
+    for (int i = 0; i < n; i++) {
+        struct xfer x;
+        int fd;
+        if (xa_object(pids[i], slot, gen, &x, &fd) || fd < 0) continue;
+        struct mapping *m = mapping_new(fd, (uint64_t)x.a, (DWORD)x.b, slot + 1);
+        if (!m) {
+            close(fd);
+            break;
+        }
+        HANDLE h = h_new(H_MAPPING, m, -1);
+        if (!h) mapping_destroy(&m->o);
+        return h;
+    }
+    xs_unuse(slot);
+    set_error(ERROR_FILE_NOT_FOUND);
+    return NULL;
 }
 
 WINAPI HANDLE k32_CreateFileMappingW(HANDLE file, void *sa, DWORD protect, DWORD max_high, DWORD max_low,
@@ -474,57 +582,112 @@ WINAPI HANDLE k32_CreateFileMappingW(HANDLE file, void *sa, DWORD protect, DWORD
 {
     uint64_t size = (uint64_t)max_high << 32 | max_low;
     int fd;
+    int sh = 0;
+    if (name && *name) {
+        int existed;
+        uint32_t gen;
+        int slot = xs_create(H_MAPPING, XS_CLS_OBJECT, name, &existed, &gen, NULL);
+        if (slot == -2) {
+            set_error(ERROR_INVALID_HANDLE);
+            return NULL;
+        }
+        if (slot >= 0 && existed) {
+            /* the existing one, whatever size was asked for */
+            HANDLE h = mapping_of_slot(slot, gen);
+            if (h) {
+                h_inherit_sa(h, sa);
+                set_error(ERROR_ALREADY_EXISTS);
+            }
+            return h;
+        }
+        if (slot >= 0) sh = slot + 1;
+    }
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) {
             set_error(ERROR_INVALID_PARAMETER);
-            return NULL;
+            goto fail;
         }
         fd = memfd_create("winrun-mapping", MFD_CLOEXEC);
         if (fd < 0 || ftruncate(fd, size) < 0) {
             if (fd >= 0) close(fd);
             fail_errno();
-            return NULL;
+            goto fail;
         }
     } else {
         int f = h_fd(file);
         if (f < 0) {
             set_error(ERROR_INVALID_HANDLE);
-            return NULL;
+            goto fail;
         }
         struct stat st;
         if (fstat(f, &st) < 0) {
             fail_errno();
-            return NULL;
+            goto fail;
         }
         if (!size) {
             if (!st.st_size) {
                 set_error(1006);    /* ERROR_FILE_INVALID: an empty file can't be mapped */
-                return NULL;
+                goto fail;
             }
             size = st.st_size;
         } else if (size > (uint64_t)st.st_size && (protect & 0xff) != 0x02 && (protect & 0xff) != 0x20) {
             if (ftruncate(f, size) < 0) {
                 fail_errno();
-                return NULL;
+                goto fail;
             }
         }
-        fd = dup(f);
+        fd = fcntl(f, F_DUPFD_CLOEXEC, 3);
     }
-    struct mapping *m = calloc(1, sizeof *m);
-    m->o.refs = 1;
-    m->o.destroy = mapping_destroy;
-    m->fd = fd;
-    m->size = size;
-    m->protect = protect;
+    struct mapping *m = mapping_new(fd, size, protect, sh);
+    if (!m) {
+        close(fd);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        goto fail;
+    }
     HANDLE h = h_new(H_MAPPING, m, -1);
-    if (!h) mapping_destroy(&m->o);
+    if (!h) {
+        mapping_destroy(&m->o);
+        return NULL;
+    }
+    h_inherit_sa(h, sa);
     set_error(0);
     return h;
+fail:
+    if (sh) xs_unuse(sh - 1);
+    return NULL;
 }
 
 WINAPI HANDLE k32_CreateFileMappingA(HANDLE file, void *sa, DWORD protect, DWORD hi, DWORD lo, const char *name)
 {
-    return k32_CreateFileMappingW(file, sa, protect, hi, lo, NULL);
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = k32_CreateFileMappingW(file, sa, protect, hi, lo, w);
+    free(w);
+    return h;
+}
+
+WINAPI HANDLE k32_OpenFileMappingW(DWORD access, BOOL inherit, const WCHAR *name)
+{
+    uint32_t gen;
+    int slot = name && *name ? xs_open(H_MAPPING, XS_CLS_OBJECT, name, &gen) : -1;
+    if (slot == -2) {
+        set_error(ERROR_INVALID_HANDLE);
+        return NULL;
+    }
+    if (slot < 0) {
+        set_error(ERROR_FILE_NOT_FOUND);
+        return NULL;
+    }
+    HANDLE h = mapping_of_slot(slot, gen);
+    if (h && inherit) h_get(h, H_FREE)->flags |= HF_INHERIT;
+    return h;
+}
+
+WINAPI HANDLE k32_OpenFileMappingA(DWORD access, BOOL inherit, const char *name)
+{
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = k32_OpenFileMappingW(access, inherit, w);
+    free(w);
+    return h;
 }
 
 static void *map_view(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n, int low);
@@ -559,7 +722,9 @@ static void *map_view(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SI
     }
     int prot = PROT_READ, flags = MAP_SHARED;
     if (access & 2) prot |= PROT_WRITE;                 /* FILE_MAP_WRITE */
-    if (access & 1) { prot |= PROT_WRITE; flags = MAP_PRIVATE; }    /* FILE_MAP_COPY */
+    /* FILE_MAP_COPY (1) is also SECTION_QUERY, part of FILE_MAP_ALL_ACCESS:
+     * copy-on-write only when asked for alone (or with FILE_MAP_EXECUTE), as Windows reads it */
+    if ((access & ~0x20u) == 1) { prot |= PROT_WRITE; flags = MAP_PRIVATE; }
     if (access & 0x20) prot |= PROT_EXEC;
     void *p = MAP_FAILED;
     if (low) {

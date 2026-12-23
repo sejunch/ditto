@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "w64.h"
+#include "handle.h"
 
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001)
 #define STATUS_INVALID_INFO_CLASS ((NTSTATUS)0xC0000003)
@@ -83,12 +84,82 @@ WINAPI NTSTATUS nt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE dp, HANDLE *d
     return STATUS_SUCCESS;
 }
 
-/* NtQueryObject: winrun's handles have no object names or types to
- * report in Windows' terms. */
+/* NtQueryObject: a handle's basic information, an empty name, and its
+ * object type's name, which programs check before passing a handle on
+ * (Chromium's IPC passes only sections, files, events and the like). */
+static const char *type_name(HANDLE h)
+{
+    if (h == PSEUDO_PROCESS) return "Process";
+    if (h == PSEUDO_THREAD) return "Thread";
+    struct handle *e = h_get(h, H_FREE);
+    if (!e) return NULL;
+    switch (e->kind) {
+    case H_FILE: case H_DIR_SEARCH: return "File";
+    case H_THREAD: return "Thread";
+    case H_PROCESS: return "Process";
+    case H_MUTEX: return "Mutant";
+    case H_EVENT: return "Event";
+    case H_SEMAPHORE: return "Semaphore";
+    case H_MAPPING: return "Section";
+    case H_TIMER: return "Timer";
+    case H_JOB: return "Job";
+    case H_REGKEY: return "Key";
+    case H_TOKEN: return "Token";
+    case H_PORT: return "IoCompletion";
+    default: return "Unknown";
+    }
+}
+
 WINAPI NTSTATUS nt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     if (ret) *ret = 0;
-    return STATUS_INVALID_INFO_CLASS;
+    const char *type = type_name(h);
+    if (!type) return STATUS_INVALID_HANDLE;
+    switch (cls) {
+    case 0: {       /* ObjectBasicInformation */
+        struct {
+            ULONG attributes, access, handles, pointers, paged, nonpaged, reserved[3], name_size, type_size,
+                sd_size;
+            int64_t created;
+        } b;
+        if (ret) *ret = sizeof b;
+        if (len < sizeof b) return STATUS_INFO_LENGTH_MISMATCH;
+        memset(&b, 0, sizeof b);
+        struct handle *e = h_get(h, H_FREE);
+        b.attributes = e && (e->flags & HF_INHERIT) ? 2 : 0;       /* OBJ_INHERIT */
+        b.access = 0x1f0003;                                        /* all of it */
+        b.handles = b.pointers = 1;
+        memcpy(buf, &b, sizeof b);
+        return 0;
+    }
+    case 1: {       /* ObjectNameInformation: no name */
+        struct unicode_string *u = buf;
+        ULONG need = sizeof *u + 2;
+        if (ret) *ret = need;
+        if (len < need) return STATUS_INFO_LENGTH_MISMATCH;
+        u->length = 0;
+        u->max_length = 2;
+        u->buffer = (WCHAR *)(u + 1);
+        u->buffer[0] = 0;
+        return 0;
+    }
+    case 2: {       /* ObjectTypeInformation: OBJECT_TYPE_INFORMATION, then the name */
+        size_t n = strlen(type);
+        ULONG head = 0x68, need = head + (ULONG)(n + 1) * 2;
+        if (ret) *ret = need;
+        if (len < need) return STATUS_INFO_LENGTH_MISMATCH;
+        memset(buf, 0, head);
+        struct unicode_string *u = buf;
+        WCHAR *s = (WCHAR *)((uint8_t *)buf + head);
+        for (size_t i = 0; i <= n; i++) s[i] = (WCHAR)type[i];
+        u->length = (WORD)(n * 2);
+        u->max_length = (WORD)((n + 1) * 2);
+        u->buffer = s;
+        return 0;
+    }
+    default:
+        return STATUS_INVALID_INFO_CLASS;
+    }
 }
 
 /* ---- files ---- */

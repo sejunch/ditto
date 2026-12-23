@@ -41,3 +41,4 @@ SetPixelFormat
 DescribePixelFormat
 GetPixelFormat
 SwapBuffers
+GetObjectW

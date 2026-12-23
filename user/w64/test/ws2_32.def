@@ -30,3 +30,8 @@ gethostname
 gethostbyname
 getaddrinfo
 freeaddrinfo
+WSARecv
+WSASend
+WSAIoctl
+WSAGetOverlappedResult
+WSASocketW

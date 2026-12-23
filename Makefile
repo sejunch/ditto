@@ -528,10 +528,10 @@ $(BUILD)/user/w64/%.o: user/w64/%.c $(W64_H)
 # winrun loads far above 0x400000, which Windows programs built without
 # relocations (MinGW's default) must have for themselves.
 WINRUN_BASE := 0x7e0000000000
-$(WINRUN): $(W64_OBJS) $(BUILD)/user/tls/sha2.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
+$(WINRUN): $(W64_OBJS) $(TLS_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
-	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(BUILD)/user/tls/sha2.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(TLS_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
 
 winrun: $(WINRUN)
 
@@ -892,7 +892,7 @@ $(PE_DIR)/guicheck.obj: user/w64/test/guicheck.c user/w64/test/win.h user/w64/te
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
 	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers $(WERROR) -c $< -o $@
-$(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
+$(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib $(PE_DIR)/gdiplus.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
@@ -920,8 +920,21 @@ $(PE_DIR)/netcheck.obj: user/w64/test/netcheck.c $(wildcard user/w64/test/inc/*.
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
 	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
-$(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ws2_32.lib \
+$(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ws2_32.lib $(PE_DIR)/winhttp.lib \
 	    $(PE_DIR)/winmm.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+
+# xproccheck.exe: Windows objects shared between processes: inheritance,
+# names, DuplicateHandle across processes, named pipes (user/w64/test/xproccheck.c)
+PE_XPROCCHECK := $(PE_DIR)/xproccheck.exe
+$(PE_DIR)/xproccheck.obj: user/w64/test/xproccheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_XPROCCHECK): $(PE_DIR)/xproccheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
 
@@ -993,9 +1006,9 @@ check-pe32: kernel $(DITTO_CPIO) $(TOOLS_DIR)/pe32test
 
 check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) && \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) $(PE_XPROCCHECK) && \
 	    timeout 900 $(TOOLS_DIR)/petest $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) xproccheck=$(PE_XPROCCHECK) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

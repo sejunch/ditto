@@ -217,7 +217,7 @@ typedef struct {
     const void *lpszMenuName, *lpszClassName;
 } WNDCLASSW;
 
-#define MAX_CLASSES 64
+#define MAX_CLASSES 128
 typedef struct {
     int used;
     WCHAR name[80];
@@ -316,6 +316,12 @@ static ATOM class_add(const WNDCLASSEXW *wc, int unicode)
 
 static void builtin_class(const char *name, WNDPROC proc, int brush_sys)
 {
+    gui_builtin_class(name, proc, brush_sys, 0);
+}
+
+/* a control class of winrun's own (controls.c); style: CS_DBLCLKS and the like */
+void gui_builtin_class(const char *name, WNDPROC proc, int brush_sys, UINT style)
+{
     for (int i = 0; i < MAX_CLASSES; i++) {
         if (classes[i].used) continue;
         wclass *c = &classes[i];
@@ -326,6 +332,7 @@ static void builtin_class(const char *name, WNDPROC proc, int brush_sys)
         c->unicode = 1;
         c->wnd_extra = 0;
         c->brush = (HANDLE)(uintptr_t)(brush_sys + 1);
+        c->style = style;
         return;
     }
 }
@@ -339,6 +346,7 @@ static void builtins(void)
     builtin_class("STATIC", static_proc, 15);
     builtin_class("#32770", msgbox_proc, 15);   /* the dialog class: MessageBox and dialogs */
     builtin_class("msctls_progress32", progress_proc, 15);
+    ctl_register();
 }
 
 WINAPI ATOM user32_RegisterClassExW(const WNDCLASSEXW *wc)
@@ -476,6 +484,7 @@ typedef struct wnd {
     /* a button's or a static's state */
     int pressed, checked, tracking;
     HANDLE font;
+    void *ctl;                          /* a control's state (controls.c) */
 } wnd;
 
 static wnd windows[MAX_WINDOWS];
@@ -2806,6 +2815,30 @@ static void erase_bg(HANDLE hwnd, HANDLE hdc)
     gdi_fill_rect(hdc, &r, brush);
 }
 
+static void frame3d(HANDLE dc, RECT r, uint32_t hi, uint32_t lo);
+
+/* the border WS_BORDER (1: a dark line) and WS_EX_CLIENTEDGE (2: sunken) give a child window */
+static void child_frame(HANDLE hwnd, int frame, int w, int h)
+{
+    HANDLE dc = gdi_window_dc(hwnd, 1, NULL);
+    if (!dc) return;
+    RECT r = { 0, 0, w, h };
+    if (frame & 2) {
+        frame3d(dc, r, 0xa0a0a0, 0xffffff);
+        r.left++, r.top++, r.right--, r.bottom--;
+        frame3d(dc, r, 0x696969, 0xe3e3e3);
+        r.left++, r.top++, r.right--, r.bottom--;
+    }
+    if (frame & 1) frame3d(dc, r, 0x646464, 0x646464);
+    gdi_release_dc(dc);
+}
+
+void **gui_ctl(HANDLE hwnd)
+{
+    wnd *w = W(hwnd);
+    return w ? &w->ctl : NULL;
+}
+
 WINAPI HANDLE user32_BeginPaint(HANDLE hwnd, PAINTSTRUCT *ps)
 {
     gui_lock();
@@ -2814,12 +2847,16 @@ WINAPI HANDLE user32_BeginPaint(HANDLE hwnd, PAINTSTRUCT *ps)
         gui_unlock();
         return NULL;
     }
+    /* a child's border: no window system draws it */
+    int frame = (w->style & WS_CHILD) && !w->nc_set ? ((w->style & WS_BORDER) ? 1 : 0) | ((w->exstyle & WS_EX_CLIENTEDGE) ? 2 : 0) : 0;
+    int fw = w->w, fh = w->ht;
     RECT upd = w->update;
     if (rect_empty_r(&upd)) upd = (RECT){ 0, 0, 0, 0 };
     int erase = w->erase;
     w->update = (RECT){ 0, 0, 0, 0 };
     w->erase = 0;
     gui_unlock();
+    if (frame) child_frame(hwnd, frame, fw, fh);
     HANDLE dc = gdi_window_dc(hwnd, 0, &upd);
     memset(ps, 0, sizeof *ps);
     ps->hdc = dc;
@@ -3268,37 +3305,145 @@ static void notify_parent(HANDLE hwnd, int code)
     sendm(w->parent, WM_COMMAND, (WPARAM)((w->id & 0xffff) | (uintptr_t)code << 16), (LPARAM)hwnd);
 }
 
+WINAPI HANDLE user32_GetWindow(HANDLE hwnd, UINT cmd);
+WINAPI BOOL user32_DrawFocusRect(HANDLE dc, const RECT *r);
+#define WS_GROUP 0x00020000u
+#define WM_DRAWITEM 0x002B
+#define WM_GETDLGCODE 0x0087
+
+/* BUTTON's kinds: push (0, default 1), check boxes (2, auto 3), three-state
+ * ones (5, auto 6), radio buttons (4, auto 9), a group box (7) and an
+ * owner-drawn button (11), whose parent draws it (WM_DRAWITEM) */
+static int button_kind_check(int t) { return t == 2 || t == 3 || t == 5 || t == 6; }
+static int button_kind_radio(int t) { return t == 4 || t == 9; }
+
+/* an auto radio button that is chosen: the others of its group (from a
+ * WS_GROUP window to the next) are not */
+static void radio_group_clear(HANDLE hwnd)
+{
+    HANDLE first = hwnd;
+    for (HANDLE h = hwnd; h; h = user32_GetWindow(h, 3 /* GW_HWNDPREV */)) {
+        first = h;
+        wnd *w = W(h);
+        if (!w || (w->style & WS_GROUP)) break;
+    }
+    for (HANDLE h = first; h; h = user32_GetWindow(h, 2 /* GW_HWNDNEXT */)) {
+        wnd *w = W(h);
+        if (!w) break;
+        if (h != first && (w->style & WS_GROUP)) break;
+        if (h != hwnd && w->proc == button_proc && (int)(w->style & BS_TYPEMASK) == 9 && w->checked) {
+            w->checked = 0;
+            user32_InvalidateRect(h, NULL, TRUE);
+        }
+    }
+}
+
+static void button_clicked(HANDLE hwnd, wnd *w, int type)
+{
+    if (type == 3) w->checked = !w->checked;
+    if (type == 6) w->checked = (w->checked + 1) % 3;
+    if (type == 9 && !w->checked) {
+        w->checked = 1;
+        radio_group_clear(hwnd);
+    }
+    user32_InvalidateRect(hwnd, NULL, TRUE);
+    notify_parent(hwnd, BN_CLICKED);
+}
+
 static LRESULT WINAPI button_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     wnd *w = W(hwnd);
     if (!w) return 0;
     int type = (int)(w->style & BS_TYPEMASK);
-    int check = type == 2 || type == 3 || type == 4 || type == 9;
+    int check = button_kind_check(type), radio = button_kind_radio(type);
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HANDLE dc = user32_BeginPaint(hwnd, &ps);
         RECT r = { 0, 0, w->cw, w->ch };
         HANDLE parent = w->parent;
-        HANDLE br = (HANDLE)sendm(parent, WM_CTLCOLORBTN, (WPARAM)dc, (LPARAM)hwnd);
+        if (type == 11) {               /* BS_OWNERDRAW: DRAWITEMSTRUCT to the parent */
+            struct {
+                UINT type, id, item, action, state;
+                HANDLE hwnd, dc;
+                RECT rc;
+                ULONG_PTR data;
+            } di = { 4 /* ODT_BUTTON */, (UINT)w->id, 0, 1 /* ODA_DRAWENTIRE */,
+                     (w->pressed ? 1u : 0u) | (focus_wnd == hwnd ? 0x10u : 0u) | ((w->style & WS_DISABLED) ? 4u : 0u),
+                     hwnd, dc, r, 0 };
+            if (parent) sendm(parent, WM_DRAWITEM, (WPARAM)w->id, (LPARAM)(uintptr_t)&di);
+            user32_EndPaint(hwnd, &ps);
+            return 0;
+        }
+        HANDLE br = (HANDLE)sendm(parent, check || radio || type == 7 ? WM_CTLCOLORSTATIC : WM_CTLCOLORBTN,
+                                  (WPARAM)dc, (LPARAM)hwnd);
         if (!br) br = gdi_sys_brush(15);
         gdi_fill_rect(dc, &r, br);
         gdi32_SetBkMode(dc, 1);
         gdi32_SetTextColor(dc, (w->style & WS_DISABLED) ? 0x808080 : 0);
         if (w->font) gdi32_SelectObject(dc, w->font);
-        if (check) {
+        if (type == 7) {                /* a group box: an etched frame, its title over the top line */
+            SIZE ts = { 0, 0 };
+            int tl = w->title ? (int)wlen(w->title) : 0;
+            if (tl) gdi32_GetTextExtentPoint32W(dc, w->title, tl, &ts);
+            int ty = (int)ts.cy / 2;
+            RECT fr = { 0, ty, w->cw, w->ch };
+            frame3d(dc, fr, 0xa0a0a0, 0xffffff);
+            RECT in = { 1, ty + 1, w->cw - 1, w->ch - 1 };
+            frame3d(dc, in, 0xffffff, 0xa0a0a0);
+            if (tl) {
+                RECT gap = { 7, 0, 9 + ts.cx + 2, ts.cy };
+                gdi_fill_rect(dc, &gap, br);
+                RECT tr = { 9, 0, 9 + ts.cx, ts.cy };
+                user32_DrawTextW(dc, w->title, tl, &tr, 0x20 /* DT_SINGLELINE */);
+            }
+        } else if (check || radio) {
             int s = 13, y0 = (w->ch - s) / 2;
             RECT box = { 0, y0, s, y0 + s };
             HANDLE white = gdi_stock_brush(0);
-            gdi_fill_rect(dc, &box, white);
-            frame3d(dc, box, 0x808080, 0xffffff);
-            if (w->checked) {
-                RECT in = { 3, y0 + 3, s - 3, y0 + s - 3 };
-                gdi_fill_rect(dc, &in, gdi_stock_brush(4));
+            if (radio) {
+                /* a round box, drawn as rows of a circle */
+                HANDLE dark = gdi32_CreateSolidBrush(0x808080), dot = gdi_stock_brush(4);
+                for (int yy = 0; yy < s; yy++) {
+                    double dy = yy - (s - 1) / 2.0;
+                    int half = 0;
+                    while ((half + 1) * (half + 1) + dy * dy <= 6.5 * 6.5) half++;
+                    RECT row = { 6 - half, y0 + yy, 7 + half, y0 + yy + 1 };
+                    gdi_fill_rect(dc, &row, dark);
+                    if (half > 0) {
+                        RECT inner = { 7 - half, y0 + yy, 6 + half, y0 + yy + 1 };
+                        if (yy > 0 && yy < s - 1) gdi_fill_rect(dc, &inner, white);
+                    }
+                }
+                if (w->checked) {
+                    RECT d1 = { 5, y0 + 4, 8, y0 + 9 }, d2 = { 4, y0 + 5, 9, y0 + 8 };
+                    gdi_fill_rect(dc, &d1, dot);
+                    gdi_fill_rect(dc, &d2, dot);
+                }
+                gdi32_DeleteObject(dark);
+            } else {
+                gdi_fill_rect(dc, &box, white);
+                frame3d(dc, box, 0x808080, 0xffffff);
+                if (w->checked) {
+                    RECT in = { 3, y0 + 3, s - 3, y0 + s - 3 };
+                    HANDLE mark = w->checked == 2 ? gdi32_CreateSolidBrush(0xa0a0a0) : NULL;
+                    gdi_fill_rect(dc, &in, mark ? mark : gdi_stock_brush(4));
+                    if (mark) gdi32_DeleteObject(mark);
+                }
             }
             RECT tr = { s + 5, 0, w->cw, w->ch };
             if (w->title) user32_DrawTextW(dc, w->title, -1, &tr, 0x24);      /* DT_VCENTER | DT_SINGLELINE */
+            if (focus_wnd == hwnd && w->title) {
+                SIZE ts = { 0, 0 };
+                gdi32_GetTextExtentPoint32W(dc, w->title, (int)wlen(w->title), &ts);
+                RECT fr = { s + 3, (w->ch - ts.cy) / 2 - 1, s + 7 + ts.cx, (w->ch + ts.cy) / 2 + 1 };
+                user32_DrawFocusRect(dc, &fr);
+            }
         } else {
+            if (type == 1 || (focus_wnd == hwnd && type == 0)) {    /* the default button: a dark edge */
+                frame3d(dc, r, 0x000000, 0x000000);
+                r.left++, r.top++, r.right--, r.bottom--;
+            }
             if (w->pressed) frame3d(dc, r, 0x404040, 0xffffff);
             else frame3d(dc, r, 0xffffff, 0x404040);
             RECT tr = r;
@@ -3309,12 +3454,18 @@ static LRESULT WINAPI button_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 tr.bottom++;
             }
             if (w->title) user32_DrawTextW(dc, w->title, -1, &tr, 0x25);      /* DT_CENTER too */
+            if (focus_wnd == hwnd) {
+                RECT fr = { r.left + 3, r.top + 3, r.right - 3, r.bottom - 3 };
+                user32_DrawFocusRect(dc, &fr);
+            }
         }
         user32_EndPaint(hwnd, &ps);
         return 0;
     }
     case WM_LBUTTONDOWN:
-        if (w->style & WS_DISABLED) return 0;
+    case WM_LBUTTONDBLCLK:
+        if ((w->style & WS_DISABLED) || type == 7) return 0;
+        if (focus_wnd != hwnd) user32_SetFocus(hwnd);
         w->pressed = 1;
         w->tracking = 1;
         user32_SetCapture(hwnd);
@@ -3336,27 +3487,53 @@ static LRESULT WINAPI button_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
         user32_ReleaseCapture();
         if (w->pressed) {
             w->pressed = 0;
-            user32_InvalidateRect(hwnd, NULL, TRUE);
-            if (type == 3) w->checked = !w->checked;
-            if (type == 9) w->checked = 1;
-            notify_parent(hwnd, BN_CLICKED);
+            button_clicked(hwnd, w, type);
         }
         return 0;
+    case WM_KEYDOWN:
+        if (wp == 0x20 && type != 7 && !(w->style & WS_DISABLED)) {    /* the space bar presses it */
+            w->pressed = 1;
+            user32_InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    case WM_KEYUP:
+        if (wp == 0x20 && w->pressed) {
+            w->pressed = 0;
+            button_clicked(hwnd, w, type);
+        }
+        return 0;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        user32_InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    case WM_GETDLGCODE:
+        if (type == 7) return 0x0100;                               /* DLGC_STATIC */
+        if (radio) return 0x2000 | 0x0040;                          /* DLGC_BUTTON | DLGC_RADIOBUTTON */
+        if (type == 1) return 0x2000 | 0x0010;                      /* DLGC_DEFPUSHBUTTON */
+        if (type == 0) return 0x2000 | 0x0020;                      /* DLGC_UNDEFPUSHBUTTON */
+        return 0x2000;
     case BM_CLICK:
-        if (type == 3) w->checked = !w->checked;
-        notify_parent(hwnd, BN_CLICKED);
+        button_clicked(hwnd, w, type);
         return 0;
     case BM_GETCHECK:
         return w->checked;
     case BM_SETCHECK:
         w->checked = (int)wp;
+        if (type == 9 && w->checked) radio_group_clear(hwnd);
         user32_InvalidateRect(hwnd, NULL, TRUE);
         return 0;
     case BM_GETSTATE:
-        return (w->checked ? 1 : 0) | (w->pressed ? 4 : 0);
+        return (w->checked ? w->checked : 0) | (w->pressed ? 4 : 0) | (focus_wnd == hwnd ? 8 : 0);
     case BM_SETSTATE:
         w->pressed = wp != 0;
         user32_InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    case 0x00F4:                        /* BM_SETSTYLE */
+        w->style = (w->style & ~0xffffu) | (DWORD)(wp & 0xffff);
+        if (lp) user32_InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    case 0x00F6:                        /* BM_GETIMAGE */
+    case 0x00F7:                        /* BM_SETIMAGE */
         return 0;
     case WM_ERASEBKGND:
         return 1;

@@ -39,13 +39,25 @@
  *
  * With netcheck=build/pe/netcheck.exe (user/w64/test/netcheck.c), a program
  * checks Windows Sockets over Ditto's loopback (UDP and TCP, select,
- * non-blocking sockets, names), winmm's timers and wave output, and console
- * input records; all its checks must pass.
+ * non-blocking sockets, names, overlapped sockets: AcceptEx, ConnectEx and
+ * WSARecv through a completion port, events and completion routines),
+ * WinHTTP against a server of its own (chunks, redirects, POST, async),
+ * winmm's timers and wave output, and console input records; all its
+ * checks must pass.
+ *
+ * With xproccheck=build/pe/xproccheck.exe (user/w64/test/xproccheck.c), a
+ * program starts copies of itself and passes them objects: inherited
+ * handles (all, or a PROC_THREAD_ATTRIBUTE_HANDLE_LIST), named events,
+ * mutexes, semaphores and file mappings, DuplicateHandle into and out of
+ * another process, a named pipe server on a completion port with a client
+ * in another process; all its checks must pass.
  *
  * With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
  * program checks user32 and gdi32 with no window system running: classes,
  * windows and child buttons, messages and timers, keys and clicks made with
- * SendInput, painting and text, read back pixel by pixel; all its checks
+ * SendInput, painting and text, read back pixel by pixel, and the standard
+ * controls (EDIT, LISTBOX, COMBOBOX, BUTTON's kinds, list and tree views)
+ * and GDI+ (drawing on a bitmap and a DC, PNG and BMP files); all its checks
  * must pass.
  *
  * Other unmodified Windows programs, each optional (name=path), are run
@@ -342,7 +354,7 @@ static bool sh_ok(const char *fmt, ...)
 
 static bool build_pe32(const char *tmp, const char *root)
 {
-    if (!have_prog("clang") || !have_prog("lld-link") || !have_prog("llvm-dlltool")) return false;
+    if (!have_prog("clang") || !have_prog("clang++") || !have_prog("lld-link") || !have_prog("llvm-dlltool")) return false;
     char *d32 = xasprintf("%s/user/w64/test/pe32", src_dir()), *b32 = xasprintf("%s/b32", tmp);
     mkdir(b32, 0755);
     const char *link = "lld-link /nologo /entry:start@0 /subsystem:console /nodefaultlib /dynamicbase";
@@ -357,7 +369,28 @@ static bool build_pe32(const char *tmp, const char *root)
          sh_ok("%s '/out:%s/t32crt.exe' '%s/t32crt.o' '%s/k32.lib' '%s/crt.lib'", link, root, b32, b32, b32) &&
          sh_ok("llvm-dlltool -m i386 -k -d '%s/adv.def' -l '%s/adv.lib'", d32, b32) &&
          sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32reg.c' -o '%s/t32reg.o'", d32, b32) &&
-         sh_ok("%s '/out:%s/t32reg.exe' '%s/t32reg.o' '%s/k32.lib' '%s/adv.lib'", link, root, b32, b32, b32);
+         sh_ok("%s '/out:%s/t32reg.exe' '%s/t32reg.o' '%s/k32.lib' '%s/adv.lib'", link, root, b32, b32, b32) &&
+         /* structured exceptions: at -O0, for clang counts only calls it can't prove nounwind
+            as able to raise inside __try, and a fault must come from inside it */
+         sh_ok("clang --target=i686-pc-windows-msvc -O0 -fms-extensions -c '%s/t32seh.c' -o '%s/t32seh.o'", d32, b32) &&
+         sh_ok("%s '/out:%s/t32seh.exe' '%s/t32seh.o' '%s/k32.lib' '%s/crt.lib'", link, root, b32, b32, b32) &&
+         sh_ok("llvm-dlltool -m i386 -k -d '%s/cxx.def' -l '%s/cxx.lib'", d32, b32) &&
+         sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fexceptions -fcxx-exceptions "
+               "-c '%s/t32cxx.cpp' -o '%s/t32cxx.o'", d32, b32) &&
+         sh_ok("%s '/out:%s/t32cxx.exe' '%s/t32cxx.o' '%s/k32.lib' '%s/cxx.lib'", link, root, b32, b32, b32) &&
+         sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32tp.c' -o '%s/t32tp.o'", d32, b32) &&
+         sh_ok("%s '/out:%s/t32tp.exe' '%s/t32tp.o' '%s/k32.lib'", link, root, b32, b32);
+    /* the UCRT: through the api-ms-win-crt-* DLLs and vcruntime140, a def file each */
+    static const char *const ucrt[] = {"runtime", "stdio", "heap", "convert", "string", "environment", "vcruntime140"};
+    char libs[1024] = "";
+    for (size_t i = 0; ok && i < sizeof ucrt / sizeof *ucrt; i++) {
+        ok = sh_ok("llvm-dlltool -m i386 -d '%s/ucrt/%s.def' -l '%s/u_%s.lib'", d32, ucrt[i], b32, ucrt[i]);
+        size_t l = strlen(libs);
+        snprintf(libs + l, sizeof libs - l, " '%s/u_%s.lib'", b32, ucrt[i]);
+    }
+    ok = ok && sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32ucrt.c' -o '%s/t32ucrt.o'", d32, b32) &&
+         sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32ucrt.exe' "
+               "'%s/t32ucrt.o'%s", root, b32, libs);
     free(d32), free(b32);
     return ok;
 }
@@ -455,6 +488,53 @@ static void check_pe32(void)
         }
         free(out), free(s);
     }
+
+    /* exceptions: structured, and C++ */
+    static const struct {
+        const char *cmd, *last, *ok;
+    } runs3[] = {
+        {"winrun /mnt/t32seh.exe", "t32seh: 13 passed, 0 failed",
+         "32-bit structured exceptions: faults, RaiseException, __except filters, __finally, vectored handlers"},
+        {"winrun /mnt/t32cxx.exe", "t32cxx: 12 passed, 0 failed",
+         "32-bit C++ exceptions: catch by type and by base, copies, destructors while unwinding, rethrow"},
+        {"WINRUN_PE32_MOVE=1 winrun /mnt/t32cxx.exe", "t32cxx: 12 passed, 0 failed",
+         "32-bit C++ exceptions in a program loaded away from its base"},
+        {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",
+         "32-bit callbacks: APCs between threads, timer and ReadFileEx routines, thread pool work, timers, waits"},
+    };
+    for (size_t i = 0; i < sizeof runs3 / sizeof *runs3; i++) {
+        out = run(runs3[i].cmd, 300, &st);
+        char *l = last_line(out);
+        if (st == 0 && !strcmp(l, runs3[i].last)) {
+            ok(runs3[i].ok);
+        } else {
+            char *m = xasprintf("%s (status %d)", runs3[i].cmd, st);
+            fail(m, out);
+            free(m);
+        }
+        free(out), free(l);
+    }
+    out = run("cd /tmp && T32UCRT=값 winrun /mnt/t32ucrt.exe 하나; cd /", 300, &st);
+    {
+        char *l = last_line(out);
+        if (st == 0 && has(out, "t32ucrt: 18 passed, 0 failed") && !strcmp(l, "t32ucrt: atexit ran"))
+            ok("32-bit UCRT: startup, onexit tables, printf through __stdio_common_*, files, strtol, errno, atexit");
+        else {
+            char *m = xasprintf("winrun t32ucrt.exe (status %d)", st);
+            fail(m, out);
+            free(m);
+        }
+        free(out), free(l);
+    }
+    out = run("winrun /mnt/t32seh.exe crash", 300, &st);
+    if (st == 5 && has(out, "처리되지 않은 예외 0xC0000005") && has(out, "t32seh.exe+0x"))
+        ok("an unhandled 32-bit fault is reported with where it happened, status 5");
+    else {
+        char *m = xasprintf("winrun t32seh.exe crash (status %d)", st);
+        fail(m, out);
+        free(m);
+    }
+    free(out);
 
     /* a program an installer registered (an uninstall entry) is a tile in the start menu */
     char *name = utf16_hex("윈도우 시험 앱"), *icon = utf16_hex("\"C:\\mnt\\t32.exe\",0");
@@ -853,11 +933,13 @@ static int test(const char *tmp)
     if (extra("cxxcheck4")) check_cxx("cxxcheck4", "FH4");
     if (extra("dlltest")) check_dlltest();
     if (extra("guicheck"))
-        counted("guicheck.exe", "/mnt/guicheck.exe", 71,
-                " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox)");
+        counted("guicheck.exe", "/mnt/guicheck.exe", 115,
+                " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox, standard controls, GDI+)");
     if (extra("glcheck")) check_gl();
     if (extra("netcheck"))
-        summed("netcheck", 51, "Windows Sockets on the loopback, winmm timers and wave output, console input");
+        summed("netcheck", 68, "Windows Sockets on the loopback, overlapped sockets, WinHTTP, winmm timers and wave output, console input");
+    if (extra("xproccheck"))
+        summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
     check_others();
     free(run("umount /mnt", 300, &st));
     ditto_poweroff(&vm, 60);

@@ -30,6 +30,7 @@
 
 #include "w64.h"
 #include "handle.h"
+#include "xproc.h"
 
 #define FILE_ATTRIBUTE_READONLY 0x1
 #define FILE_ATTRIBUTE_HIDDEN 0x2
@@ -145,20 +146,36 @@ void w64_event_set(HANDLE ev);
 
 /* ---- named pipes ----
  *
- * Programs use named pipes mostly as anonymous pipes with a name: the
- * Rust standard library, for one, makes \\.\pipe\__rust_anonymous_pipe1__...
- * with CreateNamedPipeW and opens the other end with CreateFileW at once.
- * So a named pipe here is a Linux pipe (or a socket pair, for a duplex
- * one) whose client end waits in a small table under the pipe's name
- * until the first CreateFileW of that name takes it.  One instance per
- * name; a second client finds the pipe busy. */
+ * A named pipe instance is a Linux pipe (or a socket pair, for a duplex
+ * one) made by CreateNamedPipe: the server keeps one end, and the other
+ * waits in a table under the pipe's name until a client opens the name.
+ * A server may make several instances of a name; each takes one client.
+ * ConnectNamedPipe waits for that client (or, overlapped, ends when it
+ * comes); DisconnectNamedPipe gives the instance a new pipe for the
+ * next one.
+ *
+ * Programs use named pipes mostly as anonymous pipes with a name (the
+ * Rust standard library makes \\.\pipe\__rust_anonymous_pipe1__... and
+ * opens the other end at once), but servers in one process and clients
+ * in another are common too: the name is entered in the registry
+ * (xproc.c), and a client in another process asks the server's process
+ * for its end. */
 
-#define NPIPES 64
-static struct {
-    WCHAR *name;            /* lower-case, without \\.\pipe\ */
-    int client_fd;          /* -1 once a client took it */
+#define NPIPES 128
+static struct pinst {
+    WCHAR *name;            /* lower-case, without \\.\pipe\; NULL for a free entry */
+    HANDLE server;
+    int dir;                /* PIPE_ACCESS_INBOUND 1, OUTBOUND 2, DUPLEX 3 */
+    int client_fd;          /* the end waiting for a client; -1 once a client took it */
+    struct overlapped *wait_ov;     /* an overlapped ConnectNamedPipe waiting for it */
+    int sh;                 /* its name's registry slot + 1 */
 } pipes[NPIPES];
 static pthread_mutex_t pipes_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pipes_cond = PTHREAD_COND_INITIALIZER;
+
+void w64_io_complete_later(HANDLE h, void *ov, NTSTATUS status, DWORD n);
+WINAPI BOOL k32_ResetEvent(HANDLE h);
+#define ERROR_SEM_TIMEOUT 121
 
 static const WCHAR *pipe_name(const WCHAR *n)
 {
@@ -185,18 +202,56 @@ static int wsame(const WCHAR *a, const WCHAR *b)
     return *a == *b;
 }
 
+/* a new pipe for an instance: *server and *client */
+static int pipe_pair(int dir, int *server, int *client)
+{
+    int fds[2];
+    if (dir == 3 || dir == 0) {
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0) return -1;
+        *server = fds[0], *client = fds[1];
+    } else {
+        if (pipe2(fds, O_CLOEXEC) < 0) return -1;
+        /* inbound: the server reads what the client writes */
+        *server = dir == 1 ? fds[0] : fds[1];
+        *client = dir == 1 ? fds[1] : fds[0];
+    }
+    return 0;
+}
+
+/* under pipes_lock: the entry ends */
 static void pipe_forget(int i)
 {
     free(pipes[i].name);
     pipes[i].name = NULL;
     if (pipes[i].client_fd >= 0) close(pipes[i].client_fd);
     pipes[i].client_fd = -1;
+    pipes[i].server = NULL;
+    if (pipes[i].wait_ov) w64_io_complete_later(NULL, pipes[i].wait_ov, (NTSTATUS)0xC0000120, 0);  /* STATUS_CANCELLED */
+    pipes[i].wait_ov = NULL;
+    if (pipes[i].sh) xs_unuse(pipes[i].sh - 1);
+    pipes[i].sh = 0;
+}
+
+static int instance_of(HANDLE server)
+{
+    for (int i = 0; i < NPIPES; i++)
+        if (pipes[i].name && pipes[i].server == server) return i;
+    return -1;
+}
+
+/* the server's handle closes: its instance ends */
+void w64_pipe_closed(HANDLE h)
+{
+    pthread_mutex_lock(&pipes_lock);
+    int i = instance_of(h);
+    if (i >= 0) pipe_forget(i);
+    pthread_mutex_unlock(&pipes_lock);
 }
 
 WINAPI HANDLE k32_CreateNamedPipeW(const WCHAR *name, DWORD open_mode, DWORD pipe_mode, DWORD max_inst,
                                    DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
-    (void)pipe_mode, (void)max_inst, (void)out_size, (void)in_size, (void)timeout, (void)sa;
+    (void)pipe_mode, (void)max_inst, (void)out_size, (void)in_size, (void)timeout;
     const WCHAR *pn = name ? pipe_name(name) : NULL;
     if (!pn || !*pn) {
         set_error(ERROR_INVALID_NAME);
@@ -207,47 +262,55 @@ WINAPI HANDLE k32_CreateNamedPipeW(const WCHAR *name, DWORD open_mode, DWORD pip
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    int fds[2], server, client;
-    DWORD dir = open_mode & 3;      /* PIPE_ACCESS_INBOUND 1, OUTBOUND 2, DUPLEX 3 */
-    if (dir == 3 || dir == 0) {
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) < 0) goto err;
-        server = fds[0], client = fds[1];
-    } else {
-        if (pipe2(fds, O_CLOEXEC) < 0) goto err;
-        /* inbound: the server reads what the client writes */
-        server = dir == 1 ? fds[0] : fds[1];
-        client = dir == 1 ? fds[1] : fds[0];
+    int server, client, dir = open_mode & 3;
+    if (pipe_pair(dir, &server, &client) < 0) {
+        free(key);
+        fail_errno();
+        return INVALID_HANDLE_VALUE;
     }
+    /* the name in the registry, for clients in other processes */
+    int existed = 0, sh = 0;
+    uint32_t gen;
+    int slot = xs_create(XK_PIPE, XS_CLS_PIPE, key, &existed, &gen, NULL);
+    if (slot >= 0) sh = slot + 1;
     pthread_mutex_lock(&pipes_lock);
-    int slot = -1;
+    int here = 0, free_slot = -1;
     for (int i = 0; i < NPIPES; i++) {
-        if (pipes[i].name && wsame(pipes[i].name, key)) {
-            if (pipes[i].client_fd >= 0 || (open_mode & 0x80000)) {   /* FILE_FLAG_FIRST_PIPE_INSTANCE */
-                pthread_mutex_unlock(&pipes_lock);
-                close(server), close(client), free(key);
-                set_error(ERROR_ACCESS_DENIED);
-                return INVALID_HANDLE_VALUE;
-            }
-            pipe_forget(i);
-        }
-        if (!pipes[i].name && slot < 0) slot = i;
+        if (pipes[i].name && wsame(pipes[i].name, key)) here = 1;
+        if (!pipes[i].name && free_slot < 0) free_slot = i;
     }
-    if (slot < 0) {
-        /* full: drop the oldest name nobody opened */
-        slot = 0;
-        pipe_forget(0);
+    if ((open_mode & 0x80000) && (here || existed)) {      /* FILE_FLAG_FIRST_PIPE_INSTANCE */
+        pthread_mutex_unlock(&pipes_lock);
+        close(server), close(client), free(key);
+        if (sh) xs_unuse(sh - 1);
+        set_error(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
     }
-    pipes[slot].name = key;
-    pipes[slot].client_fd = client;
-    pthread_mutex_unlock(&pipes_lock);
+    if (free_slot < 0) {
+        pthread_mutex_unlock(&pipes_lock);
+        close(server), close(client), free(key);
+        if (sh) xs_unuse(sh - 1);
+        set_error(ERROR_PIPE_BUSY);
+        return INVALID_HANDLE_VALUE;
+    }
     HANDLE h = h_new(H_FILE, NULL, server);
-    if (!h) close(server);
-    else if (open_mode & FILE_FLAG_OVERLAPPED) h_get(h, H_FILE)->flags |= HF_OVERLAPPED;
-    return h ? h : INVALID_HANDLE_VALUE;
-err:
-    free(key);
-    fail_errno();
-    return INVALID_HANDLE_VALUE;
+    if (!h) {
+        pthread_mutex_unlock(&pipes_lock);
+        close(server), close(client), free(key);
+        if (sh) xs_unuse(sh - 1);
+        return INVALID_HANDLE_VALUE;
+    }
+    struct pinst *p = &pipes[free_slot];
+    p->name = key;
+    p->server = h;
+    p->dir = dir;
+    p->client_fd = client;
+    p->wait_ov = NULL;
+    p->sh = sh;
+    pthread_mutex_unlock(&pipes_lock);
+    if (open_mode & FILE_FLAG_OVERLAPPED) h_get(h, H_FILE)->flags |= HF_OVERLAPPED;
+    h_inherit_sa(h, sa);
+    return h;
 }
 
 WINAPI HANDLE k32_CreateNamedPipeA(const char *name, DWORD open_mode, DWORD pipe_mode, DWORD max_inst,
@@ -260,69 +323,151 @@ WINAPI HANDLE k32_CreateNamedPipeA(const char *name, DWORD open_mode, DWORD pipe
     return h;
 }
 
-static HANDLE pipe_client(const WCHAR *pn, DWORD flags)
+/* A client takes an instance of this name in this process: 0 and its
+ * end, ERROR_PIPE_BUSY when every instance has a client, or
+ * ERROR_FILE_NOT_FOUND.  The server's ConnectNamedPipe ends. */
+int w64_pipe_take(const WCHAR *key, int *fd, uint32_t *hflags)
+{
+    int known = 0;
+    *fd = -1;
+    *hflags = 0;
+    pthread_mutex_lock(&pipes_lock);
+    for (int i = 0; i < NPIPES; i++) {
+        struct pinst *p = &pipes[i];
+        if (!p->name || !wsame(p->name, key)) continue;
+        known = 1;
+        if (p->client_fd < 0) continue;
+        *fd = p->client_fd;
+        p->client_fd = -1;
+        if (p->wait_ov) {
+            w64_io_complete_later(p->server, p->wait_ov, STATUS_SUCCESS, 0);
+            p->wait_ov = NULL;
+        }
+        pthread_cond_broadcast(&pipes_cond);
+        break;
+    }
+    pthread_mutex_unlock(&pipes_lock);
+    if (*fd >= 0) return 0;
+    return known ? ERROR_PIPE_BUSY : ERROR_FILE_NOT_FOUND;
+}
+
+/* the instances of a name in other processes, through the registry */
+static int pipe_remote(const WCHAR *key, int *fd, uint32_t *hflags)
+{
+    int slot = xs_find(XS_CLS_PIPE, key);
+    if (slot < 0) return ERROR_FILE_NOT_FOUND;
+    pid_t pids[16];
+    int n = xs_holders(slot, pids, 16), err = ERROR_FILE_NOT_FOUND;
+    for (int i = 0; i < n; i++) {
+        int e = xa_pipe(pids[i], key, fd, hflags);
+        if (!e) return 0;
+        if (e == ERROR_PIPE_BUSY) err = e;
+    }
+    return err;
+}
+
+static HANDLE pipe_client(const WCHAR *pn, DWORD flags, void *sa)
 {
     WCHAR *key = wlower_dup(pn);
     if (!key) {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    int fd = -1, known = 0;
-    pthread_mutex_lock(&pipes_lock);
-    for (int i = 0; i < NPIPES; i++) {
-        if (pipes[i].name && wsame(pipes[i].name, key)) {
-            known = 1;
-            fd = pipes[i].client_fd;
-            pipes[i].client_fd = -1;
-            break;
-        }
+    int fd;
+    uint32_t hf;
+    int err = w64_pipe_take(key, &fd, &hf);
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PIPE_BUSY) {
+        int e2 = pipe_remote(key, &fd, &hf);
+        if (!e2 || err == ERROR_FILE_NOT_FOUND) err = e2;
     }
-    pthread_mutex_unlock(&pipes_lock);
     free(key);
-    if (fd < 0) {
-        set_error(known ? ERROR_PIPE_BUSY : ERROR_FILE_NOT_FOUND);
+    if (err) {
+        set_error(err);
         return INVALID_HANDLE_VALUE;
     }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
     HANDLE h = h_new(H_FILE, NULL, fd);
     if (!h) close(fd);
     else if (flags & FILE_FLAG_OVERLAPPED) h_get(h, H_FILE)->flags |= HF_OVERLAPPED;
+    h_inherit_sa(h, sa);
     return h ? h : INVALID_HANDLE_VALUE;
 }
 
-/* The client is already there when CreateFileW returns. */
+static int overlapped_handle(HANDLE h);
+
+/* Wait for the instance's client.  One that came already: ERROR_PIPE_CONNECTED. */
 WINAPI BOOL k32_ConnectNamedPipe(HANDLE h, struct overlapped *ov)
 {
-    (void)h;
-    if (ov) {
-        ov->internal = 0;
-        if (ov->event) w64_event_set(ov->event);
+    pthread_mutex_lock(&pipes_lock);
+    int i = instance_of(h);
+    if (i < 0 || pipes[i].client_fd < 0) {
+        /* taken already, or not a pipe made here: connected */
+        pthread_mutex_unlock(&pipes_lock);
+        if (ov) {
+            ov->internal = 0;
+            ov->internal_high = 0;
+        }
+        set_error(ERROR_PIPE_CONNECTED);
+        return FALSE;
     }
-    set_error(ERROR_PIPE_CONNECTED);
-    return FALSE;
+    if (ov && overlapped_handle(h)) {
+        ov->internal = STATUS_PENDING;
+        ov->internal_high = 0;
+        pipes[i].wait_ov = ov;
+        pthread_mutex_unlock(&pipes_lock);
+        HANDLE ev = (HANDLE)((uintptr_t)ov->event & ~(uintptr_t)1);
+        if (ev) k32_ResetEvent(ev);
+        set_error(ERROR_IO_PENDING);
+        return FALSE;
+    }
+    while ((i = instance_of(h)) >= 0 && pipes[i].client_fd >= 0) pthread_cond_wait(&pipes_cond, &pipes_lock);
+    pthread_mutex_unlock(&pipes_lock);
+    if (i < 0) {
+        set_error(ERROR_BROKEN_PIPE);
+        return FALSE;
+    }
+    return TRUE;
 }
 
+/* The client is cut off; the instance gets a new pipe for the next one
+ * under the same handle. */
 WINAPI BOOL k32_DisconnectNamedPipe(HANDLE h)
 {
-    (void)h;
+    pthread_mutex_lock(&pipes_lock);
+    int i = instance_of(h);
+    if (i >= 0 && pipes[i].client_fd < 0) {
+        int server, client, fd = h_fd(h);
+        if (fd >= 0 && pipe_pair(pipes[i].dir, &server, &client) == 0) {
+            dup3(server, fd, O_CLOEXEC);
+            close(server);
+            pipes[i].client_fd = client;
+        }
+    }
+    pthread_mutex_unlock(&pipes_lock);
     return TRUE;
 }
 
 WINAPI BOOL k32_WaitNamedPipeW(const WCHAR *name, DWORD timeout)
 {
-    (void)timeout;
     const WCHAR *pn = name ? pipe_name(name) : NULL;
     if (!pn) {
         set_error(ERROR_INVALID_NAME);
         return FALSE;
     }
     WCHAR *key = wlower_dup(pn);
-    int ok = 0;
+    int ok = 0, known = 0;
     pthread_mutex_lock(&pipes_lock);
-    for (int i = 0; key && i < NPIPES; i++)
-        if (pipes[i].name && wsame(pipes[i].name, key) && pipes[i].client_fd >= 0) ok = 1;
+    for (int i = 0; key && i < NPIPES; i++) {
+        if (pipes[i].name && wsame(pipes[i].name, key)) {
+            known = 1;
+            if (pipes[i].client_fd >= 0) ok = 1;
+        }
+    }
     pthread_mutex_unlock(&pipes_lock);
+    /* in another process: there, as far as this one can tell, it is free */
+    if (!ok && key && xs_find(XS_CLS_PIPE, key) >= 0) ok = known = 1;
     free(key);
-    if (!ok) set_error(ERROR_FILE_NOT_FOUND);
+    if (!ok) set_error(known ? ERROR_SEM_TIMEOUT : ERROR_FILE_NOT_FOUND);
     return ok;
 }
 
@@ -334,7 +479,7 @@ WINAPI BOOL k32_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_count,
 
 WINAPI BOOL k32_CreatePipe(HANDLE *rd, HANDLE *wr, void *sa, DWORD size)
 {
-    (void)sa, (void)size;
+    (void)size;
     int fds[2];
     if (pipe2(fds, O_CLOEXEC) < 0) return fail_errno();
     *rd = h_new(H_FILE, NULL, fds[0]);
@@ -344,6 +489,8 @@ WINAPI BOOL k32_CreatePipe(HANDLE *rd, HANDLE *wr, void *sa, DWORD size)
         if (*wr) h_close(*wr); else close(fds[1]);
         return FALSE;
     }
+    h_inherit_sa(*rd, sa);
+    h_inherit_sa(*wr, sa);
     return TRUE;
 }
 
@@ -382,12 +529,53 @@ WINAPI DWORD k32_GetProcessId(HANDLE h);
 WINAPI BOOL k32_DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE dst_proc, HANDLE *dst, DWORD access,
                                 BOOL inherit, DWORD options)
 {
-    (void)access, (void)inherit;
-    if ((src_proc != PSEUDO_PROCESS && k32_GetProcessId(src_proc) != (DWORD)getpid()) ||
-        (dst_proc != PSEUDO_PROCESS && k32_GetProcessId(dst_proc) != (DWORD)getpid())) {
-        /* another process's handle table is out of reach */
-        set_error(ERROR_ACCESS_DENIED);
+    (void)access;
+    DWORD me = getpid();
+    DWORD sp = src_proc == PSEUDO_PROCESS ? me : k32_GetProcessId(src_proc);
+    DWORD dp = !dst_proc ? me : dst_proc == PSEUDO_PROCESS ? me : k32_GetProcessId(dst_proc);
+    if (!sp || (dst_proc && !dp)) {
+        set_error(ERROR_INVALID_HANDLE);
         return FALSE;
+    }
+    if (sp != me || dp != me) {
+        /* Another process's handle: its winrun's agent gives the object
+         * (and closes its handle, with DUPLICATE_CLOSE_SOURCE), or takes
+         * it and answers the handle's value there (xproc.c). */
+        struct xfer x;
+        int fd = -1, err;
+        if (sp != me) {
+            err = xa_pull((pid_t)sp, src, options & 1, &x, &fd);
+        } else {
+            HANDLE s = src == PSEUDO_THREAD ? NULL : src;
+            err = s ? xp_export(s, &x, &fd) : ERROR_NOT_SUPPORTED;
+        }
+        if (err) {
+            set_error(err);
+            return FALSE;
+        }
+        HANDLE n = NULL;
+        if (!dst_proc && !dst) {
+            /* only closing the source */
+            if (fd >= 0) close(fd);
+            return TRUE;
+        }
+        if (dp == me) {
+            n = xp_import(&x, fd, NULL, inherit);
+            if (!n) {
+                set_error(ERROR_INVALID_HANDLE);
+                return FALSE;
+            }
+        } else {
+            err = xa_push((pid_t)dp, &x, fd, inherit, &n);
+            if (fd >= 0) close(fd);
+            if (err) {
+                set_error(err);
+                return FALSE;
+            }
+        }
+        if (sp == me && (options & 1)) h_close(src);        /* DUPLICATE_CLOSE_SOURCE */
+        if (dst) *dst = n;
+        return TRUE;
     }
     HANDLE n;
     if (src == PSEUDO_PROCESS) {
@@ -397,6 +585,7 @@ WINAPI BOOL k32_DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE dst_proc, HA
     } else {
         n = h_dup(src);
         if (n && (options & 1)) h_close(src);       /* DUPLICATE_CLOSE_SOURCE */
+        if (n && inherit) h_get(n, H_FREE)->flags |= HF_INHERIT;
     }
     if (!n) return FALSE;
     if (dst) *dst = n;
@@ -422,7 +611,7 @@ WINAPI HANDLE k32_CreateFileW(const WCHAR *name, DWORD access, DWORD share, void
 {
     if (name) {
         const WCHAR *pn = pipe_name(name);
-        if (pn) return pipe_client(pn, flags);
+        if (pn) return pipe_client(pn, flags, sa);
     }
     if (!name) {
         set_error(ERROR_INVALID_PARAMETER);
@@ -487,6 +676,7 @@ done:
         if (fd >= 0) close(fd);
         goto fail;
     }
+    h_inherit_sa(h, sa);
     struct handle *e = h_get(h, H_FILE);
     if (append) e->flags |= HF_APPEND;
     if (flags & FILE_FLAG_OVERLAPPED) e->flags |= HF_OVERLAPPED;
