@@ -106,6 +106,8 @@ struct bprm {
     int argc, envc;
     char path[PATH_MAX];    /* what was executed (AT_EXECFN) */
     char interp[PATH_MAX];  /* PT_INTERP, if any */
+    uint32_t euid, egid;    /* the effective ids the program runs with */
+    bool secure;            /* set-user-id or set-group-id: AT_SECURE */
 };
 
 static int bprm_add(struct bprm *b, const char *s, bool user)
@@ -175,7 +177,7 @@ static int bprm_shebang(struct bprm *b, const char *interp, const char *arg, con
 static int open_exec(const char *path, struct file **out)
 {
     struct file *f;
-    int r = vfs_open(path, O_RDONLY, 0, &f);
+    int r = vfs_open(path, O_RDONLY | O_KEXEC, 0, &f);     /* execute permission, not read */
     if (r) return r;
     uint32_t mode = f->inode->mode;
     /* Linux: "the file or a script interpreter is not a regular file" is EACCES. */
@@ -376,11 +378,11 @@ static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
         AT_BASE, interp ? interp->base : 0,
         AT_FLAGS, 0,
         AT_ENTRY, exe->base + exe->eh.entry,
-        AT_UID, 0, AT_EUID, 0, AT_GID, 0, AT_EGID, 0,
+        AT_UID, current->group->cred.uid, AT_EUID, b->euid, AT_GID, current->group->cred.gid, AT_EGID, b->egid,
         AT_PLATFORM, platform,
         AT_HWCAP, d,
         AT_CLKTCK, 100,
-        AT_SECURE, 0,
+        AT_SECURE, b->secure,
         AT_RANDOM, random,
         AT_HWCAP2, fsgsbase_enabled ? 2 : 0,    /* HWCAP2_FSGSBASE */
         AT_EXECFN, execfn,
@@ -580,6 +582,16 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
         break;
     }
     if ((r = elf_read(exe))) goto out;
+    /* A set-user-id (set-group-id) program runs as its file's owner
+     * (group); not under a tracer, and not for a script (as Linux). */
+    struct cred *cr = &t->group->cred;
+    b->euid = cr->euid;
+    b->egid = cr->egid;
+    uint32_t xmode = exe->file->inode->mode;
+    bool traced = t->group->ptraced;
+    if ((xmode & S_ISUID) && !traced) b->euid = exe->file->inode->uid;
+    if ((xmode & S_ISGID) && (xmode & 0010) && !traced) b->egid = exe->file->inode->gid;
+    b->secure = b->euid != cr->uid || b->egid != cr->gid;
     int has_interp = elf_interp(exe, b->interp);
     if (has_interp < 0) { r = has_interp; goto out; }
     if (has_interp) {
@@ -629,6 +641,9 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
 
     /* Point of no return. */
     if (old_mm) mm_put(old_mm);
+    /* The saved ids follow the effective ones across exec (Linux). */
+    cr->euid = cr->suid = cr->fsuid = b->euid;
+    cr->egid = cr->sgid = cr->fsgid = b->egid;
     if (t->vfork_done) { complete(t->vfork_done); t->vfork_done = NULL; }
     if (t->files->refs > 1) {
         struct files *nf = files_dup(t->files);

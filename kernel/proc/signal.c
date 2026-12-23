@@ -292,6 +292,19 @@ int send_signal_group(struct task *t, int sig, const struct ksiginfo *info)
     return r;
 }
 
+/* Linux's rule for who may signal whom: root anyone; others a process
+ * whose real or saved user id is their real or effective one; SIGCONT
+ * anyone in the same session. */
+bool may_signal(struct task *t, int sig)
+{
+    struct tgroup *me = current ? current->group : NULL;
+    if (!me || !t->group || me == t->group) return true;
+    const struct cred *a = &me->cred, *b = &t->group->cred;
+    if (a->euid == 0) return true;
+    if (a->euid == b->uid || a->euid == b->suid || a->uid == b->uid || a->uid == b->suid) return true;
+    return sig == SIGCONT && t->group->sid == me->sid;
+}
+
 struct pgrp_kill { int pgid, sig, sent, err; const struct ksiginfo *info; };
 
 static void kill_one_in_pgrp(struct task *t, void *arg)
@@ -299,6 +312,8 @@ static void kill_one_in_pgrp(struct task *t, void *arg)
     struct pgrp_kill *k = arg;
     if (!t->group || !task_is_leader(t) || t->group->pgid != k->pgid) return;
     if (t->state == TASK_ZOMBIE || t->state == TASK_DEAD) return;
+    /* the kernel's own signals (the terminal's) come without info */
+    if (k->info && !may_signal(t, k->sig)) { k->err = -EPERM; return; }
     int r = send_signal_group(t, k->sig, k->info);
     if (r == 0) k->sent++;
     else k->err = r;

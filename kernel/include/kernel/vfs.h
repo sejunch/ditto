@@ -220,6 +220,7 @@ struct super {
     bool free_unused;               /* free inodes at their last reference, linked or not */
     bool exact_blocks;              /* inode->blocks is right even when 0 (no estimate from size) */
     bool fold_case;                 /* names match without regard to ASCII case (FAT) */
+    bool no_owners;                 /* no owners kept (FAT): everyone gets the owner's bits */
     spinlock_t inodes_lock;
     struct deck inodes;
 };
@@ -297,6 +298,7 @@ extern spinlock_t dentry_name_lock;
 #define LOOKUP_FOLLOW    1      /* follow a symlink in the last component */
 #define LOOKUP_DIRECTORY 2      /* last component must be a directory */
 #define LOOKUP_PARENT    4      /* stop at the parent, return the last name */
+#define LOOKUP_NOPERM    8      /* the kernel's own lookup: no permission checks */
 int vfs_lookup_at(struct dentry *start, const char *path, int flags,
                   struct dentry **out, char *last /* NAME_MAX+1, for PARENT */);
 int vfs_lookup(const char *path, int flags, struct dentry **out);
@@ -321,6 +323,26 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
                   const char *npath);
 int64_t vfs_readlink_at(struct dentry *base, const char *path, char *buf, uint64_t len);
 int vfs_truncate(struct inode *ino, uint64_t size);
+
+/* ---- permissions (perm.c) ---- */
+
+#define MAY_EXEC  1
+#define MAY_WRITE 2
+#define MAY_READ  4
+/* Kernel-only open flag: opened to run it (exec), so execute permission
+ * is checked rather than read.  Never taken from a program. */
+#define O_KEXEC   0x40000000u
+
+struct cred;
+const struct cred *caller_cred(void);      /* NULL for the kernel's own work */
+bool cred_in_group(const struct cred *c, uint32_t gid);
+/* 0 or -EACCES: may c (the caller, for inode_permission) do mask to ino? */
+int inode_permission_cred(const struct cred *c, struct inode *ino, int mask);
+int inode_permission(struct inode *ino, int mask);
+bool fs_capable(void);                      /* fsuid 0: root's file powers */
+bool capable(void);                         /* euid 0: root's other powers */
+bool owner_or_capable(struct inode *ino);   /* may change its mode, times... */
+int may_delete(struct inode *dir, struct inode *victim);  /* write, search, sticky bit */
 void vfs_fill_stat(struct inode *ino, struct linux_stat *st);
 int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
               const void *data);
@@ -400,6 +422,12 @@ const char *ramfs_memfd_name(struct inode *ino);  /* NULL unless a memfd */
 uint32_t ramfs_seals(struct inode *ino);           /* 0 unless a sealed memfd */
 int64_t ramfs_seal_fcntl(struct file *f, int cmd, uint64_t arg);
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
+/* The groups device nodes belong to (Ubuntu's numbers, rootfs/etc/group). */
+#define GID_DISK  6
+#define GID_TTY   5
+#define GID_VIDEO 44
+#define GID_INPUT 101
+void devfs_set_owner(const char *name, uint32_t perm, uint32_t gid);
 void devfs_init(void);
 
 /* poll support */

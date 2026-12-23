@@ -180,5 +180,6 @@ void fbdev_init(void)
     have_fb = true;
     chrdev_register(FB_MAJOR, "fb", &fb_fops);
     devfs_add("fb0", S_IFCHR | 0660, MKDEV(FB_MAJOR, 0));
+    devfs_set_owner("fb0", 0660, GID_VIDEO);
     printk("fbdev: /dev/fb0 %ux%u, %u비트, 한 줄 %u바이트\n", fbi.width, fbi.height, fbi.bpp, fbi.pitch);
 }

@@ -11,6 +11,7 @@
 #include <kernel/errno.h>
 #include <kernel/inotify.h>
 #include <kernel/printk.h>
+#include <kernel/proc.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
 #include <kernel/time.h>
@@ -245,7 +246,7 @@ static struct dentry *follow_mounts(struct dentry *d)
 static int walk(struct dentry *start, const char *path, int flags,
                 struct dentry **out, char *last, int depth);
 
-static int follow_link(struct dentry *dir, struct dentry **link, int depth)
+static int follow_link(struct dentry *dir, struct dentry **link, int depth, int pflags)
 {
     if (depth >= 8) return -ELOOP;
     struct inode *li = (*link)->inode;
@@ -265,7 +266,7 @@ static int follow_link(struct dentry *dir, struct dentry **link, int depth)
     if (n < 0) { kfree(target); return (int)n; }
     target[n] = 0;
     struct dentry *res;
-    int r = walk(dir, target, LOOKUP_FOLLOW, &res, NULL, depth + 1);
+    int r = walk(dir, target, LOOKUP_FOLLOW | (pflags & LOOKUP_NOPERM), &res, NULL, depth + 1);
     kfree(target);
     if (r) return r;
     dput(*link);
@@ -306,6 +307,11 @@ static int walk(struct dentry *start, const char *path, int flags,
         bool is_last = *rest == 0;
 
         if (!S_ISDIR(cur->inode->mode)) { dput(cur); return -ENOTDIR; }
+        /* Every directory passed through must be searchable. */
+        if (!(flags & LOOKUP_NOPERM)) {
+            int pr = inode_permission(cur->inode, MAY_EXEC);
+            if (pr) { dput(cur); return pr; }
+        }
 
         if (is_last && (flags & LOOKUP_PARENT)) {
             if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
@@ -340,7 +346,7 @@ static int walk(struct dentry *start, const char *path, int flags,
             child = follow_mounts(child);
             if (S_ISLNK(child->inode->mode) &&
                 (!is_last || (flags & LOOKUP_FOLLOW) || trailing_slash)) {
-                r = follow_link(cur, &child, depth);
+                r = follow_link(cur, &child, depth, flags);
                 if (r) { dput(child); dput(cur); return r; }
                 child = follow_mounts(child);
             }
@@ -404,9 +410,10 @@ int vfs_path_of(struct dentry *d, char *buf, size_t len)
 
 /* ---- creating and removing names ---- */
 
-static int parent_and_name(struct dentry *base, const char *path, struct dentry **dir, char *name)
+static int parent_and_name(struct dentry *base, const char *path, struct dentry **dir, char *name,
+                           int pflags)
 {
-    int r = walk(base ? base : proc_cwd(), path, LOOKUP_PARENT, dir, name, 0);
+    int r = walk(base ? base : proc_cwd(), path, LOOKUP_PARENT | pflags, dir, name, 0);
     if (r) return r;
     if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
         dput(*dir);
@@ -414,6 +421,20 @@ static int parent_and_name(struct dentry *base, const char *path, struct dentry 
     }
     if (!S_ISDIR((*dir)->inode->mode)) { dput(*dir); return -ENOTDIR; }
     return 0;
+}
+
+/* A new file is the creator's, in its group or, under a set-group-id
+ * directory, in the directory's (and a new directory there is set-group-id
+ * too).  ext4 and DittoFS do this as they write the inode; this covers the
+ * file systems that keep owners in memory only (tmpfs). */
+static void set_new_owner(struct inode *di, struct inode *ni)
+{
+    const struct cred *c = caller_cred();
+    if (!c || !ni) return;
+    uint32_t gid = (di->mode & S_ISGID) ? di->gid : c->fsgid;
+    if (ni->uid != c->fsuid) ni->uid = c->fsuid;
+    if (ni->gid != gid) ni->gid = gid;
+    if (S_ISDIR(ni->mode) && (di->mode & S_ISGID) && !(ni->mode & S_ISGID)) ni->mode |= S_ISGID;
 }
 
 static bool sb_readonly(struct dentry *d) { return d->inode->sb && d->inode->sb->readonly; }
@@ -424,6 +445,7 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
     mutex_lock(&ns_lock);
     struct dentry *d = NULL;
     int r;
+    bool created = false;
     if (flags & O_CREAT) {
         struct dentry *dir;
         char name[NAME_MAX + 1];
@@ -435,7 +457,7 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
             d = follow_mounts(d);
             if (flags & O_EXCL) { dput(d); dput(dir); r = -EEXIST; goto out; }
             if (S_ISLNK(d->inode->mode) && !(flags & O_NOFOLLOW)) {
-                r = follow_link(dir, &d, 0);
+                r = follow_link(dir, &d, 0, 0);
                 if (r == -ENOENT) {
                     /* Dangling symlink with O_CREAT: Linux creates the target;
                      * keep it simple and refuse. */
@@ -446,16 +468,20 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
         } else if (r == -ENOENT) {
             if (sb_readonly(dir)) { dput(dir); r = -EROFS; goto out; }
             struct inode *di = dir->inode, *ni;
+            r = inode_permission(di, MAY_WRITE | MAY_EXEC);
+            if (r) { dput(dir); goto out; }
             if (!di->iops || !di->iops->create) { dput(dir); r = -EPERM; goto out; }
             uint32_t um = current && current->fs ? current->fs->umask : 022;
             r = di->iops->create(di, name, S_IFREG | (mode & 07777 & ~um), 0, &ni);
             if (r) { dput(dir); goto out; }
+            set_new_owner(di, ni);
             inode_touch(di, true, true);
             d = d_alloc(dir, name, ni);
             dput(dir);
             if (!d) { r = -ENOMEM; goto out; }
             fsnotify_dir(di, IN_CREATE, 0, name);
             flags &= ~O_TRUNC;
+            created = true;
         } else {
             dput(dir);
             goto out;
@@ -476,6 +502,14 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
         goto fail;
     }
     if (acc != O_RDONLY && sb_readonly(d) && S_ISREG(ino->mode)) { r = -EROFS; goto fail; }
+    if (!created && !(flags & O_PATH)) {
+        int mask = acc == O_RDONLY ? MAY_READ : acc == O_WRONLY ? MAY_WRITE : MAY_READ | MAY_WRITE;
+        if (flags & O_TRUNC) mask |= MAY_WRITE;
+        if (flags & O_KEXEC) mask = MAY_EXEC;
+        r = inode_permission(ino, mask);
+        if (r) goto fail;
+    }
+    flags &= ~O_KEXEC;
     mutex_unlock(&ns_lock);
 
     if ((flags & O_TRUNC) && S_ISREG(ino->mode) && acc != O_RDONLY) {
@@ -501,12 +535,12 @@ int vfs_open(const char *path, uint32_t flags, uint32_t mode, struct file **out)
 }
 
 static int make_node(struct dentry *base, const char *path, uint32_t mode, uint64_t dev,
-                     const char *link_target, bool use_umask)
+                     const char *link_target, bool use_umask, bool kernel)
 {
     mutex_lock(&ns_lock);
     struct dentry *dir;
     char name[NAME_MAX + 1];
-    int r = parent_and_name(base, path, &dir, name);
+    int r = parent_and_name(base, path, &dir, name, kernel ? LOOKUP_NOPERM : 0);
     if (r) goto out;
     struct dentry *existing = d_find(dir, name);
     struct inode *probe = NULL;
@@ -521,6 +555,7 @@ static int make_node(struct dentry *base, const char *path, uint32_t mode, uint6
     }
     if (sb_readonly(dir)) { r = -EROFS; goto put; }
     struct inode *di = dir->inode, *ni = NULL;
+    if (!kernel && (r = inode_permission(di, MAY_WRITE | MAY_EXEC))) goto put;
     uint32_t um = use_umask && current && current->fs ? current->fs->umask : 0;
     if (link_target) {
         r = di->iops && di->iops->symlink ? di->iops->symlink(di, name, link_target, &ni) : -EPERM;
@@ -530,6 +565,7 @@ static int make_node(struct dentry *base, const char *path, uint32_t mode, uint6
         r = di->iops && di->iops->create ? di->iops->create(di, name, (mode & S_IFMT) | (mode & 07777 & ~um), dev, &ni) : -EPERM;
     }
     if (r) goto put;
+    if (!kernel) set_new_owner(di, ni);
     inode_touch(di, true, true);
     struct dentry *nd = d_alloc(dir, name, ni);
     if (nd) dput(nd);
@@ -544,7 +580,7 @@ out:
 
 int vfs_mkdir_at(struct dentry *base, const char *path, uint32_t mode)
 {
-    return make_node(base, path, S_IFDIR | mode, 0, NULL, true);
+    return make_node(base, path, S_IFDIR | mode, 0, NULL, true, false);
 }
 
 int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t dev)
@@ -552,7 +588,7 @@ int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t 
     uint32_t type = mode & S_IFMT;
     if (type == 0) mode |= S_IFREG;
     else if (type == S_IFDIR || type == S_IFLNK) return -EINVAL;
-    return make_node(base, path, mode, dev, NULL, true);
+    return make_node(base, path, mode, dev, NULL, true, false);
 }
 
 /* Like vfs_mknod_at, but the mode is exact: the kernel's own nodes (devtmpfs,
@@ -561,13 +597,13 @@ int vfs_mknod_exact(const char *path, uint32_t mode, uint64_t dev)
 {
     uint32_t type = mode & S_IFMT;
     if (type == 0 || type == S_IFDIR || type == S_IFLNK) return -EINVAL;
-    return make_node(vfs_root(), path, mode, dev, NULL, false);
+    return make_node(vfs_root(), path, mode, dev, NULL, false, true);
 }
 
 int vfs_symlink_at(struct dentry *base, const char *target, const char *path)
 {
     if (!*target) return -ENOENT;
-    return make_node(base, path, S_IFLNK | 0777, 0, target, true);
+    return make_node(base, path, S_IFLNK | 0777, 0, target, true, false);
 }
 
 static bool is_mountpoint_or_root(struct dentry *d)
@@ -580,7 +616,7 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
     mutex_lock(&ns_lock);
     struct dentry *dir, *victim;
     char name[NAME_MAX + 1];
-    int r = parent_and_name(base, path, &dir, name);
+    int r = parent_and_name(base, path, &dir, name, 0);
     if (r) {
         if (r == -EEXIST) r = want_dir ? -EBUSY : -EISDIR;  /* ".", "..", "/" */
         goto out;
@@ -590,6 +626,7 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
     struct inode *vi = victim->inode, *di = dir->inode;
     if (is_mountpoint_or_root(victim)) { r = -EBUSY; goto put; }
     if (sb_readonly(dir)) { r = -EROFS; goto put; }
+    if ((r = may_delete(di, vi))) goto put;
     if (want_dir) {
         if (!S_ISDIR(vi->mode)) { r = -ENOTDIR; goto put; }
         r = di->iops && di->iops->rmdir ? di->iops->rmdir(di, name, vi) : -EPERM;
@@ -626,12 +663,13 @@ int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
                  (flags & AT_SYMLINK_FOLLOW) ? LOOKUP_FOLLOW : 0, &src, NULL, 0);
     if (r) goto out;
     if (S_ISDIR(src->inode->mode)) { r = -EPERM; goto put_src; }
-    r = parent_and_name(nbase, npath, &dir, name);
+    r = parent_and_name(nbase, npath, &dir, name, 0);
     if (r) goto put_src;
     if (dir->inode->sb != src->inode->sb) { r = -EXDEV; goto put_dir; }
     struct dentry *ex;
     if (d_lookup(dir, name, &ex) == 0) { dput(ex); r = -EEXIST; goto put_dir; }
     struct inode *di = dir->inode;
+    if ((r = inode_permission(di, MAY_WRITE | MAY_EXEC))) goto put_dir;
     r = di->iops && di->iops->link ? di->iops->link(di, name, src->inode) : -EPERM;
     if (r == 0) {
         inode_touch(src->inode, false, true);
@@ -663,9 +701,9 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
     mutex_lock(&ns_lock);
     struct dentry *odir, *ndir, *src, *dst = NULL;
     char oname[NAME_MAX + 1], nname[NAME_MAX + 1];
-    int r = parent_and_name(obase, opath, &odir, oname);
+    int r = parent_and_name(obase, opath, &odir, oname, 0);
     if (r) { if (r == -EEXIST) r = -EBUSY; goto out; }
-    r = parent_and_name(nbase, npath, &ndir, nname);
+    r = parent_and_name(nbase, npath, &ndir, nname, 0);
     if (r) { if (r == -EEXIST) r = -EBUSY; goto put_odir; }
     r = d_lookup(odir, oname, &src);
     if (r) goto put_ndir;
@@ -688,6 +726,13 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
         dst = NULL;
     }
     struct inode *oi = odir->inode;
+    /* Both directories must be writable, the sticky bit kept, and a
+     * directory moving elsewhere must be writable itself (its ".."). */
+    if ((r = may_delete(oi, src->inode))) goto put_dst;
+    if (dst) r = may_delete(ndir->inode, dst->inode);
+    else r = inode_permission(ndir->inode, MAY_WRITE | MAY_EXEC);
+    if (r) goto put_dst;
+    if (S_ISDIR(src->inode->mode) && odir != ndir && (r = inode_permission(src->inode, MAY_WRITE))) goto put_dst;
     r = oi->iops && oi->iops->rename
         ? oi->iops->rename(oi, oname, ndir->inode, nname, dst ? dst->inode : NULL) : -EPERM;
     if (r == 0) {

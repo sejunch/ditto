@@ -426,19 +426,31 @@ static const struct file_ops ramfs_file_fops = { .read = r_read, .write = r_writ
                                                  .map_page = r_map_page };
 static const struct super_ops ramfs_sops = { .evict = r_evict, .statfs = r_statfs };
 
-static int ramfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
+static int mount_with_mode(const char *source, uint32_t mode, struct super **out)
 {
     struct super *sb = super_new("ramfs");
     if (!sb) return -ENOMEM;
     sb->ops = &ramfs_sops;
-    sb->root = ramfs_inode(sb, S_IFDIR | 0755);
+    sb->root = ramfs_inode(sb, S_IFDIR | mode);
     if (!sb->root) return -ENOMEM;
     *out = sb;
     return 0;
 }
 
+static int ramfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
+{
+    return mount_with_mode(source, 0755, out);
+}
+
+/* tmpfs, as on Linux, is open to everyone with the sticky bit (/tmp, /dev/shm);
+ * /dev (devtmpfs) is root's. */
+static int tmpfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
+{
+    return mount_with_mode(source, source && !strcmp(source, "devtmpfs") ? 0755 : 01777, out);
+}
+
 static struct fs_type ramfs_type = { .name = "ramfs", .mount = ramfs_mount };
-static struct fs_type tmpfs_type = { .name = "tmpfs", .mount = ramfs_mount };
+static struct fs_type tmpfs_type = { .name = "tmpfs", .mount = tmpfs_mount };
 
 void ramfs_register(void)
 {

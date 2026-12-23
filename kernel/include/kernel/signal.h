@@ -166,6 +166,7 @@ void sighand_reset_for_exec(struct sighand *h);
 int send_signal_task(struct task *t, int sig, const struct ksiginfo *info);  /* one thread */
 int send_signal_group(struct task *t, int sig, const struct ksiginfo *info); /* its process */
 int kill_pgrp(int pgid, int sig, const struct ksiginfo *info);
+bool may_signal(struct task *t, int sig);  /* the caller may send t sig (Linux's rule) */
 /* A fault in user mode: deliver now, even if blocked or ignored. */
 void force_sig_fault(int sig, int code, uint64_t addr);
 

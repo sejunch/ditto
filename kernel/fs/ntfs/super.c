@@ -341,6 +341,7 @@ static int ntfs_mount(const char *source, const void *data, uint32_t flags, stru
     sb->readonly = true;
     sb->exact_blocks = true;
     sb->fold_case = true;
+    sb->no_owners = true;           /* everyone is the owner (perm.c) */
     fs->sb = sb;
     mutex_lock(&fs->lock);
     int err = 0;

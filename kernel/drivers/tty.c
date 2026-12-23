@@ -617,6 +617,7 @@ void tty_devices_init(void)
     devfs_add("console", S_IFCHR | 0600, MKDEV(TTYAUX_MAJOR, 1));
     devfs_add("ptmx", S_IFCHR | 0666, MKDEV(TTYAUX_MAJOR, 2));
     devfs_add("tty0", S_IFCHR | 0620, MKDEV(TTY_MAJOR, 0));
+    devfs_set_owner("tty0", 0620, GID_TTY);
     vfs_mkdir_at(vfs_root(), "/dev/pts", 0755);
     uint64_t f = spin_lock_irqsave(&ttys_lock);
     struct tty *list[TTY_MAX];
@@ -624,7 +625,10 @@ void tty_devices_init(void)
     for (int i = 0; i < TTY_MAX; i++)
         if (ttys[i] && MAJOR(ttys[i]->dev) == TTY_MAJOR) list[n++] = ttys[i];
     spin_unlock_irqrestore(&ttys_lock, f);
-    for (int i = 0; i < n; i++) devfs_add(list[i]->name, S_IFCHR | 0620, list[i]->dev);
+    for (int i = 0; i < n; i++) {
+        devfs_add(list[i]->name, S_IFCHR | 0620, list[i]->dev);
+        devfs_set_owner(list[i]->name, 0620, GID_TTY);
+    }
 
     /* console=ttyS0 or console=tty1; like Linux, the screen by default. */
     const char *want = boot_cmdline_get("console");

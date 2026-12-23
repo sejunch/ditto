@@ -345,6 +345,7 @@ void mice_register(void)
     chrdev_register(INPUT_MAJOR, "input", &mice_fops);
     vfs_mkdir_at(vfs_root(), "/dev/input", 0755);
     devfs_add("input/mice", S_IFCHR | 0660, MKDEV(INPUT_MAJOR, MICE_MINOR));
+    devfs_set_owner("input/mice", 0660, GID_INPUT);
 }
 
 void ps2mouse_init(void)

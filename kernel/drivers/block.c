@@ -86,6 +86,7 @@ static void add_partition(struct blkdev *disk, int no, uint64_t start, uint64_t 
     deck_node_init(&p->node);
     deck_push_back(&devices, &p->node);
     devfs_add(p->name, S_IFBLK | 0660, p->dev);
+    devfs_set_owner(p->name, 0660, GID_DISK);
     printk("block: %s: sectors %lu-%lu (%lu MiB)\n", p->name, (unsigned long)start,
            (unsigned long)(start + len - 1), (unsigned long)(len / 2048));
 }
@@ -167,6 +168,7 @@ int blk_register_disk(struct blkdev *disk)
     deck_push_back(&devices, &disk->node);
     mutex_unlock(&reg_lock);
     devfs_add(disk->name, S_IFBLK | 0660, disk->dev);
+    devfs_set_owner(disk->name, 0660, GID_DISK);
     printk("block: %s: %lu sectors (%lu MiB)%s\n", disk->name, (unsigned long)disk->nsectors,
            (unsigned long)(disk->nsectors / 2048), disk->readonly ? ", read-only" : "");
     scan_partitions(disk);
