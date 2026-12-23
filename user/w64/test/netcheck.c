@@ -353,6 +353,153 @@ static void tcp(void)
     check(closesocket(c) == SOCKET_ERROR && WSAGetLastError() == WSAENOTSOCK, "closesocket twice: WSAENOTSOCK");
 }
 
+/* ---- overlapped sockets: a completion port, AcceptEx and ConnectEx (as libuv uses them) ---- */
+
+typedef struct {
+    ULONG_PTR Internal, InternalHigh;
+    DWORD Offset, OffsetHigh;
+    HANDLE hEvent;
+} WSAOVERLAPPED;
+typedef struct {
+    ULONG len;
+    char *buf;
+} WSABUF;
+typedef BOOL(WINAPI *ACCEPTEX)(SOCKET, SOCKET, void *, DWORD, DWORD, DWORD, DWORD *, WSAOVERLAPPED *);
+typedef BOOL(WINAPI *CONNECTEX)(SOCKET, const struct sockaddr *, int, void *, DWORD, DWORD *, WSAOVERLAPPED *);
+typedef void(WINAPI *GETACCEPTEXSOCKADDRS)(void *, DWORD, DWORD, DWORD, struct sockaddr **, int *, struct sockaddr **,
+                                           int *);
+IMP int WINAPI WSARecv(SOCKET, WSABUF *, DWORD, DWORD *, DWORD *, WSAOVERLAPPED *, void *);
+IMP int WINAPI WSASend(SOCKET, WSABUF *, DWORD, DWORD *, DWORD, WSAOVERLAPPED *, void *);
+IMP int WINAPI WSAIoctl(SOCKET, DWORD, void *, DWORD, void *, DWORD, DWORD *, WSAOVERLAPPED *, void *);
+IMP BOOL WINAPI WSAGetOverlappedResult(SOCKET, WSAOVERLAPPED *, DWORD *, BOOL, DWORD *);
+#define WSA_IO_PENDING 997
+#define SIO_GET_EXTENSION_FUNCTION_POINTER 0xC8000006
+#define SIO_BASE_HANDLE 0x48000022
+
+static void *extension(SOCKET s, DWORD a, WORD b, WORD c, const unsigned char *d)
+{
+    struct {
+        DWORD a;
+        WORD b, c;
+        unsigned char d[8];
+    } g = {a, b, c, {0}};
+    memcpy(g.d, d, 8);
+    void *fn = NULL;
+    DWORD got = 0;
+    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &fn, sizeof fn, &got, NULL, NULL)) return NULL;
+    return fn;
+}
+
+static volatile DWORD routine_err = 99, routine_n;
+static void WINAPI recv_routine(DWORD err, DWORD n, WSAOVERLAPPED *ov, DWORD flags)
+{
+    (void)ov, (void)flags;
+    routine_err = err;
+    routine_n = n;
+}
+
+static void overlapped(void)
+{
+    static const unsigned char ms[8] = {0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92};
+    static const unsigned char cx[8] = {0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e};
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    ACCEPTEX acceptex = (ACCEPTEX)extension(l, 0xb5367df1, 0xcbac, 0x11cf, ms);
+    GETACCEPTEXSOCKADDRS addrs = (GETACCEPTEXSOCKADDRS)extension(l, 0xb5367df2, 0xcbac, 0x11cf, ms);
+    CONNECTEX connectex = (CONNECTEX)extension(l, 0x25a207b9, 0xddf3, 0x4660, cx);
+    SOCKET base = 0;
+    DWORD got = 0;
+    check(acceptex && addrs && connectex &&
+              !WSAIoctl(l, SIO_BASE_HANDLE, NULL, 0, &base, sizeof base, &got, NULL, NULL) && base == l,
+          "WSAIoctl: AcceptEx, GetAcceptExSockaddrs, ConnectEx and the base handle");
+    if (!acceptex || !connectex || !addrs) return;
+    struct sockaddr_in any = loopback(0);
+    bind(l, (struct sockaddr *)&any, sizeof any);
+    listen(l, 4);
+    unsigned short port = port_of(l);
+    HANDLE port_h = CreateIoCompletionPort((HANDLE)l, NULL, 1, 0);
+    SOCKET a = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    char abuf[2 * (sizeof(struct sockaddr_in) + 16)];
+    WSAOVERLAPPED aov = {0};
+    BOOL r = acceptex(l, a, abuf, 0, sizeof abuf / 2, sizeof abuf / 2, &got, &aov);
+    check(!r && WSAGetLastError() == WSA_IO_PENDING, "AcceptEx with no one connecting yet: pending");
+
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in me = loopback(0);
+    bind(c, (struct sockaddr *)&me, sizeof me);
+    CreateIoCompletionPort((HANDLE)c, port_h, 2, 0);
+    struct sockaddr_in to = loopback(port);
+    WSAOVERLAPPED cov = {0};
+    r = connectex(c, (struct sockaddr *)&to, sizeof to, "hi", 2, &got, &cov);
+    int connect_ok = r || WSAGetLastError() == WSA_IO_PENDING;
+    int seen_accept = 0, seen_connect = 0;
+    for (int i = 0; i < 2; i++) {
+        DWORD n = 0;
+        ULONG_PTR key = 0;
+        void *ov = NULL;
+        if (!GetQueuedCompletionStatus(port_h, &n, &key, &ov, 5000)) break;
+        if (key == 1 && ov == &aov) seen_accept = 1;
+        if (key == 2 && ov == &cov && n == 2) seen_connect = 1;
+    }
+    check(connect_ok && seen_accept && seen_connect, "ConnectEx with data and AcceptEx both end on the completion port");
+    struct sockaddr *la = NULL, *ra = NULL;
+    int lal = 0, ral = 0;
+    addrs(abuf, 0, sizeof abuf / 2, sizeof abuf / 2, &la, &lal, &ra, &ral);
+    check(la && ra && lal == sizeof(struct sockaddr_in) && ral == sizeof(struct sockaddr_in) &&
+              ((struct sockaddr_in *)la)->sin_port == htons(port) &&
+              ((struct sockaddr_in *)ra)->sin_port == htons(port_of(c)),
+          "GetAcceptExSockaddrs: both ends' addresses");
+
+    /* the accepted socket reads what ConnectEx sent; then a receive that waits */
+    char buf[16] = {0};
+    WSABUF wb = {sizeof buf, buf};
+    DWORD flags = 0, n = 0;
+    check(!WSARecv(a, &wb, 1, &n, &flags, NULL, NULL) && n == 2 && buf[0] == 'h' && buf[1] == 'i',
+          "WSARecv without an OVERLAPPED on the socket AcceptEx filled");
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    WSAOVERLAPPED rov = {0};
+    rov.hEvent = ev;
+    flags = 0;
+    int rr = WSARecv(a, &wb, 1, &n, &flags, &rov, NULL);
+    int pending = rr == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING &&
+                  WaitForSingleObject(ev, 50) == WAIT_TIMEOUT;
+    WSABUF sb = {5, "hello"};
+    check(!WSASend(c, &sb, 1, &n, 0, NULL, NULL) && n == 5, "WSASend");
+    check(pending && WaitForSingleObject(ev, 5000) == 0 && WSAGetOverlappedResult(a, &rov, &n, FALSE, &flags) &&
+              n == 5 && !memcmp(buf, "hello", 5),
+          "an overlapped WSARecv waits, then its event and WSAGetOverlappedResult");
+
+    /* a zero-byte receive ends when there is something to read; a completion routine runs in SleepEx */
+    WSABUF zb = {0, NULL};
+    ResetEvent(ev);
+    memset(&rov, 0, sizeof rov);
+    rov.hEvent = ev;
+    rr = WSARecv(a, &zb, 1, &n, &flags, &rov, NULL);
+    int zpending = rr == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING;
+    sb.buf = "again";
+    WSASend(c, &sb, 1, &n, 0, NULL, NULL);
+    check(zpending && WaitForSingleObject(ev, 5000) == 0 && rov.InternalHigh == 0, "a zero-byte WSARecv ends when data come");
+    memset(&rov, 0, sizeof rov);
+    flags = 0;
+    rr = WSARecv(a, &wb, 1, &n, &flags, &rov, recv_routine);
+    int slept = 0;
+    for (int i = 0; i < 50 && routine_err == 99; i++) slept |= SleepEx(100, TRUE) == 0xC0;
+    check((rr == 0 || WSAGetLastError() == WSA_IO_PENDING) && slept && routine_err == 0 && routine_n == 5,
+          "a WSARecv completion routine runs in an alertable wait");
+
+    /* closing the socket ends a receive still waiting, as aborted */
+    ResetEvent(ev);
+    memset(&rov, 0, sizeof rov);
+    rov.hEvent = ev;
+    rr = WSARecv(a, &wb, 1, &n, &flags, &rov, NULL);
+    closesocket(a);
+    check(rr == SOCKET_ERROR && WaitForSingleObject(ev, 5000) == 0 && rov.Internal == 0xC0000120,
+          "closesocket ends a pending WSARecv as cancelled");
+    CloseHandle(ev);
+    closesocket(c);
+    closesocket(l);
+    CloseHandle(port_h);
+}
+
 static volatile long ticks;
 static void WINAPI tick(UINT id, UINT msg, ULONG_PTR user, ULONG_PTR a, ULONG_PTR b)
 {
@@ -479,6 +626,7 @@ static int run(void)
     names();
     udp();
     tcp();
+    overlapped();
     check(WSACleanup() == 0, "WSACleanup");
     multimedia();
     kernel_extras();

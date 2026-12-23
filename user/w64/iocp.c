@@ -341,16 +341,34 @@ void w64_io_complete(HANDLE h, void *ov, NTSTATUS status, DWORD n)
     pthread_mutex_unlock(&io_lock);
 }
 
-/* ---- reads that wait ---- */
+/* ---- operations that wait ----
+ * A read of an overlapped pipe, or any operation another part of winrun
+ * leaves here (w64_io_later: a socket's receive, send, accept or
+ * connect), waits until poll() says its descriptor is ready; then it is
+ * tried again, and ends when it doesn't say "not yet". */
 
 struct pending {
     struct pending *next;
     HANDLE h;
     int fd;
-    void *buf;
+    const int *fdp;             /* or the descriptor here (it may change: an accept, then a receive) */
+    short events;               /* what to poll for */
+    void *buf;                  /* a read of buf, n (when act is NULL) */
     DWORD n;
     struct overlapped *ov;
+    int (*act)(void *ctx, NTSTATUS *st, DWORD *n);  /* try it: 1 when it has ended */
+    void *ctx;                  /* act's, freed with the operation */
+    void (*ended)(void *ctx, NTSTATUS st, DWORD n); /* called as it ends (its completion routine), or NULL */
 };
+
+/* an operation is over: its OVERLAPPED, port and routine (io_lock held) */
+static void finish_locked(struct pending *p, NTSTATUS st, DWORD n)
+{
+    complete_locked(p->h, p->ov, st, n, 0);
+    if (p->ended) p->ended(p->ctx, st, n);
+    free(p->ctx);
+    free(p);
+}
 
 static struct pending *pendings;
 static int wake_fds[2] = {-1, -1};
@@ -373,8 +391,8 @@ static void *engine(void *arg)
         fds[0].fd = wake_fds[0];
         fds[0].events = POLLIN;
         for (struct pending *p = pendings; p && n < 257; p = p->next) {
-            fds[n].fd = p->fd;
-            fds[n].events = POLLIN;
+            fds[n].fd = p->fdp ? *p->fdp : p->fd;
+            fds[n].events = p->events;
             fds[n].revents = 0;
             who[n++] = p;
         }
@@ -395,6 +413,14 @@ static void *engine(void *arg)
             while (*pp && *pp != who[i]) pp = &(*pp)->next;
             if (!*pp) continue;
             struct pending *p = *pp;
+            if (p->act) {
+                NTSTATUS st = STATUS_SUCCESS;
+                DWORD done = 0;
+                if (!p->act(p->ctx, &st, &done)) continue;
+                *pp = p->next;
+                finish_locked(p, st, done);
+                continue;
+            }
             long got;
             do got = read(p->fd, p->buf, p->n);
             while (got < 0 && errno == EINTR);
@@ -403,8 +429,7 @@ static void *engine(void *arg)
             NTSTATUS st = STATUS_SUCCESS;
             if (got < 0) st = errno == EPIPE || errno == ECONNRESET ? STATUS_PIPE_BROKEN : errno_to_status(errno);
             else if (got == 0 && p->n) st = STATUS_PIPE_BROKEN;      /* the writer has gone */
-            complete_locked(p->h, p->ov, st, got > 0 ? (DWORD)got : 0, 0);
-            free(p);
+            finish_locked(p, st, got > 0 ? (DWORD)got : 0);
         }
         pthread_mutex_unlock(&io_lock);
     }
@@ -441,9 +466,44 @@ int w64_io_read_later(HANDLE h, int fd, void *buf, DWORD n, void *ovp)
     struct overlapped *ov = ovp;
     p->h = h;
     p->fd = fd;
+    p->events = POLLIN;
     p->buf = buf;
     p->n = n;
     p->ov = ov;
+    ov->internal_high = 0;
+    __atomic_store_n(&ov->internal, (uint64_t)STATUS_PENDING, __ATOMIC_RELEASE);
+    HANDLE ev = (HANDLE)((uintptr_t)ov->event & ~(uintptr_t)1);
+    if (ev) {
+        WINAPI BOOL k32_ResetEvent(HANDLE e);
+        k32_ResetEvent(ev);
+    }
+    pthread_mutex_lock(&io_lock);
+    p->next = pendings;
+    pendings = p;
+    pthread_mutex_unlock(&io_lock);
+    wake_engine();
+    return 1;
+}
+
+/* Leave an operation on h to finish when *fdp is ready for events: act is
+ * tried then (under winrun's I/O lock: it must not wait) and ends it by
+ * returning 1 with its status and length.  ctx (malloc'd) is act's and
+ * ended's, freed after.  0 if it can't wait here (nothing is taken). */
+int w64_io_later(HANDLE h, const int *fdp, short events, void *ovp, int (*act)(void *ctx, NTSTATUS *st, DWORD *n),
+                 void *ctx, void (*ended)(void *ctx, NTSTATUS st, DWORD n))
+{
+    pthread_once(&engine_once, engine_start);
+    if (wake_fds[0] < 0) return 0;
+    struct pending *p = calloc(1, sizeof *p);
+    if (!p) return 0;
+    struct overlapped *ov = ovp;
+    p->h = h;
+    p->fdp = fdp;
+    p->events = events;
+    p->ov = ov;
+    p->act = act;
+    p->ctx = ctx;
+    p->ended = ended;
     ov->internal_high = 0;
     __atomic_store_n(&ov->internal, (uint64_t)STATUS_PENDING, __ATOMIC_RELEASE);
     HANDLE ev = (HANDLE)((uintptr_t)ov->event & ~(uintptr_t)1);
@@ -468,8 +528,7 @@ static int cancel(HANDLE h, struct overlapped *ov)
         struct pending *p = *pp;
         if (p->h == h && (!ov || p->ov == ov)) {
             *pp = p->next;
-            complete_locked(h, p->ov, STATUS_CANCELLED, 0, 0);
-            free(p);
+            finish_locked(p, STATUS_CANCELLED, 0);
             n++;
         } else {
             pp = &p->next;

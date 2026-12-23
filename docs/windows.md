@@ -454,6 +454,14 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   소켓 옵션(시간 제한과 `SO_LINGER`는 윈도우 형식으로 바꿈), `getaddrinfo`와
   `gethostbyname`(64비트 윈도우의 `hostent`, `addrinfo` 배치)이 있습니다. 오류는
   `WSAE...` 번호로 돌려줍니다. 옛 게임이 쓰는 wsock32도 같은 함수입니다.
+  **겹친(overlapped) 소켓**: `WSARecv`·`WSASend`·`WSARecvFrom`·`WSASendTo`와
+  `WSAIoctl`로 얻는 `AcceptEx`·`ConnectEx`·`DisconnectEx`·`GetAcceptExSockaddrs`
+  (mswsock.dll에서도). 바로 끝날 수 있는 것은 바로 끝내되 윈도우처럼 이벤트,
+  완료 포트의 패킷, 완료 루틴을 다 거치고, 못 끝나는 것은 `WSA_IO_PENDING`으로
+  돌려준 뒤 winrun의 `poll` 스레드가 소켓이 준비되면 마칩니다. 0바이트 `WSARecv`는
+  읽을 것이 생길 때 끝나고(libuv가 이렇게 기다림), `SIO_BASE_HANDLE`은 소켓 자신,
+  `SIO_KEEPALIVE_VALS`는 TCP keep-alive 시간입니다. 소켓을 닫으면 기다리던
+  작업은 취소로 끝납니다.
 - **winmm**: `timeGetTime`, 주기 타이머(`timeSetEvent`), 그리고 소리 출력
   `waveOut...`. 사운드 카드가 있으면([sound.md](sound.md)) 장치마다 `/dev/dsp`를
   열어 16비트 스테레오로 바꿔 보냅니다. 8·16·24·32비트 정수, 32비트 실수,
@@ -473,8 +481,8 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   `PulseEvent`, `ChangeDisplaySettings`(창 모드로 남음), `InitCommonControls`.
 
 `netcheck.exe`(`user/w64/test/netcheck.c`)가 루프백으로 UDP와 TCP(10만 바이트
-왕복), `select`, 이름 풀이, 타이머, 소리 버퍼, 콘솔 입력 레코드를 55가지로
-확인합니다.
+왕복), `select`, 이름 풀이, 완료 포트로 받는 `AcceptEx`·`ConnectEx`·`WSARecv`, 타이머,
+소리 버퍼, 콘솔 입력 레코드를 65가지로 확인합니다.
 
 ## 32비트 프로그램
 
@@ -554,7 +562,7 @@ vcruntime140.dll에서 가져옵니다. 프로그램에 링크된 시작 코드�
 
 아직 없는 것: 실수를 돌려주는 C 런타임 함수(`strtod`, `sqrt` 같은 것은 32비트에서 x87의
 st(0)로 돌려줘야 함), 32비트 완료 포트(겹친 입출력의 `OVERLAPPED`가 호출 동안만
-옮겨짐), `WSAIoctl`과 겹친 소켓 입출력.
+옮겨짐), 32비트 프로그램의 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
 

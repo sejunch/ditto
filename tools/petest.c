@@ -39,8 +39,10 @@
  *
  * With netcheck=build/pe/netcheck.exe (user/w64/test/netcheck.c), a program
  * checks Windows Sockets over Ditto's loopback (UDP and TCP, select,
- * non-blocking sockets, names), winmm's timers and wave output, and console
- * input records; all its checks must pass.
+ * non-blocking sockets, names, overlapped sockets: AcceptEx, ConnectEx and
+ * WSARecv through a completion port, events and completion routines),
+ * winmm's timers and wave output, and console input records; all its
+ * checks must pass.
  *
  * With xproccheck=build/pe/xproccheck.exe (user/w64/test/xproccheck.c), a
  * program starts copies of itself and passes them objects: inherited
@@ -932,7 +934,7 @@ static int test(const char *tmp)
                 " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox)");
     if (extra("glcheck")) check_gl();
     if (extra("netcheck"))
-        summed("netcheck", 51, "Windows Sockets on the loopback, winmm timers and wave output, console input");
+        summed("netcheck", 60, "Windows Sockets on the loopback, overlapped sockets, winmm timers and wave output, console input");
     if (extra("xproccheck"))
         summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
     check_others();

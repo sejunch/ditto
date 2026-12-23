@@ -1891,7 +1891,7 @@ WINAPI WORD k32_QueryDepthSList(uint64_t *head)
 /* A real handle for the calling thread, for DuplicateHandle(GetCurrentThread()).
  * Threads made by CreateThread have an object already; the first thread
  * gets one the first time it is asked for. */
-HANDLE w64_current_thread_handle(void)
+static struct thread *self_thread(void)
 {
     pthread_once(&g_once, g_init);
     struct teb *t = w64_teb();
@@ -1913,6 +1913,38 @@ HANDLE w64_current_thread_handle(void)
         live_threads = th;
         pthread_mutex_unlock(&g_lock);
     }
+    return th;
+}
+
+/* For an APC to the calling thread from another one later (an I/O
+ * operation's completion routine): its id, and the queueing by it.
+ * 0 when the thread has ended. */
+long w64_apc_tid(void)
+{
+    struct thread *th = self_thread();
+    return th ? th->tid : 0;
+}
+
+int w64_queue_apc_tid(long tid, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+{
+    struct apc *a = calloc(1, sizeof *a);
+    if (!a) return 0;
+    a->user = fn;
+    a->arg = arg;
+    pthread_mutex_lock(&g_lock);
+    struct thread *th = live_threads;
+    while (th && (th->tid != tid || th->done)) th = th->live_next;
+    int ok = th && th->teb;
+    if (ok) apc_append(th->teb, a);
+    pthread_mutex_unlock(&g_lock);
+    if (!ok) free(a);
+    return ok;
+}
+
+HANDLE w64_current_thread_handle(void)
+{
+    struct thread *th = self_thread();
+    if (!th) return NULL;
     __atomic_add_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
     HANDLE h = h_new(H_THREAD, th, -1);
     if (!h) __atomic_sub_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
