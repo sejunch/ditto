@@ -96,6 +96,7 @@ static void kernel_init(void *arg)
     drm_init();                     /* and /dev/dri/card0 */
     ps2kbd_init();                  /* and the mouse, /dev/input/mice */
     xhci_init();                    /* USB keyboards, mice, tablets, disks */
+    acpi_button_init();             /* the power button, through the SCI */
 
     /* Become PID 1: the program named by init= (default /sbin/init). */
     static char path[128] = "/sbin/init";

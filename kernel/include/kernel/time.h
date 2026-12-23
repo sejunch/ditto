@@ -24,7 +24,10 @@ bool tsc_invariant(void);
 uint64_t clock_monotonic_ns(void);
 /* Wall clock: RTC at boot plus monotonic time. */
 void clock_realtime(struct timespec_k *ts);
-int64_t clock_boot_epoch(void);         /* Unix time at boot */
+int64_t clock_boot_epoch(void);         /* Unix time at boot (moved by clock steps) */
+int64_t clock_realtime_ns(void);        /* the wall clock in ns since 1970 */
+/* Step the wall clock (settimeofday, clock_settime) and write the RTC. */
+void clock_set_realtime(int64_t sec, int64_t nsec);
 
 void udelay(uint64_t us);
 void ndelay(uint64_t ns);
@@ -35,6 +38,7 @@ extern volatile uint64_t jiffies;       /* BSP ticks since timer start */
 /* RTC */
 struct rtc_time { int year, mon, day, hour, min, sec; };
 bool rtc_read(struct rtc_time *t);
+void rtc_write(const struct rtc_time *t);   /* UTC */
 int64_t rtc_to_unix(const struct rtc_time *t);
 void unix_to_rtc(int64_t secs, struct rtc_time *t);
 

@@ -14,6 +14,12 @@
 #define KDGETMODE  0x4B3B
 #define KDGKBMODE  0x4B44
 #define KDSKBMODE  0x4B45
+#define KDKBDREP   0x4B52       /* key repeat: struct kbd_repeat, -1 fields only read */
+
+struct kbd_repeat {
+    int delay;                  /* ms before a held key repeats */
+    int period;                 /* ms between repeats */
+};
 
 #define KB_101       0x02
 #define KD_TEXT      0x00

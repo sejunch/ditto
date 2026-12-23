@@ -97,3 +97,40 @@ void unix_to_rtc(int64_t s, struct rtc_time *t)
     t->mon = (int)(mp < 10 ? mp + 3 : mp - 9);
     t->year = (int)(yoe + era * 400 + (t->mon <= 2));
 }
+
+static void cmos_write(uint8_t reg, uint8_t v)
+{
+    outb(0x70, reg | 0x80);
+    outb(0x71, v);
+}
+
+static uint8_t to_bcd(int v) { return (uint8_t)((v / 10) << 4 | (v % 10)); }
+
+/* Set the RTC to t (UTC), in whatever format it keeps: BCD or binary,
+ * 12- or 24-hour, as status register B says. */
+void rtc_write(const struct rtc_time *t)
+{
+    uint64_t f = spin_lock_irqsave(&cmos_lock);
+    uint8_t b = cmos_read(0x0B);
+    bool binary = b & 0x04, h24 = b & 0x02;
+    int hour = t->hour;
+    uint8_t pm = 0;
+    if (!h24) {
+        pm = hour >= 12 ? 0x80 : 0;
+        hour %= 12;
+        if (!hour) hour = 12;
+    }
+    int year = t->year % 100, century = t->year / 100;
+#define ENC(v) (binary ? (uint8_t)(v) : to_bcd(v))
+    cmos_write(0x0B, b | 0x80);             /* SET: hold updates while writing */
+    cmos_write(0x00, ENC(t->sec));
+    cmos_write(0x02, ENC(t->min));
+    cmos_write(0x04, (uint8_t)(ENC(hour) | pm));
+    cmos_write(0x07, ENC(t->day));
+    cmos_write(0x08, ENC(t->mon));
+    cmos_write(0x09, ENC(year));
+    if (acpi.century_reg) cmos_write(acpi.century_reg, ENC(century));
+#undef ENC
+    cmos_write(0x0B, b & ~0x80);
+    spin_unlock_irqrestore(&cmos_lock, f);
+}

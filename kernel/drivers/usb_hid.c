@@ -8,7 +8,8 @@
  * same decoder as the PS/2 keyboard (drivers/ps2kbd.c): the console's
  * keymap, 한/영 switching and the display server's raw mode all work the
  * same.  USB keyboards do not repeat a held key, so a thread does it:
- * after 500 ms, 30 times a second.  The same thread lights Caps Lock and
+ * after the delay and at the rate the PS/2 keyboard was given (KDKBDREP;
+ * 500 ms and 30 a second at first).  The same thread lights Caps Lock and
  * Num Lock.
  *
  * A mouse or a tablet is read in the report protocol, with the fields
@@ -40,8 +41,6 @@
 
 #define MAX_KBDS 8
 #define MAX_PTRS 8
-#define REPEAT_DELAY_MS 500
-#define REPEAT_MS 33
 
 /* ---- keyboards ---- */
 
@@ -144,7 +143,9 @@ static void kbd_report(struct usb_dev *d, void *ctx, const uint8_t *data, int le
         if (!code) continue;
         send_code(code, false);
         k->repeat = code;
-        k->repeat_at = now_ms() + REPEAT_DELAY_MS;
+        int rd, rp;
+        kbd_get_repeat(&rd, &rp);
+        k->repeat_at = now_ms() + (uint64_t)rd;
     }
     memcpy(k->prev, data, 8);
     spin_unlock_irqrestore(&hid_lock, fl);
@@ -164,7 +165,9 @@ static void hid_thread(void *arg)
             uint64_t fl = spin_lock_irqsave(&hid_lock);
             if (k->repeat && now >= k->repeat_at) {
                 send_code(k->repeat, false);
-                k->repeat_at = now + REPEAT_MS;
+                int rd, rp;
+                kbd_get_repeat(&rd, &rp);
+                k->repeat_at = now + (uint64_t)rp;
             }
             if (k->repeat && k->repeat_at < next) next = k->repeat_at;
             spin_unlock_irqrestore(&hid_lock, fl);

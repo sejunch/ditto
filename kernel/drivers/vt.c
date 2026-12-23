@@ -300,6 +300,18 @@ int64_t vt_kd_ioctl(struct tty *t, uint32_t cmd, uint64_t arg)
         if (arg != KD_TEXT && arg != KD_GRAPHICS) return -EINVAL;
         vt_set_mode((int)arg);
         return 0;
+    case KDKBDREP: {
+        /* Key repeat for every keyboard; a field below 0 is only read. */
+        struct kbd_repeat r;
+        if (copy_from_user(&r, (void *)arg, sizeof r)) return -EFAULT;
+        if (r.delay >= 0 || r.period >= 0) {
+            if (!capable()) return -EPERM;
+            kbd_set_repeat(&r.delay, &r.period);
+        } else {
+            kbd_get_repeat(&r.delay, &r.period);
+        }
+        return copy_to_user((void *)arg, &r, sizeof r) ? -EFAULT : 0;
+    }
     case KDGKBMODE: {
         int m = kbd_mode;
         return copy_to_user((void *)arg, &m, sizeof m) ? -EFAULT : 0;
