@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -71,13 +71,13 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
 $(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest): tools/dfs.c tools/dfs.h
-$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test): tools/disks.c tools/disks.h
+$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest): tools/disks.c tools/disks.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -591,9 +591,9 @@ $(FSSTRESS): tools/fsstress.c
 check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/ext4test
 	@timeout 900 $(TOOLS_DIR)/ext4test $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
-# FAT12/16/32 against QEMU's vvfat, busybox mkdosfs and tools/fatcheck.py.
-check-fat: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 900 python3 tools/fattest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+# FAT12/16/32 against QEMU's vvfat, busybox mkdosfs and tools/fatcheck.c.
+check-fat: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/fattest $(TOOLS_DIR)/fatcheck
+	@timeout 900 $(TOOLS_DIR)/fattest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # exFAT read and write, against tools/mkexfat.py and tools/exfatcheck.py.
 check-exfat: kernel $(DITTO_CPIO) $(FSSTRESS)
@@ -1024,10 +1024,10 @@ $(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-i
                   $(BUILD)/boot/BOOTX64-copy.EFI
 	@$(TOOLS_DIR)/mkdisk --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(BUILD)/ditto-initramfs.cpio --timeout 1 --efi $(BUILD)/boot/BOOTX64-copy.EFI -o $@
-check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test $(TOOLS_DIR)/boottest
+check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test $(TOOLS_DIR)/boottest $(TOOLS_DIR)/fatcheck
 	@if [ -z "$(HAVE_EFI)" ] || [ -z "$(OVMF_CODE)" ] || [ -z "$(OVMF_VARS)" ]; then \
 	    echo "check-boot-uefi: skipped (needs clang, lld-link and OVMF)"; exit 0; fi; \
-	$(TOOLS_DIR)/fat32test && python3 tools/fatcheck.py check $(DISK_IMG) && \
+	$(TOOLS_DIR)/fat32test && $(TOOLS_DIR)/fatcheck check $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=q35 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
 	    $(TOOLS_DIR)/boottest --uefi $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=pc UEFI_COPY=1 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \

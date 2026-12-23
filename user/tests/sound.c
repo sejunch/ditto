@@ -5,7 +5,7 @@
  * Without a sound card (plain `make test`) the tests check that there is
  * none and pass.  `make check-sound` boots with QEMU's AC97, and then its
  * HD Audio, recording to a WAV file: these tests then check the calls, and play seven tones the
- * host finds in the recording and measures (tools/soundtest.py):
+ * host finds in the recording and measures (tools/soundtest.c):
  *
  *   1. 440 Hz, 48000 Hz 16-bit stereo, written here
  *   2. 300 Hz left and 900 Hz right, 22050 Hz 16-bit stereo, written here

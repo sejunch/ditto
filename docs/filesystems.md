@@ -61,7 +61,7 @@ AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만�
 |---|---|---|---|---|
 | DittoFS | ✓ | ✓ (저널링) | Ditto 자신의 디스크 | `fsck.dittofs` (Ditto 것) |
 | ext2 / ext3 / ext4 | ✓ | ✓ (아래 조건) | 리눅스 | 호스트의 진짜 `mke2fs`, `e2fsck`, `debugfs` |
-| FAT12 / FAT16 / FAT32 (긴 이름) | ✓ | ✓ | USB 메모리, 카메라, 휴대폰 | 호스트의 `mkdosfs`와 Ditto가 명세로 짠 `fatcheck.py` |
+| FAT12 / FAT16 / FAT32 (긴 이름) | ✓ | ✓ | USB 메모리, 카메라, 휴대폰 | 호스트의 `mkdosfs`와 Ditto가 명세로 짠 `fatcheck.c` |
 | exFAT | ✓ | ✓ | SD 카드, 큰 USB 메모리 | 명세로 짠 `mkexfat.py`, `exfatcheck.py` |
 | ISO 9660 (Rock Ridge, Joliet) | ✓ | — | CD, DVD, 설치 이미지 | 명세로 짠 `mkiso.c` |
 | NTFS | ✓ | — | 윈도우 디스크 | 명세로 짠 `mkntfs.py`, `ntfsls.py` |
