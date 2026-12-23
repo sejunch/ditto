@@ -1,24 +1,13 @@
 #!/bin/sh
-# linux-disk: 리눅스 프로그램의 파일(Ditto 디스크의 2번 파티션)을 숨긴 곳 /.linux에 붙이고
-# 그 경로를 찍습니다. 이미 붙어 있으면 그대로 찍습니다. 찾지 못하면 아무것도 찍지
-# 않고 1로 끝납니다. 사용자 눈에 띄지 않게 하려고 /linux가 아니라 /.linux입니다
-# (점으로 시작하는 곳은 파일 관리자와 mount·df 목록에서 감춰집니다).
-R=/.linux
-if [ -e $R/ditto/x.sh ]; then
-    echo $R
+# linux-disk: 리눅스 프로그램의 파일이 있는 곳을 찍습니다. 이제 한 나무라서 늘 "/"이고
+# (디스크의 루트가 곧 Ditto의 루트, user/sbin/rootsetup.h), 리눅스 프로그램 파일이 없는
+# 루트(메모리로만 켠 Ditto)에서는 아무것도 찍지 않고 1로 끝납니다.
+#
+# Callers write "$R/usr/bin/..." and "chroot $R ...": with R=/ both name
+# the one tree.  The old layout (a partition at /.linux, entered with
+# chroot) is moved into the root at the first boot of a new Ditto.
+if [ -e /var/lib/dpkg/status ] || [ -x /usr/bin/bash ]; then
+    echo /
     exit 0
 fi
-mkdir -p $R
-# Ditto 디스크의 2번 파티션이 먼저(QEMU는 vda, USB는 sda, NVMe 설치는 nvme0n1p2),
-# 예전처럼 따로 붙인 linux.qcow2는 그다음
-for d in /dev/vda2 /dev/sda2 /dev/nvme0n1p2 /dev/vdb2 /dev/sdb2 \
-         /dev/vdd /dev/vdb /dev/vdc /dev/vde /dev/vdf /dev/vda /dev/sdb /dev/sdc /dev/nvme0n2; do
-    [ -e "$d" ] || continue
-    mount "$d" $R 2>/dev/null || continue
-    if [ -e $R/ditto/x.sh ]; then
-        echo $R
-        exit 0
-    fi
-    umount $R
-done
 exit 1

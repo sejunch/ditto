@@ -29,6 +29,10 @@
  * machine does not have (Xwayland, for the tests) into the root, and
  * copies the host libraries its programs load; dpkg's record leaves it out.
  *
+ * FISH_DEBS (in the environment: files separated by spaces) are unpacked
+ * like --deb; the Makefile fetches fish, Ditto's login shell, that way
+ * (a file that is missing is skipped).
+ *
  * --node=DIR copies a Node.js folder (bin/node, lib/node_modules with the
  * npm packages installed in it) into /opt/node and links its programs
  * from /usr/bin.
@@ -1105,9 +1109,18 @@ int main(int argc, char **argv)
     }
     /* Packages given as files, unpacked over the root (directories that are
        links, /bin and /lib, stay links). */
-    for (int i = 1; i < argc; i++) {
-        if (!starts_with(argv[i], "--deb=")) continue;
-        const char *deb = argv[i] + 6;
+    struct strlist debs = {0};
+    for (int i = 1; i < argc; i++)
+        if (starts_with(argv[i], "--deb=")) list_add(&debs, argv[i] + 6);
+    const char *fish = getenv("FISH_DEBS");
+    if (fish) {
+        char *copy = xstrdup(fish), *save = NULL;
+        for (char *t = strtok_r(copy, " ", &save); t; t = strtok_r(NULL, " ", &save))
+            if (is_file(t)) list_add(&debs, t);
+        free(copy);
+    }
+    for (size_t i = 0; i < debs.n; i++) {
+        const char *deb = debs.v[i];
         char *cmd = xasprintf("dpkg-deb --fsys-tarfile '%s' | tar -x --keep-directory-symlink -C '%s'", deb, stage_root);
         char *sh[] = {"sh", "-c", cmd, NULL};
         run_checked(sh);

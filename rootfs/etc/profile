@@ -1,7 +1,11 @@
-# /etc/profile: read by login shells (the console shell, or sh -l).
-export PATH=/bin:/sbin:/usr/bin
+# /etc/profile: read by login shells (dsh, bash, dash; fish reads
+# /etc/fish/conf.d/ditto.fish instead).
+# Ditto's own commands that must win first (mount, firefox...), then the
+# Linux programs' (GNU ls, grep...), then the rest of Ditto's.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin
 # Korean first; set LANG=en_US.UTF-8 for English messages.
 export LANG=${LANG:-ko_KR.UTF-8}
 # Korea Standard Time, nine hours ahead of UTC.
 export TZ=${TZ:-KST-9}
 export PAGER=more
+[ -n "$BASH_VERSION" ] && PS1='\u@ditto:\w\$ '

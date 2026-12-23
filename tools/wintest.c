@@ -38,6 +38,9 @@ static const struct rgb TITLE_ON = {0x2b, 0x2f, 0x37};    /* title bar of the wi
 static const int TERM[4] = {60, 60, 648, 408};  /* the first window's picture: x, y, w, h */
 static const int CLOCK[4] = {92, 88, 240, 300}; /* the second window (cascaded) */
 
+/* the terminal runs as the desktop's user (user/win/server.c), the console as root */
+#define TERM_PROMPT "user@ditto:~$"
+
 static struct machine m;
 static struct glyphs *glyphs;
 static const char *kernel_path;
@@ -126,7 +129,7 @@ static struct lines *wait_term(const char *want, int cols, int rows, double time
     for (;;) {
         lines_free(&l);
         l = term_lines(cols, rows);
-        bool ok = want ? lines_has(&l, want) : l.n && starts_with(l.v[0], PROMPT);
+        bool ok = want ? lines_has(&l, want) : l.n && starts_with(l.v[0], TERM_PROMPT);
         if (ok) return &l;
         if (now() > end) return NULL;
         sleep_s(0.3);
@@ -345,7 +348,7 @@ int main(int argc, char **argv)
     launch("vkdlf");
     sleep_s(3);
     machine_press(&m, "alt_r");
-    machine_type(&m, "tp");
+    machine_type(&m, "to");                /* ㅅ ㅐ: 새 */
     machine_press(&m, "alt_r");             /* finishes 새: the jump */
     sleep_s(0.5);
     snap("files-jump");
@@ -366,13 +369,14 @@ int main(int argc, char **argv)
     wcheck("console_works_again", lines_has(&con, "back"), d);
     free(d);
     lines_free(&con);
-    machine_type(&m, "cat ~/.local/share/Trash/files/*.txt; ls ~/*.txt; echo done\n");
+    /* the apps ran as the user: their files are in the user's home */
+    machine_type(&m, "cat /home/user/.local/share/Trash/files/*.txt; ls /home/user/*.txt; echo done\n");
     con = machine_wait_for(&m, glyphs, pred_line, "done", 10);
     nb = lines_nonblank(&con);
     d = lines_tail(&nb, 6);
     wcheck("the_editor_saves_what_was_typed", lines_has(&con, "abc 123") && lines_has(&con, "안녕"), d);
     bool gone = false;
-    for (size_t i = nb.n > 4 ? nb.n - 4 : 0; i < nb.n; i++) gone |= has(nb.v[i], "~/*.txt") || has(nb.v[i], "없");
+    for (size_t i = nb.n > 4 ? nb.n - 4 : 0; i < nb.n; i++) gone |= has(nb.v[i], "/home/user/*.txt") || has(nb.v[i], "없");
     wcheck("the_file_manager_puts_files_in_the_trash", lines_has(&con, "abc 123") && gone, d);
     free(d);
     lines_free(&nb), lines_free(&con);

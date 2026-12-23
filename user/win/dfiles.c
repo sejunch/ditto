@@ -105,14 +105,52 @@ static bool in_trash(void) { return !strcmp(cwd, trash); }
 /* ---- places ---- */
 
 struct place { const char *name; char path[FO_PATH_MAX]; uint32_t colour; const char *glyph; };
-static struct place places[6];
+static struct place places[12];
 static int nplaces;
+
+/* The desktop's folders (다운로드, 문서...): where ~/.config/user-dirs.dirs
+ * puts them (xdg-user-dirs, which Firefox and GTK read too), else the
+ * Korean names; only those that are there. */
+static void add_user_dirs(void)
+{
+    static const struct { const char *key, *dflt, *glyph; uint32_t colour; } xdg[] = {
+        { "DOWNLOAD", "다운로드", "다", 0x16a34a }, { "DOCUMENTS", "문서", "문", 0x7c3aed },
+        { "PICTURES", "사진", "사", 0xdb2777 }, { "MUSIC", "음악", "음", 0xea580c },
+        { "VIDEOS", "동영상", "동", 0xdc2626 }, { "DESKTOP", "바탕화면", "바", 0x0d9488 },
+    };
+    char conf[FO_PATH_MAX + 32], line[FO_PATH_MAX];
+    snprintf(conf, sizeof conf, "%s/.config/user-dirs.dirs", home);
+    for (size_t i = 0; i < sizeof xdg / sizeof xdg[0]; i++) {
+        char path[2 * FO_PATH_MAX + 2];
+        snprintf(path, sizeof path, "%s/%s", home, xdg[i].dflt);
+        FILE *f = fopen(conf, "r");
+        char want[64];
+        snprintf(want, sizeof want, "XDG_%s_DIR=\"", xdg[i].key);
+        while (f && fgets(line, sizeof line, f)) {
+            if (strncmp(line, want, strlen(want))) continue;
+            char *v = line + strlen(want), *end = strchr(v, '"');
+            if (end) *end = 0;
+            if (!strncmp(v, "$HOME/", 6)) snprintf(path, sizeof path, "%s/%s", home, v + 6);
+            else if (v[0] == '/') snprintf(path, sizeof path, "%s", v);
+        }
+        if (f) fclose(f);
+        struct stat st;
+        size_t hl = strlen(home);
+        if (strlen(path) >= FO_PATH_MAX || stat(path, &st) || !S_ISDIR(st.st_mode) || !strcmp(path, home) ||
+            (!strncmp(path, home, hl) && !strcmp(path + hl, "/"))) continue;
+        struct place *p = &places[nplaces++];
+        *p = (struct place){ NULL, "", xdg[i].colour, xdg[i].glyph };
+        memcpy(p->path, path, strlen(path) + 1);
+        p->name = strrchr(p->path, '/') + 1;      /* the folder's own name */
+    }
+}
 
 static void set_places(void)
 {
     nplaces = 0;
     places[nplaces++] = (struct place){ "홈", "", 0x2563eb, "집" };
     snprintf(places[0].path, FO_PATH_MAX, "%s", home);
+    add_user_dirs();
     places[nplaces++] = (struct place){ "컴퓨터 전체", "/", 0x4b5563, "/" };
     places[nplaces++] = (struct place){ "임시 파일", "/tmp", 0x0891b2, "임" };
     places[nplaces] = (struct place){ "휴지통", "", 0x6b7280, "휴" };
@@ -261,7 +299,7 @@ static void open_place(int i)
         mkdir(p, 0700);
     }
     go(places[i].path, true);
-    if (i == nplaces - 1) say(false, "지운 것을 되돌리려면 고르고 오른쪽 단추를 누르세요");
+    if (!strcmp(places[i].path, trash)) say(false, "지운 것을 되돌리려면 고르고 오른쪽 단추를 누르세요");
 }
 
 static void launch(const char *dir, const char *const argv[], const char *what)
@@ -661,7 +699,7 @@ static void draw_side(surface *s)
     for (int i = 0; i < nplaces; i++) {
         rect row = mkrect(6, BAR + 36 + i * 34, SIDE - 12, 30);
         bool here = !strcmp(cwd, places[i].path) ||
-                    (i != 1 && places[i].path[0] && !strncmp(cwd, places[i].path, strlen(places[i].path)) &&
+                    (strcmp(places[i].path, "/") && places[i].path[0] && !strncmp(cwd, places[i].path, strlen(places[i].path)) &&
                      cwd[strlen(places[i].path)] == '/');
         if (here) fill_round(s, row, 6, 0xFF000000 | UI_SELECT, CORNERS_ALL);
         fill_round(s, mkrect(row.x + 8, row.y + 5, 20, 20), 5, 0xFF000000 | places[i].colour, CORNERS_ALL);

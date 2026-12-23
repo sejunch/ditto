@@ -169,6 +169,14 @@ Ray-Tracing Support For VMs".
   apt의 꾸러미 캐시가 커지다 "Dynamic MMap ran out of room"으로 멈추던 것은 커널의 mremap이
   MAP_SHARED 매핑을 옮기지 못해서였습니다(이제 페이지 표 항목째 옮김, `user/tests/mremap.c`).
   캐시 시작 크기도 200MB로 두고(`98ditto-cache`), 32비트(i386) 꾸러미와 multiverse를 켰습니다.
+  *12월 23일 밤, 한 나무:* 디스크의 2번 파티션이 곧 Ditto의 루트(`/`)입니다(마왕님 결정, "아예
+  합치는건 안되?"). 부팅 이미지의 init이 그 파티션을 찾아 `pivot_root`로 `/`로 삼고(커널에
+  `mount --move`와 `pivot_root`를 넣음), Ditto의 시스템은 `/run/ditto/system`의 이미지에서
+  `/usr/lib/ditto`로 보입니다. 리눅스 프로그램은 chroot 없이 `/`에서 돌고, apt는 `/`에 바로 깔며,
+  `/etc`·홈·깐 것·설정이 다시 켜도 남습니다. 예전 디스크는 처음 켤 때 그대로 루트가 되고
+  (`/etc` 일부와 `/ditto`는 `/var/lib/ditto`에 남김), 디스크가 망가졌으면 이미지로 켜고 고치는 법을
+  알립니다. 홈은 `/home/user` 하나(다운로드·문서·사진·음악·동영상·바탕화면), 창 시스템의 앱은
+  그 사용자로, 셸은 fish입니다. `make check-root`, `make check-fish` ([filesystems.md](filesystems.md)).
 
 ## 장기 목표: 지금까지 나온 리눅스·윈도우 프로그램 전부 (12월 22일 마왕님 결정)
 

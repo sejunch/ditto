@@ -1,11 +1,14 @@
 /*
  * init.c: Ditto's PID 1.
  *
+ *   0. finds Ditto's root on the disk and makes it "/" (pivot_root), the
+ *      boot image it was started from staying at /run/ditto/system; or
+ *      keeps the image as the root (see "the root on the disk" below)
  *   1. names the machine from /etc/hostname
- *   2. shows the banner and /etc/motd
+ *   2. shows the banner and /etc/motd, and what became of the root
  *   3. runs /etc/rc, if there is one, and waits for it
- *   4. starts a login shell on the console in a session of its own, and
- *      starts a new one whenever it ends
+ *   4. starts root's login shell (/etc/passwd: fish) on the console in a
+ *      session of its own, and starts a new one whenever it ends
  *   5. collects every orphan that ends (they all become init's children)
  *   6. on SIGTERM or SIGINT reboots, on SIGUSR2 powers off, on SIGUSR1
  *      halts: it asks every process to end (SIGTERM), waits a little,
@@ -25,18 +28,30 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pwd.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
+#include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "../lib/ko.h"
+#include "rootsetup.h"
 
 #define TR(ko, en) (lang_is_korean() ? (ko) : (en))
 
+/* Ditto's own commands that must win first, then the Linux programs'
+ * (GNU's ls, grep...), then the rest of Ditto's (docs/filesystems.md). */
+#define DITTO_PATH "/usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin"
+
 static const char *console = "/dev/console";
+/* Ditto's shell (dsh), for the boot scripts */
+#define DSH "/usr/lib/ditto/bin/dsh"
 
 static volatile sig_atomic_t want;     /* 0, or RB_AUTOBOOT / RB_POWER_OFF / RB_HALT_SYSTEM */
 static volatile sig_atomic_t got_child;
@@ -131,6 +146,294 @@ static void take_console(void)
     if (fd > 2) close(fd);
 }
 
+
+/* ---- the root on the disk ---- */
+
+/*
+ * Stage one: the kernel starts this program from the initramfs, which is
+ * only the boot image.  Before anything else it looks for Ditto's root on
+ * a disk (partition 2 of a disk whose partition 1 is Ditto's boot
+ * partition, type 0xDA, holding a Ditto root or the old Linux programs'
+ * partition), checks it, mounts it, gets it ready (rootsetup.h) and makes
+ * it "/" with pivot_root; the image stays at /run/ditto/system.  Then the
+ * same process goes on as init in the new root: there is no second
+ * program to exec, so nothing on the disk can keep the machine from
+ * coming up.
+ *
+ * The kernel command line chooses: ditto.root=ram keeps the image as the
+ * root (as a live USB does, nothing kept), ditto.root=/dev/X takes that
+ * device (made ready even when it holds no Ditto root yet), and without
+ * it the first Ditto disk is used.  When the root is there but cannot be
+ * used (the file system is damaged, mounts read-only, or setting it up
+ * fails), Ditto comes up from the image and says how to recover.
+ */
+
+static char cmdline[2048];
+
+static void read_cmdline(void)
+{
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, cmdline, sizeof cmdline - 1);
+    close(fd);
+    if (n > 0) cmdline[n] = 0;
+    cmdline[strcspn(cmdline, "\n")] = 0;
+}
+
+/* The value of key=value on the command line, into buf; NULL if absent. */
+static const char *cmd_opt(const char *key, char *buf, size_t len)
+{
+    size_t kl = strlen(key);
+    for (const char *p = cmdline; *p;) {
+        while (*p == ' ') p++;
+        size_t wl = strcspn(p, " ");
+        if (wl > kl && strncmp(p, key, kl) == 0 && p[kl] == '=') {
+            snprintf(buf, len, "%.*s", (int)(wl - kl - 1), p + kl + 1);
+            return buf;
+        }
+        p += wl;
+    }
+    return NULL;
+}
+
+static char fallback[1024];     /* why the disk root was not used, for the console */
+static char root_dev[64];       /* the disk root's device, once it is "/" */
+
+static void set_fallback(const char *dev, const char *why)
+{
+    snprintf(fallback, sizeof fallback, "%s (%s)", why, dev);
+}
+
+/* Was the kernel started by Ditto's own loader (BIOS or UEFI)?  Then a
+ * Ditto disk is there, perhaps on USB still being found. */
+static bool from_ditto_disk(void)
+{
+    static char log[16384];
+    int n = klogctl(3, log, sizeof log - 1);
+    if (n <= 0) return false;
+    log[n] = 0;
+    return strstr(log, "boot: loader \"Ditto") != NULL;
+}
+
+/* A disk with Ditto's partition table: partition 1 of type 0xDA. */
+static bool ditto_disk(const char *dev)
+{
+    unsigned char b[512];
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = pread(fd, b, sizeof b, 0) == (ssize_t)sizeof b && b[510] == 0x55 && b[511] == 0xAA &&
+              b[446 + 4] == 0xDA && b[462 + 4] != 0;
+    close(fd);
+    return ok;
+}
+
+/* What file system a device holds, from its first bytes. */
+static const char *probe_fs(const char *dev)
+{
+    static unsigned char b[2048];
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    const char *t = NULL;
+    ssize_t n = pread(fd, b, sizeof b, 0);
+    if (n >= 2048 && b[1080] == 0x53 && b[1081] == 0xEF) {
+        unsigned incompat = b[1120] | b[1121] << 8 | b[1122] << 16 | (unsigned)b[1123] << 24;
+        unsigned compat = b[1116] | b[1117] << 8;
+        t = (incompat & 0x40) ? "ext4" : (compat & 4) ? "ext3" : "ext2";
+    } else if (n >= 512 && memcmp(b, "DITTOFS1", 8) == 0) {
+        t = "dittofs";
+    }
+    close(fd);
+    return t;
+}
+
+static int run_wait(char *const argv[])
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        child_reset();
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    int st;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+#define SYSROOT "/sysroot"
+
+/* Mount dev at /sysroot and get it ready.  false: not used (fallback
+ * says why, or it is empty when the device is simply not a Ditto root). */
+static bool try_root(const char *dev, bool chosen)
+{
+    const char *type = probe_fs(dev);
+    if (!type) {
+        if (chosen) set_fallback(dev, TR("디스크의 파일 시스템을 알아볼 수 없습니다", "unknown file system"));
+        return false;
+    }
+    if (strcmp(type, "dittofs") == 0) {
+        char *fsck[] = { "/sbin/fsck.dittofs", (char *)dev, NULL };
+        int st = run_wait(fsck);
+        if (st >= 4) {
+            set_fallback(dev, TR("파일 시스템 검사(fsck.dittofs)가 고치지 못한 문제가 있습니다",
+                                 "fsck.dittofs left errors"));
+            return false;
+        }
+    }
+    mkdir(SYSROOT, 0755);
+    if (mount(dev, SYSROOT, type, 0, NULL) < 0) {
+        char why[256];
+        snprintf(why, sizeof why, TR("디스크를 붙이지 못했습니다: %s", "cannot mount: %s"), ko_strerror(errno));
+        set_fallback(dev, why);
+        return false;
+    }
+    if (!chosen && !rs_is_root(SYSROOT)) {
+        umount(SYSROOT);
+        return false;               /* a disk of someone else's */
+    }
+    struct statvfs sv;
+    if (statvfs(SYSROOT, &sv) == 0 && (sv.f_flag & ST_RDONLY)) {
+        umount(SYSROOT);
+        set_fallback(dev, TR("파일 시스템에 손상이나 고칠 것이 있어 읽기 전용으로만 붙습니다",
+                             "the file system only mounts read-only (it needs checking)"));
+        return false;
+    }
+    if (rs_setup(SYSROOT, "") < 0) {
+        sync();
+        umount(SYSROOT);
+        set_fallback(dev, TR("디스크를 루트로 준비하지 못했습니다", "could not set the disk up as the root"));
+        return false;
+    }
+    return true;
+}
+
+/* /sysroot becomes "/", the image /run/ditto/system. */
+static bool switch_root(void)
+{
+    mkdir(SYSROOT "/run", 0755);
+    mkdir(SYSROOT "/tmp", 01777);
+    mkdir(SYSROOT "/dev", 0755);
+    mkdir(SYSROOT "/proc", 0555);
+    if (mount("tmpfs", SYSROOT "/run", "tmpfs", 0, NULL) < 0) return false;
+    chmod(SYSROOT "/run", 0755);
+    mkdir(SYSROOT "/run/ditto", 0755);
+    mkdir(SYSROOT "/run/ditto/system", 0755);
+    /* /tmp in memory, as on Linux: sockets and leftovers start afresh */
+    if (mount("tmpfs", SYSROOT "/tmp", "tmpfs", 0, NULL) == 0) chmod(SYSROOT "/tmp", 01777);
+    if (mount("/dev", SYSROOT "/dev", NULL, MS_MOVE, NULL) < 0) goto undo;
+    if (mount("/proc", SYSROOT "/proc", NULL, MS_MOVE, NULL) < 0) {
+        mount(SYSROOT "/dev", "/dev", NULL, MS_MOVE, NULL);
+        goto undo;
+    }
+    if (chdir(SYSROOT) < 0 || syscall(SYS_pivot_root, ".", "run/ditto/system") < 0) {
+        int e = errno;
+        if (chdir("/")) {}
+        mount(SYSROOT "/proc", "/proc", NULL, MS_MOVE, NULL);
+        mount(SYSROOT "/dev", "/dev", NULL, MS_MOVE, NULL);
+        errno = e;
+        goto undo;
+    }
+    if (chdir("/")) {}
+    return true;
+undo:
+    say("init: %s: %s\n", TR("루트를 바꾸지 못했습니다", "cannot switch the root"), ko_strerror(errno));
+    umount(SYSROOT "/tmp");
+    umount(SYSROOT "/run");
+    return false;
+}
+
+static void find_root(void)
+{
+    char want[64];
+    if (!cmd_opt("ditto.root", want, sizeof want)) strcpy(want, "auto");
+    if (strcmp(want, "ram") == 0) return;
+    bool ok = false;
+    char dev[64] = "";
+    if (strncmp(want, "/dev/", 5) == 0) {
+        snprintf(dev, sizeof dev, "%s", want);
+        for (int i = 0; i < 50 && access(dev, F_OK) < 0; i++) usleep(100000);
+        ok = try_root(dev, true);
+    } else {
+        static const char *const disks[] = { "vda", "sda", "nvme0n1", "sdb", "sdc", "sdd", "nvme1n1",
+                                             "vdb", "vdc", "vdd", NULL };
+        bool wait = from_ditto_disk();
+        for (int round = 0; round < (wait ? 30 : 1) && !ok && !fallback[0]; round++) {
+            bool any = false;
+            for (int i = 0; disks[i] && !ok && !fallback[0]; i++) {
+                char d[32];
+                snprintf(d, sizeof d, "/dev/%s", disks[i]);
+                if (!ditto_disk(d)) continue;
+                any = true;
+                snprintf(dev, sizeof dev, "%s%s2", d, strncmp(disks[i], "nvme", 4) ? "" : "p");
+                if (access(dev, F_OK) == 0) ok = try_root(dev, false);
+            }
+            if (any || ok) break;
+            usleep(100000);         /* a USB stick may still be on its way */
+        }
+    }
+    if (ok && switch_root()) {
+        snprintf(root_dev, sizeof root_dev, "%s", dev);
+        return;
+    }
+    if (ok) {
+        sync();
+        umount(SYSROOT);
+        set_fallback(dev, TR("루트를 바꾸지 못했습니다", "pivot_root failed"));
+    }
+}
+
+/* What every boot needs, on either root: /run's folders, the user's home. */
+static void prepare_run(void)
+{
+    mkdir("/run", 0755);
+    mkdir("/run/ditto", 0755);
+    mkdir("/run/lock", 01777);
+    chmod("/run/lock", 01777);
+    mkdir("/run/user", 0755);
+    struct passwd *pw = getpwuid(RS_UID);
+    if (mkdir("/run/user/1000", 0700) == 0 && pw) { if (chown("/run/user/1000", RS_UID, pw->pw_gid)) {} }
+    if (pw && !root_dev[0] && pw->pw_dir[0] == '/') {
+        /* on the image root too, so the desktop works the same */
+        rs_root = "";
+        rs_home(pw->pw_dir);
+    }
+    if (root_dev[0]) {
+        FILE *f = fopen("/run/ditto/root", "w");
+        if (f) {
+            fprintf(f, "%s\n", root_dev);
+            fclose(f);
+        }
+    }
+}
+
+static void tell_root(void)
+{
+    if (rs_notes[0]) say("%s", rs_notes);
+    if (root_dev[0]) {
+        say(TR("루트: %s (바꾼 것은 다시 켜도 남습니다)\n", "root: %s (changes are kept)\n"), root_dev);
+        return;
+    }
+    if (!fallback[0]) return;
+    say("\n\033[1;33m%s\033[0m\n  %s\n", TR("디스크의 루트를 쓰지 못해 메모리에서 켰습니다. 지금 바꾸는 것은 끄면 사라집니다.",
+                                             "The root on the disk could not be used; Ditto runs from memory, and changes are lost at power-off."),
+        fallback);
+    say("%s", TR("고치는 법:\n"
+                 "  1. 그냥 다시 켜 보세요 (reboot). 한 번 멈췄던 것이면 대개 됩니다.\n"
+                 "  2. 디스크는 그대로입니다. 지금 읽어 보려면: mkdir /mnt/disk && mount -r 장치 /mnt/disk\n"
+                 "  3. ext4라면 리눅스(다른 컴퓨터나 라이브 USB)에서 e2fsck -f 장치 로 고친 뒤 다시 켭니다.\n"
+                 "  4. 부트로더에서 E를 눌러 ditto.root=ram 을 넣으면 일부러 메모리로만 켭니다.\n",
+                 "To recover:\n"
+                 "  1. Reboot; a one-off failure usually goes away.\n"
+                 "  2. The disk is untouched; to read it: mkdir /mnt/disk && mount -r DEVICE /mnt/disk\n"
+                 "  3. For ext4, run e2fsck -f DEVICE from Linux (another computer or a live USB).\n"
+                 "  4. Press E in the boot loader and add ditto.root=ram to boot from memory on purpose.\n"));
+    FILE *f = fopen("/run/ditto/fallback", "w");
+    if (f) {
+        fprintf(f, "%s\n", fallback);
+        fclose(f);
+    }
+}
+
 /* Run /etc/rc and wait for it (orphans it leaves are reaped later). */
 static void run_rc(void)
 {
@@ -140,6 +443,8 @@ static void run_rc(void)
     if (pid == 0) {
         child_reset();
         take_console();
+        /* Ditto's own shell, also where /bin/sh is a Linux one (dash) */
+        if (access(DSH, X_OK) == 0) execl(DSH, "sh", "/etc/rc", (char *)NULL);
         execl("/bin/sh", "sh", "/etc/rc", (char *)NULL);
         _exit(127);
     }
@@ -163,16 +468,28 @@ static pid_t start_shell(void)
     take_console();
     /* the user's terminal job control: the shell is in the foreground */
     tcsetpgrp(0, getpid());
-    setenv("HOME", "/root", 1);
+    /* root's login shell from /etc/passwd (fish), unless the command line
+       names one (ditto.shell=, for the tests); /bin/sh when it is missing */
+    char want[256];
+    const char *shell = cmd_opt("ditto.shell", want, sizeof want);
+    struct passwd *pw = getpwuid(0);
+    if (!shell && pw && pw->pw_shell && pw->pw_shell[0] == '/') shell = pw->pw_shell;
+    if (!shell || access(shell, X_OK) < 0) shell = "/bin/sh";
+    const char *home = pw && pw->pw_dir && pw->pw_dir[0] == '/' ? pw->pw_dir : "/root";
+    setenv("HOME", home, 1);
     setenv("USER", "root", 1);
     setenv("LOGNAME", "root", 1);
-    setenv("SHELL", "/bin/sh", 1);
-    if (chdir("/root") < 0 && chdir("/") < 0) _exit(1);
+    setenv("SHELL", shell, 1);
+    if (chdir(home) < 0 && chdir("/") < 0) _exit(1);
     char cwd[256];
     setenv("PWD", getcwd(cwd, sizeof cwd) ? cwd : "/", 1);
     /* a leading '-' makes it a login shell: /etc/profile, ~/.profile */
+    char argv0[64];
+    const char *base = strrchr(shell, '/');
+    snprintf(argv0, sizeof argv0, "-%s", base ? base + 1 : shell);
+    execl(shell, argv0, (char *)NULL);
+    say("init: %s: %s\n", shell, ko_strerror(errno));
     execl("/bin/sh", "-sh", (char *)NULL);
-    say("init: /bin/sh: %s\n", ko_strerror(errno));
     _exit(127);
 }
 
@@ -225,6 +542,9 @@ static __attribute__((noreturn)) void shut_down(int how, sigset_t *wait_mask)
     }
     (void)wait_mask;
     sync();
+    /* the disk root: written out and marked cleanly unmounted */
+    if (root_dev[0] && mount("none", "/", NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0)
+        say("init: / %s: %s\n", TR("읽기 전용으로 바꾸지 못했습니다", "cannot remount read-only"), ko_strerror(errno));
     reboot(how);
     say("init: reboot: %s\n", ko_strerror(errno));
     for (;;) pause();
@@ -272,10 +592,15 @@ int main(int argc, char **argv)
     signal(SIGTTIN, SIG_IGN);
 
     umask(022);
-    setenv("PATH", "/bin:/sbin:/usr/bin", 1);
+    setenv("PATH", DITTO_PATH, 1);
+    if (!getenv("TERM")) setenv("TERM", "linux", 1);
+    read_cmdline();
+    find_root();
     mkdir("/root", 0700);
+    prepare_run();
     set_hostname();
     banner();
+    tell_root();
     run_rc();
 
     pid_t shell = -1;

@@ -2,12 +2,12 @@
 # linux-user setup|name|rename 새이름 디스크: 리눅스 프로그램을 돌리는 사용자.
 #
 # Linux programs run as an ordinary user, uid 1000, as on a Linux desktop
-# (Steam will not run as root at all).  The account lives on the Linux
-# programs' disk, which keeps it across boots: /etc/passwd, /etc/group and
-# /etc/shadow there, a home in /home, the runtime directory /run/user/1000
-# (made anew each boot), and sudo without a password should sudo be
-# installed.  Its name is "user" until the owner picks one (`user rename`);
-# Ditto's own /etc/passwd learns it too, so `ls -l` shows it.
+# (Steam will not run as root at all), and the desktop's apps run as it
+# too (one tree: Ditto's /etc is the Linux programs'): /etc/passwd,
+# /etc/group and /etc/shadow, a home in /home, the runtime directory
+# /run/user/1000 (made anew each boot), and sudo without a password should
+# sudo be installed.  Its name is "user" until the owner picks one
+# (`user rename`).  The disk is "/" now; the argument stays for older callers.
 #   setup  디스크          make the account, or fill in what an older disk lacks
 #   name   디스크          print its name (nothing when there is none)
 #   rename 새이름 디스크   give it another name (and its home and group)
@@ -18,6 +18,8 @@ if [ "$cmd" = rename ]; then
     shift
 fi
 R=$1
+[ "$R" = / ] && R=
+NOTE=$R/var/lib/ditto/notes/user-1
 P=$R/etc/passwd
 G=$R/etc/group
 S=$R/etc/shadow
@@ -38,21 +40,6 @@ member() {
     fi
 }
 
-# Ditto's own /etc (in memory, from the boot image) gets the same name.
-ditto_etc() {
-    if ! grep -q "^$1:x:$UID_:" /etc/passwd 2>/dev/null; then
-        grep -v "^[^:]*:[^:]*:$UID_:" /etc/passwd > /tmp/.passwd.$$ 2>/dev/null
-        echo "$1:x:$UID_:$UID_:Ditto user:/.linux/home/$1:/bin/sh" >> /tmp/.passwd.$$
-        cat /tmp/.passwd.$$ > /etc/passwd
-        rm -f /tmp/.passwd.$$
-    fi
-    if ! grep -q "^$1:x:$UID_:" /etc/group 2>/dev/null; then
-        grep -v "^[^:]*:[^:]*:$UID_:" /etc/group > /tmp/.group.$$ 2>/dev/null
-        echo "$1:x:$UID_:" >> /tmp/.group.$$
-        cat /tmp/.group.$$ > /etc/group
-        rm -f /tmp/.group.$$
-    fi
-}
 
 runtime_dir() {
     if [ ! -d "$R/run/user/$UID_" ]; then
@@ -67,15 +54,16 @@ name)
     name_of ;;
 setup)
     U=$(name_of)
-    if [ -n "$U" ] && [ -e "$R/ditto/user-1" ]; then
+    if [ -n "$U" ] && { [ -e "$NOTE" ] || [ -e "$R/var/lib/ditto/legacy/user-1" ]; }; then
         runtime_dir
-        ditto_etc "$U"
         exit 0
     fi
     if [ -z "$U" ]; then
         U=user
         grep -q "^$U:" "$P" && U=ditto
-        echo "$U:x:$UID_:$UID_:Ditto user:/home/$U:/bin/bash" >> "$P"
+        sh=/bin/bash
+        [ -x "$R/usr/bin/fish" ] && sh=/usr/bin/fish
+        echo "$U:x:$UID_:$UID_:Ditto user:/home/$U:$sh" >> "$P"
     fi
     # The groups Linux programs look for, with Ubuntu's numbers (input and
     # render as Ditto's kernel gives its device nodes).
@@ -107,8 +95,8 @@ setup)
         chmod 440 "$R/etc/sudoers.d/ditto-user"
     fi
     runtime_dir
-    ditto_etc "$U"
-    : > "$R/ditto/user-1" ;;
+    mkdir -p "${NOTE%/*}"
+    : > "$NOTE" ;;
 rename)
     U=$(name_of)
     case "$new" in
@@ -128,7 +116,6 @@ rename)
     sed -i -E "s/^([^:]*:[^:]*:[0-9]*:)(.*,)?$U(,.*)?\$/\\1\\2$new\\3/" "$G"
     [ -d "$R/home/$U" ] && mv "$R/home/$U" "$R/home/$new"
     [ -e "$R/etc/sudoers.d/ditto-user" ] && echo "$new ALL=(ALL:ALL) NOPASSWD: ALL" > "$R/etc/sudoers.d/ditto-user"
-    ditto_etc "$new"
     echo "user: 이제 $new입니다" ;;
 *)
     echo "쓰는 법: linux-user setup|name|rename 새이름 디스크" >&2

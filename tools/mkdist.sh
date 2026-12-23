@@ -149,8 +149,15 @@ linux_disk() {
             --data "$img" -o "$full"
     fi
     rm -f "$img"
-    # one Ditto disk now: the old separate pieces go
-    for old in linux.img linux.qcow2 ditto.img ditto.qcow2 ditto-usb.img.xz; do rm -f "$out/$old"; done
+    # One Ditto disk now: the old separate pieces go.  A ditto.qcow2 that
+    # was used holds the owner's root (everything installed and saved):
+    # it is kept under another name, never deleted.
+    if [ -f "$out/ditto.qcow2" ]; then
+        kept=ditto-$(date +%Y%m%d-%H%M%S).qcow2
+        mv "$out/ditto.qcow2" "$out/$kept"
+        echo "mkdist: 쓰던 ditto.qcow2는 $kept로 남겨 두었습니다 (그 안의 파일과 깐 프로그램이 그대로 있습니다)"
+    fi
+    for old in linux.img linux.qcow2 ditto.img ditto-usb.img.xz; do rm -f "$out/$old"; done
     qemu-img convert -c -O qcow2 "$full" "$out/ditto.qcow2"
     echo "mkdist: ditto.qcow2 $(mb "$out/ditto.qcow2") MB"
     xz -T0 -6 -c "$full" > "$out/ditto-usb.img.xz"

@@ -1,0 +1,11 @@
+/bin/sh
+/usr/bin/sh
+/bin/bash
+/usr/bin/bash
+/bin/dash
+/usr/bin/dash
+/bin/fish
+/usr/bin/fish
+/bin/dsh
+/usr/bin/dsh
+/usr/lib/ditto/bin/dsh

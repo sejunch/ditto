@@ -11,6 +11,9 @@
 #               UEFI=/경로/OVMF.fd (우분투: sudo apt install ovmf)
 #   TABLET=0    USB 태블릿을 빼고 PS/2 마우스만 씁니다. 기본은 USB 태블릿이라
 #               마우스가 QEMU 창에 잡히지 않고 그대로 드나듭니다.
+#   KERNEL=1    디스크의 부트로더 대신 이 폴더의 ditto.bin과 ditto-initramfs.cpio로
+#               켭니다. 새로 빌드한 Ditto를 쓰던 ditto.qcow2(그 안의 루트)로 켤 때.
+#               APPEND=...로 커널 명령줄 (예: APPEND=ditto.root=ram)
 #
 # ditto.qcow2(리눅스 프로그램이 든 Ditto 디스크)는 pkg install로 깐 것이 남도록
 # 바뀐 대로 저장합니다. 처음 상태로 돌리려면 꾸러미의 ditto.qcow2를 다시 복사하면
@@ -28,6 +31,13 @@ else
     disk=file=ditto.img,format=raw,if=virtio,snapshot=on
 fi
 set -- -m "${MEM:-2048M}" -smp "${CPUS:-4}" -no-reboot -drive $disk
+if [ -n "$KERNEL" ]; then
+    if [ ! -f ditto.bin ] || [ ! -f ditto-initramfs.cpio ]; then
+        echo "KERNEL=1: 이 폴더에 ditto.bin과 ditto-initramfs.cpio가 있어야 합니다." >&2
+        exit 1
+    fi
+    set -- "$@" -kernel ditto.bin -initrd ditto-initramfs.cpio -append "${APPEND:-}"
+fi
 # more disks, in this order: GLQuake is /dev/vdb, Quake III /dev/vdc
 for g in quake q3; do
     if [ -f $g.qcow2 ]; then set -- "$@" -drive file=$g.qcow2,format=qcow2,if=virtio,snapshot=on

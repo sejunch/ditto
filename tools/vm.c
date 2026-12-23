@@ -257,7 +257,9 @@ bool ditto_boot(struct vm *vm, const struct ditto_opts *o)
     argv_add(&a, "-initrd");
     argv_add(&a, o->initrd);
     argv_add(&a, "-append");
-    argv_add(&a, o->append ? o->append : "console=ttyS0");
+    /* Ditto's shell on the console, whatever root's login shell is (the
+       commands below are sh's): ditto.shell, user/sbin/init.c */
+    argv_add(&a, o->append ? o->append : "console=ttyS0 ditto.shell=/usr/lib/ditto/bin/dsh");
     const char *fixed[] = {"-display", "none", "-serial", "stdio", "-monitor", "none"};
     for (int i = 0; i < 6; i++) argv_add(&a, fixed[i]);
     const char *cpu = getenv("DITTO_CPU");         /* a CPU model, e.g. max (FSGSBASE, SMAP) */

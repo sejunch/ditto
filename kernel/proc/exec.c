@@ -166,7 +166,7 @@ static int bprm_copy_vec(struct bprm *b, char *const *vec, bool user, int *count
 }
 
 /* Windows programs (PE files) run under this loader; see user/w64. */
-#define WINRUN_PATH "/bin/winrun"
+#define WINRUN_PATH "/usr/lib/ditto/bin/winrun"     /* the boot image's, on any root */
 
 /* Replace argv[0] with the interpreter line: interp [arg] path argv[1..]. */
 static int bprm_shebang(struct bprm *b, const char *interp, const char *arg, const char *path)
@@ -660,7 +660,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
         }
         if (depth < SHEBANG_DEPTH && strcmp(path, WINRUN_PATH) != 0 && is_pe(exe->file, head, n)) {
             /* A Windows program (PE): run it under winrun, as if it began
-             * with "#!/bin/winrun".  An ordinary file that happens to start
+             * with "#!/usr/lib/ditto/bin/winrun".  An ordinary file that happens to start
              * with "MZ" stays ENOEXEC. */
             if ((r = bprm_shebang(b, WINRUN_PATH, NULL, path))) goto out;
             strlcpy(path, WINRUN_PATH, sizeof path);

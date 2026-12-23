@@ -1,17 +1,15 @@
 #!/bin/sh
-# firefox [--x] [주소...]: Firefox를 Ditto 창에 띄웁니다.
-# 기본은 X 서버 없이 Wayland(dwl)로, --x는 예전처럼 X 서버(Xvfb) 화면 창으로.
-R=$(sh /lib/ditto/linux-disk)
-if [ -z "$R" ]; then
-    echo "firefox: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
-    exit 1
-fi
-if [ ! -x $R/opt/firefox/firefox ]; then
+# firefox [주소...]: Firefox를 Ditto 창에 띄웁니다. X 서버 없이 Wayland(dwl)로, 데스크톱의
+# 사용자로 돌고, 받은 파일은 그 사용자의 다운로드 폴더(~/다운로드)에 들어갑니다.
+FF=/opt/firefox/firefox
+[ -x $FF ] || FF=/usr/bin/firefox
+if [ ! -x $FF ]; then
     echo "firefox: 이 디스크에는 Firefox가 없습니다." >&2
     exit 1
 fi
-if [ "$1" = "--x" ] || [ ! -e $R/ditto/wl.sh ]; then
-    [ "$1" = "--x" ] && shift
-    exec sh $R/ditto/x.sh firefox "$@"
+if [ ! -S /tmp/dwin.sock ]; then
+    echo "firefox: 창 시스템이 아직 없습니다. dwin을 먼저 켜세요." >&2
+    exit 1
 fi
-exec sh $R/ditto/wl.sh firefox "$@"
+sh /lib/ditto/linux-run --gui $FF "$@" || exit 1
+echo "firefox 실행 중"

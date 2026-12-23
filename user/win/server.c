@@ -38,7 +38,9 @@
 #include <linux/fb.h>
 #include <linux/kd.h>
 #include <lib/hangul.h>
+#include <grp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -409,7 +411,8 @@ static const struct app apps[] = {
     { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint", NULL, NULL },
     { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles", NULL, NULL },
     { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit", NULL, NULL },
-    { "Firefox", "firefox 파이어폭스 웹 브라우저 browser 인터넷 internet web", "웹", 0xea580c, "/bin/firefox", NULL, NULL },
+    { "Firefox", "firefox 파이어폭스 웹 브라우저 browser 인터넷 internet web", "웹", 0xea580c,
+      "/usr/lib/ditto/bin/firefox", NULL, NULL },   /* Ditto's, not the Linux /usr/bin/firefox it starts */
     { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave", NULL, NULL },
     { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe", NULL, NULL },
     { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe", NULL, NULL },
@@ -417,12 +420,12 @@ static const struct app apps[] = {
 };
 #define NSTATIC ((int)(sizeof apps / sizeof apps[0]))
 
-/* Linux programs installed with pkg: their .desktop files on the Linux
- * programs' partition (rootfs/lib/ditto/linux-disk), read each time the
- * launcher opens, run through /lib/ditto/linux-app. */
+/* Linux programs installed with pkg: their .desktop files, where Linux
+ * keeps them (one tree: the root on the disk is theirs too), read each
+ * time the launcher opens, run through /lib/ditto/linux-app. */
 #define MAX_LINUX_APPS 64
 #define NAPPS (NSTATIC + MAX_LINUX_APPS)
-#define LINUX_ROOT "/.linux"
+#define LINUX_ROOT ""
 static struct app linux_apps[MAX_LINUX_APPS];
 static char linux_text[MAX_LINUX_APPS][4][256];   /* name, keys, icon, exec */
 static int nlinux;
@@ -1499,6 +1502,28 @@ static void focus_next(void)
     damage_add(mkrect(0, H - BAR_H, W, BAR_H));
 }
 
+#define DSH "/usr/lib/ditto/bin/dsh"
+
+/* The apps run as the desktop's user (uid 1000, /home/user), as on a
+ * Linux desktop; dwin itself stays root, for the screen and the input.
+ * DWIN_USER=root keeps them root. */
+static void become_user(void)
+{
+    const char *want = getenv("DWIN_USER");
+    if (geteuid() != 0 || (want && !strcmp(want, "root"))) return;
+    struct passwd *pw = getpwuid(1000);
+    if (!pw) return;
+    if (initgroups(pw->pw_name, pw->pw_gid) < 0 || setgid(pw->pw_gid) < 0 || setuid(pw->pw_uid) < 0) _exit(126);
+    setenv("HOME", pw->pw_dir, 1);
+    setenv("USER", pw->pw_name, 1);
+    setenv("LOGNAME", pw->pw_name, 1);
+    setenv("SHELL", pw->pw_shell && pw->pw_shell[0] ? pw->pw_shell : "/bin/sh", 1);
+    setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1);
+    /* PWD too: a shell shows it as the folder it is in */
+    if (chdir(pw->pw_dir) == 0) setenv("PWD", pw->pw_dir, 1);
+    else if (chdir("/") == 0) setenv("PWD", "/", 1);
+}
+
 static void launch(const char *program, const char *arg1, const char *arg2)
 {
     pid_t p = fork();
@@ -1512,6 +1537,8 @@ static void launch(const char *program, const char *arg1, const char *arg2)
          * it gets no exit status from its own children (Xvfb then thinks
          * its keymap compiler failed). */
         signal(SIGCHLD, SIG_DFL);
+        become_user();
+        if (arg1 && access(DSH, X_OK) == 0) execl(DSH, "sh", program, arg1, arg2, (char *)NULL);
         if (arg1) execl("/bin/sh", "sh", program, arg1, arg2, (char *)NULL);
         else execl(program, program, (char *)NULL);
         _exit(127);
@@ -2061,6 +2088,7 @@ static void open_socket(void)
     if (probe >= 0) close(probe);
     unlink(path);
     if (bind(listen_fd, (struct sockaddr *)&a, sizeof a) < 0) die(path);
+    chmod(path, 0666);                  /* the apps run as the desktop's user */
     if (listen(listen_fd, 16) < 0) die("listen");
 }
 

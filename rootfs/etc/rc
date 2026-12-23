@@ -8,3 +8,14 @@ for dev in $(ifconfig -l); do
         *) dhcp -q -t 5 "$dev" ;;
     esac
 done
+
+# Linux programs on the root (one tree, user/sbin/rootsetup.h): the
+# desktop's user and the disk's one-time fixes (rootfs/lib/ditto/linux-enter).
+if sh /lib/ditto/linux-disk > /dev/null 2>&1; then
+    sh /lib/ditto/linux-enter / > /dev/null 2>&1
+    # fish is the login shell; a disk from before it gets it from the
+    # network, once, in the background (rootfs/lib/ditto/get-fish)
+    if [ ! -x /usr/bin/fish ] && [ -x /usr/bin/apt-get ] && [ ! -e /var/lib/ditto/notes/fish-1 ]; then
+        sh /lib/ditto/get-fish > /var/log/ditto-get-fish.log 2>&1 &
+    fi
+fi

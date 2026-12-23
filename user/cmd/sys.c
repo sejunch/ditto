@@ -746,11 +746,13 @@ static int read_mounts(struct mnt **out)
     return n;
 }
 
-/* Mounts under a directory whose name starts with a dot, like the disk of
- * Linux programs at /.linux (rootfs/lib/ditto/linux-disk), are Ditto's own
- * business: left out of the lists below unless asked for by path. */
+/* Mounts under a directory whose name starts with a dot, and the boot
+ * image at /run/ditto/system once the disk is the root (user/sbin/init.c),
+ * are Ditto's own business: left out of the lists below unless asked for
+ * by path. */
 static bool hidden_mount(const char *dir)
 {
+    if (!strncmp(dir, "/run/ditto/", 11)) return true;
     return dir[0] == '/' && dir[1] == '.' && dir[2] != 0 && dir[2] != '.';
 }
 
@@ -808,9 +810,10 @@ static int mount_main(int argc, char **argv)
     const char *type = NULL, *opts = "";
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "--bind") == 0 || strcmp(argv[i], "--rbind") == 0) argv[i] = "-B";
-    bool bind = false;
+        else if (strcmp(argv[i], "--move") == 0) argv[i] = "-M";
+    bool bind = false, move = false;
     struct opts o;
-    opts_init(&o, argc, argv, "t:o:rwaB");
+    opts_init(&o, argc, argv, "t:o:rwaBM");
     int ch;
     bool ro = false;
     while ((ch = next_opt(&o)) != -1) {
@@ -821,6 +824,7 @@ static int mount_main(int argc, char **argv)
         case 'w': ro = false; break;
         case 'a': return 0;     /* no /etc/fstab yet */
         case 'B': bind = true; break;
+        case 'M': move = true; break;
         default: usage();
         }
     }
@@ -844,7 +848,8 @@ static int mount_main(int argc, char **argv)
     unsigned long fl = mount_flags(opts, data, sizeof data);
     if (ro) fl |= MS_RDONLY;
     if (bind) fl |= MS_BIND;
-    if (!type && (fl & (MS_BIND | MS_REMOUNT))) type = "none";
+    if (move) fl |= MS_MOVE;
+    if (!type && (fl & (MS_BIND | MS_MOVE | MS_REMOUNT))) type = "none";
     if (!type || strcmp(type, "auto") == 0) {
         /* well known names need no -t; a disk says what it holds */
         if (strcmp(src, "proc") == 0 || strcmp(src, "tmpfs") == 0 || strcmp(src, "ramfs") == 0 ||

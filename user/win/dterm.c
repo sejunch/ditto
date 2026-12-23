@@ -8,7 +8,7 @@
  * on the console.  Resizing the window changes the terminal's size and
  * tells the program (TIOCSWINSZ, which sends SIGWINCH).
  *
- * usage: dterm [PROGRAM [ARG]...]          default /bin/dsh
+ * usage: dterm [PROGRAM [ARG]...]   default: the login shell of /etc/passwd
  *
  * SPDX-License-Identifier: MIT
  */
@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,8 @@ static struct term term;
 static struct cell *grid;
 static int master = -1;
 static pid_t child;
+static bool login_shell;         /* the shell from /etc/passwd: started as "-fish" */
+#define DSH "/usr/lib/ditto/bin/dsh"
 static bool focused = true;
 static rect dirty;              /* in the picture; flushed after each batch */
 static int cur_x = -1, cur_y, cur_w;    /* where the cursor is drawn */
@@ -188,6 +191,16 @@ static void spawn(char **argv)
         setenv("TERM", "linux", 1);
         unsetenv("DWIN_SOCKET_FD");
         signal(SIGPIPE, SIG_DFL);
+        if (login_shell) {
+            /* "-fish": a login shell, as a console or ssh starts it */
+            static char dash[256];
+            const char *b = strrchr(argv[0], '/');
+            snprintf(dash, sizeof dash, "-%s", b ? b + 1 : argv[0]);
+            const char *path = argv[0];
+            argv[0] = dash;
+            execv(path, argv);
+            argv[0] = (char *)path;
+        }
         execv(argv[0], argv);
         fprintf(stderr, "dterm: %s: %s\n", argv[0], strerror(errno));
         _exit(127);
@@ -265,10 +278,20 @@ static void reap(void)
 
 int main(int argc, char **argv)
 {
-    char *dflt[] = { "/bin/dsh", NULL };
+    /* the user's login shell from /etc/passwd (fish), started as a login
+       shell; Ditto's dsh when it is missing */
+    static char shell[256];
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_shell && pw->pw_shell[0] == '/' && access(pw->pw_shell, X_OK) == 0)
+        snprintf(shell, sizeof shell, "%s", pw->pw_shell);
+    else
+        snprintf(shell, sizeof shell, "%s", access(DSH, X_OK) == 0 ? DSH : "/bin/dsh");
+    char *dflt[] = { shell, NULL };
     char **prog = argc > 1 ? argv + 1 : dflt;
+    login_shell = argc <= 1;
     if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
-        printf("사용법: dterm [프로그램 [인자]...]\n창 안의 터미널입니다. 프로그램을 주지 않으면 셸(/bin/dsh)을 띄웁니다.\n");
+        printf("사용법: dterm [프로그램 [인자]...]\n창 안의 터미널입니다. 프로그램을 주지 않으면 "
+               "사용자의 로그인 셸(/etc/passwd에 적힌 것, 보통 fish)을 띄웁니다.\n");
         return 0;
     }
     if (dw_connect() < 0) {

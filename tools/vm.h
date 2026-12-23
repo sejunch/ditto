@@ -67,7 +67,7 @@ void vm_close(struct vm *vm);
 struct ditto_opts {
     const char *kernel, *initrd;
     const char *mem;            /* "1024M" when NULL */
-    const char *append;         /* "console=ttyS0" when NULL */
+    const char *append;         /* "console=ttyS0 ditto.shell=/usr/lib/ditto/bin/dsh" when NULL */
     const char *const *disks;   /* raw virtio disks, NULL-terminated */
     const char *const *drives;  /* raw -drive specs, e.g. fat:rw:16:DIR */
     const char *const *extra;   /* more QEMU options */

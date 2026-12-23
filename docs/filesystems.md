@@ -74,6 +74,94 @@ AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만�
 시험은 그것을 잡지 못합니다. 윈도우나 리눅스가 만든 실제 디스크로는 아직
 확인하지 못했습니다. ext4는 호스트의 진짜 e2fsprogs로 만들고 검사했습니다.
 
+## Ditto의 루트: 디스크 위의 한 나무
+
+Ditto를 디스크로 켜면 바꾼 것이 모두 남습니다. `/etc`의 설정, `/root`와 `/home/user`,
+`pkg install`로 깐 프로그램, 받은 파일. 커널이 처음 띄우는 램디스크(initramfs)는 이제
+**부팅 이미지**일 뿐이고, `/sbin/init`이 맨 먼저 디스크의 루트를 찾아 `/`로 삼습니다
+(`user/sbin/init.c`, `user/sbin/rootsetup.h`).
+
+1. 커널 명령줄의 `ditto.root=`를 봅니다. `ram`이면 이미지를 그대로 루트로 씁니다(라이브 USB처럼,
+   끄면 사라짐). `/dev/장치`면 그 장치를 씁니다(아직 Ditto 루트가 아니어도 준비합니다).
+   없으면 Ditto 디스크(1번 파티션이 Ditto 부트 파티션, 종류 0xDA)의 2번 파티션 가운데
+   Ditto 루트이거나 예전 리눅스 프로그램 파티션(`/ditto/x.sh`가 있는 것)인 첫 번째를 씁니다.
+   Ditto 부트로더로 켰는데 아직 디스크가 안 보이면(USB) 3초까지 기다립니다.
+2. DittoFS면 `fsck.dittofs`로 검사하고, 붙입니다. ext4가 손상 표시 때문에 읽기 전용으로만
+   붙으면 쓰지 않습니다.
+3. 디스크를 준비하고(아래), `/run`과 `/tmp`에 tmpfs를 붙이고, `/dev`와 `/proc`을 옮기고
+   (`mount --move`), `pivot_root`로 디스크를 `/`로, 이미지를 `/run/ditto/system`으로 바꿉니다.
+   같은 init 프로세스가 그대로 계속하므로 디스크 쪽에 따로 실행할 init이 없어도 됩니다.
+4. 무엇이든 실패하면 이미지로 켜고 콘솔에 이유와 고치는 법을 보여 줍니다(디스크는 그대로,
+   `mount -r`로 읽을 수 있음). 이유는 `/run/ditto/fallback`에도 남습니다.
+
+### 무엇이 어디에
+
+| 곳 | 무엇 |
+|---|---|
+| `/usr/bin`, `/usr/lib/x86_64-linux-gnu`, `/lib64/ld-linux-x86-64.so.2`, `/etc/apt`, `/var/lib/dpkg` | 리눅스 프로그램. apt와 dpkg가 `/`에 바로 깝니다. chroot도 `/.linux`도 없습니다 |
+| `/bin`, `/sbin`, `/lib` | `/usr/bin`, `/usr/sbin`, `/usr/lib`를 가리키는 링크 (리눅스와 같은 merged /usr) |
+| `/usr/lib/ditto` | Ditto의 시스템 폴더. 디스크에는 `/run/ditto/system/lib/ditto`(부팅 이미지)를 가리키는 링크 하나 |
+| `/usr/lib/ditto/bin`, `sbin` | Ditto의 프로그램 전부 (이미지의 `/bin`, `/sbin`) |
+| `/usr/lib/ditto/first` | 리눅스 것보다 먼저 찾는 Ditto 명령: `mount`, `umount`, `dmesg`, `reboot`, `poweroff`, `halt`, `ifconfig`, `route`, `netstat`, `ping`, `dhcp`, `hwinfo`, `firefox`, `claude`, `sudo`, `chsh` |
+| `/usr/bin/이름` | 리눅스 꾸러미가 쓰지 않는 이름이면 Ditto 명령(`dwin`, `dterm`, `pkg`, `linux`...)으로 가는 링크. 꾸러미가 나중에 그 이름을 깔면 꾸러미 것이 됩니다 |
+| `/etc` | 디스크의 것. 처음에 이미지의 `/etc`로 채우고, 켤 때마다 합칩니다 (아래) |
+| `/home/user` | 데스크톱 사용자(uid 1000)의 홈 하나. 다운로드·문서·사진·음악·동영상·바탕화면 |
+| `/run/ditto/system` | 부팅 이미지 (읽기만). `/run/ditto/root`에 루트 장치 이름 |
+| `/var/lib/ditto` | Ditto의 기록: `root`(디스크 루트 표시), `etc/`(마지막으로 깐 이미지의 /etc), `old-etc/`, `legacy/`, `notes/` |
+
+**PATH**는 `/usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin`입니다.
+리눅스 프로그램과 스크립트는 리눅스에서 기대하는 GNU `ls`, `grep`, `sed`를 만나고(Claude Code나
+스팀 스크립트가 그대로 돕니다), Ditto의 커널을 알아야 하는 명령만 Ditto 것이 먼저입니다.
+리눅스 프로그램이 없는 루트(메모리로만 켠 Ditto)에서는 같은 PATH로 Ditto의 명령이 다 쓰입니다.
+Ditto 자신의 `ls` 같은 명령은 `/usr/lib/ditto/bin/ls`, `ditto-cmd ls`로 늘 부를 수 있습니다.
+`/bin/sh`는 리눅스의 dash이고, Ditto의 부팅 스크립트(`/etc/rc`)와 시작 메뉴 스크립트는 Ditto의
+dsh(`/usr/lib/ditto/bin/dsh`)로 돕니다.
+
+### 새 Ditto, /etc
+
+Ditto의 시스템은 디스크에 복사되지 않으므로 새 커널과 이미지로 켜면 그것이 곧 새 Ditto입니다.
+`/etc`만 디스크의 것이고, 켤 때마다 이미지의 `/etc`와 맞춥니다.
+
+- 디스크에 없는 파일은 넣습니다.
+- `passwd`, `group`, `shells`는 없는 줄만 더합니다. 있는 계정과 그룹은 건드리지 않습니다.
+- Ditto가 넣은 뒤 아무도 고치지 않은 파일은 새 이미지의 것으로 바꿉니다.
+- 고친 파일은 그대로 두고 새 것을 `이름.ditto-new`로 옆에 두며 콘솔에 알립니다.
+- 리눅스 꾸러미가 넣은 파일(Ditto가 넣은 기록이 없는 것)은 건드리지 않습니다.
+
+### 예전 디스크에서 옮기기
+
+예전 Ditto는 리눅스 프로그램 파티션(2번)을 숨긴 `/.linux`에 붙이고 chroot로 들어갔습니다.
+새 Ditto로 처음 켜면 그 파티션을 **그대로 루트로 삼습니다**. 깐 꾸러미와 홈은 이미 제자리라
+옮길 것이 거의 없습니다. 처음 한 번만 하는 일:
+
+- Ditto가 쓰는 `/etc/profile`, `/etc/hosts`, `/etc/hostname`, `/etc/motd`를 바꾸기 전에
+  `/var/lib/ditto/old-etc`에 남깁니다.
+- `/ditto`(x.sh 등)를 `/var/lib/ditto/legacy`로 옮깁니다.
+- 관리자의 `/root/다운로드`에 있던 것을 `/home/user/다운로드`로 옮깁니다(이름이 겹치면 `이름 (2)`).
+- 사용자 홈의 폴더와 `~/.config/user-dirs.dirs`를 만들고, fish가 있으면 관리자와 사용자의
+  로그인 셸로 정합니다(그 뒤로는 `chsh`가 정합니다). fish가 없는 디스크는 네트워크가 되면
+  한 번 `pkg install fish`를 뒤에서 합니다(`/var/log/ditto-get-fish.log`).
+- 마지막에 `/var/lib/ditto/root`를 씁니다. 그 전에 멈추면 다음에 켤 때 다시 합니다. 지우는
+  것은 없습니다.
+
+### 사용자와 셸
+
+창 시스템(dwin)은 관리자로 돌지만, 시작 메뉴로 켜는 앱(터미널, 파일, 리눅스 프로그램, 윈도우
+프로그램)은 데스크톱 사용자(uid 1000, `/home/user`)로 돕니다(`DWIN_USER=root`면 관리자로).
+터미널은 `/etc/passwd`에 적힌 그 사용자의 로그인 셸, 기본은 **fish**를 띄웁니다. 콘솔도 관리자의
+로그인 셸입니다(명령줄의 `ditto.shell=경로`가 우선, 시험이 dsh를 씀). fish의 기본 설정은
+`/etc/fish/conf.d/ditto.fish`(인사말 끔, PATH, 짧은 프롬프트)와 `pkg`, `linux`의 자동 완성입니다.
+관리자 일은 `sudo`로 합니다(데스크톱 사용자는 암호 없이). `pkg`와 `user rename`은 알아서 sudo를
+거칩니다. `chsh -s fish`가 로그인 셸을 바꿉니다. 리눅스 쪽 sudo·chsh는 PAM을 써서 아직 Ditto에서
+돌지 않으므로 Ditto의 것이 먼저입니다.
+
+Firefox가 받은 파일은 `~/다운로드`(`/home/user/다운로드`)에 들어가고, 파일 관리자의 왼쪽
+목록 맨 위에 홈과 다운로드·문서·사진·음악·동영상·바탕화면이 있습니다.
+
+시험: `make check-root` (예전 디스크 옮기기, 다시 켜도 남는 것, /etc 합치기, `ditto.root=ram`,
+손상된 파일 시스템에서 이미지로 켜기와 고친 뒤), `make test T=rootswitch` (`mount --move`,
+`pivot_root`), `make check-linux`, `make check-apt`.
+
 ## ext2 / ext3 / ext4
 
 - 한 드라이버가 셋 다 읽습니다. 블록 포인터 방식(ext2/3)과 익스텐트 트리(ext4)
@@ -174,3 +262,34 @@ less than a block done by read-modify-write, FLUSH on sync and a normal
 shutdown on poweroff; `make check-nvme` tests them. USB sticks and external
 disks appear as `/dev/sdX` (docs/usb.md, `make check-usb`). Not yet: RAID mode,
 4Kn SATA disks, NCQ, multiple NVMe queues, MSI-X, TRIM.
+
+The root on the disk (user/sbin/init.c, rootsetup.h): the initramfs is
+only the boot image.  /sbin/init first looks for Ditto's root
+(`ditto.root=ram` keeps the image as the root, `ditto.root=/dev/X` names a
+device; otherwise partition 2 of a Ditto disk holding a Ditto root or the
+old Linux programs' partition), checks it (fsck.dittofs; an ext4 that only
+mounts read-only is not used), sets it up, moves /dev and /proc into it
+(MS_MOVE) and makes it "/" with pivot_root, the image staying at
+/run/ditto/system; the same process then goes on as init.  On any failure
+it comes up from the image and says on the console why and how to recover.
+One tree: the Linux programs' files sit where Linux keeps them and apt
+installs into "/" directly (no chroot, no /.linux); /bin, /sbin and /lib are
+links into /usr; /usr/lib/ditto is a link to the image's /lib/ditto, whose
+bin/ and sbin/ are Ditto's programs and first/ the few commands that come
+before Linux's in PATH (mount, umount, dmesg, reboot, poweroff, halt,
+ifconfig, route, netstat, ping, dhcp, hwinfo, firefox, claude, sudo, chsh);
+Ditto's other commands are linked into /usr/bin where no package has the
+name.  PATH is /usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin,
+so Linux programs and scripts meet GNU's tools.  /etc is the disk's own,
+seeded from the image and merged at each boot (missing files added;
+passwd, group and shells get missing lines; files Ditto installed and
+nobody changed follow the image; changed ones stay, the new version beside
+them as NAME.ditto-new).  The old layout's partition is adopted as the
+root in place: its /etc files that Ditto now writes are backed up to
+/var/lib/ditto/old-etc, /ditto moves to /var/lib/ditto/legacy, root's
+다운로드 moves into the user's; nothing is deleted.  The desktop's apps run
+as the user (uid 1000, one home /home/user with Korean XDG folders);
+the terminal starts the login shell of /etc/passwd, fish by default
+(/etc/fish/conf.d/ditto.fish); `sudo` (Ditto's, no password for the
+desktop user) and `chsh` work without PAM.  `make check-root`,
+`make test T=rootswitch`.

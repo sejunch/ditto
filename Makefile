@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-claude check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-fish fish-debs dist winrun check-claude check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -74,8 +74,8 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest linuxtest claudetest apttest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
+SCREEN_NAMES := screentest wintest fishtest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
+TEST_NAMES := boottest linuxtest roottest claudetest apttest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -496,6 +496,16 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
+# sudo is set-user-id root in the image (mkcpio keeps the mode; every
+# entry is root's): user/sbin/sudo.c.
+$(BUILD)/user/sbin/sudo: user/sbin/sudo.c
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@ && chmod 4755 $@
+
+# init includes the disk root's setup
+$(BUILD)/user/sbin/init: user/sbin/rootsetup.h
+
 # Windows programs (user/w64): winrun loads a 64-bit Windows .exe and
 # answers its calls into kernel32, ntdll and the other system DLLs.  The
 # table of those functions is made from the sources by tools/w64exports.c.
@@ -638,13 +648,35 @@ check-ntfs: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/ntfstest $(TOOLS_DIR)/
 check-iso: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/isotest $(TOOLS_DIR)/mkiso
 	@timeout 900 $(TOOLS_DIR)/isotest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
+# fish, the login shell: Ubuntu's own packages, which the build host does
+# not have, fetched from Ubuntu's archive and checked against the hashes of
+# its signed index.  mkrootfs unpacks them onto the test and dist disks
+# (FISH_DEBS); without the network the tests leave fish out.
+FISH_VERSION := 3.7.0-1
+FISH_URL     := http://archive.ubuntu.com/ubuntu/pool/universe/f/fish
+FISH_DEBS    := $(BUILD)/debs/fish_$(FISH_VERSION)_amd64.deb $(BUILD)/debs/fish-common_$(FISH_VERSION)_all.deb
+FISH_SHA256  := da21699b9750e8d90b7306192267e72900c1d51c1849b4fa1a680363a8d50cde \
+                38fdb2f1a820e65b93d6ef99063e8d070998eb70c34e2ddacf35294ddbf935a4
+fish-debs:
+	@mkdir -p $(BUILD)/debs; set -- $(FISH_SHA256); for f in $(FISH_DEBS); do \
+	    if [ ! -s "$$f" ]; then curl -fsS -o "$$f.part" "$(FISH_URL)/$$(basename $$f)" && \
+	        echo "$$1  $$f.part" | sha256sum -c --quiet - && mv "$$f.part" "$$f" || \
+	        { rm -f "$$f.part"; echo "fish-debs: $$(basename $$f)를 받지 못했습니다 (fish 없이 시험합니다)"; }; fi; shift; done
+export FISH_DEBS := $(abspath $(FISH_DEBS))
+
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
 check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
-	@timeout 2400 $(TOOLS_DIR)/linuxtest $(BUILD)/ditto.bin $(DITTO_CPIO)
+	@$(MAKE) -s fish-debs; timeout 2400 $(TOOLS_DIR)/linuxtest $(BUILD)/ditto.bin $(DITTO_CPIO)
+
+# The root on the disk (user/sbin/init.c, rootsetup.h): moving an old
+# Linux programs' partition into the one tree, keeping changes across
+# boots, ditto.root=ram, and coming up from the image when it is damaged.
+check-root: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/roottest
+	@$(MAKE) -s fish-debs; timeout 2400 $(TOOLS_DIR)/roottest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
 check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/apttest
-	@timeout 2400 $(TOOLS_DIR)/apttest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+	@$(MAKE) -s fish-debs; timeout 2400 $(TOOLS_DIR)/apttest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 
 # X programs through dwl and Xwayland (tools/xwltest.c).  XWAYLAND_DEBS names
@@ -667,10 +699,20 @@ BUSYBOX_APPLETS := $(if $(BUSYBOX),$(filter-out busybox,$(shell $(BUSYBOX) --lis
 SH_TESTS := $(sort $(wildcard user/tests/sh/*.sh))
 # Files every Ditto image carries, such as /etc/passwd.
 ROOTFS_FILES := $(sort $(shell find rootfs -type f))
+# Ditto's system folder, /lib/ditto, also reached as /usr/lib/ditto (the
+# path that works on a disk root too, where /lib is /usr/lib): its scripts,
+# bin/ and sbin/ (the image's programs), and first/, the commands that come
+# before the Linux programs' in PATH because only Ditto's know its kernel
+# (mount), start a Linux program the Ditto way (firefox), or work without
+# PAM, which Ditto cannot run yet (sudo, chsh).  See
+# user/sbin/rootsetup.h and docs/filesystems.md.
+DITTO_FIRST := mount umount dmesg reboot poweroff halt ifconfig route netstat ping dhcp hwinfo firefox claude sudo chsh
+DITTO_DIRS  := usr/lib/ usr/lib/ditto@../../lib/ditto lib/ditto/bin@../../bin lib/ditto/sbin@../../sbin \
+	lib/ditto/first/ $(foreach c,$(DITTO_FIRST),lib/ditto/first/$(c)@../../../bin/$(c))
 # Directories under rootfs/ that the image does not make otherwise, and
 # Ditto's own license where `notices` finds it.
 ROOTFS_DIRS := lib/ lib/ditto/ usr/ usr/share/ usr/share/doc/ usr/share/doc/ditto/ \
-	usr/share/doc/ditto/LICENSE=LICENSE
+	usr/share/doc/ditto/LICENSE=LICENSE $(DITTO_DIRS)
 
 # The console font: GNU Unifont's Latin, symbols and Hangul (fonts/README.md),
 # loaded by the kernel from the root file system (kernel/drivers/fbcon.c).
@@ -701,11 +743,11 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(BUILD)/user/sbin/sudo $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
 	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
-	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
+	    sbin/init=$(BUILD)/user/sbin/init bin/sudo=$(BUILD)/user/sbin/sudo bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
 	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) bin/winrun=$(WINRUN) $(MUSL_CPIO) $(HAN_CPIO)
@@ -983,6 +1025,11 @@ check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
 check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest
 	@timeout 400 $(TOOLS_DIR)/wintest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
+# fish in Ditto's terminal, on a disk root that has it (tools/fishtest.c):
+# Hangul, a wide character edited in the middle, autosuggestions, Tab.
+check-fish: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fishtest
+	@$(MAKE) -s fish-debs; timeout 900 $(TOOLS_DIR)/fishtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(FONT_SRC)
+
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.
 check: kernel
@@ -1076,6 +1123,7 @@ $(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) $(TOOLS
 # A folder to boot Ditto from without building it (docs/quickstart.md):
 # the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
 dist: kernel $(DITTO_CPIO) $(DISK_IMG) $(TOOLS_DIR)/mkdisk $(if $(LINUX),$(TOOLS_DIR)/mkrootfs)
+	@$(if $(LINUX),$(MAKE) -s fish-debs)
 	@TOOLS=$(TOOLS_DIR) sh tools/mkdist.sh dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
 	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME)) \

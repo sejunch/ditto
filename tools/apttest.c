@@ -12,9 +12,9 @@
  * record says it is there), runs the program with linux, finds its
  * .desktop tile in the start menu's list (dwin --apps), lists, removes,
  * and checks that pkg's output names no archive address.  The files sit
- * as they ship: partition 2 of a Ditto disk (tools/mkdisk.c --data), found
- * there by rootfs/lib/ditto/linux-disk.  e2fsck checks that partition
- * after.  The build host must be Debian or Ubuntu (dpkg-deb).
+ * as they ship: partition 2 of a Ditto disk (tools/mkdisk.c --data), which
+ * the boot makes "/" (one tree, user/sbin/rootsetup.h).  e2fsck checks that
+ * partition after Ditto powers off.  The build host must be Debian or Ubuntu (dpkg-deb).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -163,11 +163,11 @@ int main(int argc, char **argv)
     }
     int st;
     char *r = run("sh /lib/ditto/linux-disk", &st), *l = last_line(r);
-    bool ok = !strcmp(l, "/.linux");
-    if (ok) ok = has(run("mount -t ext4 2>/dev/null; cat /proc/mounts | grep .linux", NULL), "vda2");
-    apt_check("the files are found on the Ditto disk's partition 2", ok, r);
-    run("rm -f /.linux/etc/apt/sources.list.d/ditto.sources", NULL);
-    char *c = xasprintf("echo 'deb [trusted=yes] http://10.0.2.2:%d ./' > /.linux/etc/apt/sources.list.d/test.list", port);
+    bool ok = !strcmp(l, "/");
+    if (ok) ok = has(run("grep ' / ' /proc/mounts", NULL), "/dev/vda2 / ext4");
+    apt_check("the files are the root: the Ditto disk's partition 2 is /", ok, r);
+    run("rm -f /etc/apt/sources.list.d/ditto.sources", NULL);
+    char *c = xasprintf("echo 'deb [trusted=yes] http://10.0.2.2:%d ./' > /etc/apt/sources.list.d/test.list", port);
     run(c, NULL);
     r = run("pkg update", &st);
     apt_check("pkg update reads the archive", st == 0 && !has(r, "Err") && has(r, "Reading package lists"), r);
@@ -204,23 +204,23 @@ int main(int argc, char **argv)
               has(r, "Uid:\t1000\t1000\t1000\t1000") && has(r, "CapEff:\t0000000000000000") &&
               has(r, "drwx------") && has(r, "/run/user/1000"), r);
     /* A program that refuses root, as Steam's launcher does. */
-    run("mkdir -p /.linux/usr/local/bin && printf '#!/bin/sh\\nif [ \"$(id -u)\" = 0 ]; then echo \"Error: Cannot run as root user\"; exit 1; fi\\n"
-        "echo running as $(id -un)\\n' > /.linux/usr/local/bin/noroot && chmod 755 /.linux/usr/local/bin/noroot", NULL);
+    run("mkdir -p /usr/local/bin && printf '#!/bin/sh\\nif [ \"$(id -u)\" = 0 ]; then echo \"Error: Cannot run as root user\"; exit 1; fi\\n"
+        "echo running as $(id -un)\\n' > /usr/local/bin/noroot && chmod 755 /usr/local/bin/noroot", NULL);
     r = run("linux noroot", &st);
     apt_check("a program that refuses root runs", has(r, "running as user") && st == 0, r);
-    r = run("user rename gamer && linux id -un && ls /.linux/home", &st);
+    r = run("user rename gamer && linux id -un && ls /home", &st);
     apt_check("user rename gives the user another name", st == 0 && has(r, "gamer\ngamer"), r);
-    r = run("user rename user && linux id -un && ls -l /.linux/home", &st);
+    r = run("user rename user && linux id -un && ls -l /home", &st);
     apt_check("and back", st == 0 && has(r, "user\n") && has(r, " user ") && !has(r, "gamer"), r);
     r = run("linux --root stat -c '%n %u:%g %a' /usr/bin /usr/bin/bash /usr/bin/su", &st);
     apt_check("a disk made by another user gets root's system files back, set-user-id kept",
               has(r, "/usr/bin 0:0 755") && has(r, "/usr/bin/bash 0:0 755") && has(r, "/usr/bin/su 0:0 4755"), r);
-    r = run("cat /.linux/etc/apt/apt.conf.d/98ditto-cache; linux --root dpkg --print-foreign-architectures", &st);
+    r = run("cat /etc/apt/apt.conf.d/98ditto-cache; linux --root dpkg --print-foreign-architectures", &st);
     apt_check("apt's cache has room for the archive, and i386 packages are known",
               has(r, "APT::Cache-Start \"209715200\"") && has(r, "i386"), r);
     r = run("dwin --apps", &st);
     apt_check("the start menu shows it, run in a terminal", has(r, "안녕 프로그램\t터미널: ditto-hello"), r);
-    r = run("cat /.linux/var/lib/ditto-hello-postinst", &st);
+    r = run("cat /var/lib/ditto-hello-postinst", &st);
     apt_check("its install script ran", has(r, "installed"), r);
     r = run("pkg list | grep -c ditto-hello", &st);
     l = last_line(r);
@@ -250,13 +250,8 @@ int main(int argc, char **argv)
         free(cc);
     }
     apt_check("pkg's output names no archive address", !leak.len, (char *)leak.data);
-    static const char *const mps[] = {"/.linux/run", "/.linux/tmp", "/.linux/proc", "/.linux/dev", "/.linux"};
-    for (int i = 0; i < 5; i++) {
-        char *u = xasprintf("umount %s", mps[i]);
-        run(u, NULL);
-        free(u);
-    }
-    vm_close(&vm);
+    /* powered off: the root written out and marked clean */
+    if (!ditto_poweroff(&vm, 60)) apt_check("powers off", false, "");
 
     size_t dl;
     uint8_t *d = read_file(disk, &dl);

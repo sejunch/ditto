@@ -1,0 +1,48 @@
+#!/bin/sh
+# chsh [-s 셸] [사용자]: 로그인 셸을 바꿉니다 (/etc/passwd). 셸은 /etc/shells에 있는 것만.
+# 셸을 주지 않으면 지금 것과 고를 수 있는 것을 보여 줍니다. 사용자를 주지 않으면 자기 자신.
+# 터미널(dterm)과 콘솔은 다음에 켤 때 이 셸을 띄웁니다. 리눅스의 chsh(passwd 꾸러미)가
+# 깔려 있으면 PATH에서 그것이 먼저입니다.
+shell=
+while [ $# -gt 0 ]; do
+    case "$1" in
+    -s|--shell) shell=$2; shift 2 ;;
+    -s*) shell=${1#-s}; shift ;;
+    -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    -*) echo "쓰는 법: chsh [-s 셸] [사용자]" >&2; exit 2 ;;
+    *) break ;;
+    esac
+done
+who=${1:-$(id -un)}
+line=$(grep "^$who:" /etc/passwd | head -n 1)
+if [ -z "$line" ]; then
+    echo "chsh: $who라는 사용자가 없습니다" >&2
+    exit 1
+fi
+if [ -z "$shell" ]; then
+    echo "$who의 로그인 셸: ${line##*:}"
+    echo "고를 수 있는 셸 (/etc/shells):"
+    grep '^/' /etc/shells 2>/dev/null | while read -r s; do [ -x "$s" ] && echo "  $s"; done
+    exit 0
+fi
+case "$shell" in
+fish|bash|dash|sh|dsh|zsh)
+    for d in /usr/bin /bin /usr/lib/ditto/bin; do
+        if [ -x "$d/$shell" ] && grep -qx "$d/$shell" /etc/shells 2>/dev/null; then shell=$d/$shell; break; fi
+    done ;;
+esac
+if ! grep -qx "$shell" /etc/shells 2>/dev/null || [ ! -x "$shell" ]; then
+    echo "chsh: $shell은 /etc/shells에 있는 셸이 아닙니다" >&2
+    exit 1
+fi
+if [ "$(id -u)" != 0 ]; then
+    if [ "$who" != "$(id -un)" ]; then
+        echo "chsh: 다른 사용자의 셸은 관리자만 바꿉니다 (sudo chsh ...)" >&2
+        exit 1
+    fi
+    exec sudo -n sh "$0" -s "$shell" "$who"
+fi
+tmp=/etc/.passwd.chsh.$$
+sed "s#^\($who:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:\).*\$#\1$shell#" /etc/passwd > "$tmp" &&
+    cat "$tmp" > /etc/passwd && rm -f "$tmp" || { rm -f "$tmp"; echo "chsh: /etc/passwd를 바꾸지 못했습니다" >&2; exit 1; }
+echo "$who의 로그인 셸이 이제 $shell입니다 (다음 로그인부터)"

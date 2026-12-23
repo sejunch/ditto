@@ -9,6 +9,9 @@
  * it, binds /dev, mounts /proc and a /tmp, and runs tools/linux-check.sh
  * inside `chroot /mnt /bin/bash`.  Every line of that script must pass.
  * Then the disk is unmounted and the host's e2fsck must find it clean.
+ * Ditto boots again with the disk as its root (ditto.root=/dev/vda): the
+ * one tree (user/sbin/rootsetup.h), Ubuntu's programs run straight from
+ * "/", named Ditto inside; after the power-off e2fsck checks it again.
  *
  * The host must be Debian or Ubuntu (dpkg) with the packages installed;
  * elsewhere the test is skipped.  DITTO_TOOLS names the folder of the
@@ -52,14 +55,6 @@ static void debugfs_w(const char *cmd, const char *img)
     struct buf out = {0};
     if (run_prog(argv, &out, true)) die("debugfs %s failed: %s", cmd, out.data);
     buf_free(&out);
-}
-
-static bool linux_disk_ok(const char *o)
-{
-    char *l = last_line(o);
-    bool ok = !strcmp(l, "/.linux");
-    free(l);
-    return ok;
 }
 
 int main(int argc, char **argv)
@@ -132,42 +127,58 @@ int main(int argc, char **argv)
         if (st) fail("umount %s: %s", umounts[i], o2);
         free(c), free(o2);
     }
-    /* The disk is Ditto's own business: mounted out of sight, named Ditto
-       inside, its licenses one command away. */
+    vm_close(&vm);
+    struct buf fsck = {0};
+    char *e2[] = {"e2fsck", "-fn", img, NULL};
+    if (run_prog(e2, &fsck, ERR_NULL)) fail("e2fsck -fn:\n%s", tail((char *)fsck.data, 2000));
+    else printf("  e2fsck -fn: clean\n");
+    buf_free(&fsck);
+
+    /* The same disk as Ditto's root (ditto.root names it: a whole disk is
+       never taken on its own): one tree, the Linux programs where they are
+       installed, no chroot, Ditto's name inside, the licenses one command
+       away. */
+    o.append = "console=ttyS0 ditto.root=/dev/vda ditto.shell=/usr/lib/ditto/bin/dsh";
+    if (!ditto_boot(&vm, &o)) {
+        remove_tree(tmp);
+        die("Ditto did not boot with the disk as its root");
+    }
     struct {
         const char *cmd;
         int kind;
-    } hidden[] = {
-        {"sh /lib/ditto/linux-disk", 0}, {"mount", 1}, {"df", 2}, {"ls /", 2},
-        {"cat /.linux/etc/hostname", 3}, {"grep ^ID= /.linux/etc/os-release", 4}, {"notices", 5},
-        {"notices ditto", 6}, {"notices bash", 7}, {"umount /.linux", 8},
+    } tree[] = {
+        {"sh /lib/ditto/linux-disk", 0}, {"grep ' / ' /proc/mounts", 1}, {"ls -a /", 2},
+        {"cat /etc/hostname", 3}, {"grep ^ID= /etc/os-release", 4}, {"notices", 5},
+        {"notices ditto", 6}, {"notices bash", 7}, {"git --version | cut -c1-11; perl -e 'print 6*7, qq(\\n)'; echo 'int main(void){return 0;}' > /tmp/a.c && gcc /tmp/a.c -o /tmp/a && /tmp/a && echo gcc-ok", 8},
+        {"linux id -un; ls -d /home/user/다운로드", 9},
     };
-    for (size_t i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
-        char *o2 = ditto_run(&vm, hidden[i].cmd, 300, &st);
+    for (size_t i = 0; i < sizeof tree / sizeof tree[0]; i++) {
+        char *o2 = ditto_run(&vm, tree[i].cmd, 1500, &st);
         char *stripped = xstrdup(o2);
         rstrip(stripped);
         const char *s = stripped;
         while (*s == ' ' || *s == '\n' || *s == '\t') s++;
         bool good;
-        switch (hidden[i].kind) {
-        case 0: good = linux_disk_ok(o2); break;
-        case 1: good = !has(o2, ".linux") && !has(o2, "vda"); break;
-        case 2: good = !has(o2, ".linux"); break;
+        switch (tree[i].kind) {
+        case 0: good = !strcmp(s, "/"); break;
+        case 1: good = has(o2, "/dev/vda / ext4 rw"); break;
+        case 2: good = !has(o2, ".linux") && has(o2, "usr") && has(o2, "home"); break;
         case 3: good = !strcmp(s, "ditto"); break;
         case 4: good = !strcmp(s, "ID=ditto"); break;
         case 5: good = has(o2, "ditto") && has(o2, "bash") && has(o2, "coreutils"); break;
         case 6: good = has(o2, "MIT License"); break;
         case 7: good = has(o2, "Copyright"); break;
+        case 8: good = has(o2, "git version\n42\ngcc-ok"); break;
+        case 9: good = has(o2, "user\n/home/user/다운로드"); break;
         default: good = true;
         }
-        if (st || !good) fail("%s (status %d): %s", hidden[i].cmd, st, tail(o2, 400));
-        else printf("  ok   hidden disk: %s\n", hidden[i].cmd);
+        if (st || !good) fail("%s (status %d): %s", tree[i].cmd, st, tail(o2, 400));
+        else printf("  ok   one tree: %s\n", tree[i].cmd);
         free(o2), free(stripped);
     }
-    vm_close(&vm);
-    struct buf fsck = {0};
-    char *e2[] = {"e2fsck", "-fn", img, NULL};
-    if (run_prog(e2, &fsck, ERR_NULL)) fail("e2fsck -fn:\n%s", tail((char *)fsck.data, 2000));
+    if (!ditto_poweroff(&vm, 60)) fail("Ditto did not power off");
+    fsck = (struct buf){0};
+    if (run_prog(e2, &fsck, ERR_NULL)) fail("e2fsck -fn after the one tree:\n%s", tail((char *)fsck.data, 2000));
     else printf("  e2fsck -fn: clean\n");
     remove_tree(tmp);
     for (size_t i = 0; i < failures.n; i++) printf("  FAIL: %s\n", failures.v[i]);

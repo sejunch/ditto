@@ -115,23 +115,25 @@ int main(int argc, char **argv)
     char *qmparg = xasprintf("unix:%s,server=on,wait=off", qmp);
     const char *extra[] = {"-qmp", qmparg, NULL};
     const char *disks[] = {img, NULL};
-    struct ditto_opts o = {.kernel = kernel, .initrd = initrd, .disks = disks, .extra = extra};
+    /* the disk is the root (one tree, user/sbin/rootsetup.h) */
+    struct ditto_opts o = {.kernel = kernel, .initrd = initrd, .disks = disks, .extra = extra,
+                           .append = "console=ttyS0 ditto.root=/dev/vda ditto.shell=/usr/lib/ditto/bin/dsh"};
     if (!ditto_boot(&vm, &o)) {
         remove_tree(tmp);
         die("Ditto did not boot to a shell");
     }
     int st;
-    char *r = ditto_run(&vm, "sh /lib/ditto/linux-disk && sh /lib/ditto/linux-enter /.linux && ls /.linux/usr/bin/Xwayland", 300, &st);
-    vm_check("the disk has Xwayland", st == 0 && has(r, "/.linux/usr/bin/Xwayland"), r);
+    char *r = ditto_run(&vm, "sh /lib/ditto/linux-disk && ls /usr/bin/Xwayland", 300, &st);
+    vm_check("the disk has Xwayland", st == 0 && has(r, "/usr/bin/Xwayland"), r);
     /* The session: dwl (reporting more), then the X program as the user;
        afterwards who Xwayland runs as. */
     static const char *const script[] = {
         "echo '#!/bin/sh' > /tmp/a.sh",
         "echo 'export DWL_DEBUG=1' >> /tmp/a.sh",
-        "echo 'dwl /.linux/tmp/wayland-0 > /dev/ttyS0 2>&1 &' >> /tmp/a.sh",
+        "echo 'dwl /tmp/wayland-0 > /dev/ttyS0 2>&1 &' >> /tmp/a.sh",
         "echo 'sleep 1' >> /tmp/a.sh",
         /* a Wayland program beside the X one: Ditto's own wltest */
-        "echo 'WAYLAND_DISPLAY=/.linux/tmp/wayland-0 wltest > /dev/ttyS0 2>&1 & echo $! > /tmp/wl.pid; sleep 2' >> /tmp/a.sh",
+        "echo 'WAYLAND_DISPLAY=/tmp/wayland-0 wltest > /dev/ttyS0 2>&1 & echo $! > /tmp/wl.pid; sleep 2' >> /tmp/a.sh",
         "echo 'sh /lib/ditto/linux-run /usr/local/bin/ditto-xclient > /dev/ttyS0 2>&1' >> /tmp/a.sh",
         "echo 'for p in /proc/[0-9]*; do grep -q Xwayland $p/comm 2>/dev/null && grep ^Uid: $p/status | sed \"s/^/xwayland /\"; done > /dev/ttyS0' >> /tmp/a.sh",
         "echo 'kill $(cat /tmp/wl.pid)' >> /tmp/a.sh",
@@ -139,7 +141,8 @@ int main(int argc, char **argv)
         "chmod +x /tmp/a.sh",
     };
     for (size_t i = 0; i < sizeof script / sizeof script[0]; i++) free(ditto_run(&vm, script[i], 60, NULL));
-    vm_type(&vm, "DWIN_DEBUG=/dev/ttyS0 dwin -e /tmp/a.sh > /dev/ttyS0 2>&1");
+    /* the session script writes to the serial line: root's (dwin's apps are the user's otherwise) */
+    vm_type(&vm, "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 dwin -e /tmp/a.sh > /dev/ttyS0 2>&1");
     /* once the window has the focus, a key: X's keycode for A is 38 */
     if (vm_wait_str(&vm, "xclient: focus in", 240)) {
         sleep_s(1);

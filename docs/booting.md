@@ -139,6 +139,9 @@ fbcon: 1024x768, 32비트 (UEFI GOP), 글자 128x48칸, 글꼴 161구간
 | `init=경로` | PID 1로 돌릴 프로그램 (기본 `/sbin/init`) |
 | `ktest` | 커널 단위 시험을 돌리고 끄기 |
 | `acpi_rsdp=0x주소` | ACPI 표의 시작(UEFI 로더가 붙임). 틀리면 경고하고 BIOS 영역을 뒤짐 |
+| `ditto.root=ram` | 디스크의 루트를 쓰지 않고 부팅 이미지(램디스크)로만 켬. 끄면 바뀐 것이 사라짐 |
+| `ditto.root=/dev/vda2` | 이 장치를 루트로 (없으면 Ditto 디스크의 2번 파티션을 찾음, [filesystems.md](filesystems.md)) |
+| `ditto.shell=경로` | 콘솔의 셸 (기본: 관리자의 로그인 셸, 보통 fish) |
 
 이미지에 넣을 기본 명령줄은 `make disk DISK_CMDLINE="console=ttyS0"`,
 기다리는 시간은 `DISK_TIMEOUT=0`(기다리지 않음)으로 바꿉니다. 두 값은

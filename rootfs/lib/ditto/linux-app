@@ -1,8 +1,8 @@
 #!/bin/sh
 # linux-app window|terminal 명령줄: 시작 메뉴의 리눅스 프로그램 타일이 부릅니다
 # (user/win/server.c). 창 프로그램은 Wayland나 X 창으로, 터미널 프로그램은 터미널
-# 창 안에서, 둘 다 디스크의 사용자로 돌립니다 (linux-run).
+# 창 안에서, 둘 다 데스크톱의 사용자로 돌립니다 (linux-run).
 if [ "$1" = terminal ]; then
-    exec /bin/dterm /bin/sh /bin/linux /bin/sh -c "$2"
+    exec /usr/lib/ditto/bin/dterm /bin/sh /lib/ditto/linux-run /bin/sh -c "$2"
 fi
 exec sh /lib/ditto/linux-run --gui /bin/sh -c "$2"

@@ -117,7 +117,7 @@ static void main_phase(void)
     machine_start(&m, kernel, initrd, tmp, NULL);
     struct lines l = machine_wait_for(&m, glyphs, pred_prefix, PROMPT, 60);
     lines_free(&l);
-    machine_type(&m, "DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dwl -e /bin/wltest 2>/dev/ttyS0\n");
+    machine_type(&m, "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dwl -e /bin/wltest 2>/dev/ttyS0\n");
     char *d;
     bool ok = wait_serial("dwl: Wayland", NULL, 20, 0.3);
     check("dwl_starts", ok, d = serial_tail(5, NULL, NULL));
@@ -222,7 +222,7 @@ static void clipboard_phase(void)
     static const char *const lines[] = {"echo '#!/bin/sh' > /tmp/c.sh", "echo 'exec wltest -copy hello-ditto' >> /tmp/c.sh",
                                         "echo '#!/bin/sh' > /tmp/p.sh",
                                         "echo 'sleep 4; exec wltest -c 0x22aa22 -paste' >> /tmp/p.sh",
-                                        "chmod +x /tmp/c.sh /tmp/p.sh", "dwin -e /bin/dwl -e /tmp/c.sh -e /tmp/p.sh 2>/dev/ttyS0"};
+                                        "chmod +x /tmp/c.sh /tmp/p.sh", "DWIN_USER=root dwin -e /bin/dwl -e /tmp/c.sh -e /tmp/p.sh 2>/dev/ttyS0"};
     for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
         char *t = xasprintf("%s\n", lines[i]);
         machine_type(&m, t);
@@ -331,7 +331,7 @@ static void gtk_phase(void)
     const char *lines[] = {"mount /dev/vda /mnt", "mount --bind /dev /mnt/dev", "mount -t proc proc /mnt/proc",
                            "mount -t tmpfs tmpfs /mnt/tmp", "echo '#!/bin/sh' > /tmp/a.sh", "echo '#!/bin/sh' > /tmp/b.sh",
                            "echo 'exec /bin/dwl /mnt/tmp/wayland-0' >> /tmp/a.sh", b2, "chmod +x /tmp/a.sh /tmp/b.sh",
-                           "DWIN_DEBUG=/dev/ttyS0 dwin -e /tmp/a.sh -e /tmp/b.sh > /dev/ttyS0 2>&1"};
+                           "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 dwin -e /tmp/a.sh -e /tmp/b.sh > /dev/ttyS0 2>&1"};
     type_lines(lines, sizeof lines / sizeof lines[0], 1);
     free(b2);
     char *d;
@@ -401,7 +401,7 @@ static void firefox_phase(const char *tar)
     static const char *const lines[] = {"mount /dev/vda /mnt", "echo '#!/bin/sh' > /tmp/b.sh",
                                         "echo 'sh /mnt/ditto/wl.sh firefox' >> /tmp/b.sh",
                                         "echo 'while sleep 3; do cat /mnt/tmp/dwl.log > /dev/ttyS0; done' >> /tmp/b.sh",
-                                        "chmod +x /tmp/b.sh", "dwin -e /tmp/b.sh"};
+                                        "chmod +x /tmp/b.sh", "DWIN_USER=root dwin -e /tmp/b.sh"};
     type_lines(lines, sizeof lines / sizeof lines[0], 1);
     double end = now() + 420;
     int w = 0, h = 0, n = 0;
