@@ -54,8 +54,9 @@
  * With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
  * program checks user32 and gdi32 with no window system running: classes,
  * windows and child buttons, messages and timers, keys and clicks made with
- * SendInput, painting and text, read back pixel by pixel; all its checks
- * must pass.
+ * SendInput, painting and text, read back pixel by pixel, and the standard
+ * controls (EDIT, LISTBOX, COMBOBOX, BUTTON's kinds); all its checks must
+ * pass.
  *
  * Other unmodified Windows programs, each optional (name=path), are run
  * too when they are given (the Makefile looks for copies that come with
@@ -930,8 +931,8 @@ static int test(const char *tmp)
     if (extra("cxxcheck4")) check_cxx("cxxcheck4", "FH4");
     if (extra("dlltest")) check_dlltest();
     if (extra("guicheck"))
-        counted("guicheck.exe", "/mnt/guicheck.exe", 71,
-                " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox)");
+        counted("guicheck.exe", "/mnt/guicheck.exe", 95,
+                " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox, standard controls)");
     if (extra("glcheck")) check_gl();
     if (extra("netcheck"))
         summed("netcheck", 60, "Windows Sockets on the loopback, overlapped sockets, winmm timers and wave output, console input");

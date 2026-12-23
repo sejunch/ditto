@@ -6,7 +6,8 @@
  * lld-link, with no C library: it registers a window class, makes a
  * window with a button in it, sends itself keys and mouse clicks with
  * SendInput, waits for timers, paints, and reads the pixels back to see
- * that what it drew is there.  It prints a line per check ("통과" or
+ * that what it drew is there; then it types into EDIT controls, picks from
+ * LISTBOX and COMBOBOX controls and clicks BUTTON's kinds.  It prints a line per check ("통과" or
  * "실패") and exits with the number of failures.
  *
  * It needs no window system: with WINRUN_HEADLESS=1, or with none
@@ -659,6 +660,322 @@ static void frame_checks(void)
     DestroyWindow(h);
 }
 
+/* ---- the standard controls: EDIT, LISTBOX, COMBOBOX, rich edit ---- */
+
+#define EM_GETSEL 0x00B0
+#define WM_GETTEXTLENGTH 0x000E
+#ifndef VK_HOME
+#define VK_HOME 0x24
+#endif
+#ifndef VK_UP
+#define VK_UP 0x26
+#endif
+#ifndef VK_DOWN
+#define VK_DOWN 0x28
+#endif
+#ifndef VK_LEFT
+#define VK_LEFT 0x25
+#endif
+#ifndef VK_BACK
+#define VK_BACK 0x08
+#endif
+#ifndef VK_RETURN
+#define VK_RETURN 0x0D
+#endif
+#define EM_SETSEL 0x00B1
+#define EM_GETLINECOUNT 0x00BA
+#define EM_LINEINDEX 0x00BB
+#define EM_LINELENGTH 0x00C1
+#define EM_REPLACESEL 0x00C2
+#define EM_GETLINE 0x00C4
+#define EM_LIMITTEXT 0x00C5
+#define EM_UNDO 0x00C7
+#define EM_LINEFROMCHAR 0x00C9
+#define EM_GETPASSWORDCHAR 0x00D2
+#define EM_EXLIMITTEXT 0x0435
+#define WM_COPY 0x0301
+#define WM_PASTE 0x0302
+#define ES_MULTILINE 0x0004
+#define ES_PASSWORD 0x0020
+#define ES_AUTOHSCROLL 0x0080
+#define ES_NUMBER 0x2000
+#define EN_CHANGE 0x0300
+#define EN_MAXTEXT 0x0501
+#define LBS_NOTIFY 0x0001
+#define LBS_SORT 0x0002
+#define LBS_EXTENDEDSEL 0x0800
+#define LB_ADDSTRING 0x0180
+#define LB_DELETESTRING 0x0182
+#define LB_SELITEMRANGEEX 0x0183
+#define LB_SETCURSEL 0x0186
+#define LB_GETCURSEL 0x0188
+#define LB_GETTEXT 0x0189
+#define LB_GETCOUNT 0x018B
+#define LB_FINDSTRING 0x018F
+#define LB_GETSELCOUNT 0x0190
+#define LB_GETSELITEMS 0x0191
+#define LB_GETITEMDATA 0x0199
+#define LB_SETITEMDATA 0x019A
+#define LB_GETITEMHEIGHT 0x01A1
+#define LBN_SELCHANGE 1
+#define CBS_DROPDOWN 0x0002
+#define CBS_DROPDOWNLIST 0x0003
+#define CB_ADDSTRING 0x0143
+#define CB_GETCOUNT 0x0146
+#define CB_GETCURSEL 0x0147
+#define CB_GETLBTEXT 0x0148
+#define CB_SETCURSEL 0x014E
+#define CB_SHOWDROPDOWN 0x014F
+#define CB_GETDROPPEDSTATE 0x0157
+#define CB_GETCOMBOBOXINFO 0x0164
+#define CBN_SELCHANGE 1
+#define CBN_EDITCHANGE 5
+#define CBN_DROPDOWN 7
+#define CBN_CLOSEUP 8
+#define WS_GROUP 0x00020000u
+
+static int ctl_cmds[16][2], ctl_ncmds;
+
+static int ctl_seen(int id, int code)
+{
+    for (int i = 0; i < ctl_ncmds; i++)
+        if (ctl_cmds[i][0] == id && ctl_cmds[i][1] == code) return 1;
+    return 0;
+}
+
+static LRESULT WINAPI ctlparent_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_COMMAND && ctl_ncmds < 16) {
+        ctl_cmds[ctl_ncmds][0] = LOWORD(wp);
+        ctl_cmds[ctl_ncmds++][1] = HIWORD(wp);
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void type_text(const WCHAR *s)
+{
+    for (; *s; s++) {
+        INPUT u;
+        memset(&u, 0, sizeof u);
+        u.type = INPUT_KEYBOARD;
+        u.u.ki.wScan = *s;
+        u.u.ki.dwFlags = KEYEVENTF_UNICODE;
+        SendInput(1, &u, sizeof u);
+    }
+    pump();
+}
+
+static void tap(WORD vk)
+{
+    key(vk, 0);
+    key(vk, 1);
+    pump();
+}
+
+static int text_is(HWND w, const WCHAR *want)
+{
+    WCHAR b[128];
+    GetWindowTextW(w, b, 128);
+    return weq(b, want);
+}
+
+static void control_checks(void)
+{
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = ctlparent_proc;
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"DittoControls";
+    RegisterClassExW(&wc);
+    HWND p = CreateWindowExW(0, L"DittoControls", L"controls", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 420, 300, NULL,
+                             NULL, NULL, NULL);
+    HWND e = CreateWindowExW(0, L"EDIT", L"abc", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 10, 10, 200, 24,
+                             p, (HMENU)(ULONG_PTR)201, NULL, NULL);
+    check(e && text_is(e, L"abc") && SendMessageW(e, WM_GETTEXTLENGTH, 0, 0) == 3, "EDIT: 만들 때의 글");
+    SetFocus(e);
+    SendMessageW(e, EM_SETSEL, 3, 3);
+    ctl_ncmds = 0;
+    type_text(L"x한글");
+    check(text_is(e, L"abcx한글") && ctl_seen(201, EN_CHANGE), "EDIT: 타자와 한글 입력, 부모에 EN_CHANGE");
+    tap(VK_BACK);
+    tap(VK_LEFT);
+    key(VK_SHIFT, 0);
+    tap(VK_HOME);
+    key(VK_SHIFT, 1);
+    pump();
+    DWORD a = 0, z = 0;
+    SendMessageW(e, EM_GETSEL, (WPARAM)&a, (LPARAM)&z);
+    check(text_is(e, L"abcx한") && a == 0 && z == 4, "EDIT: Backspace, 왼쪽 화살표, Shift+Home으로 고르기 (EM_GETSEL)");
+    SendMessageW(e, EM_REPLACESEL, TRUE, (LPARAM)L"Z");
+    check(text_is(e, L"Z한"), "EDIT: EM_REPLACESEL");
+    SendMessageW(e, EM_UNDO, 0, 0);
+    check(text_is(e, L"abcx한"), "EDIT: EM_UNDO");
+    SendMessageW(e, EM_LIMITTEXT, 6, 0);
+    SendMessageW(e, EM_SETSEL, 5, 5);
+    ctl_ncmds = 0;
+    type_text(L"12");
+    check(text_is(e, L"abcx한1") && ctl_seen(201, EN_MAXTEXT), "EDIT: EM_LIMITTEXT 너머는 받지 않고 EN_MAXTEXT");
+    SendMessageW(e, EM_SETSEL, 0, 3);
+    SendMessageW(e, WM_COPY, 0, 0);
+
+    HWND num = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_NUMBER, 10, 40, 100, 24, p, NULL, NULL,
+                               NULL);
+    SetFocus(num);
+    type_text(L"4a2");
+    SendMessageW(num, WM_PASTE, 0, 0);
+    check(text_is(num, L"42abc"), "EDIT: ES_NUMBER는 숫자만 타자로 받고, WM_PASTE는 클립보드의 글");
+    HWND pw = CreateWindowExW(0, L"EDIT", L"secret", WS_CHILD | WS_VISIBLE | ES_PASSWORD, 120, 40, 100, 24, p, NULL,
+                              NULL, NULL);
+    check(SendMessageW(pw, EM_GETPASSWORDCHAR, 0, 0) != 0 && text_is(pw, L"secret"), "EDIT: ES_PASSWORD");
+
+    HWND m = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOHSCROLL, 10, 70, 200, 80,
+                             p, NULL, NULL, NULL);
+    SetWindowTextW(m, L"one\r\ntwo\r\nthree");
+    WCHAR line[16];
+    line[0] = 15;
+    LRESULT got = SendMessageW(m, EM_GETLINE, 2, (LPARAM)line);
+    line[got > 0 && got < 16 ? got : 0] = 0;
+    check(SendMessageW(m, EM_GETLINECOUNT, 0, 0) == 3 && SendMessageW(m, EM_LINEINDEX, 1, 0) == 5 &&
+              SendMessageW(m, EM_LINELENGTH, 5, 0) == 3 && SendMessageW(m, EM_LINEFROMCHAR, 11, 0) == 2 &&
+              got == 5 && weq(line, L"three"),
+          "EDIT: 여러 줄 (EM_GETLINECOUNT, EM_LINEINDEX, EM_LINELENGTH, EM_LINEFROMCHAR, EM_GETLINE)");
+    SetFocus(m);
+    SendMessageW(m, EM_SETSEL, 3, 3);
+    tap(VK_RETURN);
+    tap(VK_DOWN);
+    type_text(L"!");
+    check(text_is(m, L"one\r\n\r\n!two\r\nthree"), "EDIT: Enter는 줄을 나누고 아래 화살표는 다음 줄로");
+    pump();
+    UpdateWindow(p);
+    pump();
+    int dark = 0;
+    for (int y = 12; y < 32; y++)
+        for (int x = 12; x < 60; x++)
+            if ((pixel(e, x - 10, y - 10) & 0xffffff) < 0x606060) dark++;
+    check(pixel(e, 150, 12) == RGB(255, 255, 255) && dark > 10, "EDIT: 흰 바탕에 검은 글자를 그림");
+
+    /* LISTBOX */
+    HWND lb = CreateWindowExW(0, L"LISTBOX", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | LBS_NOTIFY | LBS_SORT, 220, 10,
+                              150, 100, p, (HMENU)(ULONG_PTR)202, NULL, NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"pear");
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"apple");
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"fig");
+    WCHAR it[16];
+    SendMessageW(lb, LB_GETTEXT, 0, (LPARAM)it);
+    check(SendMessageW(lb, LB_GETCOUNT, 0, 0) == 3 && weq(it, L"apple") &&
+              SendMessageW(lb, LB_FINDSTRING, (WPARAM)-1, (LPARAM)L"fi") == 1,
+          "LISTBOX: LBS_SORT로 정렬, LB_FINDSTRING");
+    SendMessageW(lb, LB_SETITEMDATA, 2, 77);
+    SendMessageW(lb, LB_SETCURSEL, 2, 0);
+    check(SendMessageW(lb, LB_GETCURSEL, 0, 0) == 2 && SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 77,
+          "LISTBOX: LB_SETCURSEL, 항목 데이터");
+    int ih = (int)SendMessageW(lb, LB_GETITEMHEIGHT, 0, 0);
+    ctl_ncmds = 0;
+    click_at(lb, 20, ih / 2);
+    pump();
+    int clicked = SendMessageW(lb, LB_GETCURSEL, 0, 0) == 0 && ctl_seen(202, LBN_SELCHANGE);
+    ctl_ncmds = 0;
+    tap(VK_DOWN);
+    check(clicked && SendMessageW(lb, LB_GETCURSEL, 0, 0) == 1 && ctl_seen(202, LBN_SELCHANGE),
+          "LISTBOX: 클릭과 아래 화살표로 고르면 LBN_SELCHANGE");
+    SendMessageW(lb, LB_DELETESTRING, 0, 0);
+    check(SendMessageW(lb, LB_GETCOUNT, 0, 0) == 2, "LISTBOX: LB_DELETESTRING");
+    HWND ml = CreateWindowExW(0, L"LISTBOX", NULL, WS_CHILD | WS_VISIBLE | LBS_EXTENDEDSEL, 220, 120, 150, 60, p, NULL,
+                              NULL, NULL);
+    for (int i = 0; i < 5; i++) SendMessageW(ml, LB_ADDSTRING, 0, (LPARAM)L"item");
+    SendMessageW(ml, LB_SELITEMRANGEEX, 1, 3);
+    int items[8] = {0};
+    check(SendMessageW(ml, LB_GETSELCOUNT, 0, 0) == 3 && SendMessageW(ml, LB_GETSELITEMS, 8, (LPARAM)items) == 3 &&
+              items[0] == 1 && items[2] == 3,
+          "LISTBOX: 여러 항목 고르기 (LB_SELITEMRANGEEX, LB_GETSELITEMS)");
+
+    /* COMBOBOX */
+    HWND cb = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 10, 160, 150, 200, p,
+                              (HMENU)(ULONG_PTR)203, NULL, NULL);
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"빨강");
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"초록");
+    SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"파랑");
+    SendMessageW(cb, CB_SETCURSEL, 1, 0);
+    RECT cr;
+    GetClientRect(cb, &cr);
+    check(SendMessageW(cb, CB_GETCOUNT, 0, 0) == 3 && text_is(cb, L"초록") && cr.bottom < 40,
+          "COMBOBOX: 항목, CB_SETCURSEL, 닫힌 상자는 한 줄 높이");
+    ctl_ncmds = 0;
+    click_at(cb, 20, cr.bottom / 2);
+    pump();
+    int dropped = SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0) == 1 && ctl_seen(203, CBN_DROPDOWN);
+    struct {
+        DWORD size;
+        RECT item, button;
+        DWORD state;
+        HWND combo, item_w, list;
+    } ci;
+    memset(&ci, 0, sizeof ci);
+    ci.size = sizeof ci;
+    SendMessageW(cb, CB_GETCOMBOBOXINFO, 0, (LPARAM)&ci);
+    int lih = ci.list ? (int)SendMessageW(ci.list, LB_GETITEMHEIGHT, 0, 0) : 16;
+    ctl_ncmds = 0;
+    if (ci.list) click_at(ci.list, 20, lih * 2 + lih / 2);
+    pump();
+    check(dropped && ci.list && SendMessageW(cb, CB_GETDROPPEDSTATE, 0, 0) == 0 &&
+              SendMessageW(cb, CB_GETCURSEL, 0, 0) == 2 && ctl_seen(203, CBN_SELCHANGE) &&
+              ctl_seen(203, CBN_CLOSEUP) && text_is(cb, L"파랑"),
+          "COMBOBOX: 눌러서 펼치고 목록에서 고르면 CBN_SELCHANGE·CBN_CLOSEUP");
+    SetFocus(cb);
+    ctl_ncmds = 0;
+    tap(VK_UP);
+    check(SendMessageW(cb, CB_GETCURSEL, 0, 0) == 1 && ctl_seen(203, CBN_SELCHANGE), "COMBOBOX: 닫힌 채 위 화살표");
+    HWND cd = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWN, 170, 160, 150, 200, p,
+                              (HMENU)(ULONG_PTR)204, NULL, NULL);
+    SendMessageW(cd, CB_ADDSTRING, 0, (LPARAM)L"one");
+    SetFocus(cd);
+    ctl_ncmds = 0;
+    type_text(L"새것");
+    check(text_is(cd, L"새것") && ctl_seen(204, CBN_EDITCHANGE), "COMBOBOX: CBS_DROPDOWN의 입력 칸, CBN_EDITCHANGE");
+
+    /* BUTTON's kinds */
+    HWND r1 = CreateWindowExW(0, L"BUTTON", L"하나", WS_CHILD | WS_VISIBLE | WS_GROUP | 9 /* BS_AUTORADIOBUTTON */, 10, 250,
+                              80, 20, p, (HMENU)(ULONG_PTR)211, NULL, NULL);
+    HWND r2 = CreateWindowExW(0, L"BUTTON", L"둘", WS_CHILD | WS_VISIBLE | 9, 100, 250, 80, 20, p,
+                              (HMENU)(ULONG_PTR)212, NULL, NULL);
+    HWND r3 = CreateWindowExW(0, L"BUTTON", L"다른 무리", WS_CHILD | WS_VISIBLE | WS_GROUP | 9, 190, 250, 80, 20, p,
+                              (HMENU)(ULONG_PTR)213, NULL, NULL);
+    SendMessageW(r3, 0x00F1 /* BM_SETCHECK */, 1, 0);
+    click_at(r1, 5, 10);
+    pump();
+    int first = SendMessageW(r1, BM_GETCHECK, 0, 0) == 1;
+    click_at(r2, 5, 10);
+    pump();
+    check(first && SendMessageW(r1, BM_GETCHECK, 0, 0) == 0 && SendMessageW(r2, BM_GETCHECK, 0, 0) == 1 &&
+              SendMessageW(r3, BM_GETCHECK, 0, 0) == 1,
+          "BUTTON: 자동 라디오 버튼은 WS_GROUP 무리 안에서 하나만");
+    HWND t3 = CreateWindowExW(0, L"BUTTON", L"세 상태", WS_CHILD | WS_VISIBLE | 6 /* BS_AUTO3STATE */, 280, 250, 100, 20,
+                              p, NULL, NULL, NULL);
+    SendMessageW(t3, 0x00F5 /* BM_CLICK */, 0, 0);
+    SendMessageW(t3, 0x00F5, 0, 0);
+    int two = (int)SendMessageW(t3, BM_GETCHECK, 0, 0);
+    SendMessageW(t3, 0x00F5, 0, 0);
+    check(two == 2 && SendMessageW(t3, BM_GETCHECK, 0, 0) == 0, "BUTTON: BS_AUTO3STATE는 꺼짐, 켜짐, 중간으로 돎");
+    HWND gb = CreateWindowExW(0, L"BUTTON", L"무리", WS_CHILD | WS_VISIBLE | 7 /* BS_GROUPBOX */, 300, 200, 100, 40, p,
+                              (HMENU)(ULONG_PTR)214, NULL, NULL);
+    HWND pb = CreateWindowExW(0, L"BUTTON", L"확인", WS_CHILD | WS_VISIBLE, 300, 120, 80, 24, p, (HMENU)(ULONG_PTR)215,
+                              NULL, NULL);
+    ctl_ncmds = 0;
+    click_at(gb, 50, 30);
+    pump();
+    SetFocus(pb);
+    tap(VK_SPACE);
+    check(!ctl_seen(214, 0) && ctl_seen(215, 0) && SendMessageW(gb, 0x0087 /* WM_GETDLGCODE */, 0, 0) == 0x100,
+          "BUTTON: 무리 상자는 눌리지 않고, 스페이스 바가 버튼을 누름");
+    HWND re = CreateWindowExW(0, L"RichEdit20W", L"rich", WS_CHILD | WS_VISIBLE | ES_MULTILINE, 10, 200, 150, 40, p,
+                              NULL, NULL, NULL);
+    SendMessageW(re, EM_EXLIMITTEXT, 0, 100);
+    check(re && text_is(re, L"rich"), "RichEdit20W: 여러 줄 편집 칸으로");
+    DestroyWindow(p);
+    pump();
+}
+
 void start(void)
 {
     out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -668,6 +985,7 @@ void start(void)
     memory_dc_checks();
     ansi_checks();
     frame_checks();
+    control_checks();
     msgbox_checks();
     end_checks();
     put("  guicheck: 검사 ");

@@ -62,7 +62,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
-| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리 74가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리, EDIT·LISTBOX·COMBOBOX·BUTTON 98가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 앱 런처에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
@@ -137,7 +137,26 @@ Firefox는 원래대로 여러 프로세스로 돕니다. 부모 프로세스가
 - **창과 메시지**: 창 클래스, 창 만들기·옮기기·크기 바꾸기·숨기기, 스레드마다
   메시지 큐, `GetMessage`/`PeekMessage`/`DispatchMessage`/`SendMessage`,
   `WM_PAINT`와 `WM_TIMER`를 윈도우처럼 큐가 빌 때 만들기, 타이머, 포커스와
-  캡처, 버튼·글상자(STATIC) 같은 기본 컨트롤.
+  캡처.
+- **기본 컨트롤** (`gui.c`, `controls.c`): 프로그램이 스스로 짤 수 있는 것과 같은
+  재료(창에 매단 상태, GDI 그리기, 부모에게 가는 `WM_COMMAND`)로 짰습니다.
+  - BUTTON: 누름 단추(기본 단추는 진한 테두리), 체크 상자, 세 상태 상자, 라디오
+    단추(자동이면 `WS_GROUP` 무리 안에서 하나만), 무리 상자, 주인이 그리는 단추
+    (`WM_DRAWITEM`), 스페이스 바, 포커스 테두리.
+  - EDIT: 한 줄과 여러 줄(줄 바꿈, `ES_AUTOHSCROLL`이 없으면 너비에서 감음), 고르기
+    (Shift·마우스 끌기·두 번 눌러 낱말), 화살표·Home·End·PgUp·PgDn·Ctrl 낱말 이동,
+    클립보드(Ctrl+C·X·V, `WM_COPY`·`WM_CUT`·`WM_PASTE`), 한 단계 되돌리기, 암호
+    (`ES_PASSWORD`, `EM_SETPASSWORDCHAR`), `ES_NUMBER`, 대·소문자, 읽기 전용, 글자 수
+    제한(`EN_MAXTEXT`), 안내 글(`EM_SETCUEBANNER`), `EM_GETLINE`·`EM_LINEINDEX` 등 줄
+    메시지, `EN_CHANGE`·`EN_UPDATE`·`EN_SETFOCUS`. 입력기로 친 한글은 `WM_CHAR`로
+    와서 그대로 들어갑니다.
+  - LISTBOX: 정렬, 항목 데이터, 찾기, 여러 항목 고르기(`LBS_MULTIPLESEL`,
+    `LBS_EXTENDEDSEL`), 주인이 그리는 목록, 키보드·마우스·휠, `LBN_SELCHANGE`·`LBN_DBLCLK`.
+  - COMBOBOX: `CBS_SIMPLE`, 입력 칸이 있는 `CBS_DROPDOWN`, `CBS_DROPDOWNLIST`. 펼친
+    목록은 팝업 창이고, 고르면 `CBN_SELCHANGE`·`CBN_SELENDOK`·`CBN_CLOSEUP`, 입력하면
+    `CBN_EDITCHANGE`를 보냅니다.
+  - 리치 에디트(`RichEdit20W`, `RICHEDIT50W`): 서식 없는 여러 줄 EDIT로 답합니다.
+  - 자식 창의 `WS_BORDER`와 `WS_EX_CLIENTEDGE` 테두리를 winrun이 그립니다.
 - **입력**: dwin이 보낸 키보드·마우스 입력을 그 창을 가진 스레드의 큐에 넣고,
   `TranslateMessage`가 글자를 만듭니다. `GetKeyState`는 윈도우처럼 지금까지
   꺼낸 메시지 기준의 키 상태입니다. `SendInput`도 됩니다.
