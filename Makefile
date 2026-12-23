@@ -73,13 +73,13 @@ $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest vgputest drmtest
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest $(SCREEN_NAMES)
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
-$(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest): tools/dfs.c tools/dfs.h
-$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest): tools/disks.c tools/disks.h
+$(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest usbtest): tools/dfs.c tools/dfs.h
+$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest usbtest): tools/disks.c tools/disks.h
 $(addprefix $(TOOLS_DIR)/,$(SCREEN_NAMES)): tools/screen.c tools/screen.h
 
 $(BUILD)/%.o: %.c
@@ -589,9 +589,9 @@ check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/nvmete
 
 # USB on xHCI with no PS/2 controller: keyboard (typing, Caps Lock, Hangul,
 # key repeat), mouse, tablet, a hub, SuperSpeed and 4K-block disks, DittoFS,
-# unplugging and plugging in, NEC's controller on q35 (tools/usbtest.py).
-check-usb: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" timeout 900 python3 tools/usbtest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+# unplugging and plugging in, NEC's controller on q35 (tools/usbtest.c).
+check-usb: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/usbtest
+	@QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/usbtest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
 # DittoFS on a virtio disk: two boots, then crashes (tools/disktest.c).
 check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/disktest
