@@ -71,11 +71,12 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
+$(addprefix $(TOOLS_DIR)/,dfstest disktest): tools/dfs.c tools/dfs.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -554,9 +555,9 @@ check-crypto: $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
 check-tls: kernel $(BUILD)/ditto-initramfs.cpio
 	@QEMU="$(QEMU)" timeout 900 python3 tools/tlstest.py vm $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio
 
-# mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.py).
-check-fs: $(DFS_HOST)
-	@python3 tools/dfstest.py $(BUILD)/host
+# mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.c).
+check-fs: $(DFS_HOST) $(TOOLS_DIR)/dfstest
+	@$(TOOLS_DIR)/dfstest $(BUILD)/host
 
 # SATA disks and a CD drive on QEMU's ICH9 AHCI controller, in a pc and a
 # q35 machine (tools/ahcitest.py).
@@ -574,9 +575,9 @@ check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
 check-usb: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
 	@QEMU="$(QEMU)" timeout 900 python3 tools/usbtest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
-# DittoFS on a virtio disk: two boots, then crashes (tools/disktest.py).
-check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/disktest.py $(BUILD)/ditto.bin \
+# DittoFS on a virtio disk: two boots, then crashes (tools/disktest.c).
+check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/disktest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/disktest $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio $(BUILD)/host
 
 # ext2, ext3 and ext4 disks made by the host's mke2fs: Ditto mounts them,

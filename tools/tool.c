@@ -86,6 +86,7 @@ void buf_reserve(struct buf *b, size_t extra)
     while (cap < b->len + extra + 1) cap *= 2;
     b->data = xrealloc(b->data, cap);
     b->cap = cap;
+    b->data[b->len] = 0;
 }
 
 void buf_add(struct buf *b, const void *p, size_t n)

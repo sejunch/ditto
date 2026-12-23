@@ -742,7 +742,7 @@ void print_last_lines(const char *prefix, const char *text, size_t n)
 const char *check_prefix = "test";
 int checks_passed, checks_failed;
 
-void check(const char *name, bool ok, const char *detail)
+void vm_check(const char *name, bool ok, const char *detail)
 {
     if (ok) {
         checks_passed++;
@@ -764,7 +764,7 @@ char *vm_ask(struct vm *vm, const char *name, const char *cmd, const char *expec
     char *got = vm_wait_re(vm, "\r?\n<([^\r\n]*)>\r?\n", timeout, &m) ? vm_group(vm, &m, 1) : NULL;
     bool ok = got && re_full(expect, got);
     char *r = py_repr(got), *detail = xasprintf("expected /%s/, got %s", expect, r);
-    check(name, ok, detail);
+    vm_check(name, ok, detail);
     free(r), free(detail);
     vm_prompt(vm, 10);
     return got;
@@ -873,4 +873,49 @@ int http_get(int port, const char *path, double timeout, struct buf *body)
     }
     buf_free(&r);
     return status;
+}
+
+int run_prog2(char *const argv[], struct buf *out, struct buf *err)
+{
+    int po[2], pe[2];
+    if (pipe(po) || pipe(pe)) die_errno("pipe");
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) die_errno("fork");
+    if (pid == 0) {
+        dup2(po[1], 1);
+        dup2(pe[1], 2);
+        close(po[0]), close(po[1]), close(pe[0]), close(pe[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(po[1]);
+    close(pe[1]);
+    buf_reserve(out, 0);
+    buf_reserve(err, 0);
+    struct pollfd p[2] = {{po[0], POLLIN, 0}, {pe[0], POLLIN, 0}};
+    int open_fds = 2;
+    while (open_fds) {
+        if (poll(p, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (p[i].fd < 0 || !(p[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            char tmp[65536];
+            ssize_t n = read(p[i].fd, tmp, sizeof tmp);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                close(p[i].fd);
+                p[i].fd = -1;
+                open_fds--;
+                continue;
+            }
+            buf_add(i ? err : out, tmp, n);
+        }
+    }
+    int st;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(st) && WEXITSTATUS(st) != 127 ? WEXITSTATUS(st) : -1;
 }

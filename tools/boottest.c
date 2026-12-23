@@ -96,10 +96,10 @@ int main(int argc, char **argv)
     if (uefi) {
         /* The firmware finds the EFI partition and starts BOOTX64.EFI, which
            talks on the serial line through the firmware's console. */
-        check("efi_greets", vm_wait_str(&vm, "Ditto UEFI boot loader", 120), NULL);
-        check("efi_countdown", vm_wait_str(&vm, "Press E to edit the command line", 30), NULL);
+        vm_check("efi_greets", vm_wait_str(&vm, "Ditto UEFI boot loader", 120), NULL);
+        vm_check("efi_countdown", vm_wait_str(&vm, "Press E to edit the command line", 30), NULL);
         vm_puts(&vm, "e");
-        check("efi_editor", vm_wait_str(&vm, "Command line (Enter boots", 10), NULL);
+        vm_check("efi_editor", vm_wait_str(&vm, "Command line (Enter boots", 10), NULL);
         /* the line from DITTO.CFG: erase it one key at a time, then type ours */
         for (int i = 0; i < 80; i++) {
             vm_write(&vm, "\x7f", 1);
@@ -109,35 +109,35 @@ int main(int argc, char **argv)
             vm_write(&vm, p, 1);
             sleep_s(0.03);
         }
-        check("efi_reads_files", vm_wait_re(&vm, "INITRD\\.CPI \\.\\.\\. [0-9]+ KiB", 60, NULL), NULL);
+        vm_check("efi_reads_files", vm_wait_re(&vm, "INITRD\\.CPI \\.\\.\\. [0-9]+ KiB", 60, NULL), NULL);
         bool copy = !strcmp(env_or("UEFI_COPY", ""), "1");
-        check("efi_kernel_place", vm_wait_str(&vm, copy ? "Starting Ditto (the kernel moves" : "Starting Ditto:", 30), NULL);
+        vm_check("efi_kernel_place", vm_wait_str(&vm, copy ? "Starting Ditto (the kernel moves" : "Starting Ditto:", 30), NULL);
         /* the kernel gets our line, and where the ACPI tables are */
-        check("efi_cmdline", vm_wait_re(&vm, "command line \"console=ttyS0 hello=uefi acpi_rsdp=0x[0-9a-f]+\"", 60, NULL),
+        vm_check("efi_cmdline", vm_wait_re(&vm, "command line \"console=ttyS0 hello=uefi acpi_rsdp=0x[0-9a-f]+\"", 60, NULL),
               NULL);
-        check("efi_memory_map", vm_wait_re(&vm, "pmm: [0-9]+ MiB free", 30, NULL), NULL);
-        check("efi_acpi", vm_wait_re(&vm, "acpi: rev [0-9]", 30, NULL), NULL);
-        check("efi_screen", vm_wait_str(&vm, "1024x768, 32비트 (UEFI GOP)", 90), NULL);
+        vm_check("efi_memory_map", vm_wait_re(&vm, "pmm: [0-9]+ MiB free", 30, NULL), NULL);
+        vm_check("efi_acpi", vm_wait_re(&vm, "acpi: rev [0-9]", 30, NULL), NULL);
+        vm_check("efi_screen", vm_wait_str(&vm, "1024x768, 32비트 (UEFI GOP)", 90), NULL);
     } else if (disk) {
         /* The loader talks on the serial line too: wait for its countdown,
            open the editor, clear the line and type our own. */
-        check("loader_greets", vm_wait_str(&vm, "Ditto boot loader", 30), NULL);
-        check("loader_countdown", vm_wait_str(&vm, "E: edit the command line", 10), NULL);
+        vm_check("loader_greets", vm_wait_str(&vm, "Ditto boot loader", 30), NULL);
+        vm_check("loader_countdown", vm_wait_str(&vm, "E: edit the command line", 10), NULL);
         vm_puts(&vm, "e");
-        check("loader_editor", vm_wait_str(&vm, "Command line (Enter to boot", 10), NULL);
+        vm_check("loader_editor", vm_wait_str(&vm, "Command line (Enter to boot", 10), NULL);
         vm_puts(&vm, "\x15");
         sleep_s(0.2);
         vm_type(&vm, "console=ttyS0 hello=disk");
-        check("loader_loads", vm_wait_str(&vm, "Starting Ditto", 60), NULL);
+        vm_check("loader_loads", vm_wait_str(&vm, "Starting Ditto", 60), NULL);
         /* It asks the VESA BIOS for a graphics screen (1024x768 by default) ... */
-        check("loader_vesa_mode", vm_wait_str(&vm, "Screen: 1024x768, 32 bits a pixel", 10), NULL);
-        check("loader_cmdline", vm_wait_str(&vm, "command line \"console=ttyS0 hello=disk\"", 30), NULL);
+        vm_check("loader_vesa_mode", vm_wait_str(&vm, "Screen: 1024x768, 32 bits a pixel", 10), NULL);
+        vm_check("loader_cmdline", vm_wait_str(&vm, "command line \"console=ttyS0 hello=disk\"", 30), NULL);
         /* ... and the kernel's console takes that screen as it is. */
-        check("kernel_uses_loader_screen", vm_wait_str(&vm, "1024x768, 32비트 (부트 로더 VESA)", 90), NULL);
+        vm_check("kernel_uses_loader_screen", vm_wait_str(&vm, "1024x768, 32비트 (부트 로더 VESA)", 90), NULL);
     }
-    check("banner", vm_wait_str(&vm, "모든 실행을 다시 돌릴 수 있는 운영체제", 90), NULL);
-    check("motd", vm_wait_str(&vm, "ditto-cmd --list", 30), NULL);
-    check("prompt", prompt(60), NULL);
+    vm_check("banner", vm_wait_str(&vm, "모든 실행을 다시 돌릴 수 있는 운영체제", 90), NULL);
+    vm_check("motd", vm_wait_str(&vm, "ditto-cmd --list", 30), NULL);
+    vm_check("prompt", prompt(60), NULL);
 
     ask("arith", "echo $((6*7))", "42", 30);
     ask("uname", "uname -s", "Ditto", 30);
@@ -167,16 +167,16 @@ int main(int argc, char **argv)
 
     /* A shell that ends is replaced by a new one. */
     vm_type(&vm, "exit");
-    check("respawn", prompt(30), NULL);
+    vm_check("respawn", prompt(30), NULL);
     ask("respawned_works", "echo again", "again", 30);
 
     /* poweroff: init asks every program to end, then QEMU must stop. */
     vm_type(&vm, "poweroff");
-    check("poweroff_message", vm_wait_str(&vm, "전원을 끕니다", 30), NULL);
+    vm_check("poweroff_message", vm_wait_str(&vm, "전원을 끕니다", 30), NULL);
     if (vm_wait_exit(&vm, 30) >= 0) {
-        check("qemu_stopped", true, NULL);
+        vm_check("qemu_stopped", true, NULL);
     } else {
-        check("qemu_stopped", false, "QEMU still running 30 s after poweroff");
+        vm_check("qemu_stopped", false, "QEMU still running 30 s after poweroff");
         vm_close(&vm);
     }
     vm_close(&vm);

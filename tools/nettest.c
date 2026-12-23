@@ -260,7 +260,7 @@ int main(int argc, char **argv)
     vm.log = log;
 
     printf("net: %s 카드를 단 Ditto로 부팅해서 네트워크를 써 봅니다\n", card);
-    check("prompt", vm_prompt(&vm, 120), NULL);
+    vm_check("prompt", vm_prompt(&vm, 120), NULL);
 
     /* DHCP ran from /etc/rc */
     vm_ask(&vm, "card_found", "ifconfig -l | grep -c eth0", "1", 30);
@@ -309,7 +309,7 @@ int main(int argc, char **argv)
     ssize_t n = recv(udp, data, sizeof data, 0);
     if (n < 0) n = 0;
     char *r = py_repr_bytes(data, n);
-    check("udp_to_host", n == 15 && !memcmp(data, "udp from ditto\n", 15), r);
+    vm_check("udp_to_host", n == 15 && !memcmp(data, "udp from ditto\n", 15), r);
 
     /* Ditto as a server: httpd behind the forwarded port */
     vm_cmd(&vm, "mkdir -p /srv/docs && echo 'served by Ditto' > /srv/index.html && echo a > /srv/docs/a.txt", 30);
@@ -325,16 +325,16 @@ int main(int argc, char **argv)
         else sleep_s(1);
     }
     r = got ? py_repr_bytes(body.data, body.len) : xstrdup("no answer");
-    check("httpd_from_host", got && body.len == 16 && !memcmp(body.data, "served by Ditto\n", 16), r);
+    vm_check("httpd_from_host", got && body.len == 16 && !memcmp(body.data, "served by Ditto\n", 16), r);
     body.len = 0;
     int st = http_get(fwd_port, "/docs/", 10, &body);
     r = py_repr_bytes(body.data, body.len < 200 ? body.len : 200);
-    check("httpd_dir_listing", st == 200 && memmem(body.data, body.len, "href=\"a.txt\"", 12), r);
+    vm_check("httpd_dir_listing", st == 200 && memmem(body.data, body.len, "href=\"a.txt\"", 12), r);
     vm_ask(&vm, "httpd_logged", "grep -c 'GET / 200' /tmp/httpd.log", "1", 30);
     vm_ask(&vm, "proc_net_dev_counts", "grep -c eth0 /proc/net/dev", "1", 30);
 
     vm_type(&vm, "poweroff");
-    check("poweroff", vm_wait_str(&vm, "전원을 끕니다", 30), NULL);
+    vm_check("poweroff", vm_wait_str(&vm, "전원을 끕니다", 30), NULL);
     if (vm_wait_exit(&vm, 30) < 0) vm_close(&vm);
     vm_close(&vm);
     fclose(log);

@@ -109,6 +109,8 @@ int run_prog(char *const argv[], struct buf *out, int err);
 #define ERR_KEEP 0      /* stderr stays ours */
 #define ERR_MERGE 1     /* into *out with stdout */
 #define ERR_NULL 2      /* thrown away */
+/* The same with stdout and stderr each into its own buffer. */
+int run_prog2(char *const argv[], struct buf *out, struct buf *err);
 /* Run "sh -c CMD"; the same. */
 int run_sh(const char *cmd, struct buf *out);
 /* Whether a program is on PATH. */
@@ -141,7 +143,7 @@ void print_last_lines(const char *prefix, const char *text, size_t n);
 extern const char *check_prefix;
 extern int checks_passed, checks_failed;
 /* Print "    ok   PREFIX.name" or "    FAIL PREFIX.name detail" and count it. */
-void check(const char *name, bool ok, const char *detail);
+void vm_check(const char *name, bool ok, const char *detail);
 /* Wait for the shell's prompt. */
 bool vm_prompt(struct vm *vm, double timeout);
 /* Run `echo "<$(cmd)>"`, compare what is between < and > with the regex
