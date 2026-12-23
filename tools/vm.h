@@ -47,7 +47,7 @@ bool vm_wait_re(struct vm *vm, const char *ere, double timeout, struct vm_match 
 bool vm_wait_str(struct vm *vm, const char *s, double timeout);
 /* A group of a match, as a new string ("" when it did not take part). */
 char *vm_group(struct vm *vm, const struct vm_match *m, int i);
-/* Whether the regex matches all of s (Python's re.fullmatch). */
+/* Whether the regex matches all of s. */
 bool re_full(const char *ere, const char *s);
 /* Whether the regex matches somewhere in s; groups into m when given. */
 bool re_find(const char *ere, const char *s, regmatch_t *m, size_t nm);
@@ -96,7 +96,7 @@ struct argv {
 };
 void argv_add(struct argv *a, const char *s);
 __attribute__((format(printf, 2, 3))) void argv_addf(struct argv *a, const char *fmt, ...);
-/* Split a string at blanks, honouring '' and "" (Python's shlex.split, for
+/* Split a string at blanks, honouring '' and "" as a shell does (for
    QEMU_FLAGS). */
 void argv_split(struct argv *a, const char *s);
 /* The NULL-terminated vector (the list keeps owning the strings). */
@@ -134,7 +134,7 @@ int http_serve_dir(const char *dir, bool all_addresses);
 char *sha256_hex(const void *data, size_t len);
 /* The last line of s that is not blank, stripped (empty when none). */
 char *last_line(const char *s);
-/* Print the last n lines of text (as Python's splitlines()[-n:]), each after prefix. */
+/* Print the last n lines of text (split at \n, \r\n or \r), each after prefix. */
 void print_last_lines(const char *prefix, const char *text, size_t n);
 /* ---- checks and questions at the serial console, as the boot and net
    tests ask them ---- */
@@ -151,7 +151,7 @@ bool vm_prompt(struct vm *vm, double timeout);
 char *vm_ask(struct vm *vm, const char *name, const char *cmd, const char *expect, double timeout);
 /* Type cmd and wait for the prompt. */
 void vm_cmd(struct vm *vm, const char *cmd, double timeout);
-/* Python's repr() of a string (None for NULL), for messages. */
+/* A string quoted for messages: '...' with escapes (None for NULL). */
 char *py_repr(const char *s);
 /* The same of bytes (b'...'). */
 char *py_repr_bytes(const void *p, size_t n);
@@ -160,6 +160,24 @@ char *ere_escape(const char *s);
 /* GET http://127.0.0.1:port/path (HTTP/1.1, Connection: close): the status
    (-1 when it could not connect or read) and the body. */
 int http_get(int port, const char *path, double timeout, struct buf *body);
+
+/* ---- files, for the game tests ---- */
+
+/* run_prog2 with dir as the current folder */
+int run_in_dir(const char *dir, char *const argv[], struct buf *out, struct buf *err);
+/* The names in a folder, sorted (without . and ..); -1 when it cannot be read. */
+int dir_list(const char *dir, char ***names);
+void dir_list_free(char **names, int n);
+/* The bytes of all the files under a folder. */
+long long tree_bytes(const char *dir);
+/* cp -R; mkdir -p. */
+void tree_copy(const char *src, const char *dst);
+void dirs_make(const char *path);
+/* An ext4 image of mb MiB with what is in dir (mke2fs -d); dies when it fails. */
+void ext4_from_dir(const char *img, const char *label, const char *dir, long long mb);
+/* Latin-1 text as UTF-8; a file of it (empty when there is none). */
+char *latin1_to_utf8(const uint8_t *p, size_t n);
+char *latin1_file(const char *path);
 
 /* CRC-32 (IEEE, as zlib's crc32) of bytes. */
 uint32_t crc32_ieee(const void *data, size_t n);

@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zlib.h>
 
 /* ---- the font ---- */
 
@@ -739,6 +741,236 @@ char *grep_tail_lines(const char *text, const char *a, const char *b, size_t n)
         next = strpbrk(line, "\r\n");
         if (next) *next++ = 0;
         if (strstr(line, a) || (b && strstr(line, b))) lines_add(&l, line);
+    }
+    char *s = lines_tail(&l, n);
+    lines_free(&l);
+    free(copy);
+    return s;
+}
+
+/* ---- PNG, through zlib ---- */
+
+static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+static int paeth(int a, int b, int c)
+{
+    int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+bool read_png(const char *path, struct image *im)
+{
+    memset(im, 0, sizeof *im);
+    size_t len;
+    uint8_t *d = try_read_file(path, &len);
+    if (!d || len < 8 || memcmp(d, "\x89PNG\r\n\x1a\n", 8)) {
+        free(d);
+        return false;
+    }
+    uint32_t w = 0, h = 0;
+    int depth = 0, type = 0, interlace = 0;
+    uint8_t palette[768] = {0};
+    struct buf z = {0};
+    for (size_t p = 8; p + 12 <= len;) {
+        uint32_t n = be32(d + p);
+        const uint8_t *t = d + p + 4, *c = d + p + 8;
+        if (p + 12 + (uint64_t)n > len) break;
+        if (!memcmp(t, "IHDR", 4) && n >= 13) {
+            w = be32(c), h = be32(c + 4), depth = c[8], type = c[9], interlace = c[12];
+        } else if (!memcmp(t, "PLTE", 4)) {
+            memcpy(palette, c, n < 768 ? n : 768);
+        } else if (!memcmp(t, "IDAT", 4)) {
+            buf_add(&z, c, n);
+        } else if (!memcmp(t, "IEND", 4)) {
+            break;
+        }
+        p += 12 + n;
+    }
+    free(d);
+    int channels = type == 0 ? 1 : type == 2 ? 3 : type == 3 ? 1 : type == 4 ? 2 : type == 6 ? 4 : 0;
+    if (!w || !h || !channels || (depth != 8 && !(depth == 16 && type != 3)) || interlace || w > 65536 || h > 65536) {
+        buf_free(&z);
+        return false;
+    }
+    size_t bpp = channels * depth / 8, stride = (size_t)w * bpp, raw_len = (stride + 1) * h;
+    uint8_t *raw = xmalloc(raw_len);
+    uLongf got = raw_len;
+    if (uncompress(raw, &got, z.data, z.len) != Z_OK || got != raw_len) {
+        free(raw);
+        buf_free(&z);
+        return false;
+    }
+    buf_free(&z);
+    /* undo the filters */
+    uint8_t *prev = xcalloc(stride, 1), *cur;
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t f = raw[y * (stride + 1)];
+        cur = raw + y * (stride + 1) + 1;
+        for (size_t x = 0; x < stride; x++) {
+            int a = x >= bpp ? cur[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+            switch (f) {
+            case 1: cur[x] += a; break;
+            case 2: cur[x] += b; break;
+            case 3: cur[x] += (a + b) / 2; break;
+            case 4: cur[x] += paeth(a, b, c); break;
+            }
+        }
+        memcpy(prev, cur, stride);
+    }
+    free(prev);
+    im->w = w, im->h = h;
+    im->mem = im->rgb = xmalloc((size_t)w * h * 3);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const uint8_t *s = raw + y * (stride + 1) + 1 + x * bpp;
+            uint8_t *o = im->rgb + ((size_t)y * w + x) * 3;
+            int k = depth / 8;          /* the high byte of a 16-bit sample */
+            if (type == 3) {
+                memcpy(o, palette + 3 * s[0], 3);
+            } else if (channels <= 2) {
+                o[0] = o[1] = o[2] = s[0];
+            } else {
+                o[0] = s[0], o[1] = s[k], o[2] = s[2 * k];
+            }
+        }
+    free(raw);
+    return true;
+}
+
+static void png_chunk(struct buf *b, const char *type, const uint8_t *data, size_t n)
+{
+    uint8_t h[8] = {n >> 24, n >> 16, n >> 8, n, type[0], type[1], type[2], type[3]};
+    buf_add(b, h, 8);
+    buf_add(b, data, n);
+    uLong crc = crc32(0, h + 4, 4);
+    crc = crc32(crc, data, n);
+    uint8_t c[4] = {crc >> 24, crc >> 16, crc >> 8, crc};
+    buf_add(b, c, 4);
+}
+
+void write_png(const char *path, int w, int h, const uint8_t *rgb)
+{
+    size_t stride = (size_t)w * 3;
+    uint8_t *raw = xmalloc((stride + 1) * h), *trial = xmalloc(stride);
+    /* each row with the filter that leaves the smallest sum, as PNG
+       encoders usually choose */
+    for (int y = 0; y < h; y++) {
+        const uint8_t *cur = rgb + y * stride, *prev = y ? rgb + (y - 1) * stride : NULL;
+        long best = -1;
+        for (int f = 0; f < 5; f++) {
+            long sum = 0;
+            for (size_t x = 0; x < stride; x++) {
+                int a = x >= 3 ? cur[x - 3] : 0, b = prev ? prev[x] : 0, c = prev && x >= 3 ? prev[x - 3] : 0;
+                int p = f == 0 ? 0 : f == 1 ? a : f == 2 ? b : f == 3 ? (a + b) / 2 : paeth(a, b, c);
+                trial[x] = cur[x] - p;
+                sum += trial[x] < 128 ? trial[x] : 256 - trial[x];
+            }
+            if (best < 0 || sum < best) {
+                best = sum;
+                raw[y * (stride + 1)] = f;
+                memcpy(raw + y * (stride + 1) + 1, trial, stride);
+            }
+        }
+    }
+    free(trial);
+    uLongf zl = compressBound((stride + 1) * h);
+    uint8_t *z = xmalloc(zl);
+    if (compress2(z, &zl, raw, (stride + 1) * h, 9) != Z_OK) die("%s: zlib could not compress", path);
+    free(raw);
+    struct buf b = {0};
+    buf_add(&b, "\x89PNG\r\n\x1a\n", 8);
+    uint8_t ihdr[13] = {w >> 24, w >> 16, w >> 8, w, h >> 24, h >> 16, h >> 8, h, 8, 2, 0, 0, 0};
+    png_chunk(&b, "IHDR", ihdr, 13);
+    png_chunk(&b, "IDAT", z, zl);
+    png_chunk(&b, "IEND", NULL, 0);
+    free(z);
+    write_file(path, b.data, b.len);
+    buf_free(&b);
+}
+
+/* ---- sound recorded by QEMU's wav audio backend ---- */
+
+struct loudness wav_loudness(const char *path)
+{
+    struct loudness r = {0, 0, 0};
+    size_t len;
+    uint8_t *d = try_read_file(path, &len);
+    if (!d) return r;
+    if (len <= 44) {
+        free(d);
+        return r;
+    }
+    /* QEMU's header is always 44 bytes; it writes the sizes into it when
+       it closes the file, so a QEMU that was killed leaves them 0 and the
+       samples run to the end of the file. */
+    unsigned ch = get16(d + 22), rate = get32(d + 24), bits = get16(d + 34);
+    if (memcmp(d, "RIFF", 4) || bits != 16 || !ch || !rate) {
+        free(d);
+        return r;
+    }
+    size_t body = len - 44, size = get32(d + 40);
+    if (size && size < body) body = size;
+    size_t count = body / 2;
+    const uint8_t *s = d + 44;
+    double window = 0.01;
+    size_t n = (size_t)(rate * window);
+    n = (n ? n : 1) * ch;
+    size_t whole = count / n, loud = 0;
+    for (size_t w = 0; w < whole; w++) {
+        double sum = 0;
+        for (size_t i = w * n; i < (w + 1) * n; i++) {
+            double v = (int16_t)get16(s + 2 * i);
+            sum += v * v;
+        }
+        double rms = sqrt(sum / n) / 32768;
+        loud += rms > 0.01;
+        if (rms > r.peak) r.peak = rms;
+    }
+    r.secs = (double)count / ch / rate;
+    r.loud = loud * window;
+    free(d);
+    return r;
+}
+
+void wav_card(struct argv *a, const char *path)
+{
+    argv_add(a, "-audiodev");
+    argv_addf(a, "wav,id=snd0,path=%s", path);
+    argv_add(a, "-device");
+    argv_add(a, "AC97,audiodev=snd0");
+}
+
+/* ---- sets of colours ---- */
+
+int colours_add(struct colours *c, struct rgb v)
+{
+    if (!c->bits) c->bits = xcalloc(1 << 21, 1);
+    uint32_t k = (uint32_t)(v.r & 255) << 16 | (v.g & 255) << 8 | (v.b & 255);
+    if (!(c->bits[k >> 3] & 1 << (k & 7))) {
+        c->bits[k >> 3] |= 1 << (k & 7);
+        c->n++;
+    }
+    return c->n;
+}
+
+void colours_free(struct colours *c)
+{
+    free(c->bits);
+    c->bits = NULL;
+    c->n = 0;
+}
+
+char *last_lines(const char *text, size_t n)
+{
+    struct lines l = {0};
+    char *copy = xstrdup(text ? text : "");
+    for (char *line = copy, *next; line && *line; line = next) {
+        next = strpbrk(line, "\r\n");
+        if (next) {
+            if (*next == '\r' && next[1] == '\n') *next++ = 0;
+            *next++ = 0;
+        }
+        lines_add(&l, line);
     }
     char *s = lines_tail(&l, n);
     lines_free(&l);

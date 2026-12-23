@@ -6,6 +6,7 @@
 #include "vm.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -938,4 +939,110 @@ uint32_t crc32_ieee(const void *data, size_t n)
     uint32_t c = 0xFFFFFFFFu;
     for (size_t i = 0; i < n; i++) c = t[(c ^ p[i]) & 0xFF] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
+}
+
+/* ---- files of the game tests ---- */
+
+int run_in_dir(const char *dir, char *const argv[], struct buf *out, struct buf *err)
+{
+    char *here = getcwd(NULL, 0);
+    if (!here) die_errno("getcwd");
+    if (chdir(dir)) die_errno("%s", dir);
+    int st = run_prog2(argv, out, err);
+    if (chdir(here)) die_errno("%s", here);
+    free(here);
+    return st;
+}
+
+int dir_list(const char *dir, char ***names)
+{
+    DIR *d = opendir(dir);
+    *names = NULL;
+    if (!d) return -1;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (n == cap) *names = xrealloc(*names, (cap = cap ? cap * 2 : 16) * sizeof **names);
+        (*names)[n++] = xstrdup(e->d_name);
+    }
+    closedir(d);
+    if (n) qsort(*names, n, sizeof **names, cmp_strp);
+    return (int)n;
+}
+
+void dir_list_free(char **names, int n)
+{
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+}
+
+static long long tree_sum;
+
+static int add_size(const char *path, const struct stat *st, int flag, struct FTW *f)
+{
+    (void)path, (void)f;
+    if (flag == FTW_F) tree_sum += st->st_size;
+    return 0;
+}
+
+long long tree_bytes(const char *dir)
+{
+    tree_sum = 0;
+    nftw(dir, add_size, 16, 0);
+    return tree_sum;
+}
+
+void tree_copy(const char *src, const char *dst)
+{
+    char *argv[] = {"cp", "-R", (char *)src, (char *)dst, NULL};
+    if (run_prog(argv, NULL, 0)) die("cp -R %s %s failed", src, dst);
+}
+
+void dirs_make(const char *path)
+{
+    char *p = xstrdup(path);
+    for (char *s = p + 1; *s; s++) {
+        if (*s != '/') continue;
+        *s = 0;
+        if (mkdir(p, 0755) && errno != EEXIST) die_errno("%s", p);
+        *s = '/';
+    }
+    if (mkdir(p, 0755) && errno != EEXIST) die_errno("%s", p);
+    free(p);
+}
+
+void ext4_from_dir(const char *img, const char *label, const char *dir, long long mb)
+{
+    char size[32];
+    snprintf(size, sizeof size, "%lldM", mb);
+    char *argv[] = {"mke2fs", "-q", "-t", "ext4", "-L", (char *)label, "-d", (char *)dir, (char *)img, size, NULL};
+    struct buf out = {0};
+    if (run_prog(argv, &out, ERR_KEEP)) die("mke2fs of %s failed", img);
+    buf_free(&out);
+}
+
+char *latin1_to_utf8(const uint8_t *p, size_t n)
+{
+    char *s = xmalloc(2 * n + 1), *o = s;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] < 0x80) {
+            *o++ = p[i];
+        } else {
+            *o++ = 0xc0 | p[i] >> 6;
+            *o++ = 0x80 | (p[i] & 0x3f);
+        }
+    }
+    *o = 0;
+    return s;
+}
+
+char *latin1_file(const char *path)
+{
+    size_t n;
+    uint8_t *d = try_read_file(path, &n);
+    if (!d) return xstrdup("");
+    char *s = latin1_to_utf8(d, n);
+    free(d);
+    return s;
 }

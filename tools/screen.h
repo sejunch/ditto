@@ -37,6 +37,9 @@ struct image {
 bool read_ppm(const char *path, struct image *im);
 void free_image(struct image *im);
 void write_ppm(const char *path, int w, int h, const uint8_t *rgb);
+/* A PNG (8 or 16 bits, not interlaced) as RGB, and an RGB picture as a PNG (zlib). */
+bool read_png(const char *path, struct image *im);
+void write_png(const char *path, int w, int h, const uint8_t *rgb);
 /* The colour at x, y (black outside the picture). */
 struct rgb {
     int r, g, b;
@@ -59,7 +62,7 @@ struct lines {
 };
 void lines_add(struct lines *l, const char *s);
 void lines_free(struct lines *l);
-/* Whether a line is exactly s (Python's s in lines). */
+/* Whether a line is exactly s. */
 bool lines_has(const struct lines *l, const char *s);
 /* Whether a line holds s. */
 bool lines_any_has(const struct lines *l, const char *s);
@@ -75,6 +78,8 @@ char *lines_head(const struct lines *l, size_t n);
 char *lines_tail_nonblank(const struct lines *l, size_t n);
 /* The last n lines of text that hold a (or b, when not NULL), \n between. */
 char *grep_tail_lines(const char *text, const char *a, const char *b, size_t n);
+/* The last n lines of text (split at \n, \r\n or \r), \n between. */
+char *last_lines(const char *text, size_t n);
 
 /* The text of a screen dump, one line per row of cells (trailing blanks
    taken off; ? for a cell that is no glyph). */
@@ -157,5 +162,26 @@ void pointer_click(struct machine *m, int x, int y, int button);
 void pointer_drag(struct machine *m, int x0, int y0, int x1, int y1);
 /* A screen dump of the 1024x768 desktop as pixels (wintest's pixels()). */
 bool desk_pixels(struct machine *m, struct image *im);
+
+/* A set of colours (how many different ones were seen). */
+struct colours {
+    uint8_t *bits;
+    int n;
+};
+int colours_add(struct colours *c, struct rgb v);
+void colours_free(struct colours *c);
+
+/* ---- sound ---- */
+
+/* QEMU options for an AC'97 card whose output is recorded to the WAV
+   file path, added to a. */
+void wav_card(struct argv *a, const char *path);
+/* How much of such a 16-bit recording is sound: the seconds recorded, the
+   seconds of sound (10 ms windows whose RMS is above 1% of full scale)
+   and the loudest window's RMS; all 0 when there is no recording. */
+struct loudness {
+    double secs, loud, peak;
+};
+struct loudness wav_loudness(const char *path);
 
 #endif

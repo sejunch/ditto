@@ -74,12 +74,12 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest vgputest drmtest
+SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest
 TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm $(if $(filter $(SCREEN_NAMES),$(notdir $@)),-lz)
 $(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest usbtest): tools/dfs.c tools/dfs.h
 $(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest usbtest): tools/disks.c tools/disks.h
 $(addprefix $(TOOLS_DIR)/,$(SCREEN_NAMES)): tools/screen.c tools/screen.h
@@ -397,9 +397,9 @@ win: $(WIN_BINS)
 
 # The renderer's checks, and the game drawn on Ditto against the same
 # program on this machine (picture hashes), recorded and replayed, and
-# played in a window with the keyboard.  See tools/g3dtest.py.
-check-3d: kernel $(DITTO_CPIO)
-	@timeout 1500 python3 tools/g3dtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave \
+# played in a window with the keyboard.  See tools/g3dtest.c.
+check-3d: kernel $(DITTO_CPIO) $(TOOLS_DIR)/g3dtest
+	@timeout 1500 $(TOOLS_DIR)/g3dtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave \
 	    $(if $(HAVE_PE),$(BUILD)/pe/dcave.exe $(WINRUN) $(BUILD)/pe/dcave_gl.exe)
 
 # GLQuake (id Software's GPL source with ports/quake's patch) built as a
@@ -913,12 +913,12 @@ check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest
 # Use the window system with the keyboard and the mouse through the QEMU
 # monitor and check the screen dumps.  See tools/wintest.c.
 # Mozilla's Firefox draws a page on Ditto (FIREFOX=firefox-*.tar.xz).
-check-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
-	@timeout 1800 python3 tools/firefoxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
+check-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/firefoxtest
+	@timeout 1800 $(TOOLS_DIR)/firefoxtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
-# A Wayland program in a Ditto window through dwl (tools/wltest.py).
-check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
-	@timeout 1500 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
+# A Wayland program in a Ditto window through dwl (tools/wltest.c).
+check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/wltest
+	@timeout 1500 $(TOOLS_DIR)/wltest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 # Node.js and Claude Code (copied from this machine, for the test only) on the Linux programs' disk.
 check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
