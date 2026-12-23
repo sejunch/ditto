@@ -71,7 +71,7 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest pe32test
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -881,6 +881,29 @@ $(PE_DCAVE_GL): $(PE_3DGL_OBJS) $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
+
+# t32api.exe: a 32-bit program (user/w64/test/pe32/t32api.c) that calls what installers
+# use, through the 32-bit call layer (pe32.c); check-pe32 runs it in Ditto (tools/pe32test.c)
+PE32_DIR    := $(PE_DIR)/pe32
+PE_T32API   := $(PE32_DIR)/t32api.exe
+$(PE32_DIR)/k32.lib: user/w64/test/pe32/k32.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE32_DIR)/t32api.obj: user/w64/test/pe32/t32api.c
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O1 -ffreestanding -fno-stack-protector -fno-builtin \
+	    -mno-stack-arg-probe -Wall -Wno-unused-parameter $(WERROR) -c $< -o $@
+$(PE_T32API): $(PE32_DIR)/t32api.obj $(PE32_DIR)/k32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start@0 /subsystem:console /nodefaultlib /dynamicbase /out:$@ $^
+
+check-pe32: kernel $(DITTO_CPIO) $(TOOLS_DIR)/pe32test
+	@if command -v $(PE_CC) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
+	    $(MAKE) --no-print-directory $(PE_T32API) && \
+	    timeout 600 $(TOOLS_DIR)/pe32test $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_T32API); \
+	else echo "check-pe32: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 check-pe: kernel $(DITTO_CPIO)
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \

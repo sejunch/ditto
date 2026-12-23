@@ -206,6 +206,14 @@ Ray-Tracing Support For VMs".
     레지스트리에 남긴 제거 정보(DisplayName, DisplayIcon)를 런처가 읽습니다. 아직 없는 것:
     .lnk 바로 가기(IShellLink), 설치 끝에 띄우는 64비트 firefox.exe
     (dbghelp.dll이 아직 없음).
+    12월 23일 밤: 스팀 설치기(SteamSetup.exe, NSIS)가 `kernel32!CreateMutexW`에서 멈춘 것을
+    계기로 32비트 층을 넓게 채웠습니다. 동기화(뮤텍스, 세마포어, 이벤트, 대기 타이머, 4바이트
+    SRW 잠금·조건 변수·INIT_ONCE), Toolhelp, WoW64, 모듈과 메모리 조회, 보안 기술자, 셸
+    폴더, 소켓(ws2_32, 번호로 가져오기 포함), UUID, 테마·DPI·IME 함수 등 약 680개에 32비트
+    서명이나 변환이 생겼고, 64비트 인자(`SetFilePointerEx`, `VerSetConditionMask`)와 64비트
+    결과(edx:eax), OVERLAPPED의 32비트 배치도 바로잡았습니다. 실행 비트가 없는 .exe도
+    경로로 실행됩니다. 시험은 `make check-pe32`. 스팀 설치 파일은 빌드 머신의 망 정책으로
+    내려받지 못해 직접 돌려 보지는 못했습니다.
   - 옛 16비트(DOS, Win16)는 마지막에 봅니다.
   - 그래픽: GDI → Direct3D 9/11 → 12. Direct3D는 Vulkan 위에 올립니다(DXVK 방식).
 - **할 수 없는 것으로 분명한 것:** 커널 안티치트와 윈도우 커널 드라이버를 요구하는

@@ -19,6 +19,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <ctype.h>
+#include <errno.h>
 #include <setjmp.h>
 #include "pe.h"
 #include "w64.h"
@@ -223,7 +224,13 @@ int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose)
 
 /* Arguments: u a 32-bit value zero-extended, i sign-extended, p a pointer
  * (below 4 GiB, as is), h a handle (sign-extended: INVALID_HANDLE_VALUE is
- * -1 in both widths). */
+ * -1 in both widths), m a module (the program's own is winrun's main one),
+ * s a SECURITY_ATTRIBUTES (widened), o a pointer to a handle or another
+ * pointer-sized value the function writes (widened in, narrowed back), O
+ * an OVERLAPPED (widened in; Internal and InternalHigh narrowed back), q a
+ * 64-bit value by value (two stack slots: LARGE_INTEGER, ULONGLONG), and V
+ * alone for varargs (the arguments' address).  The result goes back in
+ * eax, its high half in edx (for the functions that return 64 bits). */
 #define W __attribute__((ms_abi))
 static uint32_t W k32_LoadLibraryA(uint64_t name);
 static uint32_t W k32_GetModuleHandleA(uint64_t name);
@@ -417,6 +424,103 @@ static uint32_t W k32_SizeofResource(uint64_t m, uint64_t r);
 static uint32_t W u32_LoadStringW(uint64_t m, uint64_t id, uint64_t buf, uint64_t cap);
 static uint32_t W u32_LoadStringA(uint64_t m, uint64_t id, uint64_t buf, uint64_t cap);
 static void command_line(void);
+
+/* the second sweep's own (see sigs) */
+static uint32_t W k32_AcquireSRWLockExclusive32(uint64_t l);
+static uint32_t W k32_AcquireSRWLockShared32(uint64_t l);
+static uint32_t W k32_EnumProcessModules32(uint64_t h, uint64_t mods_out, uint64_t cb, uint64_t needed);
+static uint32_t W k32_FormatMessage32A(uint64_t flags, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf, uint64_t size, uint64_t args);
+static uint32_t W k32_GetCurrentThreadStackLimits32(uint64_t low_out, uint64_t high_out);
+static uint32_t W k32_GetLogicalProcessorInformation32(uint64_t buf, uint64_t len);
+static uint32_t W k32_GetModuleBaseNameW32(uint64_t h, uint64_t m, uint64_t buf, uint64_t cap);
+static uint32_t W k32_GetModuleFileNameExW32(uint64_t h, uint64_t m, uint64_t buf, uint64_t cap);
+static uint32_t W k32_GetModuleHandleExA32(uint64_t flags, uint64_t name, uint64_t out);
+static uint32_t W k32_GetModuleHandleExW32(uint64_t flags, uint64_t name, uint64_t out);
+static uint32_t W k32_GetProcessHeaps32(uint64_t n, uint64_t out);
+static uint32_t W k32_GetProcessMemoryInfo32(uint64_t h, uint64_t pmc, uint64_t cb);
+static uint32_t W k32_GetSystemWow64DirectoryA32(uint64_t buf, uint64_t cap);
+static uint32_t W k32_GetSystemWow64DirectoryW32(uint64_t buf, uint64_t cap);
+static uint32_t W k32_HeapCompact32(uint64_t h, uint64_t flags);
+static uint32_t W k32_HeapQueryInformation32(uint64_t h, uint64_t cls, uint64_t buf, uint64_t len, uint64_t ret);
+static uint32_t W k32_InitOnceBeginInitialize32(uint64_t once, uint64_t flags, uint64_t pending, uint64_t ctx);
+static uint32_t W k32_InitOnceComplete32(uint64_t once, uint64_t flags, uint64_t ctx);
+static uint32_t W k32_InitOnceExecuteOnce32(uint64_t once, uint64_t fn, uint64_t param, uint64_t ctx);
+static uint32_t W k32_InitOnceInitialize32(uint64_t once);
+static uint32_t W k32_InitializeConditionVariable32(uint64_t cv);
+static uint32_t W k32_InitializeSRWLock32(uint64_t l);
+static uint32_t W k32_Module32First32(uint64_t h, uint64_t e);
+static uint32_t W k32_Module32FirstW32(uint64_t h, uint64_t e);
+static uint32_t W k32_Module32Next32(uint64_t h, uint64_t e);
+static uint32_t W k32_Module32NextW32(uint64_t h, uint64_t e);
+static uint32_t W k32_Process32First32(uint64_t h, uint64_t e);
+static uint32_t W k32_Process32FirstW32(uint64_t h, uint64_t e);
+static uint32_t W k32_Process32Next32(uint64_t h, uint64_t e);
+static uint32_t W k32_Process32NextW32(uint64_t h, uint64_t e);
+static uint32_t W k32_QueryFullProcessImageNameA32(uint64_t h, uint64_t flags, uint64_t buf, uint64_t size);
+static uint32_t W k32_QueryFullProcessImageNameW32(uint64_t h, uint64_t flags, uint64_t buf, uint64_t size);
+static uint32_t W k32_ReleaseSRWLockExclusive32(uint64_t l);
+static uint32_t W k32_ReleaseSRWLockShared32(uint64_t l);
+static uint32_t W k32_SetConsoleCtrlHandler32(uint64_t fn, uint64_t add);
+static uint32_t W k32_SetFileInformationByHandle32(uint64_t h, uint64_t cls, uint64_t buf, uint64_t size);
+static uint32_t W k32_SetInformationJobObject32(uint64_t h, uint64_t cls, uint64_t buf, uint64_t len);
+static uint32_t W k32_SetUnhandledExceptionFilter32(uint64_t f);
+static uint32_t W k32_SetWaitableTimer32(uint64_t h, uint64_t due, uint64_t period, uint64_t fn, uint64_t arg, uint64_t resume);
+static uint32_t W k32_SleepConditionVariableCS32(uint64_t cv, uint64_t cs, uint64_t ms);
+static uint32_t W k32_SleepConditionVariableSRW32(uint64_t cv, uint64_t l, uint64_t ms, uint64_t flags);
+static uint32_t W k32_TryAcquireSRWLockExclusive32(uint64_t l);
+static uint32_t W k32_TryAcquireSRWLockShared32(uint64_t l);
+static uint32_t W k32_UnhandledExceptionFilter32(uint64_t ep);
+static uint32_t W k32_VirtualAllocEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type, uint64_t prot);
+static uint32_t W k32_VirtualFreeEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type);
+static uint32_t W k32_VirtualProtectEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t prot, uint64_t old);
+static uint32_t W k32_VirtualQuery32(uint64_t addr, uint64_t out, uint64_t len);
+static uint32_t W k32_VirtualQueryEx32(uint64_t h, uint64_t addr, uint64_t out, uint64_t len);
+static uint32_t W k32_WaitForMultipleObjectsEx32(uint64_t n, uint64_t hs, uint64_t all, uint64_t ms, uint64_t alertable);
+static uint32_t W k32_Wow64DisableWow64FsRedirection32(uint64_t old);
+static uint32_t W ole32_StringFromCLSID32(uint64_t id, uint64_t out);
+static uint32_t W sh32_CommandLineToArgvW(uint64_t line, uint64_t argc_out);
+static uint32_t W sh32_NoObject3(uint64_t a, uint64_t b, uint64_t out);
+static uint32_t W sh32_SHGetKnownFolderPath(uint64_t id, uint64_t flags, uint64_t token, uint64_t out);
+static uint32_t W sw32_StrDupA(uint64_t s);
+static uint32_t W sw32_StrDupW(uint64_t s);
+static uint32_t W u32_ChildWindowFromPoint(uint64_t parent, uint64_t x, uint64_t y);
+static uint32_t W u32_EnumChildWindows(uint64_t parent, uint64_t fn, uint64_t lp);
+static uint32_t W u32_EnumDisplayMonitors(uint64_t dc, uint64_t clip, uint64_t fn, uint64_t lp);
+static uint32_t W u32_EnumThreadWindows(uint64_t tid, uint64_t fn, uint64_t lp);
+static uint32_t W u32_EnumWindows(uint64_t fn, uint64_t lp);
+static uint32_t W u32_GetIconInfo(uint64_t icon, uint64_t out);
+static uint32_t W u32_MonitorFromPoint(uint64_t x, uint64_t y, uint64_t flags);
+static uint32_t W u32_MsgWaitForMultipleObjectsEx(uint64_t n, uint64_t hs, uint64_t ms, uint64_t mask, uint64_t flags);
+static uint32_t W u32_TrackMouseEvent(uint64_t t);
+static uint32_t W u32_WindowFromPoint(uint64_t x, uint64_t y);
+static uint32_t W u32_wvsprintfW(uint64_t out, uint64_t fmt, uint64_t ap);
+static uint32_t W u32_wvsprintfA(uint64_t out, uint64_t fmt, uint64_t ap);
+static uint32_t W rpc32_UuidToStringA(uint64_t id, uint64_t out);
+static uint32_t W rpc32_UuidToStringW(uint64_t id, uint64_t out);
+static uint32_t W rpc32_RpcStringFree(uint64_t s);
+static uint32_t W ws32_WSAStartup(uint64_t want, uint64_t d);
+static uint32_t W ws32_select(uint64_t nfds, uint64_t rd, uint64_t wr, uint64_t ex, uint64_t tv);
+static uint32_t W ws32_WSAFDIsSet(uint64_t s, uint64_t set);
+static uint32_t W ws32_WSAPoll(uint64_t fds, uint64_t n, uint64_t timeout);
+static uint32_t W ws32_inet_ntoa(uint64_t addr);
+static uint32_t W ws32_gethostbyname(uint64_t name);
+static uint32_t W ws32_gethostbyaddr(uint64_t addr, uint64_t len, uint64_t type);
+static uint32_t W ws32_getaddrinfo(uint64_t node, uint64_t service, uint64_t hints, uint64_t res);
+static uint32_t W ws32_freeaddrinfo(uint64_t ai);
+static uint32_t W a32_InitializeSecurityDescriptor(uint64_t sd, uint64_t rev);
+static uint32_t W a32_IsValidSecurityDescriptor(uint64_t sd);
+static uint32_t W a32_GetSecurityDescriptorLength(uint64_t sd);
+static uint32_t W a32_MakeSelfRelativeSD(uint64_t sd, uint64_t out, uint64_t len);
+static uint32_t W a32_GetSecurityDescriptorControl(uint64_t sd, uint64_t control, uint64_t rev);
+static uint32_t W a32_SetSecurityDescriptorControl(uint64_t sd, uint64_t mask, uint64_t bits);
+static uint32_t W a32_GetSecurityDescriptorOwner(uint64_t sd, uint64_t sid, uint64_t def);
+static uint32_t W a32_GetSecurityDescriptorGroup(uint64_t sd, uint64_t sid, uint64_t def);
+static uint32_t W a32_GetSecurityDescriptorDacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def);
+static uint32_t W a32_GetSecurityDescriptorSacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def);
+static uint32_t W a32_SetSecurityDescriptorOwner(uint64_t sd, uint64_t sid, uint64_t def);
+static uint32_t W a32_SetSecurityDescriptorGroup(uint64_t sd, uint64_t sid, uint64_t def);
+static uint32_t W a32_SetSecurityDescriptorDacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def);
+static uint32_t W a32_SetSecurityDescriptorSacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def);
 
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
@@ -677,8 +781,8 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "IsProcessorFeaturePresent", "u", NULL },
     { "IsWow64Process", "hp", (void *)k32_IsWow64Process32 },
     { "IsWow64Process2", "hpp", (void *)k32_IsWow64Process2_32 },
-    { "VerifyVersionInfoW", "puuu", NULL },
-    { "VerSetConditionMask", "uuuu", NULL },
+    { "VerifyVersionInfoW", "puq", NULL },
+    { "VerSetConditionMask", "quu", NULL },
     { "ShellExecuteExW", "p", (void *)sh_ShellExecuteExW },
     { "MessageBoxIndirectW", "p", (void *)u32_MessageBoxIndirectW },
     { "LoadImageW", "mpuiiu", NULL },
@@ -730,7 +834,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "lstrcatA", "pp", NULL },
     { "lstrcmpW", "pp", NULL },
     { "lstrcmpA", "pp", NULL },
-    { "SearchPathW", "pppupp", NULL },
+    { "SearchPathW", "pppupo", NULL },
     { "GetShortPathNameW", "ppu", NULL },
     { "GetLongPathNameW", "ppu", NULL },
     { "GetDiskFreeSpaceW", "ppppp", NULL },
@@ -938,7 +1042,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetDiskFreeSpaceExW", "pppp", NULL },
     { "GetDiskFreeSpaceExA", "pppp", NULL },
     { "GetFileSizeEx", "hp", NULL },
-    { "SetFilePointerEx", "hiipu", NULL },
+    { "SetFilePointerEx", "hqpu", NULL },
     { "MoveFileW", "pp", NULL },
     { "MoveFileExW", "ppu", NULL },
     { "CopyFileW", "ppu", NULL },
@@ -1049,12 +1153,705 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetStdHandle", "u", NULL },
     { "GetTickCount", "", NULL },
     { "OutputDebugStringA", "p", NULL },
-    { "ReadFile", "hpupp", NULL },
+    { "ReadFile", "hpupO", NULL },
     { "SetLastError", "u", NULL },
     { "Sleep", "u", NULL },
     { "WriteConsoleA", "hpupp", NULL },
-    { "WriteFile", "hpupp", NULL },
+    { "WriteFile", "hpupO", NULL },
     { "lstrlenA", "p", NULL },
+    /* ---- the second sweep: what installers (NSIS and its plugins) and
+     * the programs they install reach for, kernel32 first ---- */
+    { "CreateMutexA", "sup", NULL },
+    { "CreateMutexW", "sup", NULL },
+    { "CreateMutexExW", "spuu", NULL },
+    { "OpenMutexA", "uup", NULL },
+    { "OpenMutexW", "uup", NULL },
+    { "ReleaseMutex", "h", NULL },
+    { "CreateSemaphoreA", "siip", NULL },
+    { "CreateSemaphoreW", "siip", NULL },
+    { "CreateSemaphoreExW", "siipuu", NULL },
+    { "OpenSemaphoreA", "uup", NULL },
+    { "OpenSemaphoreW", "uup", NULL },
+    { "ReleaseSemaphore", "hip", NULL },
+    { "CreateEventExW", "spuu", NULL },
+    { "OpenEventA", "uup", NULL },
+    { "OpenEventW", "uup", NULL },
+    { "PulseEvent", "h", NULL },
+    { "CreateWaitableTimerW", "sup", NULL },
+    { "CreateWaitableTimerExW", "spuu", NULL },
+    { "CreateWaitableTimerExA", "spuu", NULL },
+    { "SetWaitableTimer", "hpippu", (void *)k32_SetWaitableTimer32 },
+    { "CancelWaitableTimer", "h", NULL },
+    { "SignalObjectAndWait", "hhuu", NULL },
+    { "WaitForSingleObjectEx", "huu", NULL },
+    { "WaitForMultipleObjectsEx", "upuuu", (void *)k32_WaitForMultipleObjectsEx32 },
+    { "SleepEx", "uu", NULL },
+    { "SwitchToThread", "", NULL },
+    { "InitializeSRWLock", "p", (void *)k32_InitializeSRWLock32 },
+    { "AcquireSRWLockExclusive", "p", (void *)k32_AcquireSRWLockExclusive32 },
+    { "AcquireSRWLockShared", "p", (void *)k32_AcquireSRWLockShared32 },
+    { "TryAcquireSRWLockExclusive", "p", (void *)k32_TryAcquireSRWLockExclusive32 },
+    { "TryAcquireSRWLockShared", "p", (void *)k32_TryAcquireSRWLockShared32 },
+    { "ReleaseSRWLockExclusive", "p", (void *)k32_ReleaseSRWLockExclusive32 },
+    { "ReleaseSRWLockShared", "p", (void *)k32_ReleaseSRWLockShared32 },
+    { "InitializeConditionVariable", "p", (void *)k32_InitializeConditionVariable32 },
+    { "WakeConditionVariable", "p", NULL },
+    { "WakeAllConditionVariable", "p", NULL },
+    { "SleepConditionVariableSRW", "ppuu", (void *)k32_SleepConditionVariableSRW32 },
+    { "SleepConditionVariableCS", "ppu", (void *)k32_SleepConditionVariableCS32 },
+    { "InitOnceInitialize", "p", (void *)k32_InitOnceInitialize32 },
+    { "InitOnceExecuteOnce", "pppp", (void *)k32_InitOnceExecuteOnce32 },
+    { "InitOnceBeginInitialize", "pupp", (void *)k32_InitOnceBeginInitialize32 },
+    { "InitOnceComplete", "pup", (void *)k32_InitOnceComplete32 },
+    { "CreateToolhelp32Snapshot", "uu", NULL },
+    { "Process32FirstW", "hp", (void *)k32_Process32FirstW32 },
+    { "Process32NextW", "hp", (void *)k32_Process32NextW32 },
+    { "Process32First", "hp", (void *)k32_Process32First32 },
+    { "Process32Next", "hp", (void *)k32_Process32Next32 },
+    { "Thread32First", "hp", NULL },
+    { "Thread32Next", "hp", NULL },
+    { "Module32FirstW", "hp", (void *)k32_Module32FirstW32 },
+    { "Module32NextW", "hp", (void *)k32_Module32NextW32 },
+    { "Module32First", "hp", (void *)k32_Module32First32 },
+    { "Module32Next", "hp", (void *)k32_Module32Next32 },
+    { "Wow64DisableWow64FsRedirection", "p", (void *)k32_Wow64DisableWow64FsRedirection32 },
+    { "Wow64RevertWow64FsRedirection", "p", (void *)k32_true1 },
+    { "Wow64EnableWow64FsRedirection", "u", (void *)k32_true1 },
+    { "GetSystemWow64DirectoryW", "pu", (void *)k32_GetSystemWow64DirectoryW32 },
+    { "GetSystemWow64DirectoryA", "pu", (void *)k32_GetSystemWow64DirectoryA32 },
+    { "GetModuleHandleExW", "upp", (void *)k32_GetModuleHandleExW32 },
+    { "GetModuleHandleExA", "upp", (void *)k32_GetModuleHandleExA32 },
+    { "VirtualQuery", "ppu", (void *)k32_VirtualQuery32 },
+    { "VirtualQueryEx", "hppu", (void *)k32_VirtualQueryEx32 },
+    { "VirtualAllocEx", "huuuu", (void *)k32_VirtualAllocEx32 },
+    { "VirtualFreeEx", "huuu", (void *)k32_VirtualFreeEx32 },
+    { "VirtualProtectEx", "huuup", (void *)k32_VirtualProtectEx32 },
+    { "ReadProcessMemory", "hppuo", NULL },
+    { "WriteProcessMemory", "hppuo", NULL },
+    { "FlushInstructionCache", "hpu", NULL },
+    { "FlushProcessWriteBuffers", "", NULL },
+    { "IsBadReadPtr", "pu", NULL },
+    { "IsBadWritePtr", "pu", NULL },
+    { "IsBadCodePtr", "p", NULL },
+    { "SetUnhandledExceptionFilter", "p", (void *)k32_SetUnhandledExceptionFilter32 },
+    { "UnhandledExceptionFilter", "p", (void *)k32_UnhandledExceptionFilter32 },
+    { "GetCurrentThreadStackLimits", "pp", (void *)k32_GetCurrentThreadStackLimits32 },
+    { "GetLogicalProcessorInformation", "pp", (void *)k32_GetLogicalProcessorInformation32 },
+    { "GetProcessMemoryInfo", "hpu", (void *)k32_GetProcessMemoryInfo32 },
+    { "K32GetProcessMemoryInfo", "hpu", (void *)k32_GetProcessMemoryInfo32 },
+    { "GetProcessHeaps", "up", (void *)k32_GetProcessHeaps32 },
+    { "HeapValidate", "uup", (void *)k32_true1 },
+    { "HeapCompact", "uu", (void *)k32_HeapCompact32 },
+    { "HeapLock", "u", (void *)k32_true1 },
+    { "HeapUnlock", "u", (void *)k32_true1 },
+    { "HeapSetInformation", "uipu", (void *)k32_true1 },
+    { "HeapQueryInformation", "uipup", (void *)k32_HeapQueryInformation32 },
+    { "GetComputerNameA", "pp", NULL },
+    { "GetComputerNameW", "pp", NULL },
+    { "GetComputerNameExA", "ipp", NULL },
+    { "GetComputerNameExW", "ipp", NULL },
+    { "GetDriveTypeA", "p", NULL },
+    { "GetDriveTypeW", "p", NULL },
+    { "GetLogicalDrives", "", NULL },
+    { "GetLogicalDriveStringsW", "up", NULL },
+    { "GetVolumeInformationA", "ppuppppu", NULL },
+    { "GetVolumeInformationW", "ppuppppu", NULL },
+    { "GetVolumePathNameW", "ppu", NULL },
+    { "GetFileAttributesExA", "pip", NULL },
+    { "GetFileAttributesExW", "pip", NULL },
+    { "GetFileInformationByHandleEx", "hipu", NULL },
+    { "SetFileInformationByHandle", "hipu", (void *)k32_SetFileInformationByHandle32 },
+    { "GetFinalPathNameByHandleA", "hpuu", NULL },
+    { "GetFinalPathNameByHandleW", "hpuu", NULL },
+    { "GetHandleInformation", "hp", NULL },
+    { "SetHandleInformation", "huu", NULL },
+    { "MoveFileA", "pp", NULL },
+    { "MoveFileExA", "ppu", NULL },
+    { "CopyFileExW", "pppppu", NULL },             /* the progress routine is never called */
+    { "ReplaceFileW", "pppupp", NULL },
+    { "ReplaceFileA", "pppupp", NULL },
+    { "SearchPathA", "pppupo", NULL },
+    { "CreateHardLinkW", "pps", NULL },
+    { "CreateSymbolicLinkW", "ppu", NULL },
+    { "CreatePipe", "oosu", NULL },
+    { "CreateNamedPipeA", "puuuuuus", NULL },
+    { "CreateNamedPipeW", "puuuuuus", NULL },
+    { "ConnectNamedPipe", "hO", NULL },
+    { "DisconnectNamedPipe", "h", NULL },
+    { "PeekNamedPipe", "hpuppp", NULL },
+    { "SetNamedPipeHandleState", "hppp", NULL },
+    { "WaitNamedPipeW", "pu", NULL },
+    { "GetOverlappedResult", "hOpu", NULL },
+    { "CancelIo", "h", NULL },
+    { "CancelSynchronousIo", "h", NULL },
+    { "LockFile", "huuuu", NULL },
+    { "UnlockFile", "huuuu", NULL },
+    { "LockFileEx", "huuuuO", NULL },
+    { "UnlockFileEx", "huuuO", NULL },
+    { "GetPriorityClass", "h", NULL },
+    { "SetPriorityClass", "hu", NULL },
+    { "GetThreadPriority", "h", NULL },
+    { "SetThreadPriority", "hi", NULL },
+    { "GetProcessId", "h", NULL },
+    { "GetThreadId", "h", NULL },
+    { "GetProcessIdOfThread", "h", NULL },
+    { "OpenThread", "uuu", NULL },
+    { "SuspendThread", "h", NULL },
+    { "TerminateThread", "hu", NULL },
+    { "SetThreadAffinityMask", "hu", NULL },
+    { "SetThreadIdealProcessor", "hu", NULL },
+    { "SetThreadDescription", "hp", NULL },
+    { "SetThreadExecutionState", "u", NULL },
+    { "SetThreadStackGuarantee", "p", NULL },
+    { "GetProcessTimes", "hpppp", NULL },
+    { "GetThreadTimes", "hpppp", NULL },
+    { "GetProcessHandleCount", "hp", NULL },
+    { "ProcessIdToSessionId", "up", NULL },
+    { "WTSGetActiveConsoleSessionId", "", NULL },
+    { "QueryFullProcessImageNameA", "hupp", (void *)k32_QueryFullProcessImageNameA32 },
+    { "QueryFullProcessImageNameW", "hupp", (void *)k32_QueryFullProcessImageNameW32 },
+    { "K32GetModuleFileNameExW", "hmpu", (void *)k32_GetModuleFileNameExW32 },
+    { "GetModuleFileNameExW", "hmpu", (void *)k32_GetModuleFileNameExW32 },
+    { "K32GetModuleBaseNameW", "hmpu", (void *)k32_GetModuleBaseNameW32 },
+    { "GetModuleBaseNameW", "hmpu", (void *)k32_GetModuleBaseNameW32 },
+    { "K32EnumProcesses", "pup", NULL },
+    { "EnumProcesses", "pup", NULL },
+    { "K32EnumProcessModules", "hpup", (void *)k32_EnumProcessModules32 },
+    { "EnumProcessModules", "hpup", (void *)k32_EnumProcessModules32 },
+    { "GetProductInfo", "uuuup", NULL },
+    { "GetSystemPowerStatus", "p", NULL },
+    { "GetActiveProcessorCount", "u", NULL },
+    { "GetMaximumProcessorCount", "u", NULL },
+    { "GetActiveProcessorGroupCount", "", NULL },
+    { "GetMaximumProcessorGroupCount", "", NULL },
+    { "GetCurrentProcessorNumber", "", NULL },
+    { "GetSystemTimePreciseAsFileTime", "p", NULL },
+    { "GetTimeZoneInformation", "p", NULL },
+    { "GetDynamicTimeZoneInformation", "p", NULL },
+    { "SystemTimeToTzSpecificLocalTime", "ppp", NULL },
+    { "QueryUnbiasedInterruptTime", "p", NULL },
+    { "QueryInterruptTime", "p", NULL },
+    { "QueryProcessCycleTime", "hp", NULL },
+    { "QueryThreadCycleTime", "hp", NULL },
+    { "QueryIdleProcessorCycleTime", "pp", NULL },
+    { "GetUserDefaultLangID", "", NULL },
+    { "GetSystemDefaultUILanguage", "", NULL },
+    { "GetThreadLocale", "", NULL },
+    { "GetUserDefaultLocaleName", "pi", NULL },
+    { "GetSystemDefaultLocaleName", "pi", NULL },
+    { "GetLocaleInfoW", "uupi", NULL },
+    { "GetLocaleInfoEx", "pupi", NULL },
+    { "LCIDToLocaleName", "upiu", NULL },
+    { "LocaleNameToLCID", "pu", NULL },
+    { "IsValidLocale", "uu", NULL },
+    { "IsValidLocaleName", "p", NULL },
+    { "IsValidCodePage", "u", NULL },
+    { "GetUserGeoID", "i", NULL },
+    { "GetGeoInfoW", "iipiu", NULL },
+    { "GetDateFormatA", "uupppi", NULL },
+    { "GetDateFormatW", "uupppi", NULL },
+    { "GetDateFormatEx", "pupppip", NULL },
+    { "GetTimeFormatA", "uupppi", NULL },
+    { "GetTimeFormatW", "uupppi", NULL },
+    { "GetTimeFormatEx", "pupppi", NULL },
+    { "CompareStringW", "uupipi", NULL },
+    { "CompareStringOrdinal", "pipiu", NULL },
+    { "CompareStringEx", "pupipippi", NULL },
+    { "LCMapStringEx", "pupipippi", NULL },
+    { "GetStringTypeExW", "uupip", NULL },
+    { "FormatMessageA", "upuupup", (void *)k32_FormatMessage32A },
+    { "OutputDebugStringW", "p", NULL },
+    { "IsDebuggerPresent", "", NULL },
+    { "DebugBreak", "", NULL },
+    { "GetErrorMode", "", NULL },
+    { "GetThreadErrorMode", "", NULL },
+    { "SetThreadErrorMode", "up", NULL },
+    { "GetSystemWindowsDirectoryW", "pu", NULL },
+    { "GetTempPath2W", "up", NULL },
+    { "SetEnvironmentVariableA", "pp", NULL },
+    { "SetFileApisToANSI", "", NULL },
+    { "SetFileApisToOEM", "", NULL },
+    { "VerifyVersionInfoA", "puq", NULL },
+    { "Beep", "uu", NULL },
+    { "AllocConsole", "", NULL },
+    { "FreeConsole", "", NULL },
+    { "AttachConsole", "u", NULL },
+    { "GetConsoleWindow", "", NULL },
+    { "GetConsoleCP", "", NULL },
+    { "GetConsoleOutputCP", "", NULL },
+    { "SetConsoleCP", "u", NULL },
+    { "SetConsoleOutputCP", "u", NULL },
+    { "GetConsoleMode", "hp", NULL },
+    { "SetConsoleMode", "hu", NULL },
+    { "SetConsoleTitleW", "p", NULL },
+    { "SetConsoleTextAttribute", "hu", NULL },
+    { "SetConsoleCtrlHandler", "pu", (void *)k32_SetConsoleCtrlHandler32 },
+    { "GetConsoleScreenBufferInfo", "hp", NULL },
+    { "SetConsoleScreenBufferSize", "hu", NULL },
+    { "SetConsoleWindowInfo", "hup", NULL },
+    { "GetLargestConsoleWindowSize", "h", NULL },
+    { "WriteConsoleW", "hpupp", NULL },
+    { "ReadConsoleA", "hpupp", NULL },
+    { "ReadConsoleW", "hpupp", NULL },
+    { "FlushConsoleInputBuffer", "h", NULL },
+    { "GetNumberOfConsoleInputEvents", "hp", NULL },
+    { "ReadConsoleInputA", "hpup", NULL },
+    { "ReadConsoleInputW", "hpup", NULL },
+    { "PeekConsoleInputA", "hpup", NULL },
+    { "PeekConsoleInputW", "hpup", NULL },
+    { "WriteConsoleInputA", "hpup", NULL },
+    { "WriteConsoleInputW", "hpup", NULL },
+    { "ReadConsoleOutputCharacterA", "hpuup", NULL },
+    { "ReadConsoleOutputCharacterW", "hpuup", NULL },
+    { "GenerateConsoleCtrlEvent", "uu", NULL },
+    { "CreateJobObjectA", "sp", NULL },
+    { "CreateJobObjectW", "sp", NULL },
+    { "AssignProcessToJobObject", "hh", NULL },
+    { "TerminateJobObject", "hu", NULL },
+    { "IsProcessInJob", "hhp", NULL },
+    { "SetInformationJobObject", "hipu", (void *)k32_SetInformationJobObject32 },
+    { "AddDllDirectory", "p", NULL },
+    { "RemoveDllDirectory", "p", NULL },
+    { "DisableThreadLibraryCalls", "m", NULL },
+    { "RegisterApplicationRestart", "pu", NULL },
+    { "UnregisterApplicationRestart", "", NULL },
+    { "SetProcessShutdownParameters", "uu", NULL },
+    { "GetProcessShutdownParameters", "pp", NULL },
+    { "SetProcessMitigationPolicy", "ipu", NULL },
+    { "PowerCreateRequest", "p", NULL },
+    { "PowerSetRequest", "hi", NULL },
+    { "PowerClearRequest", "hi", NULL },
+    { "WerSetFlags", "u", NULL },
+    { "WerRegisterMemoryBlock", "pu", NULL },
+    /* shell32 */
+    { "SHGetSpecialFolderPathW", "hpiu", NULL },
+    { "SHGetSpecialFolderPathA", "hpiu", NULL },
+    { "SHGetFolderPathW", "hihup", NULL },
+    { "SHGetFolderPathA", "hihup", NULL },
+    { "SHGetKnownFolderPath", "puhp", (void *)sh32_SHGetKnownFolderPath },
+    { "SHChangeNotify", "iupp", NULL },
+    { "SHAddToRecentDocs", "up", NULL },
+    { "SHQueryUserNotificationState", "p", NULL },
+    { "SHGetPropertyStoreForWindow", "hpp", (void *)sh32_NoObject3 },
+    { "SetCurrentProcessExplicitAppUserModelID", "p", NULL },
+    { "Shell_NotifyIconW", "up", NULL },           /* refused without reading the structure */
+    { "DragAcceptFiles", "hu", NULL },
+    { "DragQueryFileW", "hupu", NULL },
+    { "DragFinish", "h", NULL },
+    { "CommandLineToArgvW", "pp", (void *)sh32_CommandLineToArgvW },
+    /* shlwapi: strings and paths (what they return points into what they were given) */
+    { "PathAddBackslashA", "p", NULL },
+    { "PathAddBackslashW", "p", NULL },
+    { "PathAddExtensionW", "pp", NULL },
+    { "PathAppendA", "pp", NULL },
+    { "PathAppendW", "pp", NULL },
+    { "PathCanonicalizeW", "pp", NULL },
+    { "PathCombineA", "ppp", NULL },
+    { "PathCombineW", "ppp", NULL },
+    { "PathFileExistsA", "p", NULL },
+    { "PathFileExistsW", "p", NULL },
+    { "PathFindExtensionA", "p", NULL },
+    { "PathFindExtensionW", "p", NULL },
+    { "PathFindFileNameA", "p", NULL },
+    { "PathFindFileNameW", "p", NULL },
+    { "PathIsDirectoryA", "p", NULL },
+    { "PathIsDirectoryW", "p", NULL },
+    { "PathIsNetworkPathW", "p", NULL },
+    { "PathIsRelativeA", "p", NULL },
+    { "PathIsRelativeW", "p", NULL },
+    { "PathIsRootW", "p", NULL },
+    { "PathIsUNCW", "p", NULL },
+    { "PathMatchSpecW", "pp", NULL },
+    { "PathQuoteSpacesW", "p", NULL },
+    { "PathRemoveBackslashW", "p", NULL },
+    { "PathRemoveExtensionA", "p", NULL },
+    { "PathRemoveExtensionW", "p", NULL },
+    { "PathRemoveFileSpecA", "p", NULL },
+    { "PathRemoveFileSpecW", "p", NULL },
+    { "PathRenameExtensionW", "pp", NULL },
+    { "PathStripPathW", "p", NULL },
+    { "PathUnExpandEnvStringsW", "ppu", NULL },
+    { "PathUnquoteSpacesW", "p", NULL },
+    { "StrCatBuffW", "ppi", NULL },
+    { "StrCatW", "pp", NULL },
+    { "StrChrA", "pu", NULL },
+    { "StrChrIW", "pu", NULL },
+    { "StrChrW", "pu", NULL },
+    { "StrCmpIA", "pp", NULL },
+    { "StrCmpIW", "pp", NULL },
+    { "StrCmpLogicalW", "pp", NULL },
+    { "StrCmpNA", "ppi", NULL },
+    { "StrCmpNIA", "ppi", NULL },
+    { "StrCmpNIW", "ppi", NULL },
+    { "StrCmpNW", "ppi", NULL },
+    { "StrCmpW", "pp", NULL },
+    { "StrCpyNW", "ppi", NULL },
+    { "StrCpyW", "pp", NULL },
+    { "StrDupA", "p", (void *)sw32_StrDupA },
+    { "StrDupW", "p", (void *)sw32_StrDupW },
+    { "StrRChrA", "ppu", NULL },
+    { "StrRChrW", "ppu", NULL },
+    { "StrStrA", "pp", NULL },
+    { "StrStrIA", "pp", NULL },
+    { "StrStrIW", "pp", NULL },
+    { "StrStrW", "pp", NULL },
+    { "StrToIntA", "p", NULL },
+    { "StrToIntW", "p", NULL },
+    { "StrToIntExW", "pup", NULL },
+    { "StrTrimW", "pp", NULL },
+    /* advapi32 */
+    { "CopySid", "upp", NULL },
+    { "CreateWellKnownSid", "ippp", NULL },
+    { "IsWellKnownSid", "pi", NULL },
+    { "EqualPrefixSid", "pp", NULL },
+    { "GetSidLengthRequired", "u", NULL },
+    { "InitializeSid", "ppu", NULL },
+    { "GetSidIdentifierAuthority", "p", NULL },
+    { "InitializeAcl", "puu", NULL },
+    { "IsValidAcl", "p", NULL },
+    { "AddAccessAllowedAce", "puup", NULL },
+    { "AddAccessAllowedAceEx", "puuup", NULL },
+    { "AddAccessDeniedAce", "puup", NULL },
+    { "AddAccessDeniedAceEx", "puuup", NULL },
+    { "AddMandatoryAce", "puuup", NULL },
+    { "DeleteAce", "pu", NULL },
+    { "GetAce", "puo", NULL },
+    { "GetAclInformation", "ppui", NULL },
+    { "CryptAcquireContextA", "oppuu", NULL },
+    { "CryptGenRandom", "hup", NULL },
+    { "CryptCreateHash", "huhuo", NULL },
+    { "CryptHashData", "hpuu", NULL },
+    { "CryptGetHashParam", "huppu", NULL },
+    { "CryptSetHashParam", "hupu", NULL },
+    { "CryptDestroyHash", "h", NULL },
+    { "CryptDuplicateHash", "hpuo", NULL },
+    { "SystemFunction036", "pu", NULL },           /* RtlGenRandom */
+    { "RegisterEventSourceA", "pp", NULL },
+    { "RegisterEventSourceW", "pp", NULL },
+    { "DeregisterEventSource", "h", NULL },
+    { "RevertToSelf", "", NULL },
+    { "ImpersonateLoggedOnUser", "h", NULL },
+    { "DuplicateToken", "hio", NULL },
+    { "DuplicateTokenEx", "husiio", NULL },
+    { "SetTokenInformation", "hipu", NULL },
+    { "SetThreadToken", "oh", NULL },
+    { "EventRegister", "pppp", NULL },             /* the callback is never called */
+    { "EventUnregister", "q", NULL },
+    { "EventEnabled", "qp", NULL },
+    { "EventProviderEnabled", "quq", NULL },
+    { "EventWrite", "qpup", NULL },
+    { "EventWriteString", "quqp", NULL },
+    { "EventSetInformation", "qipu", NULL },
+    /* ole32 */
+    { "CoGetApartmentType", "pp", NULL },
+    { "CoInitializeSecurity", "pippuupup", NULL },
+    { "StringFromCLSID", "pp", (void *)ole32_StringFromCLSID32 },
+    { "StringFromIID", "pp", (void *)ole32_StringFromCLSID32 },
+    { "CoAllowSetForegroundWindow", "pp", NULL },
+    /* user32 */
+    { "AdjustWindowRect", "puu", NULL },
+    { "AdjustWindowRectEx", "puuu", NULL },
+    { "AdjustWindowRectExForDpi", "puuuu", NULL },
+    { "AnimateWindow", "huu", NULL },
+    { "CharLowerW", "p", NULL },
+    { "CharLowerBuffW", "pu", NULL },
+    { "CharUpperBuffW", "pu", NULL },
+    { "ClipCursor", "p", NULL },
+    { "GetClipCursor", "p", NULL },
+    { "CopyRect", "pp", NULL },
+    { "EqualRect", "pp", NULL },
+    { "InflateRect", "pii", NULL },
+    { "IntersectRect", "ppp", NULL },
+    { "IsRectEmpty", "p", NULL },
+    { "OffsetRect", "pii", NULL },
+    { "SetRect", "piiii", NULL },
+    { "SetRectEmpty", "p", NULL },
+    { "SubtractRect", "ppp", NULL },
+    { "UnionRect", "ppp", NULL },
+    { "CountClipboardFormats", "", NULL },
+    { "EnumClipboardFormats", "u", NULL },
+    { "GetClipboardFormatNameW", "upi", NULL },
+    { "GetClipboardOwner", "", NULL },
+    { "GetClipboardSequenceNumber", "", NULL },
+    { "GetOpenClipboardWindow", "", NULL },
+    { "RegisterClipboardFormatA", "p", NULL },
+    { "RegisterClipboardFormatW", "p", NULL },
+    { "CreateCaret", "hhii", NULL },
+    { "DestroyCaret", "", NULL },
+    { "GetCaretBlinkTime", "", NULL },
+    { "SetCaretBlinkTime", "u", NULL },
+    { "GetCaretPos", "p", NULL },
+    { "SetCaretPos", "ii", NULL },
+    { "HideCaret", "h", NULL },
+    { "ShowCaret", "h", NULL },
+    { "DrawEdge", "hpuu", NULL },
+    { "DrawTextExW", "hpipup", NULL },
+    { "InvertRect", "hp", NULL },
+    { "FlashWindow", "hu", NULL },
+    { "FlashWindowEx", "p", NULL },               /* answered without reading the structure */
+    { "GetAncestor", "hu", NULL },
+    { "GetWindow", "hu", NULL },
+    { "GetNextWindow", "hu", NULL },
+    { "GetTopWindow", "h", NULL },
+    { "IsChild", "hh", NULL },
+    { "SetParent", "hh", NULL },
+    { "IsZoomed", "h", NULL },
+    { "GetWindowDC", "h", NULL },
+    { "GetDCEx", "hhu", NULL },
+    { "WindowFromDC", "h", NULL },
+    { "GetUpdateRect", "hpu", NULL },
+    { "InvalidateRgn", "hhu", NULL },
+    { "ValidateRect", "hp", NULL },
+    { "ValidateRgn", "hh", NULL },
+    { "GetWindowRgn", "hh", NULL },
+    { "GetWindowRgnBox", "hp", NULL },
+    { "GetWindowPlacement", "hp", NULL },
+    { "SetWindowPlacement", "hp", NULL },
+    { "GetWindowTextLengthA", "h", NULL },
+    { "GetWindowTextLengthW", "h", NULL },
+    { "ShowWindowAsync", "hi", NULL },
+    { "PrintWindow", "hhu", NULL },
+    { "GetLayeredWindowAttributes", "hppp", NULL },
+    { "SetLayeredWindowAttributes", "huuu", NULL },
+    { "UpdateLayeredWindow", "hhpphpupu", NULL },
+    { "GetPropA", "hp", NULL },
+    { "GetPropW", "hp", NULL },
+    { "SetPropA", "hph", NULL },
+    { "SetPropW", "hph", NULL },
+    { "RemovePropA", "hp", NULL },
+    { "RemovePropW", "hp", NULL },
+    { "GetCapture", "", NULL },
+    { "SetCapture", "h", NULL },
+    { "ReleaseCapture", "", NULL },
+    { "GetFocus", "", NULL },
+    { "GetCursor", "", NULL },
+    { "GetCursorPos", "p", NULL },
+    { "GetPhysicalCursorPos", "p", NULL },
+    { "SetCursorPos", "ii", NULL },
+    { "ShowCursor", "u", NULL },
+    { "GetAsyncKeyState", "i", NULL },
+    { "GetKeyState", "i", NULL },
+    { "GetKeyboardState", "p", NULL },
+    { "SetKeyboardState", "p", NULL },
+    { "GetKeyboardLayout", "u", NULL },
+    { "GetKeyboardLayoutNameA", "p", NULL },
+    { "GetKeyboardLayoutNameW", "p", NULL },
+    { "ActivateKeyboardLayout", "hu", NULL },
+    { "LoadKeyboardLayoutA", "pu", NULL },
+    { "LoadKeyboardLayoutW", "pu", NULL },
+    { "UnloadKeyboardLayout", "h", NULL },
+    { "MapVirtualKeyA", "uu", NULL },
+    { "MapVirtualKeyW", "uu", NULL },
+    { "MapVirtualKeyExA", "uuh", NULL },
+    { "MapVirtualKeyExW", "uuh", NULL },
+    { "VkKeyScanW", "u", NULL },
+    { "VkKeyScanExW", "uh", NULL },
+    { "ToUnicode", "uuppiu", NULL },
+    { "ToUnicodeEx", "uuppiuh", NULL },
+    { "keybd_event", "uuuu", NULL },
+    { "mouse_event", "uuuuu", NULL },
+    { "GetLastInputInfo", "p", NULL },
+    { "GetDoubleClickTime", "", NULL },
+    { "GetInputState", "", NULL },
+    { "GetQueueStatus", "u", NULL },
+    { "WaitMessage", "", NULL },
+    { "GetMessageExtraInfo", "", NULL },
+    { "InSendMessage", "", NULL },
+    { "InSendMessageEx", "p", NULL },
+    { "ReplyMessage", "i", NULL },
+    { "SendNotifyMessageW", "huui", NULL },
+    { "PostThreadMessageA", "uuui", NULL },
+    { "PostThreadMessageW", "uuui", NULL },
+    { "BroadcastSystemMessageW", "upuui", NULL },
+    { "RegisterWindowMessageA", "p", NULL },
+    { "RegisterWindowMessageW", "p", NULL },
+    { "MsgWaitForMultipleObjectsEx", "upuuu", (void *)u32_MsgWaitForMultipleObjectsEx },
+    { "MessageBoxExA", "hppuu", NULL },
+    { "MessageBoxExW", "hppuu", NULL },
+    { "TranslateAcceleratorW", "hhp", NULL },      /* no accelerator tables: nothing is translated */
+    { "LoadAcceleratorsW", "mp", NULL },
+    { "GetMenu", "h", NULL },
+    { "SetMenu", "hh", NULL },
+    { "GetMenuItemCount", "h", NULL },
+    { "TrackMouseEvent", "p", (void *)u32_TrackMouseEvent },
+    { "GetIconInfo", "hp", (void *)u32_GetIconInfo },
+    { "CreateIconIndirect", "p", NULL },            /* only told apart from NULL */
+    { "GetMenuItemInfoW", "hupp", NULL },          /* no menus: refused without reading */
+    { "SetMenuItemInfoW", "hupp", NULL },
+    { "WindowFromPoint", "ii", (void *)u32_WindowFromPoint },
+    { "ChildWindowFromPoint", "hii", (void *)u32_ChildWindowFromPoint },
+    { "MonitorFromPoint", "iiu", (void *)u32_MonitorFromPoint },
+    { "MonitorFromRect", "pu", NULL },
+    { "MonitorFromWindow", "hu", NULL },
+    { "GetMonitorInfoA", "hp", NULL },
+    { "GetMonitorInfoW", "hp", NULL },
+    { "EnumWindows", "pi", (void *)u32_EnumWindows },
+    { "EnumChildWindows", "hpi", (void *)u32_EnumChildWindows },
+    { "EnumThreadWindows", "upi", (void *)u32_EnumThreadWindows },
+    { "EnumDisplayMonitors", "hppi", (void *)u32_EnumDisplayMonitors },
+    { "EnumDisplaySettingsA", "pup", NULL },
+    { "EnumDisplaySettingsW", "pup", NULL },
+    { "EnumDisplaySettingsExW", "pupu", NULL },
+    { "EnumDisplayDevicesW", "pupu", NULL },
+    { "ChangeDisplaySettingsA", "pu", NULL },
+    { "ChangeDisplaySettingsW", "pu", NULL },
+    { "ChangeDisplaySettingsExA", "pphup", NULL },
+    { "ChangeDisplaySettingsExW", "pphup", NULL },
+    { "GetDisplayConfigBufferSizes", "upp", NULL },
+    { "QueryDisplayConfig", "uppppp", NULL },
+    { "GetDpiForSystem", "", NULL },
+    { "GetDpiForWindow", "h", NULL },
+    { "GetSystemMetricsForDpi", "iu", NULL },
+    { "IsProcessDPIAware", "", NULL },
+    { "SetProcessDPIAware", "", NULL },
+    { "SetProcessDpiAwarenessContext", "h", NULL },
+    { "SetThreadDpiAwarenessContext", "h", NULL },
+    { "GetThreadDpiAwarenessContext", "", NULL },
+    { "GetWindowDpiAwarenessContext", "h", NULL },
+    { "AreDpiAwarenessContextsEqual", "hh", NULL },
+    { "GetAwarenessFromDpiAwarenessContext", "h", NULL },
+    { "IsValidDpiAwarenessContext", "h", NULL },
+    { "SetSysColors", "ipp", NULL },
+    { "SystemParametersInfoA", "uupu", NULL },
+    { "IsGUIThread", "u", NULL },
+    { "NotifyWinEvent", "uhii", NULL },
+    { "GetProcessWindowStation", "", NULL },
+    { "GetThreadDesktop", "u", NULL },
+    { "OpenWindowStationW", "puu", NULL },
+    { "CloseWindowStation", "h", NULL },
+    { "OpenDesktopW", "puuu", NULL },
+    { "OpenInputDesktop", "uuu", NULL },
+    { "CloseDesktop", "h", NULL },
+    { "SetThreadDesktop", "h", NULL },
+    { "SetProcessWindowStation", "h", NULL },
+    { "GetUserObjectInformationW", "hipup", NULL },
+    { "SetUserObjectInformationW", "hipu", NULL },
+    { "RegisterRawInputDevices", "puu", NULL },    /* taken without reading */
+    { "RegisterDeviceNotificationW", "hpu", NULL },
+    { "UnregisterDeviceNotification", "h", NULL },
+    { "RegisterPowerSettingNotification", "hpu", NULL },
+    { "UnregisterPowerSettingNotification", "h", NULL },
+    { "RegisterSuspendResumeNotification", "hu", NULL },
+    { "UnregisterSuspendResumeNotification", "h", NULL },
+    { "RegisterTouchWindow", "hu", NULL },
+    { "UnregisterTouchWindow", "h", NULL },
+    { "GetAutoRotationState", "p", NULL },
+    { "wvsprintfA", "ppp", (void *)u32_wvsprintfA },
+    { "wvsprintfW", "ppp", (void *)u32_wvsprintfW },
+    { "InitializeSecurityDescriptor", "pu", (void *)a32_InitializeSecurityDescriptor },
+    { "IsValidSecurityDescriptor", "p", (void *)a32_IsValidSecurityDescriptor },
+    { "GetSecurityDescriptorLength", "p", (void *)a32_GetSecurityDescriptorLength },
+    { "MakeSelfRelativeSD", "ppp", (void *)a32_MakeSelfRelativeSD },
+    { "GetSecurityDescriptorControl", "ppp", (void *)a32_GetSecurityDescriptorControl },
+    { "SetSecurityDescriptorControl", "puu", (void *)a32_SetSecurityDescriptorControl },
+    { "GetSecurityDescriptorOwner", "ppp", (void *)a32_GetSecurityDescriptorOwner },
+    { "GetSecurityDescriptorGroup", "ppp", (void *)a32_GetSecurityDescriptorGroup },
+    { "GetSecurityDescriptorDacl", "pppp", (void *)a32_GetSecurityDescriptorDacl },
+    { "GetSecurityDescriptorSacl", "pppp", (void *)a32_GetSecurityDescriptorSacl },
+    { "SetSecurityDescriptorOwner", "ppu", (void *)a32_SetSecurityDescriptorOwner },
+    { "SetSecurityDescriptorGroup", "ppu", (void *)a32_SetSecurityDescriptorGroup },
+    { "SetSecurityDescriptorDacl", "pupu", (void *)a32_SetSecurityDescriptorDacl },
+    { "SetSecurityDescriptorSacl", "pupu", (void *)a32_SetSecurityDescriptorSacl },
+    { "SetKernelObjectSecurity", "hup", NULL },     /* taken, nothing to keep (see above) */
+    { "GetKernelObjectSecurity", "hupup", NULL },   /* self-relative: the same in both */
+    { "GetSecurityInfo", "hiuppppp", (void *)a32_GetNamedSecurityInfoW },
+    { "SetSecurityInfo", "hiupppp", (void *)a32_SetNamedSecurityInfoW },
+    { "IsTextUnicode", "pip", NULL },
+    { "ControlService", "hup", NULL },
+    { "IsDBCSLeadByte", "u", NULL },
+    { "IsDBCSLeadByteEx", "uu", NULL },
+    { "CharNextExA", "upu", NULL },
+    { "CharPrevA", "pp", NULL },
+    { "SHGetDesktopFolder", "o", NULL },
+    /* rpcrt4, uxtheme, dwmapi, shcore, imm32, wtsapi32 */
+    { "UuidCreate", "p", NULL },
+    { "UuidCreateSequential", "p", NULL },
+    { "UuidFromStringA", "pp", NULL },
+    { "UuidFromStringW", "pp", NULL },
+    { "UuidToStringA", "pp", (void *)rpc32_UuidToStringA },
+    { "UuidToStringW", "pp", (void *)rpc32_UuidToStringW },
+    { "RpcStringFreeA", "p", (void *)rpc32_RpcStringFree },
+    { "RpcStringFreeW", "p", (void *)rpc32_RpcStringFree },
+    { "IsThemeActive", "", NULL },
+    { "IsAppThemed", "", NULL },
+    { "IsCompositionActive", "", NULL },
+    { "OpenThemeData", "hp", NULL },
+    { "OpenThemeDataForDpi", "hpu", NULL },
+    { "CloseThemeData", "h", NULL },
+    { "GetThemeColor", "hiiip", NULL },
+    { "SetWindowTheme", "hpp", NULL },
+    { "GetThemeAppProperties", "", NULL },
+    { "SetThemeAppProperties", "u", NULL },
+    { "GetDpiForMonitor", "hipp", NULL },
+    { "GetScaleFactorForMonitor", "hp", NULL },
+    { "SetProcessDpiAwareness", "i", NULL },
+    { "GetProcessDpiAwareness", "hp", NULL },
+    { "DwmIsCompositionEnabled", "p", NULL },
+    { "DwmFlush", "", NULL },
+    { "DwmExtendFrameIntoClientArea", "hp", NULL },
+    { "DwmSetWindowAttribute", "hupu", NULL },
+    { "DwmGetWindowAttribute", "hupu", NULL },
+    { "DwmEnableBlurBehindWindow", "hp", NULL },
+    { "DwmGetColorizationColor", "pp", NULL },
+    { "ImmGetContext", "h", NULL },
+    { "ImmReleaseContext", "hh", NULL },
+    { "ImmAssociateContext", "hh", NULL },
+    { "ImmAssociateContextEx", "hhu", NULL },
+    { "ImmGetDefaultIMEWnd", "h", NULL },
+    { "ImmIsIME", "h", NULL },
+    { "ImmGetOpenStatus", "h", NULL },
+    { "ImmSetOpenStatus", "hu", NULL },
+    { "ImmGetConversionStatus", "hpp", NULL },
+    { "ImmSetConversionStatus", "huu", NULL },
+    { "ImmGetCompositionStringW", "hupu", NULL },
+    { "ImmGetCompositionStringA", "hupu", NULL },
+    { "ImmSetCompositionWindow", "hp", NULL },
+    { "ImmSetCandidateWindow", "hp", NULL },
+    { "ImmNotifyIME", "huuu", NULL },
+    { "ImmDisableIME", "u", NULL },
+    { "WTSRegisterSessionNotification", "hu", NULL },
+    { "WTSUnRegisterSessionNotification", "h", NULL },
+    /* ws2_32 and wsock32 */
+    { "WSAStartup", "up", (void *)ws32_WSAStartup },
+    { "WSACleanup", "", NULL },
+    { "WSAGetLastError", "", NULL },
+    { "WSASetLastError", "i", NULL },
+    { "WSAIsBlocking", "", NULL },
+    { "socket", "iii", NULL },
+    { "WSASocketA", "iiipuu", NULL },
+    { "WSASocketW", "iiipuu", NULL },
+    { "closesocket", "h", NULL },
+    { "bind", "hpi", NULL },
+    { "connect", "hpi", NULL },
+    { "listen", "hi", NULL },
+    { "accept", "hpp", NULL },
+    { "send", "hpii", NULL },
+    { "recv", "hpii", NULL },
+    { "sendto", "hpiipi", NULL },
+    { "recvfrom", "hpiipp", NULL },
+    { "shutdown", "hi", NULL },
+    { "getsockname", "hpp", NULL },
+    { "getpeername", "hpp", NULL },
+    { "setsockopt", "hiipi", NULL },
+    { "getsockopt", "hiipp", NULL },
+    { "ioctlsocket", "hip", NULL },
+    { "select", "ipppp", (void *)ws32_select },
+    { "__WSAFDIsSet", "hp", (void *)ws32_WSAFDIsSet },
+    { "WSAPoll", "pui", (void *)ws32_WSAPoll },
+    { "htons", "u", NULL },
+    { "ntohs", "u", NULL },
+    { "htonl", "u", NULL },
+    { "ntohl", "u", NULL },
+    { "inet_addr", "p", NULL },
+    { "inet_ntoa", "u", (void *)ws32_inet_ntoa },
+    { "inet_pton", "ipp", NULL },
+    { "inet_ntop", "ippu", NULL },
+    { "gethostname", "pi", NULL },
+    { "gethostbyname", "p", (void *)ws32_gethostbyname },
+    { "gethostbyaddr", "pii", (void *)ws32_gethostbyaddr },
+    { "getaddrinfo", "pppp", (void *)ws32_getaddrinfo },
+    { "freeaddrinfo", "p", (void *)ws32_freeaddrinfo },
+    { "getnameinfo", "pipupui", NULL },
 };
 
 #define MAX_IMPORTS 2048
@@ -1092,6 +1889,7 @@ static pthread_mutex_t imports_lock = PTHREAD_MUTEX_INITIALIZER;   /* GetProcAdd
 #define V_CUR     88        /* the lowest 32-bit esp in use (a callback's frame goes below), */
 #define V_CBGO    96        /* the 32-bit function and selector, */
 #define V_CBESP   104       /* and the esp to call it with */
+#define V_EDX     112       /* edx to return (the high half of a 64-bit result) */
 #define G_CBLAND  48        /* (in the low page's own variables: LOW_CBLAND's far pointer) */
 #define TB_VARS 0x1000     /* in a thread's block: its TEB, then these variables */
 #define TB_SIZE 0x2000
@@ -1180,6 +1978,24 @@ static const char *by_ordinal(const char *dll, uint32_t ord)
     w64_dll_base(dll, b, sizeof b);
     if (!strcmp(b, "comctl32")) return ord == 17 ? "InitCommonControls" : NULL;
     if (!strcmp(b, "shlwapi")) return ord == 437 ? "IsOS" : NULL;
+    if (!strcmp(b, "ws2_32") || !strcmp(b, "wsock32")) {      /* WinSock 1.1's numbers, kept by both */
+        static const char *const ws[] = { NULL, "accept", "bind", "closesocket", "connect", "getpeername",
+            "getsockname", "getsockopt", "htonl", "htons", "ioctlsocket", "inet_addr", "inet_ntoa", "listen", "ntohl",
+            "ntohs", "recv", "recvfrom", "select", "send", "sendto", "setsockopt", "shutdown", "socket" };
+        if (ord < sizeof ws / sizeof *ws) return ws[ord];
+        switch (ord) {
+        case 51: return "gethostbyaddr";
+        case 52: return "gethostbyname";
+        case 57: return "gethostname";
+        case 111: return "WSAGetLastError";
+        case 112: return "WSASetLastError";
+        case 114: return "WSAIsBlocking";
+        case 115: return "WSAStartup";
+        case 116: return "WSACleanup";
+        case 151: return "__WSAFDIsSet";
+        }
+        return NULL;
+    }
     if (strcmp(b, "oleaut32")) return NULL;
     switch (ord) {
     case 2: return "SysAllocString";
@@ -1253,15 +2069,18 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     struct { uint32_t len; uint32_t pad; uint64_t sd; uint32_t inherit; uint32_t pad2; } sa64[2];
     uint64_t out64[4] = { 0 };                          /* 'o': a HANDLE written back, 8 bytes in 64 bits, 4 in 32 */
     uint32_t *out32[4] = { 0 };
-    int n = (int)strlen(im->sig), nsa = 0, nout = 0;
+    struct { uint64_t internal, internal_high; uint32_t offset, offset_high; uint64_t event; } ov64;
+    uint32_t *ov32 = NULL;                              /* 'O': the program's OVERLAPPED, 20 bytes in 32 bits */
+    int n = (int)strlen(im->sig), nsa = 0, nout = 0, slot = 0;
     if (im->sig[0] == 'V') {                            /* varargs: the argument list itself */
         a[0] = (uint64_t)(uintptr_t)(st + 1);
         n = 0;
     }
     for (int k = 0; k < n && k < 14; k++) {
-        uint32_t v = st[1 + k];
+        uint32_t v = st[1 + slot++];
         switch (im->sig[k]) {
         case 'i': case 'h': a[k] = (uint64_t)(int64_t)(int32_t)v; break;
+        case 'q': a[k] = v | (uint64_t)st[1 + slot++] << 32; break;   /* 64 bits by value: two slots */
         case 'm': a[k] = v == image32 ? 0 : v; break;      /* a module: the program's own is winrun's main one */
         case 's':                                           /* SECURITY_ATTRIBUTES: 12 bytes in 32 bits, 24 in 64 */
             if (v && nsa < 2) {
@@ -1276,6 +2095,13 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
                 out64[nout] = *out32[nout] ? (uint64_t)(int64_t)(int32_t)*out32[nout] : 0;
                 a[k] = (uint64_t)(uintptr_t)&out64[nout++];
             } else a[k] = v;
+            break;
+        case 'O':                                           /* Internal, InternalHigh, Offset, OffsetHigh, hEvent */
+            if (v && !ov32) {
+                ov32 = (uint32_t *)(uintptr_t)v;
+                ov64 = (typeof(ov64)){ ov32[0], ov32[1], ov32[2], ov32[3], (uint64_t)(int64_t)(int32_t)ov32[4] };
+                a[k] = (uint64_t)(uintptr_t)&ov64;
+            } else a[k] = 0;
             break;
         default: a[k] = v; break;
         }
@@ -1302,6 +2128,10 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
                 n > 2 ? st[3] : 0, n > 3 ? st[4] : 0);
     uint64_t r = ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
     for (int k = 0; k < nout; k++) *out32[k] = (uint32_t)out64[k];
+    if (ov32) {
+        ov32[0] = (uint32_t)ov64.internal;
+        ov32[1] = (uint32_t)ov64.internal_high;
+    }
     if (w64_trace) {
         if (im->fn == (void *)k32_GetProcAddress || im->fn == (void *)k32_LoadLibraryA)
             fprintf(stderr, "[32]   %s -> %x\n", st[1 + (im->fn == (void *)k32_GetProcAddress)] >= 0x10000 ?
@@ -1320,8 +2150,9 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     cur_vars = outer_vars;
     *(uint32_t *)(vars + V_CUR) = outer_cur;
     *(uint32_t *)(vars + V_EAX) = (uint32_t)r;
+    *(uint32_t *)(vars + V_EDX) = (uint32_t)(r >> 32);   /* edx:eax for a 64-bit result; scratch otherwise */
     /* past the return address, and for stdcall the arguments */
-    *(uint32_t *)(vars + V_ESP) = (uint32_t)(esp32 + 4 + (im->cdecl ? 0 : 4u * (uint32_t)n));
+    *(uint32_t *)(vars + V_ESP) = (uint32_t)(esp32 + 4 + (im->cdecl ? 0 : 4u * (uint32_t)slot));
     *(uint32_t *)(vars + V_BACK) = st[0];                                     /* back to the caller */
 }
 
@@ -1381,6 +2212,7 @@ static void build_low(uint16_t cs64, uint16_t cs32)
     static const uint8_t a3[] = {
         0x5e, 0x5f,                                                     /* pop rsi; pop rdi */
         0x41, 0x8b, 0x46, V_EAX,                                        /* mov eax,[r14+eax] */
+        0x41, 0x8b, 0x56, V_EDX,                                        /* mov edx,[r14+edx] */
         0x45, 0x8b, 0x66, V_ESP,                                        /* mov r12d,[r14+esp] */
         0x4c, 0x89, 0xe4,                                               /* mov rsp,r12 */
         0x41, 0xff, 0x6e, V_BACK,                                       /* jmp far [r14+back]: eip, cs32 */
@@ -1927,6 +2759,9 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
             return stub(k);
         }
     }
+    /* A function winrun has but cannot pass 32-bit arguments to yet still
+     * gets a stub (stopping the program if it is called): packed programs
+     * (UPX) look up every import this way and give up on a NULL. */
     void *fn = fn_of(dll, fname);
     if (!fn) {
         pthread_mutex_unlock(&imports_lock);
@@ -3039,11 +3874,8 @@ static uint32_t W k32_GetFullPathNameA32(uint64_t name, uint64_t cap, uint64_t b
 
 /* wsprintf: the subset of printf user32 has (%s %S %c %C %d %i %u %x %X %p, flags, width,
  * precision, l and h sizes), from a 32-bit argument list, at most 1024 characters. */
-static uint32_t wsprintf32(const uint32_t *args, int wide)
+static uint32_t wsprintf32_ap(void *out, const void *fmt, const uint32_t *ap, int wide)
 {
-    void *out = (void *)(uintptr_t)args[0];
-    const void *fmt = (const void *)(uintptr_t)args[1];
-    const uint32_t *ap = args + 2;
     WCHAR w[1025];
     int o = 0;
 #define FCH(i) (wide ? ((const WCHAR *)fmt)[i] : (WCHAR)((const unsigned char *)fmt)[i])
@@ -3134,8 +3966,26 @@ static uint32_t wsprintf32(const uint32_t *args, int wide)
     return (uint32_t)n;
 }
 
+static uint32_t wsprintf32(const uint32_t *args, int wide)
+{
+    return wsprintf32_ap((void *)(uintptr_t)args[0], (const void *)(uintptr_t)args[1], args + 2, wide);
+}
+
 static uint32_t W u32_wsprintfW(uint64_t args) { return wsprintf32((const uint32_t *)(uintptr_t)args, 1); }
 static uint32_t W u32_wsprintfA(uint64_t args) { return wsprintf32((const uint32_t *)(uintptr_t)args, 0); }
+
+/* wvsprintf: the arguments are a 32-bit va_list, a pointer to them */
+static uint32_t W u32_wvsprintfW(uint64_t out, uint64_t fmt, uint64_t ap)
+{
+    return wsprintf32_ap((void *)(uintptr_t)(uint32_t)out, (const void *)(uintptr_t)(uint32_t)fmt,
+                         (const uint32_t *)(uintptr_t)(uint32_t)ap, 1);
+}
+
+static uint32_t W u32_wvsprintfA(uint64_t out, uint64_t fmt, uint64_t ap)
+{
+    return wsprintf32_ap((void *)(uintptr_t)(uint32_t)out, (const void *)(uintptr_t)(uint32_t)fmt,
+                         (const uint32_t *)(uintptr_t)(uint32_t)ap, 0);
+}
 
 static uint32_t W ole_CoTaskMemRealloc(uint64_t p, uint64_t n)
 {
@@ -4468,3 +5318,1319 @@ static uint32_t W sh32_NoPropertyStore(uint64_t a, uint64_t b, uint64_t c, uint6
  * is true, a 32-bit program on 64-bit Windows */
 WINAPI BOOL shlwapi_IsOS(DWORD id);
 static uint32_t W sw32_IsOS(uint64_t id) { return (uint32_t)id == 30 ? 1 : (uint32_t)shlwapi_IsOS((DWORD)id); }
+
+WINAPI DWORD k32_GetProcessId(HANDLE h);
+WINAPI DWORD k32_WaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alertable);
+WINAPI DWORD user32_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *h, DWORD ms, DWORD mask, DWORD flags);
+WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void *fn, void *arg, BOOL resume);
+WINAPI BOOL k32_Process32FirstW(HANDLE h, void *e);
+WINAPI BOOL k32_Process32NextW(HANDLE h, void *e);
+WINAPI BOOL k32_Process32First(HANDLE h, void *e);
+WINAPI BOOL k32_Process32Next(HANDLE h, void *e);
+WINAPI DWORD k32_K32GetModuleFileNameExW(HANDLE h, HMODULE m, WCHAR *buf, DWORD cap);
+WINAPI DWORD k32_K32GetModuleBaseNameW(HANDLE h, HMODULE m, WCHAR *buf, DWORD cap);
+WINAPI BOOL k32_QueryFullProcessImageNameW(HANDLE h, DWORD flags, WCHAR *buf, DWORD *size);
+WINAPI BOOL k32_QueryFullProcessImageNameA(HANDLE h, DWORD flags, char *buf, DWORD *size);
+WINAPI SIZE_T k32_VirtualQuery(const void *addr, void *m, SIZE_T len);
+WINAPI BOOL k32_GetLogicalProcessorInformation(uint8_t *buf, DWORD *len);
+WINAPI BOOL k32_GetProcessMemoryInfo(HANDLE h, void *pmc, DWORD cb);
+WINAPI BOOL k32_SetFileInformationByHandle(HANDLE h, int cls, void *buf, DWORD size);
+WINAPI BOOL k32_SetInformationJobObject(HANDLE h, int cls, void *info, DWORD len);
+WINAPI BOOL k32_SetConsoleCtrlHandler(void *fn, BOOL add);
+WINAPI DWORD k32_FormatMessageA(DWORD flags, const void *src, DWORD id, DWORD lang, char *buf, DWORD size, void *args);
+WINAPI LONG shell32_SHGetKnownFolderPath(const void *id, DWORD flags, HANDLE token, WCHAR **out);
+WINAPI void ole32_CoTaskMemFree(void *p);
+WINAPI WCHAR **shell32_CommandLineToArgvW(const WCHAR *line, int *argc);
+WINAPI int ole32_StringFromGUID2(const void *guid, WCHAR *buf, int cap);
+WINAPI BOOL user32_TrackMouseEvent(void *t);
+WINAPI BOOL user32_GetIconInfo(HANDLE icon, void *ii);
+WINAPI HANDLE user32_WindowFromPoint(POINT p);
+WINAPI HANDLE user32_ChildWindowFromPoint(HANDLE parent, POINT p);
+WINAPI HANDLE user32_MonitorFromPoint(POINT p, DWORD flags);
+typedef BOOL(WINAPI *enum_window_fn)(HANDLE, LPARAM);
+typedef BOOL(WINAPI *enum_monitor_fn)(HANDLE, HANDLE, RECT *, LPARAM);
+WINAPI BOOL user32_EnumWindows(enum_window_fn fn, LPARAM lp);
+WINAPI BOOL user32_EnumChildWindows(HANDLE parent, enum_window_fn fn, LPARAM lp);
+WINAPI BOOL user32_EnumThreadWindows(DWORD tid, enum_window_fn fn, LPARAM lp);
+WINAPI BOOL user32_EnumDisplayMonitors(HANDLE dc, const RECT *clip, enum_monitor_fn fn, LPARAM data);
+
+/* ---- the second sweep's conversions ----
+ *
+ * Structures that hold pointers or handles have other layouts in 32 bits,
+ * so these functions convert them; the rest of the sweep's functions go
+ * straight through by their signatures. */
+
+static uint32_t *p32(uint64_t p) { return (uint32_t *)(uintptr_t)(uint32_t)p; }
+static int self_process(uint64_t h)
+{
+    return (int32_t)h == -1 || k32_GetProcessId(h32(h)) == (DWORD)getpid();
+}
+
+#define FUTEX32_WAIT 128        /* FUTEX_WAIT | FUTEX_PRIVATE_FLAG */
+#define FUTEX32_WAKE 129
+static long futex32(uint32_t *a, int op, uint32_t v, const struct timespec *ts)
+{
+    return syscall(SYS_futex, a, op, v, ts, NULL, 0);
+}
+
+static struct timespec *ms_ts(uint32_t ms, struct timespec *ts)
+{
+    if (ms == 0xffffffffu) return NULL;
+    ts->tv_sec = ms / 1000;
+    ts->tv_nsec = (long)(ms % 1000) * 1000000;
+    return ts;
+}
+
+/* Slim reader/writer locks are one pointer, 4 bytes here: the writer bit,
+ * a bit that says someone sleeps on the lock, and the readers' count. */
+#define SRW32_W 0x80000000u
+#define SRW32_SLEEP 0x40000000u
+#define SRW32_READERS 0x3fffffffu
+
+static uint32_t W k32_InitializeSRWLock32(uint64_t l) { *p32(l) = 0; return 0; }
+
+static uint32_t W k32_TryAcquireSRWLockExclusive32(uint64_t l)
+{
+    uint32_t *w = p32(l), v = __atomic_load_n(w, __ATOMIC_RELAXED);
+    while (!(v & (SRW32_W | SRW32_READERS)))
+        if (__atomic_compare_exchange_n(w, &v, v | SRW32_W, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+
+static uint32_t W k32_TryAcquireSRWLockShared32(uint64_t l)
+{
+    uint32_t *w = p32(l), v = __atomic_load_n(w, __ATOMIC_RELAXED);
+    while (!(v & SRW32_W))
+        if (__atomic_compare_exchange_n(w, &v, v + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+
+/* sleep until the word changes from v (with the sleep bit set first) */
+static void srw32_sleep(uint32_t *w, uint32_t v)
+{
+    if (!(v & SRW32_SLEEP) &&
+        !__atomic_compare_exchange_n(w, &v, v | SRW32_SLEEP, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    futex32(w, FUTEX32_WAIT, v | SRW32_SLEEP, NULL);
+}
+
+static uint32_t W k32_AcquireSRWLockExclusive32(uint64_t l)
+{
+    uint32_t *w = p32(l);
+    for (;;) {
+        uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!(v & (SRW32_W | SRW32_READERS))) {
+            if (__atomic_compare_exchange_n(w, &v, v | SRW32_W, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            continue;
+        }
+        srw32_sleep(w, v);
+    }
+}
+
+static uint32_t W k32_AcquireSRWLockShared32(uint64_t l)
+{
+    uint32_t *w = p32(l);
+    for (;;) {
+        uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!(v & SRW32_W)) {
+            if (__atomic_compare_exchange_n(w, &v, v + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            continue;
+        }
+        srw32_sleep(w, v);
+    }
+}
+
+/* the last one out clears the sleep bit and wakes every sleeper, who try again */
+static uint32_t W k32_ReleaseSRWLockExclusive32(uint64_t l)
+{
+    uint32_t *w = p32(l);
+    if (__atomic_exchange_n(w, 0, __ATOMIC_RELEASE) & SRW32_SLEEP) futex32(w, FUTEX32_WAKE, INT32_MAX, NULL);
+    return 0;
+}
+
+static uint32_t W k32_ReleaseSRWLockShared32(uint64_t l)
+{
+    uint32_t *w = p32(l), v = __atomic_sub_fetch(w, 1, __ATOMIC_RELEASE);
+    if (v == SRW32_SLEEP && __atomic_compare_exchange_n(w, &v, 0, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        futex32(w, FUTEX32_WAKE, INT32_MAX, NULL);
+    return 0;
+}
+
+/* Condition variables: 4 bytes, a sequence number (winrun's Wake functions
+ * use only the first 4 bytes, so they serve as they are). */
+static uint32_t W k32_InitializeConditionVariable32(uint64_t cv) { *p32(cv) = 0; return 0; }
+
+static uint32_t cv32_seq(uint32_t *cv) { return __atomic_load_n(cv, __ATOMIC_ACQUIRE); }
+
+static uint32_t cv32_sleep(uint32_t *cv, uint32_t seq, uint32_t ms)
+{
+    struct timespec ts;
+    long r = futex32(cv, FUTEX32_WAIT, seq, ms_ts(ms, &ts));
+    if (r < 0 && errno == ETIMEDOUT) {
+        set_error(1460);                                /* ERROR_TIMEOUT */
+        return 0;
+    }
+    return 1;
+}
+
+static uint32_t W k32_SleepConditionVariableSRW32(uint64_t cv, uint64_t l, uint64_t ms, uint64_t flags)
+{
+    uint32_t seq = cv32_seq(p32(cv));
+    int shared = (uint32_t)flags & 1;                   /* CONDITION_VARIABLE_LOCKMODE_SHARED */
+    if (shared) k32_ReleaseSRWLockShared32(l);
+    else k32_ReleaseSRWLockExclusive32(l);
+    uint32_t r = cv32_sleep(p32(cv), seq, (uint32_t)ms);
+    if (shared) k32_AcquireSRWLockShared32(l);
+    else k32_AcquireSRWLockExclusive32(l);
+    return r;
+}
+
+/* a critical section held more than once is let go of entirely, then taken back as often */
+static uint32_t W k32_SleepConditionVariableCS32(uint64_t cv, uint64_t cs, uint64_t ms)
+{
+    uint32_t seq = cv32_seq(p32(cv)), rec = p32(cs)[2];
+    for (uint32_t i = 0; i < rec; i++) k32_LeaveCriticalSection(cs);
+    uint32_t r = cv32_sleep(p32(cv), seq, (uint32_t)ms);
+    for (uint32_t i = 0; i < rec; i++) k32_EnterCriticalSection(cs);
+    return r;
+}
+
+/* One-time initialization: INIT_ONCE is 4 bytes, 0 new, 1 running, or
+ * the context (its low two bits clear) with 2 when done. */
+static uint32_t W k32_InitOnceInitialize32(uint64_t once) { *p32(once) = 0; return 0; }
+
+static uint32_t once32_begin(uint32_t *w, int check_only, int *pending, uint32_t *ctx)
+{
+    for (;;) {
+        uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2) {
+            *pending = 0;
+            *ctx = v & ~3u;
+            return 1;
+        }
+        if (check_only) {
+            set_error(31);                              /* ERROR_GEN_FAILURE: not done yet */
+            return 0;
+        }
+        if (v == 0 && __atomic_compare_exchange_n(w, &v, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            *pending = 1;
+            return 1;
+        }
+        if (v == 1) futex32(w, FUTEX32_WAIT, 1, NULL);
+    }
+}
+
+static void once32_end(uint32_t *w, int ok, uint32_t ctx)
+{
+    __atomic_store_n(w, ok ? (ctx & ~3u) | 2 : 0, __ATOMIC_RELEASE);
+    futex32(w, FUTEX32_WAKE, INT32_MAX, NULL);
+}
+
+static uint32_t W k32_InitOnceBeginInitialize32(uint64_t once, uint64_t flags, uint64_t pending, uint64_t ctx)
+{
+    int pend = 0;
+    uint32_t c = 0;
+    if (!once32_begin(p32(once), (uint32_t)flags & 1 /* INIT_ONCE_CHECK_ONLY */, &pend, &c)) return 0;
+    if ((uint32_t)pending) *p32(pending) = (uint32_t)pend;
+    if ((uint32_t)ctx && !pend) *p32(ctx) = c;
+    return 1;
+}
+
+static uint32_t W k32_InitOnceComplete32(uint64_t once, uint64_t flags, uint64_t ctx)
+{
+    once32_end(p32(once), !((uint32_t)flags & 4) /* INIT_ONCE_INIT_FAILED */, (uint32_t)ctx);
+    return 1;
+}
+
+/* the function is the program's: BOOL CALLBACK fn(PINIT_ONCE, PVOID param, PVOID *ctx) */
+static uint32_t W k32_InitOnceExecuteOnce32(uint64_t once, uint64_t fn, uint64_t param, uint64_t ctx)
+{
+    int pend = 0;
+    uint32_t c = 0;
+    if (!once32_begin(p32(once), 0, &pend, &c)) return 0;
+    if (pend) {
+        uint32_t *slot = h32_alloc(4, 1);               /* *ctx as the program sees it */
+        if (!slot) {
+            once32_end(p32(once), 0, 0);
+            set_error(8);
+            return 0;
+        }
+        uint32_t args[3] = { (uint32_t)once, (uint32_t)param, (uint32_t)(uintptr_t)slot };
+        uint32_t ok = call32((uint32_t)fn, args, 3);
+        c = *slot;
+        h32_free(slot);
+        once32_end(p32(once), ok != 0, c);
+        if (!ok) return 0;
+    }
+    if ((uint32_t)ctx) *p32(ctx) = c;
+    return 1;
+}
+
+static uint32_t W k32_WaitForMultipleObjectsEx32(uint64_t n, uint64_t hs, uint64_t all, uint64_t ms, uint64_t alertable)
+{
+    HANDLE h64[64];
+    uint32_t c = (uint32_t)n;
+    if (c > 64) {
+        set_error(87);
+        return 0xffffffffu;
+    }
+    for (uint32_t i = 0; i < c; i++) h64[i] = h32(p32(hs)[i]);
+    return k32_WaitForMultipleObjectsEx(c, h64, (BOOL)(uint32_t)all, (DWORD)ms, (BOOL)(uint32_t)alertable);
+}
+
+static uint32_t W u32_MsgWaitForMultipleObjectsEx(uint64_t n, uint64_t hs, uint64_t ms, uint64_t mask, uint64_t flags)
+{
+    HANDLE h[64];
+    uint32_t c = (uint32_t)n;
+    if (c > 64) { set_error(87); return 0xffffffffu; }
+    for (uint32_t i = 0; i < c; i++) h[i] = h32(p32(hs)[i]);
+    return user32_MsgWaitForMultipleObjectsEx(c, h, (DWORD)ms, (DWORD)mask, (DWORD)flags);
+}
+
+/* A waitable timer's completion routine would be a 32-bit function called
+ * as an APC: not yet.  Without one the timer works as it is. */
+static uint32_t W k32_SetWaitableTimer32(uint64_t h, uint64_t due, uint64_t period, uint64_t fn, uint64_t arg,
+                                         uint64_t resume)
+{
+    if ((uint32_t)fn) {
+        set_error(120);                                 /* ERROR_CALL_NOT_IMPLEMENTED */
+        return 0;
+    }
+    return k32_SetWaitableTimer(h32(h), (const int64_t *)(uintptr_t)(uint32_t)due, (LONG)(int32_t)period, NULL, NULL,
+                                (BOOL)(uint32_t)resume);
+}
+
+/* ---- Toolhelp in 32-bit layouts ----
+ * PROCESSENTRY32W: dwSize, cntUsage, th32ProcessID, th32DefaultHeapID
+ * (4 bytes here), th32ModuleID, cntThreads, th32ParentProcessID,
+ * pcPriClassBase, dwFlags, then the name at 36 (W: 260 WCHARs, 556 bytes
+ * in all; A: 260 bytes, 296). */
+struct proc64 {
+    uint32_t size, usage, pid, pad;
+    uint64_t heap;
+    uint32_t module, threads, ppid;
+    int32_t pri;
+    uint32_t flags;
+    uint8_t exe[520];
+};
+
+static uint32_t proc32(uint64_t h, uint64_t e, int first, int wide)
+{
+    uint8_t *o = (uint8_t *)p32(e);
+    uint32_t need = wide ? 556 : 296;
+    if (!o || *(uint32_t *)o < need) {
+        set_error(24);                                  /* ERROR_BAD_LENGTH */
+        return 0;
+    }
+    struct proc64 p;
+    memset(&p, 0, sizeof p);
+    p.size = wide ? 568 : 304;
+    BOOL ok = wide ? (first ? k32_Process32FirstW : k32_Process32NextW)(h32(h), (void *)&p)
+                   : (first ? k32_Process32First : k32_Process32Next)(h32(h), (void *)&p);
+    if (!ok) return 0;
+    uint32_t f[8] = { p.usage, p.pid, (uint32_t)p.heap, p.module, p.threads, p.ppid, (uint32_t)p.pri, p.flags };
+    memcpy(o + 4, f, sizeof f);
+    memcpy(o + 36, p.exe, wide ? 520 : 260);
+    return 1;
+}
+
+static uint32_t W k32_Process32FirstW32(uint64_t h, uint64_t e) { return proc32(h, e, 1, 1); }
+static uint32_t W k32_Process32NextW32(uint64_t h, uint64_t e) { return proc32(h, e, 0, 1); }
+static uint32_t W k32_Process32First32(uint64_t h, uint64_t e) { return proc32(h, e, 1, 0); }
+static uint32_t W k32_Process32Next32(uint64_t h, uint64_t e) { return proc32(h, e, 0, 0); }
+
+/* The modules of a 32-bit program: its .exe, then its own DLLs (the
+ * system DLLs are winrun's and have no image).  MODULEENTRY32W: dwSize,
+ * th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage, modBaseAddr,
+ * modBaseSize, hModule, szModule[256], szExePath[260] (1064 bytes; the A
+ * form 548).  Where a snapshot is in its list goes by its handle. */
+static struct { uint32_t h, next; } mod_walk[16];
+static pthread_mutex_t mod_walk_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t image32_size(void)
+{
+    const uint8_t *img = (const uint8_t *)(uintptr_t)image32;
+    const struct pe32_opt *o = (const void *)(img + *(const uint32_t *)(img + 0x3c) + 4 + 20);
+    return o->size_of_image;
+}
+
+static uint32_t mod32(uint64_t h, uint64_t e, int first, int wide)
+{
+    uint8_t *o = (uint8_t *)p32(e);
+    if (!o || *(uint32_t *)o < (wide ? 1064u : 548u)) {
+        set_error(24);
+        return 0;
+    }
+    uint32_t hh = (uint32_t)h, i = 0;
+    pthread_mutex_lock(&mod_walk_lock);
+    int slot = -1;
+    for (int k = 0; k < 16 && slot < 0; k++)
+        if (mod_walk[k].h == hh) slot = k;
+    for (int k = 0; k < 16 && slot < 0; k++)
+        if (!mod_walk[k].h || first) slot = k;
+    if (slot < 0) slot = 0;
+    mod_walk[slot].h = hh;
+    if (first) mod_walk[slot].next = 0;
+    i = mod_walk[slot].next++;
+    pthread_mutex_unlock(&mod_walk_lock);
+    if (i > (uint32_t)ndll32) {
+        set_error(18);                                  /* ERROR_NO_MORE_FILES */
+        return 0;
+    }
+    uint32_t base = i ? (uint32_t)(uintptr_t)dll32s[i - 1].img : image32;
+    uint32_t size = i ? dll32s[i - 1].size : image32_size();
+    uint32_t f[7] = { 1, (uint32_t)getpid(), 1, 1, base, size, base };
+    memcpy(o + 4, f, sizeof f);
+    char *path = module_path(base);
+    const char *name = path ? path : "";
+    for (const char *c = name; *c; c++)
+        if (*c == '\\' || *c == '/') name = c + 1;
+    if (wide) {
+        size_t n = 0;
+        WCHAR *w = u2w(name, -1, &n);
+        WCHAR *dst = (WCHAR *)(o + 32);
+        if (n > 255) n = 255;
+        if (w) memcpy(dst, w, n * 2);
+        dst[w ? n : 0] = 0;
+        free(w);
+        w = u2w(path ? path : "", -1, &n);
+        dst = (WCHAR *)(o + 544);
+        if (n > 259) n = 259;
+        if (w) memcpy(dst, w, n * 2);
+        dst[w ? n : 0] = 0;
+        free(w);
+    } else {
+        snprintf((char *)o + 32, 256, "%s", name);
+        snprintf((char *)o + 288, 260, "%s", path ? path : "");
+    }
+    free(path);
+    return 1;
+}
+
+static uint32_t W k32_Module32FirstW32(uint64_t h, uint64_t e) { return mod32(h, e, 1, 1); }
+static uint32_t W k32_Module32NextW32(uint64_t h, uint64_t e) { return mod32(h, e, 0, 1); }
+static uint32_t W k32_Module32First32(uint64_t h, uint64_t e) { return mod32(h, e, 1, 0); }
+static uint32_t W k32_Module32Next32(uint64_t h, uint64_t e) { return mod32(h, e, 0, 0); }
+
+/* the module whose image holds the address: the program's or one of its DLLs */
+static uint32_t module_at(uint32_t a)
+{
+    if (a >= image32 && a - image32 < image32_size()) return image32;
+    for (int i = 0; i < ndll32; i++) {
+        uint32_t b = (uint32_t)(uintptr_t)dll32s[i].img;
+        if (a >= b && a - b < dll32s[i].size) return b;
+    }
+    return 0;
+}
+
+/* GetModuleHandleEx: FROM_ADDRESS (4) takes an address in the module */
+static uint32_t W k32_GetModuleHandleExW32(uint64_t flags, uint64_t name, uint64_t out)
+{
+    uint32_t m = (uint32_t)flags & 4 ? module_at((uint32_t)name) : k32_GetModuleHandleW(name);
+    if ((uint32_t)out) *p32(out) = m;
+    if (!m) set_error(126);
+    return m != 0;
+}
+
+static uint32_t W k32_GetModuleHandleExA32(uint64_t flags, uint64_t name, uint64_t out)
+{
+    uint32_t m = (uint32_t)flags & 4 ? module_at((uint32_t)name) : k32_GetModuleHandleA(name);
+    if ((uint32_t)out) *p32(out) = m;
+    if (!m) set_error(126);
+    return m != 0;
+}
+
+/* The file of a module of this process; another process's goes to winrun's. */
+static uint32_t W k32_GetModuleFileNameExW32(uint64_t h, uint64_t m, uint64_t buf, uint64_t cap)
+{
+    if (!self_process(h))
+        return k32_K32GetModuleFileNameExW(h32(h), (HMODULE)(uintptr_t)(uint32_t)m, (WCHAR *)p32(buf), (DWORD)cap);
+    return k32_GetModuleFileNameW((uint32_t)m ? m : image32, buf, cap);
+}
+
+static uint32_t W k32_GetModuleBaseNameW32(uint64_t h, uint64_t m, uint64_t buf, uint64_t cap)
+{
+    if (!self_process(h))
+        return k32_K32GetModuleBaseNameW(h32(h), (HMODULE)(uintptr_t)(uint32_t)m, (WCHAR *)p32(buf), (DWORD)cap);
+    char *path = module_path((uint32_t)m ? (uint32_t)m : image32);
+    if (!path) {
+        set_error(126);
+        return 0;
+    }
+    const char *b = path;
+    for (const char *c = path; *c; c++)
+        if (*c == '\\' || *c == '/') b = c + 1;
+    size_t n = 0;
+    WCHAR *w = u2w(b, -1, &n);
+    free(path);
+    uint32_t len = (uint32_t)n, c = (uint32_t)cap;
+    if (!w || !c) {
+        free(w);
+        return 0;
+    }
+    if (len >= c) len = c - 1;
+    memcpy(p32(buf), w, 2 * len);
+    ((WCHAR *)p32(buf))[len] = 0;
+    free(w);
+    return len;
+}
+
+static uint32_t W k32_QueryFullProcessImageNameW32(uint64_t h, uint64_t flags, uint64_t buf, uint64_t size)
+{
+    if (!self_process(h))
+        return k32_QueryFullProcessImageNameW(h32(h), (DWORD)flags, (WCHAR *)p32(buf), (DWORD *)p32(size));
+    uint32_t cap = *p32(size), n = k32_GetModuleFileNameW(image32, buf, cap);
+    if (!n || n >= cap) {
+        set_error(122);
+        return 0;
+    }
+    *p32(size) = n;
+    return 1;
+}
+
+static uint32_t W k32_QueryFullProcessImageNameA32(uint64_t h, uint64_t flags, uint64_t buf, uint64_t size)
+{
+    if (!self_process(h))
+        return k32_QueryFullProcessImageNameA(h32(h), (DWORD)flags, (char *)p32(buf), (DWORD *)p32(size));
+    uint32_t cap = *p32(size), n = k32_GetModuleFileNameA(image32, buf, cap);
+    if (!n || n >= cap) {
+        set_error(122);
+        return 0;
+    }
+    *p32(size) = n;
+    return 1;
+}
+
+/* EnumProcessModules: 32-bit handles, the .exe first */
+static uint32_t W k32_EnumProcessModules32(uint64_t h, uint64_t mods_out, uint64_t cb, uint64_t needed)
+{
+    if (!self_process(h)) {
+        set_error(299);                                 /* ERROR_PARTIAL_COPY, as a 32-bit caller gets for a 64-bit process */
+        return 0;
+    }
+    uint32_t n = 1 + (uint32_t)ndll32, room = (uint32_t)cb / 4;
+    for (uint32_t i = 0; i < n && i < room; i++)
+        p32(mods_out)[i] = i ? (uint32_t)(uintptr_t)dll32s[i - 1].img : image32;
+    if ((uint32_t)needed) *p32(needed) = 4 * n;
+    return 1;
+}
+
+/* No WoW64 file system redirection here: System32 is the only one. */
+static uint32_t W k32_Wow64DisableWow64FsRedirection32(uint64_t old)
+{
+    if ((uint32_t)old) *p32(old) = 0;
+    return 1;
+}
+
+static uint32_t W k32_GetSystemWow64DirectoryW32(uint64_t buf, uint64_t cap)
+{
+    static const char dir[] = "C:\\Windows\\SysWOW64";
+    uint32_t n = sizeof dir - 1;
+    if ((uint32_t)cap <= n) return n + 1;
+    for (uint32_t i = 0; i <= n; i++) ((WCHAR *)p32(buf))[i] = (WCHAR)dir[i];
+    return n;
+}
+
+static uint32_t W k32_GetSystemWow64DirectoryA32(uint64_t buf, uint64_t cap)
+{
+    static const char dir[] = "C:\\Windows\\SysWOW64";
+    uint32_t n = sizeof dir - 1;
+    if ((uint32_t)cap <= n) return n + 1;
+    memcpy(p32(buf), dir, n + 1);
+    return n;
+}
+
+/* MEMORY_BASIC_INFORMATION, 28 bytes here: BaseAddress, AllocationBase,
+ * AllocationProtect, RegionSize, State, Protect, Type */
+struct mbi64 {
+    uint64_t base, alloc_base;
+    uint32_t alloc_protect, pad;
+    uint64_t size;
+    uint32_t state, protect, type, pad2;
+};
+
+static uint32_t W k32_VirtualQuery32(uint64_t addr, uint64_t out, uint64_t len)
+{
+    struct mbi64 m;
+    if ((uint32_t)len < 28) {
+        set_error(24);
+        return 0;
+    }
+    if (!k32_VirtualQuery((const void *)(uintptr_t)(uint32_t)addr, (void *)&m, sizeof m)) return 0;
+    if (m.base + m.size > 0x100000000ull) m.size = 0x100000000ull - m.base;
+    uint32_t v[7] = { (uint32_t)m.base, (uint32_t)m.alloc_base, m.alloc_protect, (uint32_t)m.size, m.state, m.protect,
+                      m.type };
+    memcpy(p32(out), v, sizeof v);
+    return 28;
+}
+
+static uint32_t W k32_VirtualQueryEx32(uint64_t h, uint64_t addr, uint64_t out, uint64_t len)
+{
+    if (!self_process(h)) {
+        set_error(5);                                   /* ERROR_ACCESS_DENIED */
+        return 0;
+    }
+    return k32_VirtualQuery32(addr, out, len);
+}
+
+/* another process's memory: no */
+static uint32_t W k32_VirtualAllocEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type, uint64_t prot)
+{
+    if (self_process(h)) return k32_VirtualAlloc(a, n, type, prot);
+    set_error(5);
+    return 0;
+}
+
+static uint32_t W k32_VirtualFreeEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type)
+{
+    if (self_process(h)) return k32_VirtualFree(a, n, type);
+    set_error(5);
+    return 0;
+}
+
+static uint32_t W k32_VirtualProtectEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t prot, uint64_t old)
+{
+    if (self_process(h)) return k32_VirtualProtect(a, n, prot, old);
+    set_error(5);
+    return 0;
+}
+
+/* The filter is kept and given back; a 32-bit program's crash is reported
+ * by winrun, and the filter is not called. */
+static uint32_t filter32;
+static uint32_t W k32_SetUnhandledExceptionFilter32(uint64_t f)
+{
+    return __atomic_exchange_n(&filter32, (uint32_t)f, __ATOMIC_SEQ_CST);
+}
+
+static uint32_t W k32_UnhandledExceptionFilter32(uint64_t ep) { return 0; }      /* EXCEPTION_CONTINUE_SEARCH */
+
+/* the calling 32-bit thread's stack, from its thread block */
+static uint32_t W k32_GetCurrentThreadStackLimits32(uint64_t low_out, uint64_t high_out)
+{
+    const uint32_t *teb = cur_vars ? (const uint32_t *)(cur_vars - TB_VARS) : NULL;
+    if ((uint32_t)low_out) *p32(low_out) = teb ? teb[2] : 0;
+    if ((uint32_t)high_out) *p32(high_out) = teb ? teb[1] : 0;
+    return 0;
+}
+
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: a 4-byte ProcessorMask here, 24 bytes each */
+static uint32_t W k32_GetLogicalProcessorInformation32(uint64_t buf, uint64_t len)
+{
+    if (!(uint32_t)len) {
+        set_error(87);
+        return 0;
+    }
+    DWORD n64 = 0;
+    k32_GetLogicalProcessorInformation(NULL, &n64);
+    uint8_t *t = n64 ? malloc(n64) : NULL;
+    if (!t || !k32_GetLogicalProcessorInformation(t, &n64)) {
+        free(t);
+        set_error(8);
+        return 0;
+    }
+    uint32_t count = n64 / 32, need = 24 * count;
+    if (!(uint32_t)buf || *p32(len) < need) {
+        free(t);
+        *p32(len) = need;
+        set_error(122);
+        return 0;
+    }
+    uint8_t *o = (uint8_t *)p32(buf);
+    for (uint32_t i = 0; i < count; i++) {
+        memcpy(o + 24 * i, t + 32 * i, 4);              /* the mask's low half */
+        memcpy(o + 24 * i + 4, t + 32 * i + 8, 4);      /* the relation */
+        memcpy(o + 24 * i + 8, t + 32 * i + 16, 16);    /* and its union, 8-aligned in both */
+    }
+    free(t);
+    *p32(len) = need;
+    return 1;
+}
+
+/* PROCESS_MEMORY_COUNTERS(_EX): cb, PageFaultCount, then SIZE_Ts (4 bytes here) */
+static uint32_t W k32_GetProcessMemoryInfo32(uint64_t h, uint64_t pmc, uint64_t cb)
+{
+    uint32_t c = (uint32_t)cb;
+    if (c < 40) {
+        set_error(24);
+        return 0;
+    }
+    uint64_t m[10] = { 0 };
+    uint32_t *m32 = (uint32_t *)m;
+    m32[0] = 80;
+    if (!k32_GetProcessMemoryInfo(h32(h), m, 80)) return 0;
+    uint32_t *o = p32(pmc);
+    o[1] = m32[1];
+    uint32_t fields = c >= 44 ? 9 : 8;
+    for (uint32_t i = 0; i < fields; i++) o[2 + i] = m[1 + i] > 0xffffffffu ? 0xffffffffu : (uint32_t)m[1 + i];
+    return 1;
+}
+
+static uint32_t W k32_GetProcessHeaps32(uint64_t n, uint64_t out)
+{
+    if ((uint32_t)n && (uint32_t)out) *p32(out) = HEAP32;
+    return 1;
+}
+
+static uint32_t W k32_HeapCompact32(uint64_t h, uint64_t flags) { return 1u << 20; }
+
+/* HeapCompatibilityInformation (0): 2, the low-fragmentation heap */
+static uint32_t W k32_HeapQueryInformation32(uint64_t h, uint64_t cls, uint64_t buf, uint64_t len, uint64_t ret)
+{
+    if ((uint32_t)ret) *p32(ret) = 4;
+    if ((uint32_t)cls != 0 || (uint32_t)len < 4) {
+        set_error((uint32_t)cls ? 87 : 24);
+        return 0;
+    }
+    *p32(buf) = 2;
+    return 1;
+}
+
+/* FILE_RENAME_INFO (classes 3 and 22) holds a handle: ReplaceIfExists or
+ * Flags at 0, RootDirectory at 4, FileNameLength at 8, FileName at 12 */
+static uint32_t W k32_SetFileInformationByHandle32(uint64_t h, uint64_t cls, uint64_t buf, uint64_t size)
+{
+    uint32_t c = (uint32_t)cls;
+    if (c != 3 && c != 22)
+        return k32_SetFileInformationByHandle(h32(h), (int)c, p32(buf), (DWORD)size);
+    const uint8_t *in = (const uint8_t *)p32(buf);
+    uint32_t len;
+    memcpy(&len, in + 8, 4);
+    if ((uint32_t)size < 12 || len > (uint32_t)size - 12) {
+        set_error(87);
+        return 0;
+    }
+    uint8_t *t = calloc(1, 24 + len);
+    if (!t) {
+        set_error(8);
+        return 0;
+    }
+    memcpy(t, in, 4);
+    uint64_t root = (uint64_t)(int64_t)*(const int32_t *)(in + 4);
+    memcpy(t + 8, &root, 8);
+    memcpy(t + 16, &len, 4);
+    memcpy(t + 20, in + 12, len);
+    BOOL r = k32_SetFileInformationByHandle(h32(h), (int)c, t, 24 + len);
+    free(t);
+    return (uint32_t)r;
+}
+
+/* JOBOBJECT_(EXTENDED_)LIMIT_INFORMATION: only LimitFlags (at 16 in
+ * either layout) is used here, so that is what is passed on */
+static uint32_t W k32_SetInformationJobObject32(uint64_t h, uint64_t cls, uint64_t buf, uint64_t len)
+{
+    uint32_t c = (uint32_t)cls;
+    if (c != 2 && c != 9) return 1;                     /* others are taken and change nothing */
+    if ((uint32_t)len < 20) {
+        set_error(24);
+        return 0;
+    }
+    uint8_t t[144] = { 0 };
+    memcpy(t + 16, (const uint8_t *)p32(buf) + 16, 4);
+    return k32_SetInformationJobObject(h32(h), (int)c, t, c == 9 ? 144 : 64);
+}
+
+/* A Ctrl+C handler would be a 32-bit function: kept out, as if added
+ * (Ctrl+C ends the program); NULL asks to ignore Ctrl+C, and does. */
+static uint32_t W k32_SetConsoleCtrlHandler32(uint64_t fn, uint64_t add)
+{
+    if (!(uint32_t)fn) return k32_SetConsoleCtrlHandler(NULL, (BOOL)(uint32_t)add);
+    return 1;
+}
+
+/* FormatMessageA, as the W form above: inserts are not filled in */
+static uint32_t W k32_FormatMessage32A(uint64_t flags, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf,
+                                       uint64_t size, uint64_t args)
+{
+    DWORD f = (DWORD)flags | 0x200;
+    if (!(f & 0x100))
+        return k32_FormatMessageA(f, (const void *)(uintptr_t)(uint32_t)src, (DWORD)id, (DWORD)lang,
+                                  (char *)p32(buf), (DWORD)size, NULL);
+    char *t = NULL;
+    DWORD n = k32_FormatMessageA(f, (const void *)(uintptr_t)(uint32_t)src, (DWORD)id, (DWORD)lang, (char *)&t,
+                                 (DWORD)size, NULL);
+    if (!n || !t || !(uint32_t)buf) return 0;
+    char *low32 = h32_alloc((size_t)n + 1, 0);
+    if (!low32) { set_error(8); return 0; }
+    memcpy(low32, t, (size_t)n + 1);
+    void *lf = w64_export_fn("kernel32", "LocalFree");
+    if (lf) ((uint64_t (W *)(uint64_t))lf)((uint64_t)(uintptr_t)t);
+    *p32(buf) = (uint32_t)(uintptr_t)low32;
+    return n;
+}
+
+/* ---- shell32, shlwapi and ole32 answers allocated below 4 GiB ---- */
+
+/* SHGetKnownFolderPath: the path in CoTaskMemAlloc's memory (below 4 GiB here) */
+static uint32_t W sh32_SHGetKnownFolderPath(uint64_t id, uint64_t flags, uint64_t token, uint64_t out)
+{
+    if (!(uint32_t)out) return 0x80070057u;
+    *p32(out) = 0;
+    WCHAR *w = NULL;
+    LONG r = shell32_SHGetKnownFolderPath((const void *)(uintptr_t)(uint32_t)id, (DWORD)flags, h32(token), &w);
+    if (r < 0 || !w) return (uint32_t)r;
+    size_t n = 0;
+    while (w[n]) n++;
+    WCHAR *low32 = h32_alloc(2 * (n + 1), 0);
+    if (low32) memcpy(low32, w, 2 * (n + 1));
+    ole32_CoTaskMemFree(w);
+    if (!low32) return 0x8007000eu;                     /* E_OUTOFMEMORY */
+    *p32(out) = (uint32_t)(uintptr_t)low32;
+    return 0;
+}
+
+/* an interface there is no object for (three arguments, the last the out pointer) */
+static uint32_t W sh32_NoObject3(uint64_t a, uint64_t b, uint64_t out)
+{
+    if ((uint32_t)out) *p32(out) = 0;
+    return 0x80004001u;                                 /* E_NOTIMPL */
+}
+
+/* CommandLineToArgvW: one LocalAlloc block below 4 GiB, the pointers then the strings */
+static uint32_t W sh32_CommandLineToArgvW(uint64_t line, uint64_t argc_out)
+{
+    int argc = 0;
+    WCHAR **v = shell32_CommandLineToArgvW((const WCHAR *)p32(line), &argc);
+    if (!v) return 0;
+    size_t total = 4 * ((size_t)argc + 1);
+    for (int i = 0; i < argc; i++) {
+        size_t n = 0;
+        while (v[i][n]) n++;
+        total += 2 * (n + 1);
+    }
+    uint8_t *b = h32_alloc(total, 0);
+    if (b) {
+        uint32_t *ptrs = (uint32_t *)b;
+        uint8_t *s = b + 4 * ((size_t)argc + 1);
+        for (int i = 0; i < argc; i++) {
+            size_t n = 0;
+            while (v[i][n]) n++;
+            memcpy(s, v[i], 2 * (n + 1));
+            ptrs[i] = (uint32_t)(uintptr_t)s;
+            s += 2 * (n + 1);
+        }
+        ptrs[argc] = 0;
+    } else set_error(8);
+    void *lf = w64_export_fn("kernel32", "LocalFree");  /* the 64-bit one's block */
+    if (lf) ((uint64_t (W *)(uint64_t))lf)((uint64_t)(uintptr_t)v);
+    if (!b) return 0;
+    if ((uint32_t)argc_out) *p32(argc_out) = (uint32_t)argc;
+    return (uint32_t)(uintptr_t)b;
+}
+
+/* StrDup: LocalAlloc's memory, as Windows does */
+static uint32_t W sw32_StrDupA(uint64_t s)
+{
+    const char *in = (const char *)p32(s);
+    if (!in) return 0;
+    size_t n = strlen(in) + 1;
+    char *o = h32_alloc(n, 0);
+    if (o) memcpy(o, in, n);
+    return (uint32_t)(uintptr_t)o;
+}
+
+static uint32_t W sw32_StrDupW(uint64_t s)
+{
+    const WCHAR *in = (const WCHAR *)p32(s);
+    if (!in) return 0;
+    size_t n = 0;
+    while (in[n]) n++;
+    WCHAR *o = h32_alloc(2 * (n + 1), 0);
+    if (o) memcpy(o, in, 2 * (n + 1));
+    return (uint32_t)(uintptr_t)o;
+}
+
+/* StringFromCLSID and StringFromIID: "{...}" in CoTaskMemAlloc's memory */
+static uint32_t W ole32_StringFromCLSID32(uint64_t id, uint64_t out)
+{
+    if (!(uint32_t)out) return 0x80070057u;
+    WCHAR *w = h32_alloc(2 * 39, 0);
+    if (!w) return 0x8007000eu;
+    if (ole32_StringFromGUID2((const void *)(uintptr_t)(uint32_t)id, w, 39) != 39) {
+        h32_free(w);
+        return 0x80070057u;
+    }
+    *p32(out) = (uint32_t)(uintptr_t)w;
+    return 0;
+}
+
+/* ---- user32: structures with handles, POINTs by value, callbacks ---- */
+
+/* TRACKMOUSEEVENT: cbSize, dwFlags, hwndTrack, dwHoverTime (16 bytes here) */
+static uint32_t W u32_TrackMouseEvent(uint64_t t)
+{
+    uint32_t *in = p32(t);
+    if (!in || in[0] < 16) {
+        set_error(87);
+        return 0;
+    }
+    struct { DWORD cb, flags; HANDLE hwnd; DWORD hover; } e = { 24, in[1], h32(in[2]), in[3] };
+    return (uint32_t)user32_TrackMouseEvent((void *)&e);
+}
+
+/* ICONINFO: fIcon, xHotspot, yHotspot, hbmMask, hbmColor (20 bytes here) */
+static uint32_t W u32_GetIconInfo(uint64_t icon, uint64_t out)
+{
+    struct { BOOL icon; DWORD x, y; HANDLE mask, color; } ii;
+    BOOL r = user32_GetIconInfo(h32(icon), (void *)&ii);
+    uint32_t *o = p32(out);
+    if (o) {
+        o[0] = (uint32_t)ii.icon;
+        o[1] = ii.x;
+        o[2] = ii.y;
+        o[3] = (uint32_t)(uintptr_t)ii.mask;
+        o[4] = (uint32_t)(uintptr_t)ii.color;
+    }
+    return (uint32_t)r;
+}
+
+/* a POINT by value is two stack slots here, one register in 64 bits */
+static uint32_t W u32_WindowFromPoint(uint64_t x, uint64_t y)
+{
+    return (uint32_t)(uintptr_t)user32_WindowFromPoint((POINT){ (LONG)(int32_t)x, (LONG)(int32_t)y });
+}
+
+static uint32_t W u32_ChildWindowFromPoint(uint64_t parent, uint64_t x, uint64_t y)
+{
+    return (uint32_t)(uintptr_t)user32_ChildWindowFromPoint(h32(parent), (POINT){ (LONG)(int32_t)x, (LONG)(int32_t)y });
+}
+
+static uint32_t W u32_MonitorFromPoint(uint64_t x, uint64_t y, uint64_t flags)
+{
+    return (uint32_t)(uintptr_t)user32_MonitorFromPoint((POINT){ (LONG)(int32_t)x, (LONG)(int32_t)y }, (DWORD)flags);
+}
+
+/* Enumerations call the program's 32-bit function for each window (or
+ * monitor) through call32. */
+struct enum32 { uint32_t fn, lp; };
+
+static WINAPI BOOL enum_window32(HANDLE hwnd, LPARAM lp)
+{
+    const struct enum32 *e = (const struct enum32 *)lp;
+    uint32_t args[2] = { (uint32_t)(uintptr_t)hwnd, e->lp };
+    return call32(e->fn, args, 2) != 0;
+}
+
+static uint32_t W u32_EnumWindows(uint64_t fn, uint64_t lp)
+{
+    struct enum32 e = { (uint32_t)fn, (uint32_t)lp };
+    return (uint32_t)user32_EnumWindows(enum_window32, (LPARAM)&e);
+}
+
+static uint32_t W u32_EnumChildWindows(uint64_t parent, uint64_t fn, uint64_t lp)
+{
+    struct enum32 e = { (uint32_t)fn, (uint32_t)lp };
+    return (uint32_t)user32_EnumChildWindows(h32(parent), enum_window32, (LPARAM)&e);
+}
+
+static uint32_t W u32_EnumThreadWindows(uint64_t tid, uint64_t fn, uint64_t lp)
+{
+    struct enum32 e = { (uint32_t)fn, (uint32_t)lp };
+    return (uint32_t)user32_EnumThreadWindows((DWORD)tid, enum_window32, (LPARAM)&e);
+}
+
+/* MONITORENUMPROC(hmon, hdc, RECT *, lp): the rectangle copied below 4 GiB */
+static WINAPI BOOL enum_monitor32(HANDLE mon, HANDLE dc, RECT *r, LPARAM lp)
+{
+    const struct enum32 *e = (const struct enum32 *)lp;
+    RECT *low32 = h32_alloc(sizeof *low32, 1);
+    if (low32 && r) *low32 = *r;
+    uint32_t args[4] = { (uint32_t)(uintptr_t)mon, (uint32_t)(uintptr_t)dc, (uint32_t)(uintptr_t)low32, e->lp };
+    BOOL go = call32(e->fn, args, 4) != 0;
+    h32_free(low32);
+    return go;
+}
+
+static uint32_t W u32_EnumDisplayMonitors(uint64_t dc, uint64_t clip, uint64_t fn, uint64_t lp)
+{
+    struct enum32 e = { (uint32_t)fn, (uint32_t)lp };
+    return (uint32_t)user32_EnumDisplayMonitors(h32(dc), (const RECT *)p32(clip), enum_monitor32, (LPARAM)&e);
+}
+
+/* ---- security descriptors in their 32-bit absolute form ----
+ * Absolute: Revision, Sbz1, Control, then Owner, Group, Sacl and Dacl as
+ * 4-byte pointers (20 bytes; 40 in 64 bits).  The self-relative form
+ * (Control has SE_SELF_RELATIVE, 0x8000) holds offsets and is the same in
+ * both, so winrun's functions take it as it is; an absolute one is
+ * widened for them, and what they set narrowed back. */
+struct sd64 {
+    uint8_t revision, sbz1;
+    uint16_t control;
+    uint32_t pad;
+    uint64_t owner, group, sacl, dacl;
+};
+
+WINAPI BOOL advapi32_IsValidSecurityDescriptor(const void *sd);
+WINAPI DWORD advapi32_GetSecurityDescriptorLength(const void *sd);
+WINAPI BOOL advapi32_MakeSelfRelativeSD(const void *sd, uint8_t *out, DWORD *len);
+WINAPI BOOL advapi32_GetSecurityDescriptorControl(const void *sd, WORD *control, DWORD *rev);
+WINAPI BOOL advapi32_SetSecurityDescriptorControl(void *sd, WORD mask, WORD bits);
+WINAPI BOOL advapi32_GetSecurityDescriptorOwner(const void *sd, uint8_t **sid, BOOL *def);
+WINAPI BOOL advapi32_GetSecurityDescriptorGroup(const void *sd, uint8_t **sid, BOOL *def);
+WINAPI BOOL advapi32_GetSecurityDescriptorDacl(const void *sd, BOOL *present, uint8_t **acl, BOOL *def);
+WINAPI BOOL advapi32_GetSecurityDescriptorSacl(const void *sd, BOOL *present, uint8_t **acl, BOOL *def);
+WINAPI BOOL advapi32_SetSecurityDescriptorOwner(void *sd, uint8_t *sid, BOOL def);
+WINAPI BOOL advapi32_SetSecurityDescriptorGroup(void *sd, uint8_t *sid, BOOL def);
+WINAPI BOOL advapi32_SetSecurityDescriptorDacl(void *sd, BOOL present, uint8_t *acl, BOOL def);
+WINAPI BOOL advapi32_SetSecurityDescriptorSacl(void *sd, BOOL present, uint8_t *acl, BOOL def);
+
+/* the descriptor to hand winrun: the program's own if self-relative, else t widened from it */
+static void *sd_in(uint64_t p, struct sd64 *t)
+{
+    uint8_t *s = (uint8_t *)p32(p);
+    if (!s || (*(uint16_t *)(s + 2) & 0x8000)) return s;
+    const uint32_t *q = (const uint32_t *)s;
+    *t = (struct sd64){ s[0], s[1], *(uint16_t *)(s + 2), 0, q[1], q[2], q[3], q[4] };
+    return t;
+}
+
+static void sd_out(uint64_t p, const struct sd64 *t, const void *passed)
+{
+    uint8_t *s = (uint8_t *)p32(p);
+    if (passed != t) return;
+    s[0] = t->revision;
+    s[1] = t->sbz1;
+    memcpy(s + 2, &t->control, 2);
+    uint32_t q[4] = { (uint32_t)t->owner, (uint32_t)t->group, (uint32_t)t->sacl, (uint32_t)t->dacl };
+    memcpy(s + 4, q, sizeof q);
+}
+
+static uint32_t W a32_InitializeSecurityDescriptor(uint64_t sd, uint64_t rev)
+{
+    if ((uint32_t)rev != 1) {
+        set_error(1305);                                /* ERROR_UNKNOWN_REVISION */
+        return 0;
+    }
+    memset(p32(sd), 0, 20);
+    *(uint8_t *)p32(sd) = 1;
+    return 1;
+}
+
+static uint32_t W a32_IsValidSecurityDescriptor(uint64_t sd)
+{
+    struct sd64 t;
+    return (uint32_t)advapi32_IsValidSecurityDescriptor(sd_in(sd, &t));
+}
+
+static uint32_t W a32_GetSecurityDescriptorLength(uint64_t sd)
+{
+    struct sd64 t;
+    void *s = sd_in(sd, &t);
+    uint32_t n = advapi32_GetSecurityDescriptorLength(s);
+    return s == &t ? n : n;                             /* the self-relative size: the same in both */
+}
+
+static uint32_t W a32_MakeSelfRelativeSD(uint64_t sd, uint64_t out, uint64_t len)
+{
+    struct sd64 t;
+    return (uint32_t)advapi32_MakeSelfRelativeSD(sd_in(sd, &t), (uint8_t *)p32(out), (DWORD *)p32(len));
+}
+
+static uint32_t W a32_GetSecurityDescriptorControl(uint64_t sd, uint64_t control, uint64_t rev)
+{
+    struct sd64 t;
+    return (uint32_t)advapi32_GetSecurityDescriptorControl(sd_in(sd, &t), (WORD *)p32(control), (DWORD *)p32(rev));
+}
+
+static uint32_t W a32_SetSecurityDescriptorControl(uint64_t sd, uint64_t mask, uint64_t bits)
+{
+    struct sd64 t;
+    void *s = sd_in(sd, &t);
+    BOOL r = advapi32_SetSecurityDescriptorControl(s, (WORD)mask, (WORD)bits);
+    sd_out(sd, &t, s);
+    return (uint32_t)r;
+}
+
+/* the owner or group: which 0 or 1; the SID comes back as a 4-byte pointer */
+static uint32_t sd_get_sid(uint64_t sd, uint64_t sid, uint64_t def, int which)
+{
+    struct sd64 t;
+    uint8_t *p = NULL;
+    BOOL r = (which ? advapi32_GetSecurityDescriptorGroup : advapi32_GetSecurityDescriptorOwner)(
+        sd_in(sd, &t), &p, (BOOL *)p32(def));
+    if ((uint32_t)sid) *p32(sid) = (uint32_t)(uintptr_t)p;
+    return (uint32_t)r;
+}
+
+static uint32_t W a32_GetSecurityDescriptorOwner(uint64_t sd, uint64_t sid, uint64_t def) { return sd_get_sid(sd, sid, def, 0); }
+static uint32_t W a32_GetSecurityDescriptorGroup(uint64_t sd, uint64_t sid, uint64_t def) { return sd_get_sid(sd, sid, def, 1); }
+
+static uint32_t sd_get_acl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def, int sacl)
+{
+    struct sd64 t;
+    uint8_t *p = NULL;
+    BOOL r = (sacl ? advapi32_GetSecurityDescriptorSacl : advapi32_GetSecurityDescriptorDacl)(
+        sd_in(sd, &t), (BOOL *)p32(present), &p, (BOOL *)p32(def));
+    if ((uint32_t)acl) *p32(acl) = (uint32_t)(uintptr_t)p;
+    return (uint32_t)r;
+}
+
+static uint32_t W a32_GetSecurityDescriptorDacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def)
+{
+    return sd_get_acl(sd, present, acl, def, 0);
+}
+
+static uint32_t W a32_GetSecurityDescriptorSacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def)
+{
+    return sd_get_acl(sd, present, acl, def, 1);
+}
+
+static uint32_t W a32_SetSecurityDescriptorOwner(uint64_t sd, uint64_t sid, uint64_t def)
+{
+    struct sd64 t;
+    void *s = sd_in(sd, &t);
+    BOOL r = advapi32_SetSecurityDescriptorOwner(s, (uint8_t *)p32(sid), (BOOL)(uint32_t)def);
+    sd_out(sd, &t, s);
+    return (uint32_t)r;
+}
+
+static uint32_t W a32_SetSecurityDescriptorGroup(uint64_t sd, uint64_t sid, uint64_t def)
+{
+    struct sd64 t;
+    void *s = sd_in(sd, &t);
+    BOOL r = advapi32_SetSecurityDescriptorGroup(s, (uint8_t *)p32(sid), (BOOL)(uint32_t)def);
+    sd_out(sd, &t, s);
+    return (uint32_t)r;
+}
+
+static uint32_t W a32_SetSecurityDescriptorDacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def)
+{
+    struct sd64 t;
+    void *s = sd_in(sd, &t);
+    BOOL r = advapi32_SetSecurityDescriptorDacl(s, (BOOL)(uint32_t)present, (uint8_t *)p32(acl), (BOOL)(uint32_t)def);
+    sd_out(sd, &t, s);
+    return (uint32_t)r;
+}
+
+static uint32_t W a32_SetSecurityDescriptorSacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def)
+{
+    struct sd64 t;
+    void *s = sd_in(sd, &t);
+    BOOL r = advapi32_SetSecurityDescriptorSacl(s, (BOOL)(uint32_t)present, (uint8_t *)p32(acl), (BOOL)(uint32_t)def);
+    sd_out(sd, &t, s);
+    return (uint32_t)r;
+}
+
+/* ---- rpcrt4's strings, below 4 GiB (RpcStringFree frees them) ---- */
+WINAPI LONG rpcrt4_UuidToStringA(const void *u, char **out);
+WINAPI LONG rpcrt4_RpcStringFreeA(char **s);
+
+static uint32_t uuid_string32(uint64_t id, uint64_t out, int wide)
+{
+    char *t = NULL;
+    LONG r = rpcrt4_UuidToStringA((const void *)(uintptr_t)(uint32_t)id, &t);
+    if (r) return (uint32_t)r;
+    uint8_t *o = h32_alloc(wide ? 2 * 37 : 37, 0);
+    if (o)
+        for (int i = 0; i < 37; i++) {
+            if (wide) ((WCHAR *)o)[i] = (unsigned char)t[i];
+            else o[i] = (uint8_t)t[i];
+        }
+    rpcrt4_RpcStringFreeA(&t);
+    if (!o) return 14;                                  /* RPC_S_OUT_OF_MEMORY */
+    *p32(out) = (uint32_t)(uintptr_t)o;
+    return 0;
+}
+
+static uint32_t W rpc32_UuidToStringA(uint64_t id, uint64_t out) { return uuid_string32(id, out, 0); }
+static uint32_t W rpc32_UuidToStringW(uint64_t id, uint64_t out) { return uuid_string32(id, out, 1); }
+
+static uint32_t W rpc32_RpcStringFree(uint64_t s)
+{
+    if ((uint32_t)s) {
+        h32_free((void *)(uintptr_t)*p32(s));
+        *p32(s) = 0;
+    }
+    return 0;
+}
+
+/* ---- Windows Sockets for 32-bit programs ----
+ * A SOCKET is a handle (4 bytes here), so the calls on one go straight
+ * through; what holds SOCKETs or pointers is converted: WSADATA, fd_set
+ * (a count and 4-byte SOCKETs), WSAPOLLFD, hostent and addrinfo (made
+ * below 4 GiB), and inet_ntoa's buffer. */
+
+WINAPI int ws2_WSAStartup(WORD want, void *d);
+WINAPI int ws2_select(int nfds, void *rd, void *wr, void *ex, const void *tv);
+WINAPI int ws2_WSAPoll(void *fds, ULONG n, int timeout);
+WINAPI char *ws2_inet_ntoa(ULONG addr);
+WINAPI void *ws2_gethostbyname(const char *name);
+WINAPI void *ws2_gethostbyaddr(const char *addr, int len, int type);
+WINAPI int ws2_getaddrinfo(const char *node, const char *service, const void *hints, void **res);
+WINAPI void ws2_freeaddrinfo(void *ai);
+
+/* WSADATA here: wVersion, wHighVersion, szDescription[257], szSystemStatus[129],
+ * iMaxSockets, iMaxUdpDg, lpVendorInfo (400 bytes) */
+static uint32_t W ws32_WSAStartup(uint64_t want, uint64_t d)
+{
+    struct { WORD version, high; uint16_t max_sockets, max_udp; char *vendor; char desc[257], status[129]; } w;
+    int r = ws2_WSAStartup((WORD)want, &w);
+    uint8_t *o = (uint8_t *)p32(d);
+    if (!o) return (uint32_t)r;
+    memset(o, 0, 400);
+    memcpy(o, &w.version, 2);
+    memcpy(o + 2, &w.high, 2);
+    memcpy(o + 4, w.desc, 257);
+    memcpy(o + 261, w.status, 129);
+    memcpy(o + 390, &w.max_sockets, 2);
+    memcpy(o + 392, &w.max_udp, 2);
+    return (uint32_t)r;
+}
+
+/* fd_set: winrun's holds 64 SOCKETs of 8 bytes */
+struct fdset64 { uint32_t count, pad; uint64_t fds[64]; };
+
+static struct fdset64 *fdset_in(uint64_t p, struct fdset64 *t)
+{
+    const uint32_t *s = p32(p);
+    if (!s) return NULL;
+    t->count = s[0] > 64 ? 64 : s[0];
+    for (uint32_t i = 0; i < t->count; i++) t->fds[i] = (uint64_t)(int64_t)(int32_t)s[1 + i];
+    return t;
+}
+
+static void fdset_out(uint64_t p, const struct fdset64 *t)
+{
+    uint32_t *s = p32(p);
+    if (!s) return;
+    s[0] = t->count;
+    for (uint32_t i = 0; i < t->count; i++) s[1 + i] = (uint32_t)t->fds[i];
+}
+
+static uint32_t W ws32_select(uint64_t nfds, uint64_t rd, uint64_t wr, uint64_t ex, uint64_t tv)
+{
+    struct fdset64 r, w, e;
+    int n = ws2_select((int)nfds, fdset_in(rd, &r), fdset_in(wr, &w), fdset_in(ex, &e), p32(tv));
+    if (n >= 0) {
+        fdset_out(rd, &r);
+        fdset_out(wr, &w);
+        fdset_out(ex, &e);
+    }
+    return (uint32_t)n;
+}
+
+static uint32_t W ws32_WSAFDIsSet(uint64_t s, uint64_t set)
+{
+    const uint32_t *f = p32(set);
+    for (uint32_t i = 0; f && i < f[0] && i < 64; i++)
+        if (f[1 + i] == (uint32_t)s) return 1;
+    return 0;
+}
+
+/* WSAPOLLFD here: SOCKET, events, revents (8 bytes) */
+static uint32_t W ws32_WSAPoll(uint64_t fds, uint64_t n, uint64_t timeout)
+{
+    uint32_t c = (uint32_t)n;
+    struct { uint64_t fd; int16_t events, revents; uint32_t pad; } *t = calloc(c ? c : 1, sizeof *t);
+    if (!t) {
+        set_error(10055);                               /* WSAENOBUFS */
+        return 0xffffffffu;
+    }
+    uint8_t *in = (uint8_t *)p32(fds);
+    for (uint32_t i = 0; i < c; i++) {
+        t[i].fd = (uint64_t)(int64_t)*(int32_t *)(in + 8 * i);
+        memcpy(&t[i].events, in + 8 * i + 4, 2);
+    }
+    int r = ws2_WSAPoll(t, c, (int)timeout);
+    for (uint32_t i = 0; i < c && r >= 0; i++) memcpy(in + 8 * i + 6, &t[i].revents, 2);
+    free(t);
+    return (uint32_t)r;
+}
+
+static __thread char *ntoa32;
+static uint32_t W ws32_inet_ntoa(uint64_t addr)
+{
+    if (!ntoa32 && !(ntoa32 = h32_alloc(16, 0))) return 0;
+    snprintf(ntoa32, 16, "%s", ws2_inet_ntoa((ULONG)addr));
+    return (uint32_t)(uintptr_t)ntoa32;
+}
+
+/* hostent here: h_name, h_aliases, h_addrtype, h_length (shorts), h_addr_list;
+ * one buffer a thread, as Windows has */
+struct hostent64 { char *name; char **aliases; int16_t addrtype, length; char **addr_list; };
+static __thread uint8_t *host32;
+
+static uint32_t hostent32(const struct hostent64 *h)
+{
+    if (!h) return 0;
+    if (!host32 && !(host32 = h32_alloc(1024, 1))) {
+        set_error(10055);
+        return 0;
+    }
+    uint8_t *o = host32;
+    uint32_t *f = (uint32_t *)o, *list = (uint32_t *)(o + 16), *alias = (uint32_t *)(o + 88);
+    char *name = (char *)(o + 96), *data = (char *)(o + 352);
+    int n = 0, len = h->length > 16 ? 16 : h->length;
+    for (; h->addr_list && h->addr_list[n] && n < 16; n++) {
+        memcpy(data + 16 * n, h->addr_list[n], (size_t)len);
+        list[n] = (uint32_t)(uintptr_t)(data + 16 * n);
+    }
+    list[n] = 0;
+    alias[0] = 0;
+    snprintf(name, 256, "%s", h->name ? h->name : "");
+    f[0] = (uint32_t)(uintptr_t)name;
+    f[1] = (uint32_t)(uintptr_t)alias;
+    memcpy(o + 8, &h->addrtype, 2);
+    memcpy(o + 10, &h->length, 2);
+    f[3] = (uint32_t)(uintptr_t)list;
+    return (uint32_t)(uintptr_t)o;
+}
+
+static uint32_t W ws32_gethostbyname(uint64_t name) { return hostent32(ws2_gethostbyname((const char *)p32(name))); }
+
+static uint32_t W ws32_gethostbyaddr(uint64_t addr, uint64_t len, uint64_t type)
+{
+    return hostent32(ws2_gethostbyaddr((const char *)p32(addr), (int)len, (int)type));
+}
+
+/* addrinfo here: ai_flags, ai_family, ai_socktype, ai_protocol, ai_addrlen,
+ * ai_canonname, ai_addr, ai_next (32 bytes), each node one block below
+ * 4 GiB with its address and name after it */
+struct addrinfo64 { int flags, family, socktype, protocol; uint64_t addrlen; char *canonname; void *addr;
+                    struct addrinfo64 *next; };
+
+static uint32_t W ws32_freeaddrinfo(uint64_t ai)
+{
+    uint32_t p = (uint32_t)ai;
+    while (p) {
+        uint32_t next = ((uint32_t *)(uintptr_t)p)[7];
+        h32_free((void *)(uintptr_t)p);
+        p = next;
+    }
+    return 0;
+}
+
+static uint32_t W ws32_getaddrinfo(uint64_t node, uint64_t service, uint64_t hints, uint64_t res)
+{
+    if (!(uint32_t)res) return 10022;
+    *p32(res) = 0;
+    struct addrinfo64 h, *got = NULL;
+    const int32_t *hi = (const int32_t *)p32(hints);
+    if (hi) h = (struct addrinfo64){ hi[0], hi[1], hi[2], hi[3], 0, NULL, NULL, NULL };
+    int r = ws2_getaddrinfo((const char *)p32(node), (const char *)p32(service), hi ? &h : NULL, (void **)&got);
+    if (r) return (uint32_t)r;
+    uint32_t *tail = p32(res);
+    for (struct addrinfo64 *a = got; a; a = a->next) {
+        size_t cn = a->canonname ? strlen(a->canonname) + 1 : 0;
+        uint8_t *o = h32_alloc(32 + a->addrlen + cn, 1);
+        if (!o) {
+            ws32_freeaddrinfo(*p32(res));
+            *p32(res) = 0;
+            ws2_freeaddrinfo(got);
+            set_error(8);
+            return 8;
+        }
+        int32_t f[5] = { a->flags, a->family, a->socktype, a->protocol, (int32_t)a->addrlen };
+        memcpy(o, f, sizeof f);
+        memcpy(o + 32, a->addr, a->addrlen);
+        ((uint32_t *)o)[6] = (uint32_t)(uintptr_t)(o + 32);
+        if (cn) {
+            memcpy(o + 32 + a->addrlen, a->canonname, cn);
+            ((uint32_t *)o)[5] = (uint32_t)(uintptr_t)(o + 32 + a->addrlen);
+        }
+        *tail = (uint32_t)(uintptr_t)o;
+        tail = (uint32_t *)o + 7;
+    }
+    ws2_freeaddrinfo(got);
+    return 0;
+}

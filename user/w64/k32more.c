@@ -3,7 +3,7 @@
  * asks for as it starts: dates and times written out in the user's
  * format, the user's languages and region, the A forms of a few
  * functions, power requests and restart registration, cycle counts,
- * and the K32 forms of psapi's functions.
+ * the K32 forms of psapi's functions, and double-byte code pages.
  *
  * The locale is en-US for formatting (as winrun's GetLocaleInfo says),
  * with text in UTF-16.
@@ -909,4 +909,82 @@ WINAPI BOOL k32_SetThreadContext(HANDLE h, const void *ctx)
 {
     set_error(ERROR_NOT_SUPPORTED);
     return FALSE;
+}
+
+/* ---- double-byte code pages and text that may be UTF-16 ----
+ * The ANSI code page is UTF-8 (65001), which has no lead bytes; the
+ * East Asian double-byte pages are told apart as Windows does. */
+
+static int dbcs_lead(UINT cp, BYTE b)
+{
+    switch (cp) {
+    case 932: return (b >= 0x81 && b <= 0x9f) || (b >= 0xe0 && b <= 0xfc);     /* Shift JIS */
+    case 936: case 949: case 950: return b >= 0x81 && b <= 0xfe;              /* GBK, UHC, Big5 */
+    default: return 0;
+    }
+}
+
+WINAPI BOOL k32_IsDBCSLeadByteEx(UINT cp, BYTE b) { return dbcs_lead(cp, b); }
+WINAPI BOOL k32_IsDBCSLeadByte(BYTE b) { return FALSE; }
+
+/* the next character: a UTF-8 sequence for the ANSI page (0, 3, 65001), two bytes after a lead byte */
+WINAPI char *user32_CharNextExA(WORD cp, const char *p, DWORD flags)
+{
+    if (!p || !*p) return (char *)p;
+    const unsigned char *s = (const unsigned char *)p;
+    if (cp == 0 || cp == 3 || cp == 65001) {
+        s++;
+        while ((*s & 0xc0) == 0x80) s++;
+        return (char *)s;
+    }
+    return (char *)(dbcs_lead(cp, s[0]) && s[1] ? s + 2 : s + 1);
+}
+
+/* the character before p in a UTF-8 string that starts at start */
+WINAPI char *user32_CharPrevA(const char *start, const char *p)
+{
+    if (!start || !p || p <= start) return (char *)start;
+    const unsigned char *s = (const unsigned char *)p - 1;
+    while (s > (const unsigned char *)start && (*s & 0xc0) == 0x80) s--;
+    return (char *)s;
+}
+
+/* IsTextUnicode: the tests the caller asks for (all with NULL), and
+ * which of them passed back in *result */
+#define IS_TEXT_UNICODE_ASCII16 0x1
+#define IS_TEXT_UNICODE_STATISTICS 0x2
+#define IS_TEXT_UNICODE_SIGNATURE 0x8
+#define IS_TEXT_UNICODE_REVERSE_SIGNATURE 0x80
+#define IS_TEXT_UNICODE_ILLEGAL_CHARS 0x100
+#define IS_TEXT_UNICODE_ODD_LENGTH 0x200
+#define IS_TEXT_UNICODE_NULL_BYTES 0x1000
+
+WINAPI BOOL advapi32_IsTextUnicode(const void *buf, int len, int *result)
+{
+    const uint8_t *b = buf;
+    int want = result && *result ? *result : -1, got = 0;
+    if (!b || len < 2) {
+        if (result) *result = 0;
+        return FALSE;
+    }
+    if (len & 1) got |= IS_TEXT_UNICODE_ODD_LENGTH;
+    if (b[0] == 0xff && b[1] == 0xfe) got |= IS_TEXT_UNICODE_SIGNATURE;
+    if (b[0] == 0xfe && b[1] == 0xff) got |= IS_TEXT_UNICODE_REVERSE_SIGNATURE;
+    int n = len / 2, ascii = 0, high_zero = 0, low_zero = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t lo = b[2 * i], hi = b[2 * i + 1];
+        if (!hi && lo) high_zero++;
+        if (!lo && hi) low_zero++;
+        if (!hi && lo >= 0x20 && lo < 0x7f) ascii++;
+        if (lo == 0xff && hi == 0xff) got |= IS_TEXT_UNICODE_ILLEGAL_CHARS;
+    }
+    if (ascii == n) got |= IS_TEXT_UNICODE_ASCII16;
+    if (high_zero * 2 > n && low_zero * 4 < n) got |= IS_TEXT_UNICODE_STATISTICS;
+    for (int i = 0; i < len; i++)
+        if (!b[i] && (i & 1) == 0 && i + 1 < len && !b[i + 1]) got |= IS_TEXT_UNICODE_NULL_BYTES;
+    got &= want;
+    if (result) *result = got;
+    if (got & (IS_TEXT_UNICODE_ILLEGAL_CHARS | IS_TEXT_UNICODE_ODD_LENGTH | IS_TEXT_UNICODE_REVERSE_SIGNATURE))
+        return FALSE;
+    return (got & (IS_TEXT_UNICODE_SIGNATURE | IS_TEXT_UNICODE_ASCII16 | IS_TEXT_UNICODE_STATISTICS)) != 0;
 }

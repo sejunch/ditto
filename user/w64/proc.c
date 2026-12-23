@@ -22,6 +22,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/syscall.h>
@@ -1746,6 +1747,13 @@ WINAPI BOOL advapi32_QueryServiceStatus(HANDLE h, void *status)
     return FALSE;
 }
 
+/* there are no services, so no handle to one to control */
+WINAPI BOOL advapi32_ControlService(HANDLE h, DWORD control, void *status)
+{
+    set_error(6);
+    return FALSE;
+}
+
 /* ---- time ---- */
 
 static uint64_t ft_now(void)
@@ -2578,9 +2586,38 @@ WINAPI BOOL k32_Beep(DWORD freq, DWORD ms)
     return TRUE;
 }
 
+/* PROCESS_MEMORY_COUNTERS(_EX): cb, PageFaultCount, then SIZE_Ts: the peak
+ * and current working set, four pool quotas (none here), the page file
+ * use and its peak, and (EX) the private bytes.  This process's from
+ * /proc/self/statm and getrusage; another's reads as zeros. */
 WINAPI BOOL k32_GetProcessMemoryInfo(HANDLE h, void *pmc, DWORD cb)
 {
-    memset(pmc, 0, cb);
+    if (cb < 72) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    uint8_t *o = pmc;
+    memset(o + 4, 0, cb - 4);
+    if (k32_GetProcessId(h) != (DWORD)getpid()) return TRUE;
+    struct rusage ru;
+    uint64_t size = 0, rss = 0, peak = 0;
+    FILE *f = fopen("/proc/self/statm", "re");
+    if (f) {
+        unsigned long long s, r;
+        if (fscanf(f, "%llu %llu", &s, &r) == 2) {
+            size = s * 4096;
+            rss = r * 4096;
+        }
+        fclose(f);
+    }
+    if (!getrusage(RUSAGE_SELF, &ru)) {
+        DWORD faults = (DWORD)(ru.ru_minflt + ru.ru_majflt);
+        memcpy(o + 4, &faults, 4);
+        peak = (uint64_t)ru.ru_maxrss * 1024;
+    }
+    if (peak < rss) peak = rss;
+    uint64_t v[9] = { peak, rss, 0, 0, 0, 0, size, size, size };
+    memcpy(o + 8, v, cb >= 80 ? 72 : 64);
     return TRUE;
 }
 

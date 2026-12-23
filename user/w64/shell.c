@@ -259,6 +259,13 @@ WINAPI LONG shell32_SHGetKnownFolderItem(const struct guid *id, DWORD flags, HAN
     return (LONG)0x80004001;
 }
 
+/* the shell's folder objects (IShellFolder): not there yet */
+WINAPI LONG shell32_SHGetDesktopFolder(void **out)
+{
+    if (out) *out = NULL;
+    return (LONG)0x80004001;
+}
+
 WINAPI LONG shell32_SHOpenFolderAndSelectItems(const void *pidl, UINT n, const void **items, DWORD flags)
 {
     return E_FAIL;
