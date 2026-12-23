@@ -11,6 +11,7 @@
 #include <kernel/pci.h>
 #include <kernel/sound.h>
 #include <kernel/errno.h>
+#include <kernel/inotify.h>
 #include <kernel/multiboot.h>
 #include <kernel/pmm.h>
 #include <kernel/random.h>
@@ -307,6 +308,17 @@ static int show_kversion(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s,
 static int show_pid_max(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%d\n", PID_MAX); return 0; }
 static int show_entropy(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "256\n"); return 0; }
 
+/* /proc/sys/fs/inotify: the limits (sys_inotify.c), read-only here. */
+static uint32_t in_limit(int which)
+{
+    uint32_t v[3];
+    inotify_limits(&v[0], &v[1], &v[2]);
+    return v[which];
+}
+static int show_in_events(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%u\n", in_limit(0)); return 0; }
+static int show_in_watches(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%u\n", in_limit(1)); return 0; }
+static int show_in_instances(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%u\n", in_limit(2)); return 0; }
+
 static void put_uuid(struct sbuf *s, const uint8_t u[16])
 {
     for (int i = 0; i < 16; i++) {
@@ -425,6 +437,7 @@ enum {
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
     E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP, E_DITTO_SOUND,
     D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
+    D_SYS_FS, D_INOTIFY, E_IN_EVENTS, E_IN_WATCHES, E_IN_INSTANCES,
     N_FIXED
 };
 
@@ -469,5 +482,10 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_NET_TCP] = { "tcp", D_NET, FK_FILE, 0444, show_net_tcp, NULL, NULL },
     [E_NET_UDP] = { "udp", D_NET, FK_FILE, 0444, show_net_udp, NULL, NULL },
     [E_NET_UNIX] = { "unix", D_NET, FK_FILE, 0444, show_net_unix, NULL, NULL },
+    [D_SYS_FS] = { "fs", D_SYS, FK_DIR, 0555, NULL, NULL, NULL },
+    [D_INOTIFY] = { "inotify", D_SYS_FS, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_IN_EVENTS] = { "max_queued_events", D_INOTIFY, FK_FILE, 0444, show_in_events, NULL, NULL },
+    [E_IN_WATCHES] = { "max_user_watches", D_INOTIFY, FK_FILE, 0444, show_in_watches, NULL, NULL },
+    [E_IN_INSTANCES] = { "max_user_instances", D_INOTIFY, FK_FILE, 0444, show_in_instances, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

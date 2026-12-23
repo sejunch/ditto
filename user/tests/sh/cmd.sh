@@ -130,6 +130,11 @@ check tail_n "apple 2" "$(tail -n 1 fruit.txt)"
 check tail_plus "cherry 7${nl}apple 2" "$(tail -n +3 fruit.txt)"
 check tail_c "2" "$(tail -c 2 fruit.txt)"
 check tail_dash_num "cherry 7${nl}apple 2" "$(tail -2 fruit.txt)"
+: > follow.txt
+tail -f follow.txt > follow.out & p=$!
+sleep 0.2; echo appended >> follow.txt; sleep 0.6
+kill $p; wait $p 2>/dev/null
+check tail_follow "appended" "$(cat follow.out)"
 check wc_all "4 8 35 fruit.txt" "$(wc fruit.txt | trim)"
 check wc_l 4 "$(wc -l <fruit.txt)"
 check wc_m_hangul 6 "$(echo 안녕하세요 | wc -m)"

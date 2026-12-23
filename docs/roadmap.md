@@ -129,7 +129,7 @@ Ray-Tracing Support For VMs".
   출력 비우기(TCSETSW)가 끝나지 않을 수 있던 것. Claude Code는 Ditto에 넣지 않고(Anthropic의
   프로그램), `claude` 명령이 처음 불릴 때 묻고 공식 설치 스크립트로 리눅스 프로그램 디스크에
   깝니다. `make check-claude`가 이 컴퓨터의 Node와 Claude Code를 시험용 디스크에 담아 확인합니다.
-  아직: timer_create, inotify_init1, io_uring(없으면 libuv가 다른 길로 감), vDSO(시계 호출이
+  inotify(`fs.watch`)는 12월 23일에 들어갔습니다. 아직: timer_create, io_uring(없으면 libuv가 다른 길로 감), vDSO(시계 호출이
   시스템 호출로 갑니다).
 - **외부 앱 설치 (apt):** 마왕님 결정(12월 21일)으로 pacman 대신 apt입니다. 지금의
   우분투 디스크를 그대로 두고, Ditto 안에서 그 디스크의 `apt`와 `dpkg`가 돌게 해

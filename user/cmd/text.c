@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <regex.h>
 #include <signal.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
@@ -145,7 +146,13 @@ static int head_main(int argc, char **argv)
 
 static int tail_follow(int fd, const char *name)
 {
-    /* Ditto has no inotify yet: look again every half second. */
+    /* Wake when the file changes (inotify), and look again every half
+     * second anyway: a pipe or a file inotify cannot watch still works. */
+    int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (in >= 0 && inotify_add_watch(in, name, IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        close(in);
+        in = -1;
+    }
     char buf[8192];
     for (;;) {
         ssize_t r = read(fd, buf, sizeof buf);
@@ -166,7 +173,13 @@ static int tail_follow(int fd, const char *name)
             continue;
         }
         if (!S_ISREG(st.st_mode) && r == 0) return 0;
-        poll(NULL, 0, 500);
+        if (in >= 0) {
+            struct pollfd p = { in, POLLIN, 0 };
+            poll(&p, 1, 500);
+            while (read(in, buf, sizeof buf) > 0) { /* only the wake-up matters */ }
+        } else {
+            poll(NULL, 0, 500);
+        }
     }
 }
 

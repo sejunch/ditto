@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/inotify.h>
 #include <kernel/pipe.h>
 #include <kernel/time.h>
 #include <lib/string.h>
@@ -687,6 +688,7 @@ int64_t sys_ftruncate(int fd, int64_t len)
     if ((f->flags & O_ACCMODE) == O_RDONLY) r = -EINVAL;
     else if (!S_ISREG(f->inode->mode)) r = -EINVAL;
     else r = vfs_truncate(f->inode, (uint64_t)len);
+    if (r == 0) fsnotify_file(f, IN_MODIFY);
     file_put(f);
     return r;
 }
@@ -704,6 +706,7 @@ int64_t sys_truncate(const char *upath, int64_t len)
     if (S_ISDIR(d->inode->mode)) r = -EISDIR;
     else if (!S_ISREG(d->inode->mode)) r = -EINVAL;
     else r = vfs_truncate(d->inode, (uint64_t)len);
+    if (r == 0) fsnotify_dentry(d, IN_MODIFY);
     dput(d);
     return r;
 }
@@ -744,6 +747,13 @@ int64_t sys_umask(uint32_t mask)
 
 static bool on_readonly(struct inode *ino) { return ino->sb && ino->sb->readonly; }
 
+/* IN_ATTRIB for a file found by path (d) or held only by its inode. */
+static void attrib_changed(struct dentry *d, struct inode *ino)
+{
+    if (d) fsnotify_dentry(d, IN_ATTRIB);
+    else fsnotify_inode(ino, IN_ATTRIB);
+}
+
 static int set_mode(struct inode *ino, uint32_t mode)
 {
     if (on_readonly(ino)) return -EROFS;
@@ -759,6 +769,7 @@ int64_t sys_fchmod(int fd, uint32_t mode)
     struct file *f = fd_get(fd);
     if (!f) return -EBADF;
     int r = set_mode(f->inode, mode);
+    if (r == 0) fsnotify_file(f, IN_ATTRIB);
     file_put(f);
     return r;
 }
@@ -770,6 +781,7 @@ int64_t sys_fchmodat(int dirfd, const char *upath, uint32_t mode)
     int how = lookup_for_stat(dirfd, upath, 0, &ino, &d);
     if (how < 0) return how;
     int r = set_mode(ino, mode);
+    if (r == 0) attrib_changed(d, ino);
     stat_release(d, ino, how);
     return r;
 }
@@ -786,6 +798,7 @@ int64_t sys_fchmodat2(int dirfd, const char *upath, uint32_t mode, int flags)
     int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
     if (how < 0) return how;
     int r = S_ISLNK(ino->mode) ? -EOPNOTSUPP : set_mode(ino, mode);
+    if (r == 0) attrib_changed(d, ino);
     stat_release(d, ino, how);
     return r;
 }
@@ -808,6 +821,7 @@ int64_t sys_fchownat(int dirfd, const char *upath, uint32_t uid, uint32_t gid, i
     int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
     if (how < 0) return how;
     int r = set_owner(ino, uid, gid);
+    if (r == 0) attrib_changed(d, ino);
     stat_release(d, ino, how);
     return r;
 }
@@ -820,6 +834,7 @@ int64_t sys_fchown(int fd, uint32_t uid, uint32_t gid)
     struct file *f = fd_get(fd);
     if (!f) return -EBADF;
     int r = set_owner(f->inode, uid, gid);
+    if (r == 0) fsnotify_file(f, IN_ATTRIB);
     file_put(f);
     return r;
 }
@@ -851,9 +866,15 @@ static int64_t do_utimens(int dirfd, const char *upath, struct timespec_k *tsin,
         /* futimens: the file dirfd itself. */
         struct file *f = fd_get(dirfd);
         if (!f) return -EBADF;
-        ino = inode_get(f->inode);
+        if (f->dentry) {
+            d = dget(f->dentry);
+            ino = f->inode;
+            how = 0;
+        } else {
+            ino = inode_get(f->inode);
+            how = 1;
+        }
         file_put(f);
-        how = 1;
     } else {
         how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
         if (how < 0) return how;
@@ -866,6 +887,7 @@ static int64_t do_utimens(int dirfd, const char *upath, struct timespec_k *tsin,
     ino->ctime_ns = (uint32_t)now.nsec;
     mutex_unlock(&ino->lock);
     if (ino->iops && ino->iops->sync_inode) ino->iops->sync_inode(ino);
+    attrib_changed(d, ino);
     stat_release(d, ino, how);
     return 0;
 }
@@ -1109,8 +1131,10 @@ int64_t sys_fallocate(int fd, int mode, int64_t off, int64_t len)
     if ((f->flags & O_ACCMODE) == O_RDONLY) r = -EBADF;
     else if (S_ISDIR(f->inode->mode)) r = -EISDIR;
     else if (!S_ISREG(f->inode->mode)) r = -ENODEV;
-    else if (!(mode & FALLOC_FL_KEEP_SIZE) && (uint64_t)(off + len) > f->inode->size)
+    else if (!(mode & FALLOC_FL_KEEP_SIZE) && (uint64_t)(off + len) > f->inode->size) {
         r = vfs_truncate(f->inode, (uint64_t)(off + len));
+        if (r == 0) fsnotify_file(f, IN_MODIFY);
+    }
     file_put(f);
     return r;
 }

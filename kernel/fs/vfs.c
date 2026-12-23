@@ -9,6 +9,7 @@
  */
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
+#include <kernel/inotify.h>
 #include <kernel/printk.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
@@ -19,6 +20,7 @@
 
 static struct mutex ns_lock = MUTEX_INIT(ns_lock);
 static struct dentry *root_dentry;
+spinlock_t dentry_name_lock = SPINLOCK_INIT("dentry names");
 static struct deck fs_types = DECK_INIT(fs_types);
 static struct deck mounts = DECK_INIT(mounts);
 
@@ -452,6 +454,7 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
             d = d_alloc(dir, name, ni);
             dput(dir);
             if (!d) { r = -ENOMEM; goto out; }
+            fsnotify_dir(di, IN_CREATE, 0, name);
             flags &= ~O_TRUNC;
         } else {
             dput(dir);
@@ -478,6 +481,7 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
     if ((flags & O_TRUNC) && S_ISREG(ino->mode) && acc != O_RDONLY) {
         r = vfs_truncate(ino, 0);
         if (r) { dput(d); return r; }
+        fsnotify_dentry(d, IN_MODIFY);
     }
     struct file *f = file_open_inode(ino, d, flags);
     dput(d);
@@ -530,6 +534,7 @@ static int make_node(struct dentry *base, const char *path, uint32_t mode, uint6
     struct dentry *nd = d_alloc(dir, name, ni);
     if (nd) dput(nd);
     else r = -ENOMEM;
+    if (nd) fsnotify_dir(di, IN_CREATE | (S_ISDIR(ni->mode) ? IN_ISDIR : 0), 0, name);
 put:
     dput(dir);
 out:
@@ -596,6 +601,11 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
         inode_touch(di, true, true);
         victim->dead = true;
         d_unlink(victim);
+        /* Linux's order: the link count (IN_ATTRIB), the inode going
+         * (IN_DELETE_SELF, IN_IGNORED), then the name (IN_DELETE). */
+        if (!want_dir) fsnotify_inode(vi, IN_ATTRIB);
+        if (want_dir || vi->nlink == 0) fsnotify_removed(vi);
+        fsnotify_dir(di, IN_DELETE | (want_dir ? IN_ISDIR : 0), 0, name);
     }
 put:
     dput(victim);
@@ -627,6 +637,8 @@ int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
         inode_touch(src->inode, false, true);
         struct dentry *nd = d_alloc(dir, name, inode_get(src->inode));
         if (nd) dput(nd);
+        fsnotify_inode(src->inode, IN_ATTRIB);
+        fsnotify_dir(di, IN_CREATE, 0, name);
     }
 put_dir:
     dput(dir);
@@ -682,13 +694,28 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
         if (dst) { dst->dead = true; d_unlink(dst); }
         /* Move the dentry: unlink from the old parent, relink under the new. */
         deck_remove(&odir->children, &src->sibling);
+        uint64_t nf = spin_lock_irqsave(&dentry_name_lock);
         strlcpy(src->name, nname, sizeof src->name);
         struct dentry *oldp = src->parent;
         src->parent = dget(ndir);
+        spin_unlock_irqrestore(&dentry_name_lock, nf);
         deck_push_back(&ndir->children, &src->sibling);
         dput(oldp);
         inode_touch(oi, true, true);
         if (ndir->inode != oi) inode_touch(ndir->inode, true, true);
+        if (fsnotify_active()) {
+            /* Linux's order: IN_MOVED_FROM and IN_MOVED_TO (one cookie), the
+             * replaced file's link count, the moved inode, and last the
+             * replaced file going. */
+            struct inode *si = src->inode, *vi = dst ? dst->inode : NULL;
+            uint32_t isdir = S_ISDIR(si->mode) ? IN_ISDIR : 0;
+            uint32_t cookie = fsnotify_cookie();
+            fsnotify_dir(oi, IN_MOVED_FROM | isdir, cookie, oname);
+            fsnotify_dir(ndir->inode, IN_MOVED_TO | isdir, cookie, nname);
+            if (vi && !S_ISDIR(vi->mode)) fsnotify_inode(vi, IN_ATTRIB);
+            fsnotify_inode(si, IN_MOVE_SELF);
+            if (vi && (S_ISDIR(vi->mode) || vi->nlink == 0)) fsnotify_removed(vi);
+        }
     }
 put_dst:
     if (dst) dput(dst);
@@ -942,6 +969,9 @@ int vfs_umount(const char *target, int flags)
     deck_for_each(pos, tmp, &mounts)
         if (deck_entry(pos, struct mount, node)->sb == sb) shared = true;
     mutex_unlock(&ns_lock);
+    /* Watches on a file system that goes away end with IN_UNMOUNT (and
+     * let go of its inodes before it shuts down). */
+    if (!shared && !(flags & 2)) fsnotify_umount(sb);
     if (shared) { if (sb->ops && sb->ops->sync) sb->ops->sync(sb); }
     else if (!(flags & 2) && sb->ops && sb->ops->put_super) sb->ops->put_super(sb);
     else if (sb->ops && sb->ops->sync) sb->ops->sync(sb);

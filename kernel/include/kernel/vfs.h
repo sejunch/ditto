@@ -126,6 +126,7 @@ struct dentry;
 struct super;
 struct poll_table;
 struct epitem;
+struct inotify_mark;
 
 struct inode_ops {
     /* Find `name` in dir; return a new inode reference or NULL/-errno via *err. */
@@ -194,6 +195,7 @@ struct inode {
     struct deck_node sb_node;       /* super's inode list */
     struct wait_queue *pipe_wq;     /* FIFOs */
     void *pipe;
+    struct inotify_mark *inotify;   /* watches on it (inotify.c, under its lock) */
 };
 
 struct super_ops {
@@ -287,6 +289,9 @@ void inode_touch(struct inode *ino, bool m, bool c);
 struct dentry *dget(struct dentry *d);
 void dput(struct dentry *d);
 struct dentry *d_alloc_transient(struct dentry *parent, const char *name, struct inode *ino);
+/* Held (irqsave) while a dentry's name or parent changes, so that a
+ * reader holding a reference to the dentry can look at both. */
+extern spinlock_t dentry_name_lock;
 
 /* path lookup */
 #define LOOKUP_FOLLOW    1      /* follow a symlink in the last component */
