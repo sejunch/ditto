@@ -3,7 +3,7 @@
 
     python3 tools/apttest.py build/ditto.bin build/ditto-initramfs.cpio MBR LOADER
 
-tools/mkrootfs.py makes the Linux programs' disk, which carries apt, dpkg
+tools/mkrootfs.c makes the Linux programs' disk, which carries apt, dpkg
 and dpkg's record of what is on it.  This builds a small package here
 (ditto-hello: a program, a maintainer script that runs at install, and a
 dependency on bash, which the disk has), puts it in a package archive
@@ -12,7 +12,7 @@ pkg update, pkg install (bash must not be fetched again, the record
 says it is there), runs the program with linux, finds its .desktop tile
 in the start menu's list (dwin --apps), lists, removes, and
 checks that pkg's output names no archive address.  The files sit as
-they ship: partition 2 of a Ditto disk (tools/mkdisk.py --data), found
+they ship: partition 2 of a Ditto disk (tools/mkdisk.c --data), found
 there by rootfs/lib/ditto/linux-disk.  e2fsck checks that partition after.  The build host must be Debian or Ubuntu (dpkg-deb).
 
 SPDX-License-Identifier: MIT
@@ -27,6 +27,8 @@ import tempfile
 import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the build tools (tools/*.c), built into build/host
+TOOLS = os.environ.get("DITTO_TOOLS") or os.path.join(os.path.dirname(HERE), "build", "host")
 sys.path.insert(0, HERE)
 from dittovm import Ditto  # noqa: E402
 
@@ -93,14 +95,14 @@ def main():
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         img = os.path.join(tmp, "linux.img")
-        out = subprocess.run([sys.executable, os.path.join(HERE, "mkrootfs.py"), img, "1024"], check=True,
+        out = subprocess.run([os.path.join(TOOLS, "mkrootfs"), img, "1024"], check=True,
                              capture_output=True, text=True).stdout
         print("    " + " ".join(l for l in out.splitlines() if "dpkg knows" in l))
         subprocess.run(["debugfs", "-w", "-R", "mkdir /ditto", img], check=True, capture_output=True)
         subprocess.run(["debugfs", "-w", "-R", f"write {os.path.join(HERE, 'dist', 'x.sh')} /ditto/x.sh", img],
                        check=True, capture_output=True)
         disk = os.path.join(tmp, "ditto.img")
-        subprocess.run([sys.executable, os.path.join(HERE, "mkdisk.py"), "--mbr", MBR, "--loader", LOADER,
+        subprocess.run([os.path.join(TOOLS, "mkdisk"), "--mbr", MBR, "--loader", LOADER,
                         "--kernel", KERNEL, "--initrd", INITRD, "--data", img, "-o", disk], check=True,
                        capture_output=True)
         os.unlink(img)

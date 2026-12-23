@@ -20,7 +20,7 @@ the new picture fills the window, and the window's X closes it
 Then the clipboard: one wltest copies a text, a second pastes it.
 
 Then, on a Debian or Ubuntu host with GTK 3, the same for a real
-toolkit: tools/mkrootfs.py builds the Ubuntu disk, GTK's example
+toolkit: tools/mkrootfs.c builds the Ubuntu disk, GTK's example
 (tools/x11/gtkhello.c) runs in a chroot with GDK_BACKEND=wayland and no X
 server at all, its window shows its label (no title bar of its own:
 dwin draws that), typing into its entry shows the letters, and clicking
@@ -39,6 +39,9 @@ import subprocess
 import sys
 import tempfile
 import time
+
+# the build tools (tools/*.c), built into build/host
+TOOLS = os.environ.get("DITTO_TOOLS") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "host")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import screentest as st  # noqa: E402
@@ -192,7 +195,7 @@ def gtk_phase(kernel, initrd, glyphs, check):
         return
     with tempfile.TemporaryDirectory(prefix="wltest-gtk.") as tmp:
         img = os.path.join(tmp, "ubuntu.img")
-        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "1024", "--with-x"], check=True,
+        subprocess.run([os.path.join(TOOLS, "mkrootfs"), img, "1024", "--with-x"], check=True,
                        stdout=subprocess.DEVNULL)
         exe = os.path.join(tmp, "gtkhello")
         subprocess.run(["gcc", "-O2", "-o", exe, os.path.join(here, "x11", "gtkhello.c"), GTK,
@@ -266,7 +269,7 @@ def firefox_phase(kernel, initrd, glyphs, check, tar):
         return
     with tempfile.TemporaryDirectory(prefix="wltest-ff.") as tmp:
         img = os.path.join(tmp, "ubuntu.img")
-        subprocess.run([sys.executable, os.path.join(here, "mkrootfs.py"), img, "2560", "--with-x",
+        subprocess.run([os.path.join(TOOLS, "mkrootfs"), img, "2560", "--with-x",
                         "--firefox=" + os.path.abspath(tar)], check=True, stdout=subprocess.DEVNULL)
         for cmd in ("mkdir /ditto", "write %s /ditto/wl.sh" % os.path.join(here, "dist", "wl.sh")):
             subprocess.run(["debugfs", "-w", "-R", cmd, img], capture_output=True)

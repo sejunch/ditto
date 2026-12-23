@@ -3,7 +3,7 @@
 
     python3 tools/linuxtest.py build/ditto.bin build/ditto-initramfs.cpio
 
-tools/mkrootfs.py copies a small Ubuntu (bash, coreutils, python3, perl,
+tools/mkrootfs.c copies a small Ubuntu (bash, coreutils, python3, perl,
 git, gcc, make, vim, ...) from the build host into an ext4 image.  Ditto
 boots with the image as a virtio disk and, from its own shell, mounts it,
 binds /dev, mounts /proc and a /tmp, and runs tools/linux-check.sh inside
@@ -27,6 +27,8 @@ from dittovm import Ditto  # noqa: E402
 
 KERNEL, INITRD = sys.argv[1:3]
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the build tools (tools/*.c), built into build/host
+TOOLS = os.environ.get("DITTO_TOOLS") or os.path.join(os.path.dirname(HERE), "build", "host")
 MIN_TESTS = 40
 
 
@@ -38,7 +40,7 @@ def main():
     failures = []
     try:
         img = os.path.join(tmp, "ubuntu.img")
-        subprocess.run([sys.executable, os.path.join(HERE, "mkrootfs.py"), img, "1024", "--with-gcc"],
+        subprocess.run([os.path.join(TOOLS, "mkrootfs"), img, "1024", "--with-gcc"],
                        check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["debugfs", "-w", "-R", f"write {os.path.join(HERE, 'linux-check.sh')} /root/check.sh", img],
                        check=True, capture_output=True)

@@ -60,13 +60,21 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv
 TOOLS_DIR  := $(BUILD)/host
+# for the test programs that run them
+export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
 $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
+# The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
+TEST_NAMES := boottest
+$(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -597,11 +605,11 @@ check-iso: kernel $(DITTO_CPIO) $(FSSTRESS)
 	@timeout 900 python3 tools/isotest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
-check-linux: kernel $(DITTO_CPIO)
+check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 2400 python3 tools/linuxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
-check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk
 	@timeout 2400 python3 tools/apttest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
@@ -686,9 +694,9 @@ run-serial: kernel $(DITTO_CPIO)
 	    -serial stdio -display none $(RUN_NET)
 
 # Boot the real image, type commands into its console and check the
-# answers, ending with poweroff.  See tools/boottest.py.
-check-boot: kernel $(DITTO_CPIO)
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+# answers, ending with poweroff.  See tools/boottest.c.
+check-boot: kernel $(DITTO_CPIO) $(TOOLS_DIR)/boottest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/boottest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # Sound: boot with an AC'97 card, then HD Audio, recording to a WAV file, run
 # /test/sound, and measure the tones it played.  See tools/soundtest.py.
@@ -756,9 +764,9 @@ $(PE_CXXCHECK): $(PE_DIR)/cxxcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/vcruntime1
 # the same program with its exception tables rewritten to FH4, the form
 # Visual C++ 2019 and later write (clang writes only FH3)
 PE_CXXCHECK4 := $(PE_DIR)/cxxcheck4.exe
-$(PE_CXXCHECK4): $(PE_CXXCHECK) tools/fh4conv.py
+$(PE_CXXCHECK4): $(PE_CXXCHECK) $(TOOLS_DIR)/fh4conv
 	$(call msg,FH4,$@)
-	$(Q)python3 tools/fh4conv.py $< $@ >/dev/null
+	$(Q)$(TOOLS_DIR)/fh4conv $< $@ >/dev/null
 
 # dlltest.exe and the DLLs it brings (user/w64/test/dll): a program
 # whose DLLs are loaded from its own folder
@@ -881,15 +889,15 @@ check-pe: kernel $(DITTO_CPIO)
 # Use the window system with the keyboard and the mouse through the QEMU
 # monitor and check the screen dumps.  See tools/wintest.py.
 # Mozilla's Firefox draws a page on Ditto (FIREFOX=firefox-*.tar.xz).
-check-firefox: kernel $(DITTO_CPIO)
+check-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1800 python3 tools/firefoxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 # A Wayland program in a Ditto window through dwl (tools/wltest.py).
-check-wayland: kernel $(DITTO_CPIO)
+check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1500 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 # Node.js and Claude Code (copied from this machine, for the test only) on the Linux programs' disk.
-check-claude: kernel $(DITTO_CPIO)
+check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1800 python3 tools/claudetest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 check-win: kernel $(DITTO_CPIO)
@@ -987,8 +995,8 @@ $(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) $(TOOLS
 
 # A folder to boot Ditto from without building it (docs/quickstart.md):
 # the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
-dist: kernel $(DITTO_CPIO) $(DISK_IMG)
-	@python3 tools/mkdist.py dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
+dist: kernel $(DITTO_CPIO) $(DISK_IMG) $(TOOLS_DIR)/mkdisk $(if $(LINUX),$(TOOLS_DIR)/mkrootfs)
+	@TOOLS=$(TOOLS_DIR) sh tools/mkdist.sh dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
 	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME)) \
 	    $(if $(LINUX),--linux --boot $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(if $(FIREFOX),--firefox $(FIREFOX)))
@@ -999,8 +1007,8 @@ run-disk: $(DISK_IMG)
 
 # The boot test again, but through the BIOS and the boot loader, setting
 # the command line in the loader's editor over the serial line.
-check-boot-disk: $(DISK_IMG)
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py --disk $(DISK_IMG)
+check-boot-disk: $(DISK_IMG) $(TOOLS_DIR)/boottest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/boottest --disk $(DISK_IMG)
 
 # The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
 # machines: q35 with the kernel put in place by the loader, and the older
@@ -1013,14 +1021,14 @@ $(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-i
                   $(BUILD)/boot/BOOTX64-copy.EFI
 	@$(TOOLS_DIR)/mkdisk --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(BUILD)/ditto-initramfs.cpio --timeout 1 --efi $(BUILD)/boot/BOOTX64-copy.EFI -o $@
-check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test
+check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test $(TOOLS_DIR)/boottest
 	@if [ -z "$(HAVE_EFI)" ] || [ -z "$(OVMF_CODE)" ] || [ -z "$(OVMF_VARS)" ]; then \
 	    echo "check-boot-uefi: skipped (needs clang, lld-link and OVMF)"; exit 0; fi; \
 	$(TOOLS_DIR)/fat32test && python3 tools/fatcheck.py check $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=q35 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
-	    python3 tools/boottest.py --uefi $(DISK_IMG) && \
+	    $(TOOLS_DIR)/boottest --uefi $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=pc UEFI_COPY=1 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
-	    python3 tools/boottest.py --uefi $(UEFI_COPY_IMG)
+	    $(TOOLS_DIR)/boottest --uefi $(UEFI_COPY_IMG)
 
 # Boot with a virtio-net card on QEMU's user network and use it: DHCP,
 # ping, HTTP both ways, nc, UDP.  See tools/nettest.py.

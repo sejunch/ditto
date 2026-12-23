@@ -23,7 +23,7 @@ exceptions and RTTI through vcruntime140: its own checks must all pass,
 a throw out of a noexcept function must reach the set_terminate handler,
 and an exception nothing catches must be reported with its type and
 what() and exit with abort()'s status, 3.  With cxxcheck4= (the same
-program after tools/fh4conv.py) the same is checked with the exception
+program after tools/fh4conv.c) the same is checked with the exception
 tables in FH4 form, read by __CxxFrameHandler4.
 
 With dlltest=build/pe/dll/dlltest.exe (user/w64/test/dll), the program

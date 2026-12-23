@@ -5,7 +5,7 @@
 
 NODE_DIR is a Node.js folder (bin/node, lib/node_modules) with the npm
 package @anthropic-ai/claude-code installed in it ($CLAUDE_NODE, or
-/opt/node22 when that has it).  tools/mkrootfs.py copies it onto a
+/opt/node22 when that has it).  tools/mkrootfs.c copies it onto a
 small Ubuntu disk (--node), which is for this test only: Claude Code is
 Anthropic's and is not part of Ditto (rootfs/bin/claude installs it on
 the user's machine with Anthropic's own installer).
@@ -33,6 +33,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dittovm import Ditto  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the build tools (tools/*.c), built into build/host
+TOOLS = os.environ.get("DITTO_TOOLS") or os.path.join(os.path.dirname(HERE), "build", "host")
 PKG = os.path.join("lib", "node_modules", "@anthropic-ai", "claude-code")
 
 SCRIPT = r"""export HOME=/root PATH=/usr/bin:/bin TERM=xterm-256color
@@ -65,7 +67,7 @@ def main():
         shutil.copytree(os.path.join(src, PKG), os.path.join(nd, PKG), symlinks=True)
         os.symlink("../" + PKG + "/cli.js", os.path.join(nd, "bin", "claude"))
         img = os.path.join(tmp, "node.img")
-        subprocess.run([sys.executable, os.path.join(HERE, "mkrootfs.py"), img, "2048", "--node=" + nd],
+        subprocess.run([os.path.join(TOOLS, "mkrootfs"), img, "2048", "--node=" + nd],
                        check=True, stdout=subprocess.DEVNULL)
         sh = os.path.join(tmp, "check.sh")
         with open(sh, "w") as f:

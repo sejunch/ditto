@@ -453,7 +453,7 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 - **FreeLibrary**: 횟수만 세고 메모리에서 내리지는 않습니다.
 - **FH4 표**: 진짜 Visual C++ 2019+ 바이너리로는 시험하지 못했습니다. 빌드한
   컴퓨터에 MSVC가 없어서, clang이 만든 FH3 표를 명세대로 FH4로 바꾸는 도구
-  (`tools/fh4conv.py`)로 만든 프로그램으로 시험했습니다. 소멸자 정리와 catch는
+  (`tools/fh4conv.c`)로 만든 프로그램으로 시험했습니다. 소멸자 정리와 catch는
   확인했지만, FH4의 여러 연속 주소(continuation) 같은 일부 경우는 그 도구가
   만들지 않아서 시험되지 않았습니다.
 
