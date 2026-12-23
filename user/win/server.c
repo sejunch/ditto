@@ -50,6 +50,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
+#include <strings.h>
 #include <unistd.h>
 
 /* ---- looks ---- */
@@ -427,6 +428,8 @@ static int nlinux;
 
 static const struct app *app_at(int i) { return i < NSTATIC ? &apps[i] : &linux_apps[i - NSTATIC]; }
 
+static void read_windows_apps(void);
+
 static void read_linux_apps(void)
 {
     static const uint32_t colors[] = { 0x2563eb, 0x16a34a, 0xdc2626, 0x9333ea, 0x0891b2, 0xd97706, 0xdb2777, 0x4f46e5 };
@@ -465,6 +468,154 @@ static void read_linux_apps(void)
         }
         closedir(dp);
     }
+    read_windows_apps();
+}
+
+/* Windows programs installed with their own setup.exe: the uninstall
+ * entries the installers left in winrun's registry (user/w64/registry.c),
+ * each a DisplayName and the program in DisplayIcon.  The machine's hive
+ * and the user's are text files: "K path" lines for keys, "V name type
+ * hexbytes" for values, text in UTF-16. */
+#define WIN_REG_MACHINE "/Windows/System32/config/ditto.reg"
+#define UNINSTALL_KEY "software\\microsoft\\windows\\currentversion\\uninstall\\"
+
+static void reg_unescape(const char *s, char *out, size_t cap)
+{
+    size_t o = 0;
+    if (s[0] == '@' && !s[1]) { out[0] = 0; return; }
+    for (; *s && o + 1 < cap; s++) {
+        unsigned v;
+        if (*s == '%' && s[1] && s[2] && sscanf(s + 1, "%2x", &v) == 1) {
+            out[o++] = (char)v;
+            s += 2;
+        } else out[o++] = *s;
+    }
+    out[o] = 0;
+}
+
+/* a REG_SZ's hex UTF-16 bytes as UTF-8 */
+static void reg_text(const char *hex, char *out, size_t cap)
+{
+    size_t o = 0, n = strlen(hex);
+    for (size_t i = 0; i + 4 <= n && o + 4 < cap; i += 4) {
+        unsigned lo, hi;
+        if (sscanf(hex + i, "%2x%2x", &lo, &hi) != 2) break;
+        unsigned c = lo | hi << 8;
+        if (c >= 0xd800 && c < 0xdc00 && i + 8 <= n) {
+            unsigned lo2, hi2;
+            if (sscanf(hex + i + 4, "%2x%2x", &lo2, &hi2) == 2) {
+                unsigned c2 = lo2 | hi2 << 8;
+                if (c2 >= 0xdc00 && c2 < 0xe000) {
+                    c = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+                    i += 4;
+                }
+            }
+        }
+        if (!c) break;
+        if (c < 0x80) out[o++] = (char)c;
+        else if (c < 0x800) { out[o++] = (char)(0xc0 | c >> 6); out[o++] = (char)(0x80 | (c & 63)); }
+        else if (c < 0x10000) {
+            out[o++] = (char)(0xe0 | c >> 12); out[o++] = (char)(0x80 | ((c >> 6) & 63)); out[o++] = (char)(0x80 | (c & 63));
+        } else {
+            out[o++] = (char)(0xf0 | c >> 18); out[o++] = (char)(0x80 | ((c >> 12) & 63));
+            out[o++] = (char)(0x80 | ((c >> 6) & 63)); out[o++] = (char)(0x80 | (c & 63));
+        }
+    }
+    out[o] = 0;
+}
+
+/* "C:\Program Files\X\x.exe",0 -> /Program Files/X/x.exe (winrun's drives) */
+static bool win_program(const char *icon, char *out, size_t cap)
+{
+    char p[512];
+    snprintf(p, sizeof p, "%s", icon);
+    char *s = p;
+    if (*s == '"') {
+        s++;
+        char *q = strchr(s, '"');
+        if (q) *q = 0;
+    } else {
+        char *comma = strrchr(s, ',');
+        if (comma) *comma = 0;
+    }
+    size_t l = strlen(s);
+    if (l < 7 || strcasecmp(s + l - 4, ".exe") || s[1] != ':' || (s[2] != '\\' && s[2] != '/')) return false;
+    char d = (char)(s[0] | 32);
+    size_t o = d == 'c' ? 0 : (size_t)snprintf(out, cap, "/mnt/%c", d);
+    for (const char *c = s + 2; *c && o + 1 < cap; c++) out[o++] = *c == '\\' ? '/' : *c;
+    out[o] = 0;
+    return access(out, R_OK) == 0;
+}
+
+static void read_reg_apps(const char *file, uint32_t const *colors)
+{
+    FILE *f = fopen(file, "re");
+    if (!f) return;
+    char line[2048], key[600] = "", name[256] = "", icon[512] = "";
+    bool system = false;
+    for (;;) {
+        bool more = fgets(line, sizeof line, f) != NULL;
+        if (more) line[strcspn(line, "\n")] = 0;
+        bool newkey = !more || !strncmp(line, "K ", 2);
+        if (newkey && key[0] && name[0] && icon[0] && !system && nlinux < MAX_LINUX_APPS) {
+            char prog[256];
+            if (win_program(icon, prog, sizeof prog)) {
+                bool dup = false;
+                for (int i = 0; i < nlinux; i++)
+                    if (!strcmp(linux_text[i][3], prog)) dup = true;
+                if (!dup) {
+                    char (*t)[256] = linux_text[nlinux];
+                    snprintf(t[0], 256, "%s", name);
+                    snprintf(t[1], 256, "%s 윈도우 windows", name);
+                    const unsigned char *c = (const unsigned char *)name;
+                    int len = *c >= 0xF0 ? 4 : *c >= 0xE0 ? 3 : *c >= 0xC0 ? 2 : 1;
+                    snprintf(t[2], 256, "%.*s", len, name);
+                    if (len == 1 && t[2][0] >= 'a' && t[2][0] <= 'z') t[2][0] = (char)(t[2][0] - 'a' + 'A');
+                    snprintf(t[3], 256, "%s", prog);
+                    uint32_t h = 2166136261u;
+                    for (const char *q = name; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
+                    linux_apps[nlinux] = (struct app){ t[0], t[1], t[2], colors[h % 8], "/lib/ditto/windows-app",
+                                                       "window", t[3] };
+                    nlinux++;
+                }
+            }
+        }
+        if (!more) break;
+        if (newkey) {
+            char path[600];
+            reg_unescape(line + 2, path, sizeof path);
+            size_t ul = strlen(UNINSTALL_KEY);
+            key[0] = name[0] = icon[0] = 0;
+            system = false;
+            if (strlen(path) > ul && !strncasecmp(path, UNINSTALL_KEY, ul) && !strchr(path + ul, '\\'))
+                snprintf(key, sizeof key, "%s", path + ul);
+            continue;
+        }
+        if (!key[0] || strncmp(line, "V ", 2)) continue;
+        char *a = line + 2, *b = strchr(a, ' ');
+        if (!b) continue;
+        *b = 0;
+        char *c = strchr(b + 1, ' ');
+        if (!c) continue;
+        *c = 0;
+        char vname[128];
+        reg_unescape(a, vname, sizeof vname);
+        unsigned type = (unsigned)strtoul(b + 1, NULL, 16);
+        if (!strcasecmp(vname, "DisplayName") && (type == 1 || type == 2)) reg_text(c + 1, name, sizeof name);
+        else if (!strcasecmp(vname, "DisplayIcon") && (type == 1 || type == 2)) reg_text(c + 1, icon, sizeof icon);
+        else if (!strcasecmp(vname, "SystemComponent") && type == 4 && strncmp(c + 1, "00000000", 8)) system = true;
+    }
+    fclose(f);
+}
+
+static void read_windows_apps(void)
+{
+    static const uint32_t colors[] = { 0x2563eb, 0x16a34a, 0xdc2626, 0x9333ea, 0x0891b2, 0xd97706, 0xdb2777, 0x4f46e5 };
+    read_reg_apps(WIN_REG_MACHINE, colors);
+    const char *home = getenv("HOME");
+    char user[512];
+    snprintf(user, sizeof user, "%s/ntuser.reg", home && *home ? home : "");
+    read_reg_apps(user, colors);
 }
 
 #define LP_W     600            /* the launcher's panel */

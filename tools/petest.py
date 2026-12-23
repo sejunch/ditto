@@ -272,6 +272,20 @@ def main():
                     ok("32-bit registry (make, write, read, list, delete a tree) and folder listing (. and .. first)")
                 else:
                     fail(f"winrun t32reg.exe (status {st})", out)
+                # a program an installer registered (an uninstall entry) is a tile in the start menu
+                def u16(t):
+                    return (t.encode("utf-16-le") + b"\0\0").hex()
+                reg = ("DITTO-REGISTRY 1\\n"
+                       "K SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Uninstall\\\\Ditto%%20Test\\n"
+                       f"V DisplayName 1 {u16('윈도우 시험 앱')}\\n"
+                       f"V DisplayIcon 1 {u16('"C:\\mnt\\t32.exe",0')}\\n")
+                out, st = vm.run("mkdir -p /Windows/System32/config && printf '" + reg +
+                                 "' > /Windows/System32/config/ditto.reg && dwin --apps | grep t32")
+                if st == 0 and "윈도우 시험 앱" in out and "/mnt/t32.exe" in out:
+                    ok("a Windows program an installer registered shows in the start menu")
+                else:
+                    fail(f"dwin --apps with an uninstall entry (status {st})", out)
+                vm.run("rm -f /Windows/System32/config/ditto.reg")
                 out, st = vm.run("winrun /mnt/t32ret.exe")
                 if st == 7:
                     ok("a 32-bit program's entry returning ends it with that status")

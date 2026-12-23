@@ -1,0 +1,6 @@
+#!/bin/sh
+# windows-app window 프로그램.exe: 시작 메뉴의 윈도우 프로그램 타일이 부릅니다
+# (user/win/server.c). 설치기가 레지스트리에 남긴 프로그램을, 그 프로그램의 폴더에서
+# winrun으로 돌립니다.
+cd "$(dirname "$2")" 2>/dev/null || cd /
+exec /bin/winrun "$2"
