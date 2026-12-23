@@ -275,6 +275,7 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W sh_ShellExecuteExW(uint64_t p);
 static uint32_t W u32_MessageBoxIndirectW(uint64_t p);
 static uint32_t W reg_open32(uint64_t key, uint64_t sub, uint64_t opt, uint64_t sam, uint64_t out);
 static uint32_t W reg_create32(uint64_t key, uint64_t sub, uint64_t r, uint64_t cls, uint64_t opt, uint64_t sam,
@@ -371,6 +372,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetFullPathNameW", "pupp", (void *)k32_GetFullPathNameW32 },
     { "GetFullPathNameA", "pupp", (void *)k32_GetFullPathNameA32 },
     { "SetErrorMode", "u", NULL },
+    { "ShellExecuteExW", "p", (void *)sh_ShellExecuteExW },
     { "MessageBoxIndirectW", "p", (void *)u32_MessageBoxIndirectW },
     { "LoadImageW", "mpuiiu", NULL },
     { "LoadImageA", "mpuiiu", NULL },
@@ -2909,4 +2911,73 @@ static uint32_t W u32_MessageBoxIndirectW(uint64_t p)
     if (!m) return 0;
     return (uint32_t)user32_MessageBoxW((HANDLE)(intptr_t)(int32_t)m[1], (const WCHAR *)(uintptr_t)m[3],
                                         (const WCHAR *)(uintptr_t)m[4], m[5] & 0xfffff);
+}
+
+WINAPI BOOL k32_CloseHandle(HANDLE h);
+
+/* ShellExecuteEx, SHELLEXECUTEINFOW 32-bit: cbSize, fMask, hwnd, lpVerb, lpFile, lpParameters,
+ * lpDirectory, nShow, hInstApp (32), ..., hProcess (56).  A program (.exe, .com, .bat) runs as
+ * CreateProcess would run it, for "open" and "runas" alike (no elevation here); for other files
+ * there are no associations yet. */
+static uint32_t W sh_ShellExecuteExW(uint64_t p)
+{
+    uint32_t *e = (uint32_t *)(uintptr_t)(uint32_t)p;
+    if (!e || e[0] < 60) {
+        set_error(87);
+        return 0;
+    }
+    const WCHAR *file = (const WCHAR *)(uintptr_t)e[4], *params = (const WCHAR *)(uintptr_t)e[5],
+                *dir = (const WCHAR *)(uintptr_t)e[6];
+    if (w64_trace) {
+        char *f = file ? w2u(file, -1) : NULL, *a = params ? w2u(params, -1) : NULL;
+        fprintf(stderr, "[32]   ShellExecuteExW \"%s\" %s\n", f ? f : "", a ? a : "");
+        free(f);
+        free(a);
+    }
+    size_t fl = 0;
+    while (file && file[fl]) fl++;
+    int program = 0;
+    if (fl > 4) {
+        WCHAR x[5];
+        for (int i = 0; i < 4; i++) x[i] = (WCHAR)(file[fl - 4 + i] | (file[fl - 4 + i] >= 'A' && file[fl - 4 + i] <= 'Z' ? 32 : 0));
+        x[4] = 0;
+        program = (x[0] == '.' && ((x[1] == 'e' && x[2] == 'x' && x[3] == 'e') || (x[1] == 'c' && x[2] == 'o' && x[3] == 'm') ||
+                                   (x[1] == 'b' && x[2] == 'a' && x[3] == 't')));
+    }
+    if (!program) {
+        e[8] = 31;                                      /* SE_ERR_NOASSOC */
+        set_error(1155);                                /* ERROR_NO_ASSOCIATION */
+        return 0;
+    }
+    size_t pl = 0;
+    while (params && params[pl]) pl++;
+    WCHAR *cmd = h32_alloc((fl + pl + 4) * sizeof(WCHAR), 0);
+    if (!cmd) {
+        set_error(8);
+        return 0;
+    }
+    size_t k = 0;
+    cmd[k++] = '"';
+    for (size_t i = 0; i < fl; i++) cmd[k++] = file[i];
+    cmd[k++] = '"';
+    if (pl) {
+        cmd[k++] = ' ';
+        for (size_t i = 0; i < pl; i++) cmd[k++] = params[i];
+    }
+    cmd[k] = 0;
+    uint32_t si[17] = { 68 }, pi[4] = { 0 };
+    si[11] = 1;                                         /* STARTF_USESHOWWINDOW */
+    ((uint16_t *)(si + 12))[0] = (uint16_t)e[7];
+    uint32_t ok = create_process32(1, (uint64_t)(uintptr_t)file, (uint64_t)(uintptr_t)cmd, 0, 0, 0, 0, 0,
+                                   (uint64_t)(uintptr_t)dir, (uint64_t)(uintptr_t)si, (uint64_t)(uintptr_t)pi);
+    h32_free(cmd);
+    if (!ok) {
+        e[8] = 2;                                       /* SE_ERR_FNF */
+        return 0;
+    }
+    e[8] = 42;                                          /* hInstApp: above 32 means it worked */
+    if (e[1] & 0x40) e[14] = pi[0];                     /* SEE_MASK_NOCLOSEPROCESS: the caller's to close */
+    else k32_CloseHandle((HANDLE)(uintptr_t)pi[0]);
+    k32_CloseHandle((HANDLE)(uintptr_t)pi[1]);
+    return 1;
 }
