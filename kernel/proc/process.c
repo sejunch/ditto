@@ -412,6 +412,9 @@ __noreturn void do_exit(int status)
     if (!t->group) task_exit(status);
 
     futex_exit_robust_list(t);
+    /* the last thread of its process: SEM_UNDO is taken back now, while it
+       may still sleep (a race of two last threads at once misses it) */
+    if (__atomic_load_n(&t->group->nr_threads, __ATOMIC_RELAXED) == 1) sem_exit(t->tgid);
     if (t->clear_child_tid && t->mm && t->mm->users > 1) {
         int zero = 0;
         copy_to_user((void *)t->clear_child_tid, &zero, sizeof zero);

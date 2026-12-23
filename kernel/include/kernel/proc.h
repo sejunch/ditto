@@ -188,6 +188,8 @@ uint64_t rlimit_cur(int which);
 void futex_init(void);
 void futex_wake(uint64_t uaddr, int nr);         /* CLONE_CHILD_CLEARTID at exit */
 void futex_exit_robust_list(struct task *t);
+/* SEM_UNDO adjustments of a process whose last thread is exiting (sys_ipc.c). */
+void sem_exit(int tgid);
 
 /* The pgid/sid of a process (by pid); -ESRCH if none. */
 int proc_pgid(int pid);
