@@ -1,0 +1,559 @@
+#!/bin/sh
+# pkg-arch 명령 디스크 [인자...]: pkg의 두 번째·세 번째 출처, 아치 리눅스 저장소와 AUR.
+#
+# pkg (rootfs/bin/pkg) asks apt first; what apt does not have comes from
+# here.  Arch's files live apart from the first Linux root, in its own
+# root directory on the same disk (ARCH below: DISK/.arch), so the two
+# distributions' libraries never mix.  Its programs run like any other
+# Linux program (rootfs/lib/ditto/linux-run --arch): chrooted into the
+# Arch root, as the disk's user, with /dev, /proc, and the first root's
+# /tmp, /run and /home bound in, so both sides share the Wayland and X
+# sockets, the runtime directory and the user's files.
+#
+# The Arch root is made once (setup): Arch's bootstrap tarball, checked
+# against its signature with gpgv and the Arch keyring (the archive's
+# archlinux-keyring package), unpacked; then pacman-key sets up pacman's
+# own keyring from the keyring the tarball carries, and pacman installs
+# base-devel, git and jq, every package checked against its signature.
+#
+# AUR packages are build scripts anyone can upload and nobody checks.
+# Before building one, its details (votes, popularity, maintainer,
+# whether it is flagged out of date) and its PKGBUILD and .install files
+# are shown and the user must say yes (-y skips that, as with yay).
+# Nothing from a PKGBUILD runs before that: dependencies come from the
+# AUR's RPC (aurweb v5), not from sourcing the PKGBUILD.  makepkg runs as
+# the disk's user, never as root, without -s: pkg installs the repository
+# dependencies first itself, then builds the AUR ones in dependency
+# order, and installs what was built with pacman -U.
+#
+# Settings (DISK/ditto/arch.conf, shell variables; the tests point them
+# at a local server): ARCH_MIRROR, ARCH_BOOTSTRAP (the tarball's address;
+# its signature is the same address with .sig), ARCH_KEYRING (in the
+# first root), ARCH_BASE_PKGS, AUR_URL.
+#
+#   ready   디스크                     아치 쪽이 준비됐으면 0
+#   setup   디스크 [-y]                아치 쪽 만들기
+#   enter   디스크                     프로그램을 돌릴 준비 (마운트, 사용자)
+#   which   디스크 이름                arch / aur / (없음)
+#   search  디스크 낱말...
+#   show    디스크 이름
+#   install 디스크 [-y] [--arch|--aur] 이름...
+#   owns    디스크 이름                pacman이 깐 것이면 0
+#   remove  디스크 이름...
+#   upgrade 디스크 [-y]
+#   list    디스크
+cmd=$1
+R=$2
+shift 2
+A=$R/.arch
+ARCH_MIRROR=https://geo.mirror.pkgbuild.com
+ARCH_BOOTSTRAP=
+ARCH_KEYRING=/usr/share/keyrings/archlinux.gpg
+ARCH_BASE_PKGS="base-devel git jq"
+AUR_URL=https://aur.archlinux.org
+[ -r "$R/ditto/arch.conf" ] && . "$R/ditto/arch.conf"
+[ -n "$ARCH_BOOTSTRAP" ] || ARCH_BOOTSTRAP=$ARCH_MIRROR/iso/latest/archlinux-bootstrap-x86_64.tar.zst
+
+ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin LANG=C.UTF-8 TERM=dumb"
+U=
+YES=
+
+# ar 명령...: the Arch root's program, as root.  au: as the disk's user.
+ar() {
+    chroot "$A" /usr/bin/env -i $ENV HOME=/root "$@"
+}
+au() {
+    chroot --user="$U" "$A" /usr/bin/env -i $ENV HOME="/home/$U" USER="$U" LOGNAME="$U" "$@"
+}
+# ur 명령...: the first root's program, as root (its output filtered as pkg does).
+ur() {
+    chroot "$R" /usr/bin/env -i $ENV HOME=/root DEBIAN_FRONTEND=noninteractive "$@" 2>&1 | sed -E \
+        -e 's#(Get|Hit|Ign|Err):[0-9]+ [a-z]+://[^ ]+ #\1 #' \
+        -e 's#/var/lib/apt/lists/[^ ]*#(목록 파일)#g' \
+        -e 's#[Uu]buntu##g'
+}
+
+say() { printf '%s\n' "$*"; }
+err() { printf 'pkg: %s\n' "$*" >&2; }
+
+# ask 질문 기본값(y|n): yes/no from the user; -y answers yes.
+ask() {
+    [ -n "$YES" ] && return 0
+    printf '%s ' "$1"
+    a=
+    read a || a=
+    case "$a" in
+    [yY]* | 예* | 네* | 응* | ㅇ*) return 0 ;;
+    "") [ "$2" = y ] ;;
+    *) return 1 ;;
+    esac
+}
+
+ready() { [ -x "$A/usr/bin/pacman" ] && [ -e "$A/ditto/arch-1" ]; }
+
+mounted() { grep -q " $1 " /proc/mounts 2>/dev/null; }
+
+enter() {
+    sh /lib/ditto/linux-enter "$R"
+    mkdir -p "$A/dev" "$A/proc" "$A/tmp" "$A/run" "$A/home" "$A/ditto"
+    [ -e "$A/dev/null" ] || mount --bind /dev "$A/dev"
+    [ -e "$A/proc/self" ] || mount -t proc proc "$A/proc"
+    # the first root's /tmp and /run (memory, made by linux-enter) and /home
+    mounted "$A/tmp" || mount --bind "$R/tmp" "$A/tmp"
+    mounted "$A/run" || mount --bind "$R/run" "$A/run"
+    mkdir -p "$R/home"
+    mounted "$A/home" || mount --bind "$R/home" "$A/home"
+    if [ -s /etc/resolv.conf ]; then
+        rm -f "$A/etc/resolv.conf"
+        cp /etc/resolv.conf "$A/etc/resolv.conf"
+    fi
+    sh /lib/ditto/linux-user setup "$A"
+    U=$(sh /lib/ditto/linux-user name "$A")
+}
+
+# Take the Arch root's mounts away (before removing anything under it:
+# rm would go into the bound /home and /dev).
+leave() {
+    for m in home run tmp proc dev; do
+        mounted "$A/$m" && umount "$A/$m"
+    done
+    for m in home run tmp proc dev; do
+        if mounted "$A/$m"; then
+            err "$A/$m 을(를) 떼지 못했습니다"
+            return 1
+        fi
+    done
+    return 0
+}
+
+# ---- setup ----
+
+setup() {
+    if ready; then
+        say "아치 리눅스 쪽은 이미 준비돼 있습니다."
+        return 0
+    fi
+    say "아치 리눅스 저장소와 AUR을 쓰려면 아치 리눅스의 기본 파일을 디스크에 깔아야 합니다."
+    say "  받을 것: 아치의 부트스트랩 묶음 약 150MB, 그다음 base-devel·git·jq 약 250MB"
+    say "  디스크: 약 1.2GB (기본 저장소의 파일과 따로, 숨긴 폴더 .arch에)"
+    ask "깔까요? [Y/n]" y || { say "그만둡니다."; return 1; }
+    sh /lib/ditto/linux-enter "$R"
+    # What the first root needs to fetch and check the tarball.
+    need=
+    chroot "$R" /usr/bin/env -i $ENV sh -c 'command -v curl' > /dev/null 2>&1 || need="$need curl ca-certificates"
+    case "$ARCH_BOOTSTRAP" in
+    *.zst) chroot "$R" /usr/bin/env -i $ENV sh -c 'command -v zstd' > /dev/null 2>&1 || need="$need zstd" ;;
+    esac
+    chroot "$R" /usr/bin/env -i $ENV sh -c 'command -v gpgv' > /dev/null 2>&1 || need="$need gpgv"
+    if [ ! -s "$R$ARCH_KEYRING" ]; then
+        if [ "$ARCH_KEYRING" = /usr/share/keyrings/archlinux.gpg ]; then
+            need="$need archlinux-keyring"
+        else
+            err "아치 서명 열쇠 묶음($ARCH_KEYRING)이 없습니다"
+            return 1
+        fi
+    fi
+    if [ -n "$need" ]; then
+        say "필요한 도구를 기본 저장소에서 깝니다:$need"
+        if [ -z "$(ls "$R/var/lib/apt/lists" 2> /dev/null | grep -v -e lock -e partial)" ]; then
+            ur apt-get -q update
+        fi
+        ur apt-get -y -q install $need
+        [ -s "$R$ARCH_KEYRING" ] || { err "아치 서명 열쇠 묶음을 깔지 못했습니다"; return 1; }
+    fi
+    C=/var/cache/ditto-arch
+    mkdir -p "$R$C"
+    case "$ARCH_BOOTSTRAP" in
+    *.zst) T=$C/bootstrap.tar.zst ;;
+    *.xz) T=$C/bootstrap.tar.xz ;;
+    *) T=$C/bootstrap.tar.gz ;;
+    esac
+    say "아치 리눅스 부트스트랩 묶음을 받습니다..."
+    if ! chroot "$R" /usr/bin/env -i $ENV curl -fL --retry 3 -o "$T" "$ARCH_BOOTSTRAP" ||
+        ! chroot "$R" /usr/bin/env -i $ENV curl -fsSL --retry 3 -o "$T.sig" "$ARCH_BOOTSTRAP.sig"; then
+        err "받지 못했습니다. 인터넷 연결을 확인하세요."
+        return 1
+    fi
+    # The signature: made by a key of the Arch keyring, and not a revoked one.
+    st=$(chroot "$R" /usr/bin/env -i $ENV gpgv --status-fd 1 --keyring "$ARCH_KEYRING" "$T.sig" "$T" 2> /dev/null)
+    fpr=$(printf '%s\n' "$st" | grep '^\[GNUPG:\] VALIDSIG ' | head -n 1 | cut -d' ' -f3)
+    if [ -z "$fpr" ]; then
+        err "부트스트랩 묶음의 서명이 맞지 않습니다. 받은 파일을 지웁니다."
+        rm -f "$R$T" "$R$T.sig"
+        return 1
+    fi
+    revoked=${ARCH_KEYRING%.gpg}-revoked
+    if [ -e "$R$revoked" ] && grep -qi "$fpr" "$R$revoked"; then
+        err "부트스트랩 묶음이 폐기된 열쇠로 서명됐습니다 ($fpr). 그만둡니다."
+        rm -f "$R$T" "$R$T.sig"
+        return 1
+    fi
+    say "서명 확인: 아치 리눅스 열쇠 $fpr"
+    # A root left by a setup that did not finish goes first.
+    if [ -e "$A" ]; then
+        leave || return 1
+        rm -rf "$A"
+    fi
+    rm -rf "$R/.arch.part"
+    mkdir -p "$R/.arch.part"
+    say "풉니다..."
+    if ! chroot "$R" /usr/bin/env -i $ENV tar -xpf "$T" --numeric-owner --strip-components=1 -C /.arch.part; then
+        err "풀지 못했습니다 (디스크 자리를 확인하세요)"
+        rm -rf "$R/.arch.part"
+        return 1
+    fi
+    mv "$R/.arch.part" "$A"
+    mkdir -p "$A/ditto" "$A/etc/pacman.d"
+    # Where pacman gets packages.
+    {
+        echo "# pkg (Ditto): 아치 리눅스 저장소 거울"
+        printf 'Server = %s/$repo/os/$arch\n' "$ARCH_MIRROR"
+    } > "$A/etc/pacman.d/mirrorlist"
+    enter
+    # pacman's free-space check reads the mount table, which in Ditto's
+    # chroot is not the Arch root's own view.
+    ar sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
+    # pacman 7 sandboxes its downloads with Landlock and seccomp, which
+    # Ditto does not have yet.
+    v=$(ar pacman -V 2> /dev/null | sed -n 's/.*Pacman v\([0-9]*\)\..*/\1/p' | head -n 1)
+    if [ -n "$v" ] && [ "$v" -ge 7 ] && ! grep -q '^DisableSandbox' "$A/etc/pacman.conf"; then
+        ar sed -i "s/^\\[options\\]\$/[options]\\nDisableSandbox/" /etc/pacman.conf
+    fi
+    say "pacman의 서명 열쇠 묶음을 만듭니다 (몇 분 걸릴 수 있습니다)..."
+    if ! ar pacman-key --init || ! ar pacman-key --populate archlinux; then
+        err "pacman-key가 실패했습니다"
+        return 1
+    fi
+    # pacman-key leaves its gpg-agent running; pacman starts one when it
+    # needs it
+    ar gpgconf --homedir /etc/pacman.d/gnupg --kill gpg-agent > /dev/null 2>&1
+    if [ -n "$ARCH_BASE_PKGS" ]; then
+        say "빌드 도구를 깝니다: $ARCH_BASE_PKGS"
+        ar pacman -Syu --noconfirm --needed $ARCH_BASE_PKGS || { err "pacman이 실패했습니다"; return 1; }
+    else
+        ar pacman -Syu --noconfirm || { err "pacman이 실패했습니다"; return 1; }
+    fi
+    : > "$A/ditto/arch-1"
+    rm -f "$R$T" "$R$T.sig"
+    say "아치 리눅스 쪽이 준비됐습니다."
+}
+
+# ---- the AUR's RPC ----
+
+W=/tmp/pkg-aur.$$           # work files, in the shared /tmp (the Arch root sees it too)
+
+aur_get() {                 # aur_get 경로 파일: GET $AUR_URL/rpc/v5/PATH into W/FILE
+    ar curl -fsS --retry 2 -o "$W/$2" "$AUR_URL/rpc/v5/$1"
+}
+enc() { ar jq -rn --arg s "$1" '$s|@uri'; }
+# aq 파일 jq식: a value from a saved answer
+aq() { ar jq -r "$2" "$W/$1"; }
+
+# aur_info 이름: W/NAME.json with that package's info; 1 when there is none.
+aur_info() {
+    [ -s "$W/$1.json" ] && return 0
+    aur_get "info/$(enc "$1")" "$1.json" || { err "AUR에 연결하지 못했습니다"; return 2; }
+    [ "$(aq "$1.json" '.resultcount // 0')" -gt 0 ] || { rm -f "$W/$1.json"; return 1; }
+}
+
+# aur_provider 의존성이름: the AUR package that provides it (most votes first).
+aur_provider() {
+    aur_get "search/$(enc "$1")?by=provides" "p-$1.json" || return 1
+    for c in $(aq "p-$1.json" '[.results // [] | .[]] | sort_by(-.NumVotes) | .[].Name'); do
+        aur_info "$c" || continue
+        if [ "$c" = "$1" ] || aq "$c.json" '.results[0].Provides // [] | .[]' | sed 's/[<>=].*//' | grep -qx "$1"; then
+            echo "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---- which source has a package ----
+
+in_repos() { ar pacman -Sp --print-format %n "$1" > /dev/null 2>&1; }
+
+which_src() {
+    if in_repos "$1"; then echo arch; return 0; fi
+    mkdir -p "$A$W"
+    aur_info "$1" && { echo aur; return 0; }
+    return 1
+}
+
+# ---- search and show ----
+
+search() {
+    [ $# -gt 0 ] || return 0
+    # Arch's repositories: "repo/name version [installed]" then the description
+    ar pacman -Ss "$@" 2> /dev/null | ar awk '
+        /^[^ ]/ { if (n) print line; split($1, a, "/"); line = "아치  " a[2] " " $2; n = 1; if ($0 ~ /\[installed/) mark = " [깔림]"; else mark = ""; next }
+        { sub(/^ +/, ""); print line " - " $0 mark; n = 0 }
+        END { if (n) print line }'
+    # The AUR: one keyword at the RPC, the rest matched here.
+    mkdir -p "$A$W"
+    if aur_get "search/$(enc "$1")" search.json; then
+        words="$*"
+        ar jq -r --arg w "$words" '
+            if .type == "error" then "AUR   (" + .error + ")" else
+            ($w | ascii_downcase | split(" ") | map(select(length > 0))) as $ws
+            | [.results[] | select(((.Name + " " + (.Description // "")) | ascii_downcase) as $t | all($ws[]; . as $x | $t | contains($x)))]
+            | sort_by(-.NumVotes) | .[:30][]
+            | "AUR   " + .Name + " " + .Version + " - " + (.Description // "") + " (투표 " + (.NumVotes|tostring) + (if .OutOfDate then ", 낡음" else "" end) + ")"
+            end' "$W/search.json"
+    else
+        err "AUR에 연결하지 못했습니다"
+    fi
+    rm -rf "$A$W"
+}
+
+aur_details() {             # aur_details 이름: what is known of it, before the PKGBUILD
+    aq "$1.json" '.results[0] |
+        "    설명: " + (.Description // "(없음)"),
+        "    판: " + .Version + "   기본 이름(PackageBase): " + .PackageBase,
+        "    투표 " + (.NumVotes|tostring) + ", 인기도 " + (.Popularity|tostring) + ", 관리자 " + (.Maintainer // "없음 (버려진 꾸러미)"),
+        "    처음 올림 " + (.FirstSubmitted|todate[0:10]) + ", 마지막 수정 " + (.LastModified|todate[0:10]),
+        (if .URL then "    누리집: " + .URL else empty end),
+        (if .OutOfDate then "    !! 낡았다고 표시됨 (" + (.OutOfDate|todate[0:10]) + ")" else empty end),
+        (if .Maintainer == null then "    !! 관리자가 없습니다" else empty end)'
+}
+
+show() {
+    if in_repos "$1"; then
+        ar pacman -Si "$1"
+        return
+    fi
+    mkdir -p "$A$W"
+    if aur_info "$1"; then
+        say "AUR 꾸러미 $1"
+        aur_details "$1"
+        aq "$1.json" '.results[0] | "    의존: " + ((.Depends // []) | join(" ")), "    빌드 의존: " + ((.MakeDepends // []) + (.CheckDepends // []) | join(" "))'
+        rm -rf "$A$W"
+        return 0
+    fi
+    rm -rf "$A$W"
+    return 1
+}
+
+# ---- installing ----
+
+# plan 이름...: work out what to build from the AUR and what to take from
+# the repositories.  W/aur: AUR packages (name base), W/repo: repository
+# dependencies, W/NAME.need: the AUR packages NAME waits for.
+plan() {
+    : > "$A$W/aur"
+    : > "$A$W/repo"
+    todo="$*"
+    while [ -n "$todo" ]; do
+        set -- $todo
+        n=$1
+        shift
+        todo="$*"
+        grep -q "^$n " "$A$W/aur" && continue
+        aur_info "$n" || { r=$?; [ $r = 1 ] && err "AUR에 $n이(가) 없습니다"; return 1; }
+        echo "$n $(aq "$n.json" '.results[0].PackageBase')" >> "$A$W/aur"
+        : > "$A$W/$n.need"
+        for d in $(aq "$n.json" '.results[0] | (.Depends // []) + (.MakeDepends // []) + (.CheckDepends // []) | .[]'); do
+            ar pacman -T "$d" > /dev/null 2>&1 && continue       # already there
+            dn=$(echo "$d" | sed 's/[<>=].*//')
+            if in_repos "$d"; then
+                grep -qx "$d" "$A$W/repo" || echo "$d" >> "$A$W/repo"
+                continue
+            fi
+            if aur_info "$dn"; then
+                p=$dn
+            elif p=$(aur_provider "$dn"); then
+                :
+            else
+                err "$n에 필요한 $d을(를) 저장소에서도 AUR에서도 찾지 못했습니다"
+                return 1
+            fi
+            echo "$p" >> "$A$W/$n.need"
+            todo="$todo $p"
+        done
+    done
+}
+
+# review 이름: show an AUR package's details and build files; 0 to build it.
+review() {
+    n=$1
+    b=$2
+    say ""
+    say "==> AUR 꾸러미 $n"
+    aur_details "$n"
+    dir=/home/$U/.cache/pkg-aur/$b
+    # (control characters, which could hide or redraw text, are dropped)
+    for f in PKGBUILD $(ls -A "$A$dir" | grep '\.install$'); do
+        [ -f "$A$dir/$f" ] || continue
+        say "---------------- $f ----------------"
+        ar tr -d '\000-\010\013-\037\177' < "$A$dir/$f"
+        say "------------------------------------"
+    done
+    others=$(ls -A "$A$dir" | grep -v -e '^PKGBUILD$' -e '^\.git$' -e '\.install$' | tr '\n' ' ')
+    [ -n "$others" ] && say "그 밖의 파일: $others"
+    say "AUR 꾸러미는 누구나 올릴 수 있고 아무도 검사하지 않은 빌드 스크립트입니다."
+    say "위 내용을 읽어 보고 믿을 만할 때만 빌드하세요."
+    ask "$n을(를) 빌드해 깔까요? [y/N]" n
+}
+
+install_arch() {
+    ar pacman -S --needed --noconfirm "$@"
+}
+
+install_aur() {
+    rm -rf "$A$W"
+    mkdir -p "$A$W"
+    plan "$@" || { rm -rf "$A$W"; return 1; }
+    say "AUR에서 빌드할 것: $(cut -d' ' -f1 "$A$W/aur" | tr '\n' ' ')"
+    [ -s "$A$W/repo" ] && say "저장소에서 먼저 깔 것: $(tr '\n' ' ' < "$A$W/repo")"
+    # Fetch every build script and ask about each before anything runs.
+    au mkdir -p "/home/$U/.cache/pkg-aur"
+    while read n b; do
+        [ -d "$A/home/$U/.cache/pkg-aur/$b/.git" ] && [ -e "$A$W/got-$b" ] && continue
+        rm -rf "$A/home/$U/.cache/pkg-aur/$b"
+        if ! au git clone -q "$AUR_URL/$b.git" "/home/$U/.cache/pkg-aur/$b" < /dev/null; then
+            err "$b의 빌드 파일을 받지 못했습니다"
+            rm -rf "$A$W"
+            return 1
+        fi
+        : > "$A$W/got-$b"
+    done < "$A$W/aur"
+    # (the answers come from the terminal, not from the list being read)
+    for n in $(cut -d' ' -f1 "$A$W/aur"); do
+        b=$(grep "^$n " "$A$W/aur" | cut -d' ' -f2)
+        if ! review "$n" "$b"; then
+            say "그만둡니다. 아무것도 빌드하지 않았습니다."
+            rm -rf "$A$W"
+            return 1
+        fi
+    done
+    if [ -s "$A$W/repo" ]; then
+        # (one word each: names with version limits, no blanks)
+        deps=$(tr '\n' ' ' < "$A$W/repo")
+        ar pacman -S --needed --noconfirm --asdeps $deps || { rm -rf "$A$W"; return 1; }
+    fi
+    # Build in dependency order: each round, whatever waits for nothing unbuilt.
+    : > "$A$W/built"
+    left=$(cut -d' ' -f1 "$A$W/aur")
+    while [ -n "$left" ]; do
+        next=
+        rest=
+        for n in $left; do
+            ok=1
+            for p in $(cat "$A$W/$n.need"); do
+                grep -qx "$p" "$A$W/built" || ok=
+            done
+            if [ -n "$ok" ] && [ -z "$next" ]; then next=$n; else rest="$rest $n"; fi
+        done
+        [ -n "$next" ] || { err "AUR 의존성이 서로 물려 있습니다:$rest"; rm -rf "$A$W"; return 1; }
+        left=$rest
+        b=$(grep "^$next " "$A$W/aur" | cut -d' ' -f2)
+        dir=/home/$U/.cache/pkg-aur/$b
+        if ! grep -qx "$b" "$A$W/made" 2> /dev/null; then
+            say "==> $b 빌드 (makepkg, 사용자 $U)"
+            if ! au sh -c 'cd "$1" && MAKEFLAGS="-j$(nproc)" makepkg -f --noconfirm' sh "$dir"; then
+                err "$b을(를) 빌드하지 못했습니다 (빌드 폴더: ~/.cache/pkg-aur/$b)"
+                rm -rf "$A$W"
+                return 1
+            fi
+            echo "$b" >> "$A$W/made"
+        fi
+        # what makepkg made for this package (a split base makes several)
+        file=
+        for f in $(au sh -c 'cd "$1" && makepkg --packagelist' sh "$dir" 2> /dev/null); do
+            [ -e "$A$f" ] || continue
+            [ "$(ar pacman -Qqp "$f" 2> /dev/null)" = "$next" ] && file=$f
+        done
+        [ -n "$file" ] || { err "$next의 꾸러미 파일이 없습니다"; rm -rf "$A$W"; return 1; }
+        # what was asked for is explicit; a dependency, unless it was
+        # there before (an upgrade keeps the old reason)
+        dep=--asdeps
+        for t in $TARGETS; do [ "$t" = "$next" ] && dep=; done
+        ar pacman -Qq "$next" > /dev/null 2>&1 && dep=
+        ar pacman -U --noconfirm $dep "$file" || { rm -rf "$A$W"; return 1; }
+        echo "$next" >> "$A$W/built"
+    done
+    rm -rf "$A$W"
+}
+
+install() {
+    src=
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -y | --yes) YES=1 ;;
+        --arch) src=arch ;;
+        --aur) src=aur ;;
+        *) break ;;
+        esac
+        shift
+    done
+    TARGETS="$*"
+    repo=
+    aur=
+    for n in "$@"; do
+        s=$src
+        [ -n "$s" ] || s=$(which_src "$n")
+        case "$s" in
+        arch) repo="$repo $n" ;;
+        aur) aur="$aur $n" ;;
+        *) err "$n을(를) 어느 저장소에서도 찾지 못했습니다"; rm -rf "$A$W"; return 1 ;;
+        esac
+    done
+    rm -rf "$A$W"
+    if [ -n "$repo" ]; then
+        say "아치 저장소에서 깝니다:$repo"
+        install_arch $repo || return 1
+    fi
+    if [ -n "$aur" ]; then
+        install_aur $aur || return 1
+    fi
+    return 0
+}
+
+upgrade() {
+    say "아치 저장소의 꾸러미를 새로 올립니다..."
+    ar pacman -Syu --noconfirm || return 1
+    # AUR packages with a newer version there
+    mkdir -p "$A$W"
+    up=
+    for line in $(ar pacman -Qm | tr ' ' '='); do
+        n=${line%%=*}
+        v=${line#*=}
+        aur_info "$n" > /dev/null 2>&1 || continue
+        nv=$(aq "$n.json" '.results[0].Version')
+        [ "$(ar vercmp "$v" "$nv")" -lt 0 ] && up="$up $n"
+    done
+    rm -rf "$A$W"
+    if [ -n "$up" ]; then
+        say "AUR에 새 판이 있습니다:$up"
+        install_aur $up || return 1
+    else
+        say "AUR 꾸러미는 모두 최신입니다."
+    fi
+}
+
+case "$cmd" in
+ready) ready ;;
+setup)
+    [ "$1" = -y ] && YES=1
+    setup ;;
+*)
+    if ! ready; then
+        err "아치 리눅스 쪽이 아직 없습니다 (pkg setup-arch로 만듭니다)"
+        exit 1
+    fi
+    enter
+    case "$cmd" in
+    enter) : ;;
+    which) which_src "$1"; st=$?; rm -rf "$A$W"; exit $st ;;
+    search) search "$@" ;;
+    show) show "$1" ;;
+    install) install "$@" ;;
+    owns) ar pacman -Qq "$1" > /dev/null 2>&1 ;;
+    remove) ar pacman -Rs --noconfirm "$@" ;;
+    upgrade) [ "$1" = -y ] && YES=1; upgrade ;;
+    list)
+        ar pacman -Qn | sed 's/^/아치  /'
+        ar pacman -Qm | sed 's/^/AUR   /' ;;
+    *) err "pkg-arch: 모르는 명령 $cmd"; exit 2 ;;
+    esac ;;
+esac

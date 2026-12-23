@@ -10,6 +10,11 @@
 # running) and an X display, :0, which dwl serves with Xwayland once an X
 # program connects.  --gui starts the program in the background with its
 # output in /tmp/NAME.log on the disk, for programs that open windows.
+#
+# --arch runs a program of the Arch root (rootfs/lib/ditto/pkg-arch: Arch
+# repository and AUR packages), with that root's own /usr/lib; without
+# it, a command the first root does not have but the Arch root does runs
+# there too.
 R=$(sh /lib/ditto/linux-disk)
 if [ -z "$R" ]; then
     echo "linux: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
@@ -18,14 +23,35 @@ fi
 sh /lib/ditto/linux-enter "$R"
 root=
 gui=
+arch=
 while [ $# -gt 0 ]; do
     case "$1" in
     --root) root=1; shift ;;
+    --arch) arch=1; shift ;;
     --gui) gui=1; shift ;;
     *) break ;;
     esac
 done
 [ $# -gt 0 ] || set -- /bin/bash
+# A command only the Arch root has (by name, on the usual PATH).
+if [ -z "$arch" ] && [ -e "$R/.arch/ditto/arch-1" ]; then
+    case "$1" in
+    */*) ;;
+    *)
+        here=
+        there=
+        for d in /usr/local/bin /usr/bin /bin /usr/local/sbin /usr/sbin /sbin; do
+            [ -x "$R$d/$1" ] && here=1
+            [ -x "$R/.arch$d/$1" ] && there=1
+        done
+        [ -z "$here" ] && [ -n "$there" ] && arch=1 ;;
+    esac
+fi
+TOP=$R
+if [ -n "$arch" ]; then
+    sh /lib/ditto/pkg-arch enter "$R" || exit 1
+    R=$R/.arch
+fi
 U=
 [ -n "$root" ] || U=$(sh /lib/ditto/linux-user name "$R")
 if [ -n "$U" ]; then
@@ -41,10 +67,10 @@ ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UT
 DISP=
 if [ -S /tmp/dwin.sock ]; then
     # The window system is up: Wayland through dwl, X through dwl's Xwayland.
-    if [ ! -S "$R/tmp/wayland-0" ]; then
-        dwl "$R/tmp/wayland-0" > "$R/tmp/dwl.log" 2>&1 &
+    if [ ! -S "$TOP/tmp/wayland-0" ]; then
+        dwl "$TOP/tmp/wayland-0" > "$TOP/tmp/dwl.log" 2>&1 &
         n=0
-        while [ ! -S "$R/tmp/wayland-0" ] && [ $n -lt 50 ]; do
+        while [ ! -S "$TOP/tmp/wayland-0" ] && [ $n -lt 50 ]; do
             sleep 0.2
             n=$((n + 1))
         done

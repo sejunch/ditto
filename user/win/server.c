@@ -419,10 +419,13 @@ static const struct app apps[] = {
 
 /* Linux programs installed with pkg: their .desktop files on the Linux
  * programs' partition (rootfs/lib/ditto/linux-disk), read each time the
- * launcher opens, run through /lib/ditto/linux-app. */
+ * launcher opens, run through /lib/ditto/linux-app.  Those of the Arch
+ * root (rootfs/lib/ditto/pkg-arch: Arch repository and AUR packages, in
+ * the partition's /.arch) run there: linux-app's arch- kinds. */
 #define MAX_LINUX_APPS 64
 #define NAPPS (NSTATIC + MAX_LINUX_APPS)
 #define LINUX_ROOT "/.linux"
+#define ARCH_SUBDIR "/.arch"
 static struct app linux_apps[MAX_LINUX_APPS];
 static char linux_text[MAX_LINUX_APPS][4][256];   /* name, keys, icon, exec */
 static int nlinux;
@@ -434,7 +437,9 @@ static void read_windows_apps(void);
 static void read_linux_apps(void)
 {
     static const uint32_t colors[] = { 0x2563eb, 0x16a34a, 0xdc2626, 0x9333ea, 0x0891b2, 0xd97706, 0xdb2777, 0x4f46e5 };
-    static const char *const dirs[] = { LINUX_ROOT "/usr/share/applications", LINUX_ROOT "/usr/local/share/applications" };
+    static const char *const dirs[] = { LINUX_ROOT "/usr/share/applications", LINUX_ROOT "/usr/local/share/applications",
+                                        LINUX_ROOT ARCH_SUBDIR "/usr/share/applications",
+                                        LINUX_ROOT ARCH_SUBDIR "/usr/local/share/applications" };
     nlinux = 0;
     for (size_t d = 0; d < sizeof dirs / sizeof *dirs; d++) {
         DIR *dp = opendir(dirs[d]);
@@ -464,7 +469,8 @@ static void read_linux_apps(void)
             uint32_t h = 2166136261u;
             for (const char *q = e.name; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
             linux_apps[nlinux] = (struct app){ t[0], t[1], t[2], colors[h % 8], "/lib/ditto/linux-app",
-                                               e.terminal ? "terminal" : "window", t[3] };
+                                               d >= 2 ? (e.terminal ? "arch-terminal" : "arch-window")
+                                                      : (e.terminal ? "terminal" : "window"), t[3] };
             nlinux++;
         }
         closedir(dp);
@@ -2077,8 +2083,9 @@ int main(int argc, char **argv)
             for (int k = 0; k < NSTATIC + nlinux; k++) {
                 const struct app *a = app_at(k);
                 if (access(a->program, X_OK)) continue;
-                printf("%s\t%s%s%s\n", a->name, a->arg2 ? (a->arg1[0] == 't' ? "터미널: " : "창: ") : "",
-                       a->arg2 ? a->arg2 : a->program, "");
+                const char *kind = !a->arg2 ? "" : strstr(a->arg1, "terminal") ? "터미널: " : "창: ";
+                printf("%s\t%s%s%s\n", a->name, kind, a->arg2 ? a->arg2 : a->program,
+                       a->arg2 && !strncmp(a->arg1, "arch-", 5) ? " (아치)" : "");
             }
             return 0;
         }

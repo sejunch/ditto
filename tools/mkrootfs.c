@@ -3,6 +3,7 @@
  * machine.
  *
  *   mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]
+ *            [--with=PKG,...] [--only=PKG,...] [--tree]
  *
  * The build host's own Debian or Ubuntu packages are copied, file by file
  * (as `dpkg -L` lists them, without manuals and translations), together
@@ -28,6 +29,11 @@
  * --deb=FILE (any number of times) unpacks a Debian package that this
  * machine does not have (Xwayland, for the tests) into the root, and
  * copies the host libraries its programs load; dpkg's record leaves it out.
+ *
+ * --with=PKG,... adds more of this machine's packages (and what they
+ * depend on); --only=PKG,... takes just those, in place of the usual
+ * set.  --tree leaves the staging tree itself at OUT (a new folder)
+ * instead of making an image: tools/aurtest.c packs one into a tarball.
  *
  * --node=DIR copies a Node.js folder (bin/node, lib/node_modules with the
  * npm packages installed in it) into /opt/node and links its programs
@@ -1034,14 +1040,25 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++)
         if (!starts_with(argv[i], "--") && nargs < 2) args[nargs++] = argv[i];
     if (!nargs) {
-        printf("usage: mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]\n");
+        printf("usage: mkrootfs OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR] [--deb=FILE...]\n"
+               "                [--with=PKG,...] [--only=PKG,...] [--tree]\n");
         return 2;
     }
     const char *out = args[0];
     long size_mb = args[1] ? strtol(args[1], NULL, 10) : 1024;
     struct strlist want = {0};
-    add_all(&want, PACKAGES);
-    add_all(&want, APT);
+    const char *only = opt_value(argc, argv, "--only="), *with = opt_value(argc, argv, "--with=");
+    if (!only) {
+        add_all(&want, PACKAGES);
+        add_all(&want, APT);
+    }
+    for (int k = 0; k < 2; k++) {
+        const char *l = k ? with : only;
+        if (!l) continue;
+        char *c = xstrdup(l), *save;
+        for (char *t = strtok_r(c, ",", &save); t; t = strtok_r(NULL, ",", &save)) list_add(&want, t);
+    }
+    bool tree = has_flag(argc, argv, "--tree");
     if (has_flag(argc, argv, "--with-gcc")) add_all(&want, GCC);
     if (has_flag(argc, argv, "--with-x")) add_all(&want, X11);
 
@@ -1049,6 +1066,10 @@ int main(int argc, char **argv)
     char *tmp = xasprintf("%s/mkrootfs.XXXXXX", tmpdir && *tmpdir ? tmpdir : "/tmp");
     if (!mkdtemp(tmp)) die_errno("mkdtemp");
     char *root = join(tmp, "root");
+    if (tree) {
+        if (lexists(out)) die("%s exists", out);
+        root = xstrdup(out);
+    }
     stage_init(root);
 
     struct strlist missing = {0};
@@ -1214,6 +1235,11 @@ int main(int argc, char **argv)
     write_text(rc, ". /etc/profile\n");
     char *ldconfig[] = {"ldconfig", "-r", stage_root, NULL};
     run(ldconfig, NULL, NULL, false);
+    if (tree) {
+        printf("mkrootfs: %s: %zu files, from %zu packages\n", out, copied.n, pkgs.n - missing.n);
+        nftw(tmp, rm_one, 64, FTW_DEPTH | FTW_PHYS);
+        return 0;
+    }
 
     char *abs = out[0] == '/' ? xstrdup(out) : xasprintf("%s/%s", getcwd(NULL, 0), out);
     char *img_dir = dirname_of(abs);
