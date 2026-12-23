@@ -33,6 +33,7 @@
 
 #include "w64.h"
 #include "handle.h"
+#include "xproc.h"
 
 extern char **environ;
 void w64_console_restore(void);
@@ -576,6 +577,7 @@ static _Noreturn void exit_now(UINT code)
 {
     crt_flush_all();
     w64_console_restore();
+    w64_xproc_exit();
     fflush(NULL);
     /* Windows' exit codes are 32 bits; Ditto's are 8 */
     _exit(code > 255 ? (code & 0xff ? code & 0xff : 1) : code);
@@ -848,6 +850,18 @@ struct proc_info {
 };
 
 #define CREATE_UNICODE_ENVIRONMENT 0x400
+#define EXTENDED_STARTUPINFO_PRESENT 0x80000
+#define PROC_THREAD_ATTRIBUTE_HANDLE_LIST 0x20002
+
+/* our layout of a PROC_THREAD_ATTRIBUTE_LIST */
+struct attr_list {
+    DWORD count, used;
+    struct {
+        ULONG_PTR attr;
+        void *val;
+        SIZE_T size;
+    } a[];
+};
 
 static pid_t getppid_of(pid_t pid)
 {
@@ -920,16 +934,58 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
         HANDLE hs[3] = {si->in, si->out, si->err};
         for (int i = 0; i < 3; i++) fds[i] = hs[i] ? h_fd(hs[i]) : -1;
     }
-    int errpipe[2];
+    /* The handles the child inherits: with bInheritHandles, the inheritable
+     * ones, or those of PROC_THREAD_ATTRIBUTE_HANDLE_LIST.  A Windows child
+     * gets them under the same values (xproc.c). */
+    struct xp_inh *inh = NULL;
+    int ninh = 0;
+    char *inh_buf = NULL, std_buf[64] = "";
+    if (inherit && pe) {
+        const HANDLE *only = NULL;
+        int nonly = 0;
+        if ((flags & EXTENDED_STARTUPINFO_PRESENT) && si) {
+            struct attr_list *al = *(struct attr_list **)((uint8_t *)si + 104);
+            for (DWORD i = 0; al && i < al->used; i++) {
+                if (al->a[i].attr == PROC_THREAD_ATTRIBUTE_HANDLE_LIST) {
+                    only = al->a[i].val;
+                    nonly = (int)(al->a[i].size / sizeof(HANDLE));
+                }
+            }
+        }
+        ninh = xp_inherit_prepare(only, nonly, &inh);
+        inh_buf = malloc(64 * (size_t)ninh + 16);
+        if (si && (si->flags & 0x100)) {
+            /* standard handles that are inherited keep their values */
+            HANDLE hs[3] = {si->in, si->out, si->err};
+            uintptr_t v[3] = {0, 0, 0};
+            for (int i = 0; i < 3; i++)
+                for (int k = 0; k < ninh; k++)
+                    if (inh[k].h == hs[i]) v[i] = (uintptr_t)hs[i];
+            if (v[0] || v[1] || v[2]) snprintf(std_buf, sizeof std_buf, "%lu,%lu,%lu", v[0], v[1], v[2]);
+        }
+    }
+    int errpipe[2], gopipe[2] = {-1, -1};
     if (pipe2(errpipe, O_CLOEXEC) < 0) return fail_errno();
+    if (ninh && pipe2(gopipe, O_CLOEXEC) < 0) gopipe[0] = gopipe[1] = -1;
     pid_t pid = fork();
     if (pid < 0) {
         close(errpipe[0]);
         close(errpipe[1]);
+        if (gopipe[0] >= 0) close(gopipe[0]), close(gopipe[1]);
+        xp_inherit_free(inh, ninh);
+        free(inh_buf);
         return fail_errno();
     }
     if (pid == 0) {
         close(errpipe[0]);
+        if (gopipe[0] >= 0) {
+            /* wait until the parent has entered us in the registry */
+            char c;
+            close(gopipe[1]);
+            while (read(gopipe[0], &c, 1) < 0 && errno == EINTR)
+                ;
+        }
+        if (ninh) xp_inherit_child(inh, ninh, inh_buf, 64 * (size_t)ninh + 16);
         /* the standard handles: dup the chosen ones to 0, 1 and 2 */
         int tmp[3];
         for (int i = 0; i < 3; i++) tmp[i] = fds[i] >= 0 ? fcntl(fds[i], F_DUPFD_CLOEXEC, 10) : -1;
@@ -948,6 +1004,8 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
         if (pe) {
             /* the Windows program sees exactly the command line asked for */
             setenv("WINRUN_CMDLINE", ucmd ? ucmd : uapp, 1);
+            if (ninh) setenv("WINRUN_HANDLES", inh_buf, 1);
+            if (std_buf[0]) setenv("WINRUN_STD", std_buf, 1);
             char *wn[argc + 4];
             wn[0] = "winrun";
             wn[1] = "--";
@@ -976,9 +1034,18 @@ WINAPI BOOL k32_CreateProcessW(const WCHAR *app, WCHAR *cmd, void *psa, void *ts
         _exit(127);
     }
     close(errpipe[1]);
+    if (gopipe[0] >= 0) {
+        close(gopipe[0]);
+        xp_inherit_parent(pid, inh, ninh);
+        if (write(gopipe[1], "", 1) < 0) {
+        }
+        close(gopipe[1]);
+    }
     int e = 0;
     ssize_t r = read(errpipe[0], &e, sizeof e);
     close(errpipe[0]);
+    xp_inherit_free(inh, ninh);
+    free(inh_buf);
     free(ucmd);
     free(uapp);
     free(udir);
@@ -1021,17 +1088,33 @@ WINAPI HANDLE k32_OpenProcess(DWORD access, BOOL inherit, DWORD pid)
         set_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    struct proc *p = calloc(1, sizeof *p);
-    if (!p) {
+    struct wobj *o = w64_proc_import((pid_t)pid);
+    if (!o) {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
+    HANDLE h = h_new(H_PROCESS, o, -1);
+    if (!h) proc_destroy(o);
+    else if (inherit) h_get(h, H_FREE)->flags |= HF_INHERIT;
+    return h;
+}
+
+pid_t w64_proc_pid(void *obj)
+{
+    return ((struct proc *)obj)->pid;
+}
+
+/* a process: opened by its id, or passed from another process */
+struct wobj *w64_proc_import(pid_t pid)
+{
+    struct proc *p = calloc(1, sizeof *p);
+    if (!p) return NULL;
     p->o.refs = 1;
     p->o.destroy = proc_destroy;
     p->pid = pid;
-    /* a child of ours can be waited for properly */
-    p->foreign = getppid_of(pid) != getpid();
-    return h_new(H_PROCESS, p, -1);
+    /* a child of ours can be waited for properly; anything else is watched in /proc */
+    p->foreign = pid == getpid() || getppid_of(pid) != getpid();
+    return &p->o;
 }
 
 WINAPI BOOL k32_CreateProcessA(const char *app, char *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
@@ -1047,23 +1130,42 @@ WINAPI BOOL k32_CreateProcessA(const char *app, char *cmd, void *psa, void *tsa,
     return r;
 }
 
-/* the attribute lists CreateProcess takes with EXTENDED_STARTUPINFO:
- * accepted and ignored */
+/* The attribute lists CreateProcess takes with EXTENDED_STARTUPINFO.
+ * PROC_THREAD_ATTRIBUTE_HANDLE_LIST is used (the handles the child
+ * inherits); the others are kept and ignored. */
 WINAPI BOOL k32_InitializeProcThreadAttributeList(void *list, DWORD count, DWORD flags, SIZE_T *size)
 {
-    SIZE_T need = 48 + count * 24;
+    SIZE_T need = sizeof(struct attr_list) + count * sizeof(((struct attr_list *)0)->a[0]);
     if (!list || *size < need) {
         *size = need;
         set_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     memset(list, 0, need);
+    ((struct attr_list *)list)->count = count;
     return TRUE;
 }
 
 WINAPI BOOL k32_UpdateProcThreadAttribute(void *list, DWORD flags, ULONG_PTR attr, void *val, SIZE_T size,
                                           void *prev, SIZE_T *ret)
 {
+    struct attr_list *al = list;
+    if (!al) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD i = 0;
+    while (i < al->used && al->a[i].attr != attr) i++;
+    if (i == al->used) {
+        if (al->used >= al->count) {
+            set_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        al->used++;
+    }
+    al->a[i].attr = attr;
+    al->a[i].val = val;
+    al->a[i].size = size;
     return TRUE;
 }
 

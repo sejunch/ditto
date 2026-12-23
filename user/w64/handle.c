@@ -34,6 +34,7 @@ HANDLE h_new(enum h_kind kind, void *obj, int fd)
             table[i].obj = obj;
             table[i].fd = fd;
             table[i].refs = 1;
+            table[i].flags = 0;
             pthread_mutex_unlock(&lock);
             return (HANDLE)(uintptr_t)(i * 4);
         }
@@ -48,6 +49,46 @@ static int index_of(HANDLE h)
     uintptr_t v = (uintptr_t)h;
     if (v & 3 || v / 4 >= NHANDLES || v == 0) return -1;
     return v / 4;
+}
+
+HANDLE h_install(HANDLE at, enum h_kind kind, void *obj, int fd, int flags)
+{
+    if (!at) {
+        HANDLE h = h_new(kind, obj, fd);
+        if (h) h_get(h, H_FREE)->flags = flags;
+        return h;
+    }
+    int i = index_of(at);
+    pthread_mutex_lock(&lock);
+    if (i < 0 || table[i].kind != H_FREE) {
+        pthread_mutex_unlock(&lock);
+        set_error(ERROR_INVALID_HANDLE);
+        return NULL;
+    }
+    table[i].kind = kind;
+    table[i].obj = obj;
+    table[i].fd = fd;
+    table[i].refs = 1;
+    table[i].flags = flags;
+    pthread_mutex_unlock(&lock);
+    return at;
+}
+
+int h_inheritable(HANDLE *out, int max)
+{
+    int n = 0;
+    pthread_mutex_lock(&lock);
+    for (int i = 1; i < NHANDLES && n < max; i++)
+        if (table[i].kind != H_FREE && (table[i].flags & HF_INHERIT)) out[n++] = (HANDLE)(uintptr_t)(i * 4);
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+
+/* SECURITY_ATTRIBUTES: nLength, lpSecurityDescriptor, bInheritHandle at 16 */
+void h_inherit_sa(HANDLE h, const void *sa)
+{
+    struct handle *e = h_get(h, H_FREE);
+    if (e && sa && *(const int32_t *)((const uint8_t *)sa + 16)) e->flags |= HF_INHERIT;
 }
 
 struct handle *h_get(HANDLE h, enum h_kind kind)
@@ -82,14 +123,22 @@ BOOL h_close(HANDLE h)
         set_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    if (table[i].flags & HF_PROTECT) {
+        pthread_mutex_unlock(&lock);
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     struct handle e = table[i];
     table[i].kind = H_FREE;
+    table[i].flags = 0;
     for (int s = 0; s < 3; s++)
         if (std_handles[s] == h) std_handles[s] = NULL;
     pthread_mutex_unlock(&lock);
     if (e.kind == H_FILE) {
         void w64_io_forget(HANDLE h);       /* iocp.c: its pending reads end */
         w64_io_forget(h);
+        void w64_pipe_closed(HANDLE h);     /* file.c: a named pipe instance ends */
+        if (e.fd >= 0) w64_pipe_closed(h);
     }
     if (e.kind == H_FILE && e.fd >= 0) close(e.fd);
     h_release_obj(&e);
@@ -104,7 +153,7 @@ HANDLE h_dup(HANDLE h)
         return NULL;
     }
     int fd = -1;
-    if (e->kind == H_FILE && (fd = dup(e->fd)) < 0) {
+    if (e->kind == H_FILE && (fd = fcntl(e->fd, F_DUPFD_CLOEXEC, 3)) < 0) {
         fail_errno();
         return NULL;
     }
@@ -112,7 +161,7 @@ HANDLE h_dup(HANDLE h)
     HANDLE n = h_new(e->kind, e->obj, fd);
     if (n) {
         struct handle *ne = h_get(n, H_FREE);
-        ne->flags = e->flags;
+        ne->flags = e->flags & ~(HF_INHERIT | HF_PROTECT);
     }
     return n;
 }

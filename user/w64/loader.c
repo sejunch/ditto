@@ -214,6 +214,9 @@ int main(int argc, char **argv)
     if (i >= argc) usage();
     if (getenv("WINRUN_TRACE")) w64_trace = 1;
     const char *exe = argv[i];
+    /* the handles a Windows parent passed, before anything else takes a handle */
+    void w64_xproc_init(void);
+    if (!info32) w64_xproc_init();
     /* A 32-bit program: map it and say what running it will take (pe32.c). */
     if (is_pe32(exe)) return run_pe32(exe, info32, argc - i, argv + i);
     if (info32) {

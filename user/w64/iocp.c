@@ -561,3 +561,11 @@ WINAPI BOOL k32_GetOverlappedResult(HANDLE h, struct overlapped *ov, DWORD *n, B
 {
     return k32_GetOverlappedResultEx(h, ov, n, wait ? INFINITE : 0, FALSE);
 }
+
+/* an operation that was pending ends (a ConnectNamedPipe's client came) */
+void w64_io_complete_later(HANDLE h, void *ov, NTSTATUS status, DWORD n)
+{
+    pthread_mutex_lock(&io_lock);
+    complete_locked(h, ov, status, n, 0);
+    pthread_mutex_unlock(&io_lock);
+}

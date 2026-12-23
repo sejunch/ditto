@@ -27,6 +27,7 @@
 
 #include "w64.h"
 #include "handle.h"
+#include "xproc.h"
 
 #define WAIT_OBJECT_0 0
 #define WAIT_ABANDONED 0x80
@@ -230,6 +231,7 @@ static void g_init(void)
 struct event {
     struct wobj o;
     int manual, signaled;
+    int sh;         /* shared with other processes: its registry slot + 1 (its state is there) */
 };
 
 struct mutex {
@@ -237,11 +239,13 @@ struct mutex {
     long owner;     /* thread id, 0 when free */
     int count;
     int abandoned;
+    int sh;
 };
 
 struct semaphore {
     struct wobj o;
     long count, max;
+    int sh;
 };
 
 struct thread {
@@ -288,11 +292,171 @@ static HANDLE new_obj(enum h_kind k, struct wobj *o)
 }
 
 
-/* ---- named objects ----
- * An event, mutex or semaphore made with a name can be opened again by
- * that name, by this process: the name stays with the object for as
- * long as the process lives.  Another process is another winrun and
- * doesn't see it. */
+/* ---- objects other processes see ----
+ * An event, mutex or semaphore made with a name, or passed to another
+ * process (inherited by a child, duplicated into another process),
+ * keeps its state in the registry that every winrun process maps
+ * (xproc.c), where `sh` (slot + 1) finds it.  Changing it takes the
+ * registry's lock inside g_lock, and rings the other processes that use
+ * it; their watcher threads wake their waiters, who look again.  When
+ * the registry can't be used, a name is known in this process only. */
+
+static void sync_poke(void)
+{
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    changed();
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int shared_ok(void)
+{
+    if (!xs_ready()) return 0;
+    xs_set_poke(sync_poke);
+    return 1;
+}
+
+static int *sh_of(struct handle *e)
+{
+    switch (e->kind) {
+    case H_EVENT: return &((struct event *)e->obj)->sh;
+    case H_MUTEX: return &((struct mutex *)e->obj)->sh;
+    case H_SEMAPHORE: return &((struct semaphore *)e->obj)->sh;
+    default: return NULL;
+    }
+}
+
+static void event_destroy(struct wobj *o)
+{
+    struct event *e = (struct event *)o;
+    if (e->sh) xs_unuse(e->sh - 1);
+    free(e);
+}
+
+static void mutex_destroy(struct wobj *o)
+{
+    struct mutex *m = (struct mutex *)o;
+    if (m->sh) xs_unuse(m->sh - 1);
+    free(m);
+}
+
+static void semaphore_destroy(struct wobj *o)
+{
+    struct semaphore *s = (struct semaphore *)o;
+    if (s->sh) xs_unuse(s->sh - 1);
+    free(s);
+}
+
+/* this process's object for a registry slot it uses already */
+static struct wobj *shared_obj(enum h_kind k, int slot)
+{
+    struct wobj *o = NULL;
+    if (k == H_EVENT) {
+        struct event *e = calloc(1, sizeof *e);
+        if (e) e->sh = slot + 1, e->o.destroy = event_destroy, o = &e->o;
+    } else if (k == H_MUTEX) {
+        struct mutex *m = calloc(1, sizeof *m);
+        if (m) m->sh = slot + 1, m->o.destroy = mutex_destroy, o = &m->o;
+    } else if (k == H_SEMAPHORE) {
+        struct semaphore *s = calloc(1, sizeof *s);
+        if (s) s->sh = slot + 1, s->o.destroy = semaphore_destroy, o = &s->o;
+    }
+    if (o) o->refs = 1;
+    else xs_unuse(slot);
+    return o;
+}
+
+static HANDLE shared_handle(enum h_kind k, int slot)
+{
+    struct wobj *o = shared_obj(k, slot);
+    if (!o) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    pthread_once(&g_once, g_init);
+    HANDLE h = h_new(k, o, -1);
+    if (!h) o->destroy(o);
+    return h;
+}
+
+/* Create*: 1 when the registry answered (*h is the handle, or NULL with
+ * the error set), 0 to make the object in this process only */
+static int create_shared(enum h_kind k, const WCHAR *name, const int32_t *init, void *sa, HANDLE *h)
+{
+    if (!name || !*name || !shared_ok()) return 0;
+    int existed;
+    uint32_t gen;
+    int slot = xs_create(k, XS_CLS_OBJECT, name, &existed, &gen, init);
+    if (slot == -1) return 0;
+    if (slot == -2) {
+        *h = NULL;
+        set_error(ERROR_INVALID_HANDLE);    /* the name is another kind's */
+        return 1;
+    }
+    *h = shared_handle(k, slot);
+    if (*h) {
+        h_inherit_sa(*h, sa);
+        set_error(existed ? ERROR_ALREADY_EXISTS : 0);
+    }
+    return 1;
+}
+
+/* the object passed to another process: its state moves to the registry */
+int w64_sync_export(struct handle *e, struct xfer *x)
+{
+    pthread_once(&g_once, g_init);
+    if (!shared_ok()) return ERROR_NOT_SUPPORTED;
+    pthread_mutex_lock(&g_lock);
+    int *sh = sh_of(e);
+    if (!sh) {
+        pthread_mutex_unlock(&g_lock);
+        return ERROR_INVALID_HANDLE;
+    }
+    if (!*sh) {
+        int32_t init[4] = {0};
+        if (e->kind == H_EVENT) {
+            struct event *ev = e->obj;
+            init[0] = ev->manual, init[1] = ev->signaled;
+        } else if (e->kind == H_MUTEX) {
+            struct mutex *m = e->obj;
+            if (m->owner) init[0] = m->count, init[1] = (int32_t)m->owner, init[2] = getpid();
+        } else {
+            struct semaphore *s = e->obj;
+            init[0] = (int32_t)s->count, init[1] = (int32_t)s->max;
+        }
+        int existed;
+        uint32_t gen;
+        int slot = xs_create(e->kind, 0, NULL, &existed, &gen, init);
+        if (slot < 0) {
+            pthread_mutex_unlock(&g_lock);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        *sh = slot + 1;
+    }
+    x->a = *sh - 1;
+    xs_lock();
+    x->b = xs_obj(*sh - 1)->gen;
+    xs_unlock();
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+struct wobj *w64_sync_import(const struct xfer *x)
+{
+    pthread_once(&g_once, g_init);
+    if (!shared_ok() || xs_use((int)x->a, (uint32_t)x->b)) return NULL;
+    return shared_obj((enum h_kind)x->kind, (int)x->a);
+}
+
+/* Is the thread that holds a shared mutex still there? */
+static int thread_alive(pid_t pid, long tid)
+{
+    return syscall(SYS_tgkill, pid, tid, 0) == 0 || errno != ESRCH;
+}
+
+/* ---- named objects in this process only ----
+ * Without the registry, an event, mutex or semaphore made with a name can
+ * be opened again by that name by this process. */
 
 #define NNAMED 256
 static struct {
@@ -358,51 +522,70 @@ static HANDLE named_existing(enum h_kind k, const WCHAR *name, int *bad)
     return h;
 }
 
-static HANDLE open_named(enum h_kind k, const WCHAR *name)
+static HANDLE open_named(enum h_kind k, const WCHAR *name, BOOL inherit)
 {
+    if (name && *name && shared_ok()) {
+        uint32_t gen;
+        int slot = xs_open(k, XS_CLS_OBJECT, name, &gen);
+        if (slot == -2) {
+            set_error(ERROR_INVALID_HANDLE);
+            return NULL;
+        }
+        if (slot >= 0) {
+            HANDLE h = shared_handle(k, slot);
+            if (h && inherit) h_get(h, H_FREE)->flags |= HF_INHERIT;
+            return h;
+        }
+    }
     pthread_mutex_lock(&named_lock);
     int other;
     HANDLE h = named_open(k, name, &other);
     pthread_mutex_unlock(&named_lock);
     if (!h) set_error(other ? ERROR_INVALID_HANDLE : ERROR_FILE_NOT_FOUND);
+    else if (inherit) h_get(h, H_FREE)->flags |= HF_INHERIT;
     return h;
 }
 
-static HANDLE open_named_a(enum h_kind k, const char *name)
+static HANDLE open_named_a(enum h_kind k, const char *name, BOOL inherit)
 {
     WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
-    HANDLE h = open_named(k, w);
+    HANDLE h = open_named(k, w, inherit);
     free(w);
     return h;
 }
 
-WINAPI HANDLE k32_OpenEventW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_EVENT, name); }
-WINAPI HANDLE k32_OpenEventA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_EVENT, name); }
-WINAPI HANDLE k32_OpenMutexW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_MUTEX, name); }
-WINAPI HANDLE k32_OpenMutexA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_MUTEX, name); }
+WINAPI HANDLE k32_OpenEventW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_EVENT, name, inherit); }
+WINAPI HANDLE k32_OpenEventA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_EVENT, name, inherit); }
+WINAPI HANDLE k32_OpenMutexW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_MUTEX, name, inherit); }
+WINAPI HANDLE k32_OpenMutexA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_MUTEX, name, inherit); }
 WINAPI HANDLE k32_OpenSemaphoreW(DWORD access, BOOL inherit, const WCHAR *name)
 {
-    return open_named(H_SEMAPHORE, name);
+    return open_named(H_SEMAPHORE, name, inherit);
 }
 WINAPI HANDLE k32_OpenSemaphoreA(DWORD access, BOOL inherit, const char *name)
 {
-    return open_named_a(H_SEMAPHORE, name);
+    return open_named_a(H_SEMAPHORE, name, inherit);
 }
 
 WINAPI HANDLE k32_CreateEventW(void *sa, BOOL manual, BOOL initial, const WCHAR *name)
 {
+    HANDLE h;
+    int32_t init[4] = {manual != 0, initial != 0};
+    if (create_shared(H_EVENT, name, init, sa, &h)) return h;
     int bad;
     pthread_mutex_lock(&named_lock);
-    HANDLE h = named_existing(H_EVENT, name, &bad);
+    h = named_existing(H_EVENT, name, &bad);
     if (!h && !bad) {
         struct event *e = calloc(1, sizeof *e);
         e->manual = manual;
         e->signaled = initial;
+        e->o.destroy = event_destroy;
         h = new_obj(H_EVENT, &e->o);
         named_keep(H_EVENT, name, h);
         set_error(0);
     }
     pthread_mutex_unlock(&named_lock);
+    h_inherit_sa(h, sa);
     return h;
 }
 
@@ -427,7 +610,14 @@ static BOOL event_op(HANDLE h, int v)
         return FALSE;
     }
     pthread_mutex_lock(&g_lock);
-    e->signaled = v;
+    if (e->sh) {
+        xs_lock();
+        xs_obj(e->sh - 1)->v[1] = v;
+        if (v) xs_ring_locked(e->sh - 1);
+        xs_unlock();
+    } else {
+        e->signaled = v;
+    }
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -459,20 +649,29 @@ WINAPI BOOL k32_PulseEvent(HANDLE h)
 
 WINAPI HANDLE k32_CreateMutexW(void *sa, BOOL owned, const WCHAR *name)
 {
+    HANDLE h;
+    int32_t init[4] = {0};
+    if (owned) init[0] = 1, init[1] = (int32_t)syscall(SYS_gettid), init[2] = getpid();
+    if (create_shared(H_MUTEX, name, init, sa, &h)) {
+        /* an existing mutex is not taken, as on Windows */
+        return h;
+    }
     int bad;
     pthread_mutex_lock(&named_lock);
-    HANDLE h = named_existing(H_MUTEX, name, &bad);
+    h = named_existing(H_MUTEX, name, &bad);
     if (!h && !bad) {
         struct mutex *m = calloc(1, sizeof *m);
         if (owned) {
             m->owner = syscall(SYS_gettid);
             m->count = 1;
         }
+        m->o.destroy = mutex_destroy;
         h = new_obj(H_MUTEX, &m->o);
         named_keep(H_MUTEX, name, h);
         set_error(0);
     }
     pthread_mutex_unlock(&named_lock);
+    h_inherit_sa(h, sa);
     return h;
 }
 
@@ -496,13 +695,30 @@ WINAPI BOOL k32_ReleaseMutex(HANDLE h)
         set_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    long me = syscall(SYS_gettid);
     pthread_mutex_lock(&g_lock);
-    if (m->owner != syscall(SYS_gettid)) {
-        pthread_mutex_unlock(&g_lock);
-        set_error(ERROR_NOT_OWNER);
-        return FALSE;
+    if (m->sh) {
+        xs_lock();
+        struct xs_obj *s = xs_obj(m->sh - 1);
+        int mine = s->v[1] == me && s->v[2] == getpid();
+        if (mine && !--s->v[0]) {
+            s->v[1] = s->v[2] = 0;
+            xs_ring_locked(m->sh - 1);
+        }
+        xs_unlock();
+        if (!mine) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(ERROR_NOT_OWNER);
+            return FALSE;
+        }
+    } else {
+        if (m->owner != me) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(ERROR_NOT_OWNER);
+            return FALSE;
+        }
+        if (!--m->count) m->owner = 0;
     }
-    if (!--m->count) m->owner = 0;
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -514,18 +730,23 @@ WINAPI HANDLE k32_CreateSemaphoreW(void *sa, LONG initial, LONG max, const WCHAR
         set_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+    HANDLE h;
+    int32_t init[4] = {initial, max};
+    if (create_shared(H_SEMAPHORE, name, init, sa, &h)) return h;
     int bad;
     pthread_mutex_lock(&named_lock);
-    HANDLE h = named_existing(H_SEMAPHORE, name, &bad);
+    h = named_existing(H_SEMAPHORE, name, &bad);
     if (!h && !bad) {
         struct semaphore *s = calloc(1, sizeof *s);
         s->count = initial;
         s->max = max;
+        s->o.destroy = semaphore_destroy;
         h = new_obj(H_SEMAPHORE, &s->o);
         named_keep(H_SEMAPHORE, name, h);
         set_error(0);
     }
     pthread_mutex_unlock(&named_lock);
+    h_inherit_sa(h, sa);
     return h;
 }
 
@@ -550,13 +771,30 @@ WINAPI BOOL k32_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
         return FALSE;
     }
     pthread_mutex_lock(&g_lock);
-    if (n <= 0 || s->count + n > s->max) {
-        pthread_mutex_unlock(&g_lock);
-        set_error(298);     /* ERROR_TOO_MANY_POSTS */
-        return FALSE;
+    if (s->sh) {
+        xs_lock();
+        struct xs_obj *o = xs_obj(s->sh - 1);
+        int ok = n > 0 && (long)o->v[0] + n <= o->v[1];
+        if (ok) {
+            if (prev) *prev = o->v[0];
+            o->v[0] += n;
+            xs_ring_locked(s->sh - 1);
+        }
+        xs_unlock();
+        if (!ok) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(298);     /* ERROR_TOO_MANY_POSTS */
+            return FALSE;
+        }
+    } else {
+        if (n <= 0 || s->count + n > s->max) {
+            pthread_mutex_unlock(&g_lock);
+            set_error(298);     /* ERROR_TOO_MANY_POSTS */
+            return FALSE;
+        }
+        if (prev) *prev = s->count;
+        s->count += n;
     }
-    if (prev) *prev = s->count;
-    s->count += n;
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -625,6 +863,12 @@ static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandone
     switch (e->kind) {
     case H_EVENT: {
         struct event *ev = e->obj;
+        if (ev->sh) {
+            struct xs_obj *s = xs_obj(ev->sh - 1);
+            if (!s->v[1]) return 0;
+            if (take && !s->v[0]) s->v[1] = 0;
+            return 1;
+        }
         if (!ev->signaled) return 0;
         if (take && !ev->manual) ev->signaled = 0;
         return 1;
@@ -632,6 +876,20 @@ static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandone
     case H_MUTEX: {
         struct mutex *m = e->obj;
         long me = syscall(SYS_gettid);
+        if (m->sh) {
+            struct xs_obj *s = xs_obj(m->sh - 1);
+            if (s->v[1] && !(s->v[1] == me && s->v[2] == getpid())) {
+                if (thread_alive(s->v[2], s->v[1])) return 0;
+                if (abandoned) *abandoned = 1;
+                s->v[0] = s->v[1] = s->v[2] = 0;
+            }
+            if (take) {
+                s->v[0]++;
+                s->v[1] = (int32_t)me;
+                s->v[2] = getpid();
+            }
+            return 1;
+        }
         if (m->owner && m->owner != me) {
             /* a thread that ended while holding it abandons it */
             if (syscall(SYS_tgkill, getpid(), m->owner, 0) == 0 || errno != ESRCH) return 0;
@@ -647,6 +905,12 @@ static int try_take(struct handle *e, int take, uint64_t *wake_at, int *abandone
     }
     case H_SEMAPHORE: {
         struct semaphore *s = e->obj;
+        if (s->sh) {
+            struct xs_obj *o = xs_obj(s->sh - 1);
+            if (!o->v[0]) return 0;
+            if (take) o->v[0]--;
+            return 1;
+        }
         if (!s->count) return 0;
         if (take) s->count--;
         return 1;
@@ -691,6 +955,7 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
     }
     struct handle *e[64];
     struct handle self_thread;
+    int shared = 0;         /* some are in the registry: look at them under its lock */
     for (DWORD i = 0; i < n; i++) {
         if (hs[i] == PSEUDO_THREAD || hs[i] == PSEUDO_PROCESS) {
             /* waiting on oneself never ends */
@@ -703,6 +968,8 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
             set_error(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         }
+        int *sh = sh_of(e[i]);
+        if (sh && *sh) shared = 1;
     }
     uint64_t deadline = ms == INFINITE ? 0 : now_ns() + (uint64_t)ms * 1000000;
     pthread_mutex_lock(&g_lock);
@@ -712,6 +979,14 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
             if (w64_run_apcs()) return WAIT_IO_COMPLETION;
             pthread_mutex_lock(&g_lock);
         }
+        if (!shared) {
+            /* one may have become shared since (passed to another process) */
+            for (DWORD i = 0; i < n && !shared; i++) {
+                int *sh = e[i] != &self_thread ? sh_of(e[i]) : NULL;
+                if (sh && *sh) shared = 1;
+            }
+        }
+        if (shared) xs_lock();
         uint64_t wake_at = 0;
         int abandoned = 0;
         if (all) {
@@ -723,6 +998,7 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
             }
             if (ready == n) {
                 for (DWORD i = 0; i < n; i++) try_take(e[i], 1, &wake_at, &abandoned);
+                if (shared) xs_unlock();
                 changed();
                 pthread_mutex_unlock(&g_lock);
                 return abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0;
@@ -732,11 +1008,13 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
                 int r = try_take(e[i], 1, &wake_at, &abandoned);
                 if (r < 0) goto bad;
                 if (r) {
+                    if (shared) xs_unlock();
                     pthread_mutex_unlock(&g_lock);
                     return (abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0) + i;
                 }
             }
         }
+        if (shared) xs_unlock();
         uint64_t now = now_ns();
         if (deadline && now >= deadline) {
             pthread_mutex_unlock(&g_lock);
@@ -752,6 +1030,7 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
         pthread_cond_timedwait(&g_cond, &g_lock, &ts);
     }
 bad:
+    if (shared) xs_unlock();
     pthread_mutex_unlock(&g_lock);
     set_error(ERROR_INVALID_HANDLE);
     return WAIT_FAILED;

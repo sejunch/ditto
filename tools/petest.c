@@ -42,6 +42,13 @@
  * non-blocking sockets, names), winmm's timers and wave output, and console
  * input records; all its checks must pass.
  *
+ * With xproccheck=build/pe/xproccheck.exe (user/w64/test/xproccheck.c), a
+ * program starts copies of itself and passes them objects: inherited
+ * handles (all, or a PROC_THREAD_ATTRIBUTE_HANDLE_LIST), named events,
+ * mutexes, semaphores and file mappings, DuplicateHandle into and out of
+ * another process, a named pipe server on a completion port with a client
+ * in another process; all its checks must pass.
+ *
  * With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
  * program checks user32 and gdi32 with no window system running: classes,
  * windows and child buttons, messages and timers, keys and clicks made with
@@ -858,6 +865,8 @@ static int test(const char *tmp)
     if (extra("glcheck")) check_gl();
     if (extra("netcheck"))
         summed("netcheck", 51, "Windows Sockets on the loopback, winmm timers and wave output, console input");
+    if (extra("xproccheck"))
+        summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
     check_others();
     free(run("umount /mnt", 300, &st));
     ditto_poweroff(&vm, 60);

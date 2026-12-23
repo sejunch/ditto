@@ -883,6 +883,19 @@ $(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.l
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
 
+# xproccheck.exe: Windows objects shared between processes: inheritance,
+# names, DuplicateHandle across processes, named pipes (user/w64/test/xproccheck.c)
+PE_XPROCCHECK := $(PE_DIR)/xproccheck.exe
+$(PE_DIR)/xproccheck.obj: user/w64/test/xproccheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_XPROCCHECK): $(PE_DIR)/xproccheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+
 # wavecheck.exe: tones through winmm's waveOut, which check-sound hears
 # (user/w64/test/wavecheck.c)
 PE_WAVECHECK := $(PE_DIR)/wavecheck.exe
@@ -951,9 +964,9 @@ check-pe32: kernel $(DITTO_CPIO) $(TOOLS_DIR)/pe32test
 
 check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) && \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) $(PE_XPROCCHECK) && \
 	    timeout 900 $(TOOLS_DIR)/petest $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) xproccheck=$(PE_XPROCCHECK) $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

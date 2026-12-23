@@ -77,14 +77,15 @@ WINAPI BOOL k32_GenerateConsoleCtrlEvent(DWORD event, DWORD group)
 
 WINAPI BOOL k32_SetHandleInformation(HANDLE h, DWORD mask, DWORD flags)
 {
-    int fd = h_fd(h);
-    if (fd < 0) return TRUE;       /* not a file: Ditto keeps nothing else to inherit */
-    if (mask & HANDLE_FLAG_INHERIT) {
-        int f = fcntl(fd, F_GETFD);
-        if (f < 0) return fail_errno();
-        f = flags & HANDLE_FLAG_INHERIT ? f & ~FD_CLOEXEC : f | FD_CLOEXEC;
-        if (fcntl(fd, F_SETFD, f) < 0) return fail_errno();
+    struct handle *e = h_get(h, H_FREE);
+    if (!e) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
     }
+    /* a child made with bInheritHandles gets it (proc.c, xproc.c) */
+    if (mask & HANDLE_FLAG_INHERIT) e->flags = (e->flags & ~HF_INHERIT) | (flags & HANDLE_FLAG_INHERIT ? HF_INHERIT : 0);
+    if (mask & HANDLE_FLAG_PROTECT_FROM_CLOSE)
+        e->flags = (e->flags & ~HF_PROTECT) | (flags & HANDLE_FLAG_PROTECT_FROM_CLOSE ? HF_PROTECT : 0);
     return TRUE;
 }
 
@@ -94,13 +95,12 @@ WINAPI BOOL k32_GetHandleInformation(HANDLE h, DWORD *flags)
         set_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    int fd = h_fd(h);
-    *flags = 0;
-    if (fd >= 0) {
-        int f = fcntl(fd, F_GETFD);
-        if (f < 0) return fail_errno();
-        if (!(f & FD_CLOEXEC)) *flags |= HANDLE_FLAG_INHERIT;
+    struct handle *e = h_get(h, H_FREE);
+    if (!e) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
     }
+    *flags = (e->flags & HF_INHERIT ? HANDLE_FLAG_INHERIT : 0) | (e->flags & HF_PROTECT ? HANDLE_FLAG_PROTECT_FROM_CLOSE : 0);
     return TRUE;
 }
 

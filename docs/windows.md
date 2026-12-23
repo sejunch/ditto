@@ -58,6 +58,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | setuptools의 `cli-64.exe` | C, MSVC | 옆의 `-script.py`를 `#!` 줄의 해석기로 실행하고 종료 상태 전달 |
 | distlib의 `t64.exe` | C, MSVC | 자기 뒤에 붙은 `#!` 명령 실행 |
 | `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 87가지 |
+| `xproccheck.exe` (Ditto 것) | C, clang | 자기 자신을 자식으로 띄워 상속, 이름 있는 객체, 프로세스 사이의 `DuplicateHandle`, 다른 프로세스의 이름 있는 파이프 34가지 |
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
@@ -90,18 +91,19 @@ winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·
 창 시스템 없이 돌릴 때 `WINRUN_SHOT=폴더`를 주면 최상위 창의 그림이
 `폴더/window<번호>.ppm`으로 저장되어 무엇이 그려졌는지 볼 수 있습니다.
 
-환경 변수 없이 그대로 띄우면 브라우저 창과 시작 그림까지 나오고, 탭 내용을
-그릴 내용 프로세스를 띄우지 못해 거기서 멈춥니다. 자식 프로세스(내용·GPU·소켓
-프로세스)는 부모와 이름 있는 파이프로 이어져야 하는데, winrun의 핸들과 이름 있는 파이프는 프로세스
-안에서만 통하고 자식에게는 표준 입출력 말고는 핸들이 넘어가지 않아서, 자식이
-연결에 실패합니다. 그래서 지금은 한 프로세스로 돌립니다:
-`MOZ_FORCE_DISABLE_E10S=162.0.2`,
-샌드박스를 끄는 `MOZ_DISABLE_*_SANDBOX` 환경 변수와, 프로필의 `user.js`에
-`layers.gpu-process.enabled`, `network.process.enabled`,
-`media.rdd-process.enabled`, `media.utility-process.enabled`,
-`extensions.webextensions.remote`를 `false`로 둡니다. 시스템 DLL 자리 모듈에는
-내보내기 표가 있어서(샌드박스는 ntdll의 표를 직접 읽음) 샌드박스를 켠 채로도
-멈추지 않지만, 샌드박스 안의 자식도 부모와 이어지지 못합니다.
+Firefox는 원래대로 여러 프로세스로 돕니다. 부모 프로세스가 내용 프로세스와 유틸리티
+프로세스를 띄우고, 상속된 핸들(IPC 파이프, 환경 설정을 담은 파일 매핑)과
+`DuplicateHandle`로 넘긴 핸들로 이야기하며, 내용 프로세스가 `file:///` 페이지를
+그려 부모의 창에 보입니다(아래 "프로세스 사이의 객체"). 지금은 샌드박스를 꺼야
+합니다: 샌드박스를 켜면 브로커가 제한된 토큰과 작업 개체로 멈춘 자식을 만들고 그
+메모리에 가로채기 코드를 써 넣는데(`SpawnTarget`), 그것이 아직 없어서 자식을 띄우지
+못합니다(`0x80070006`). 내용 프로세스를 켤 때는 `MOZ_DISABLE_CONTENT_SANDBOX=1`
+같은 `MOZ_DISABLE_*_SANDBOX` 환경 변수를 줍니다. 시험할 때는 처음 실행 화면과
+이용 약관 창이 나오지 않게 미리 값을 적은 시험용 프로필(`user.js`에
+`browser.aboutwelcome.enabled`, `browser.preonboarding.enabled` 등)을 썼습니다.
+GPU·소켓·RDD 프로세스는 아직 `user.js`의 `layers.gpu-process.enabled`,
+`network.process.enabled`, `media.rdd-process.enabled`를 `false`로 두고
+시험했습니다.
 
 ## 어떻게 동작하나
 
@@ -530,6 +532,47 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
   읽습니다. 작업 개체(job object)에 넣은 자식은 함께 끝낼 수 있습니다.
 - **언어**: winrun의 메시지는 한국어이고, `LANG`이 `en`으로 시작하면 영어입니다.
 
+## 프로세스 사이의 객체
+
+윈도우 프로그램 하나는 winrun 프로세스 하나이고, 핸들 표도 따로입니다. 여러
+프로세스로 도는 프로그램(브라우저와 내용 프로세스, 설치 프로그램과 도우미)이
+객체를 넘기는 세 가지 길을 `user/w64/xproc.c`가 맡습니다.
+
+- **상속**: `bInheritHandles`로 만든 자식은 상속 표시(`SECURITY_ATTRIBUTES`의
+  `bInheritHandle`, `SetHandleInformation`, `DuplicateHandle`의 인자)가 있는 핸들을,
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`가 있으면 거기 적힌 것만, **같은 값으로**
+  받습니다. 파일·파이프·소켓·파일 매핑의 fd는 exec를 건너가고, 목록은
+  `WINRUN_HANDLES`로 가서 자식의 winrun이 프로그램보다 먼저 같은 자리에 넣습니다.
+  `STARTUPINFO`의 표준 핸들이 상속되는 것이면 자식의 표준 핸들도 그 값입니다.
+- **다른 프로세스로, 다른 프로세스에서 `DuplicateHandle`**: winrun 프로세스마다
+  "대리인" 스레드가 자기 pid 이름의 유닉스 소켓을 듣습니다. 다른 프로세스가
+  핸들의 객체를 달라고 하면(fd는 `SCM_RIGHTS`로, `DUPLICATE_CLOSE_SOURCE`면 거기
+  핸들은 닫음) 주고, 객체를 받아 넣으라고 하면 새 핸들의 값을 답합니다. 막 띄운
+  자식에 대리인이 아직 없으면 생길 때까지 기다립니다. Chromium과 Firefox의 IPC가
+  메시지에 핸들을 실어 보내는 방식입니다. `NtQueryObject`는 객체 종류 이름
+  ("File", "Section", "Event" 등)을 알려 줍니다.
+- **이름**: 이름 있는 이벤트·뮤텍스·세마포어·파일 매핑과 이름 있는 파이프는 어느
+  프로세스에서든 이름으로 열립니다(`Local\`은 빼고 봅니다). 같은 이름의 다른 종류는
+  `ERROR_INVALID_HANDLE`, 마지막 핸들이 닫히면 이름도 사라집니다.
+
+이름과 공유 상태는 모든 winrun 프로세스가 매핑하는 등록부 파일
+(`WINRUN_OBJDIR`, 없으면 `/tmp/winrun-UID/objects`)에 있습니다. 다른 프로세스가 볼
+수 있는 이벤트·뮤텍스·세마포어(이름이 있거나, 넘겨진 것)는 상태를 거기 두고
+프로세스들이 함께 쓰는 잠금 아래에서 바꾸며, 바꾸면 그 객체를 쓰는 다른 프로세스의
+"종"(공유 futex)을 울립니다. 종이 울린 프로세스의 감시 스레드가 기다리던 스레드들을
+깨워 다시 보게 합니다. 주인 스레드가 끝난 뮤텍스는 다른 프로세스에서도
+`WAIT_ABANDONED`입니다. 알리지 않고 끝난 프로세스는 다음에 붙는 프로세스(나 감시
+스레드)가 찾아 지우고, 그 프로세스만 쓰던 객체도 지웁니다. fd가 있는 객체는
+fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적힙니다.
+
+이름 있는 파이프는 인스턴스를 여러 개 만들 수 있고, `ConnectNamedPipe`는 클라이언트를
+기다리며(겹친 입출력이면 `ERROR_IO_PENDING`으로 돌아가 클라이언트가 오면 이벤트와
+완료 포트로 끝남), `DisconnectNamedPipe`는 같은 핸들에 다음 클라이언트를 위한 새
+파이프를 줍니다.
+
+`xproccheck.exe`(`user/w64/test/xproccheck.c`)가 자기 자신을 자식으로 띄워 이것들을
+34가지로 시험합니다(`make check-pe`).
+
 ## 아직 안 되는 것
 
 솔직하게 적습니다.
@@ -553,10 +596,11 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 - **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),
   MIDI(`midiOut`)는 없습니다. 한 번에 한 프로그램만 카드를 쓰고, 둘째부터는
   무음 장치로 갑니다.
-- **프로세스 사이의 핸들**: 자식에게 넘어가는 핸들은 표준 입출력 셋뿐이고, 이름 있는
-  파이프와 `DuplicateHandle`은 한 프로세스 안에서만 통합니다. 그래서 자식과
-  파이프로 이야기하는 프로그램(Firefox의 여러 프로세스 등)은 한 프로세스로만
-  돕니다.
+- **다른 프로세스의 메모리**: `ReadProcessMemory`, `WriteProcessMemory`,
+  `VirtualAllocEx`, `CreateRemoteThread`는 자기 프로세스에만 됩니다. 그래서
+  Chromium·Firefox의 샌드박스 브로커처럼 자식의 메모리를 고치는 것은 아직 안 되고,
+  그 샌드박스는 꺼야 합니다. 완료 포트와 스레드 핸들은 다른 프로세스로 넘어가지
+  않습니다.
 - **ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다. 32비트 프로그램은 위의 "32비트 프로그램"을 보세요.
 - **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
   변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).
@@ -574,7 +618,7 @@ make check-pe
 ```
 
 빌드한 컴퓨터의 clang, lld-link, llvm-dlltool로 `pecheck.exe`, `cxxcheck.exe`,
-`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`, `netcheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
+`dlltest.exe`와 DLL들, `guicheck.exe`, `glcheck.exe`, `netcheck.exe`, `xproccheck.exe`를 윈도우용으로 만들고(윈도우 SDK 없이, 필요한 선언은
 `user/w64/test/win.h`에 직접 적었습니다), ext4 디스크에 담아 Ditto를 부팅한 뒤
 Ditto의 셸에서 실행합니다. winrun은 정적 링크된 ELF이므로 리눅스 호스트에서도
 `build/user/w64/winrun 프로그램.exe`로 바로 돌려 볼 수 있습니다.
