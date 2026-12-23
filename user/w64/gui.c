@@ -1699,6 +1699,95 @@ WINAPI DWORD user32_GetClassLongW(HANDLE hwnd, int i) { return (DWORD)user32_Get
 WINAPI ULONG_PTR user32_GetClassLongPtrA(HANDLE hwnd, int i) { return user32_GetClassLongPtrW(hwnd, i); }
 WINAPI ULONG_PTR user32_SetClassLongPtrA(HANDLE hwnd, int i, LONG_PTR v) { return user32_SetClassLongPtrW(hwnd, i, v); }
 
+WINAPI DWORD user32_SetClassLongW(HANDLE hwnd, int i, LONG v) { return (DWORD)user32_SetClassLongPtrW(hwnd, i, v); }
+WINAPI DWORD user32_SetClassLongA(HANDLE hwnd, int i, LONG v) { return (DWORD)user32_SetClassLongPtrW(hwnd, i, v); }
+WINAPI DWORD user32_GetClassLongA(HANDLE hwnd, int i) { return (DWORD)user32_GetClassLongPtrW(hwnd, i); }
+
+/* A top-level window (parent NULL), or a child of parent, after `after`,
+   with the class and title asked for (either may be left out). */
+WINAPI HANDLE user32_FindWindowExW(HANDLE parent, HANDLE after, const WCHAR *cls, const WCHAR *title)
+{
+    HANDLE found = NULL;
+    gui_lock();
+    int i = 0;
+    if (after)
+        for (; i < MAX_WINDOWS; i++)
+            if (windows[i].h == after) { i++; break; }
+    for (; i < MAX_WINDOWS && !found; i++) {
+        wnd *w = &windows[i];
+        if (!w->h) continue;
+        if (parent ? w->parent != parent : (w->style & WS_CHILD) != 0) continue;
+        if (cls && !(is_atom(cls) ? w->cls->atom == (ATOM)(uintptr_t)cls : wcieq(w->cls->name, cls))) continue;
+        if (title && !(w->title ? wcieq(w->title, title) : !*title)) continue;
+        found = w->h;
+    }
+    gui_unlock();
+    if (!found) set_error(ERROR_FILE_NOT_FOUND);
+    return found;
+}
+
+WINAPI HANDLE user32_FindWindowExA(HANDLE parent, HANDLE after, const char *cls, const char *title)
+{
+    WCHAR c[80], t[256];
+    return user32_FindWindowExW(parent, after, name_a2w(cls, c, 80), title ? name_a2w(title, t, 256) : NULL);
+}
+
+WINAPI HANDLE user32_FindWindowW(const WCHAR *cls, const WCHAR *title)
+{
+    return user32_FindWindowExW(NULL, NULL, cls, title);
+}
+
+WINAPI HANDLE user32_FindWindowA(const char *cls, const char *title)
+{
+    return user32_FindWindowExA(NULL, NULL, cls, title);
+}
+
+WINAPI HANDLE user32_GetLastActivePopup(HANDLE hwnd)
+{
+    return hwnd;
+}
+
+/* Menus: Ditto's windows have no menu bars or popup menus yet.  A menu
+   is a handle that takes items and shows nothing; tracking a popup
+   chooses nothing, as when the user clicks away from it. */
+static int menu_next = 0x7100;
+
+WINAPI HANDLE user32_CreatePopupMenu(void) { return (HANDLE)(intptr_t)__atomic_fetch_add(&menu_next, 1, __ATOMIC_RELAXED); }
+WINAPI HANDLE user32_CreateMenu(void) { return user32_CreatePopupMenu(); }
+WINAPI BOOL user32_DestroyMenu(HANDLE m) { return m != NULL; }
+WINAPI BOOL user32_AppendMenuW(HANDLE m, UINT flags, uintptr_t id, const WCHAR *item) { return m != NULL; }
+WINAPI BOOL user32_AppendMenuA(HANDLE m, UINT flags, uintptr_t id, const char *item) { return m != NULL; }
+WINAPI BOOL user32_TrackPopupMenu(HANDLE m, UINT flags, int x, int y, int r, HANDLE hwnd, const void *rc) { return FALSE; }
+WINAPI BOOL user32_TrackPopupMenuEx(HANDLE m, UINT flags, int x, int y, HANDLE hwnd, const void *tpm) { return FALSE; }
+WINAPI HANDLE user32_GetSystemMenu(HANDLE hwnd, BOOL revert) { return revert ? NULL : user32_CreatePopupMenu(); }
+WINAPI BOOL user32_EnableMenuItem(HANDLE m, UINT id, UINT flags) { return 0; }   /* the item was enabled */
+WINAPI BOOL user32_DeleteMenu(HANDLE m, UINT pos, UINT flags) { return m != NULL; }
+WINAPI BOOL user32_RemoveMenu(HANDLE m, UINT pos, UINT flags) { return m != NULL; }
+
+/* Hooks: none are called yet; a hook handle is given so the program can
+   take it out again. */
+static int hook_next = 0x7300;
+
+WINAPI HANDLE user32_SetWindowsHookExW(int id, void *proc, HANDLE inst, DWORD tid)
+{
+    return (HANDLE)(intptr_t)__atomic_fetch_add(&hook_next, 1, __ATOMIC_RELAXED);
+}
+
+WINAPI HANDLE user32_SetWindowsHookExA(int id, void *proc, HANDLE inst, DWORD tid)
+{
+    return user32_SetWindowsHookExW(id, proc, inst, tid);
+}
+
+WINAPI BOOL user32_UnhookWindowsHookEx(HANDLE h) { return h != NULL; }
+WINAPI LRESULT user32_CallNextHookEx(HANDLE h, int code, WPARAM wp, LPARAM lp) { return 0; }
+
+/* Logging off, restarting and shutting down are the user's to do */
+WINAPI BOOL user32_ExitWindowsEx(UINT flags, DWORD reason)
+{
+    set_error(1314);                    /* ERROR_PRIVILEGE_NOT_HELD */
+    return FALSE;
+}
+
 /* ---- dialogs' children ---- */
 
 WINAPI HANDLE user32_GetDlgItem(HANDLE dlg, int id)

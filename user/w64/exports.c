@@ -54,6 +54,7 @@ static const char *const groups[][5] = {
     {"wsock32", "ws2_32", NULL, NULL},
     {"winmm", "winmm", NULL, NULL},
     {"comctl32", "comctl32", NULL, NULL},
+    {"comdlg32", "comdlg32", NULL, NULL},
     {"ole32", "ole32", NULL, NULL},
     {"oleaut32", "oleaut32", NULL, NULL},
     {"shlwapi", "shlwapi", NULL, NULL},

@@ -6,6 +6,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -114,4 +115,80 @@ WINAPI int32_t ole32_CoCreateInstance(const void *clsid, void *outer, DWORD ctx,
 {
     if (out) *out = NULL;
     return (int32_t)0x80040154;                     /* REGDB_E_CLASSNOTREG */
+}
+
+/* GUIDs as text: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} */
+#define CO_E_CLASSSTRING ((int32_t)0x800401f3)
+#define E_INVALIDARG_ ((int32_t)0x80070057)
+
+static int hexval(WCHAR c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static int read_hex(const WCHAR *s, int n, uint32_t *out)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) {
+        int d = hexval(s[i]);
+        if (d < 0) return 0;
+        v = v << 4 | (uint32_t)d;
+    }
+    *out = v;
+    return 1;
+}
+
+static int32_t guid_from_string(const WCHAR *s, uint8_t *g)
+{
+    if (!s || !g) return E_INVALIDARG_;
+    static const int dash[] = { 9, 14, 19, 24 };
+    uint32_t a, b, c, v;
+    if (s[0] != '{' || s[37] != '}' || s[38]) return CO_E_CLASSSTRING;
+    for (int i = 0; i < 4; i++)
+        if (s[dash[i]] != '-') return CO_E_CLASSSTRING;
+    if (!read_hex(s + 1, 8, &a) || !read_hex(s + 10, 4, &b) || !read_hex(s + 15, 4, &c)) return CO_E_CLASSSTRING;
+    memcpy(g, &a, 4);
+    uint16_t b16 = (uint16_t)b, c16 = (uint16_t)c;
+    memcpy(g + 4, &b16, 2);
+    memcpy(g + 6, &c16, 2);
+    static const int at[] = { 20, 22, 25, 27, 29, 31, 33, 35 };
+    for (int i = 0; i < 8; i++) {
+        if (!read_hex(s + at[i], 2, &v)) return CO_E_CLASSSTRING;
+        g[8 + i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+WINAPI int32_t ole32_CLSIDFromString(const WCHAR *s, void *clsid)
+{
+    if (s && !s[0] && clsid) {                         /* an empty string is CLSID_NULL */
+        memset(clsid, 0, 16);
+        return 0;
+    }
+    return guid_from_string(s, clsid);
+}
+
+WINAPI int32_t ole32_IIDFromString(const WCHAR *s, void *iid)
+{
+    if (!s && iid) {
+        memset(iid, 0, 16);
+        return 0;
+    }
+    return guid_from_string(s, iid) ? E_INVALIDARG_ : 0;
+}
+
+WINAPI int ole32_StringFromGUID2(const void *guid, WCHAR *buf, int cch)
+{
+    if (!guid || !buf || cch < 39) return 0;
+    const uint8_t *g = guid;
+    uint32_t a;
+    uint16_t b, c;
+    memcpy(&a, g, 4);
+    memcpy(&b, g + 4, 2);
+    memcpy(&c, g + 6, 2);
+    char t[40];
+    snprintf(t, sizeof t, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", a, b, c, g[8], g[9], g[10], g[11],
+             g[12], g[13], g[14], g[15]);
+    for (int i = 0; i < 39; i++) buf[i] = (WCHAR)(unsigned char)t[i];
+    return 39;
 }

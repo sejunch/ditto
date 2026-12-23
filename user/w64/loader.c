@@ -206,6 +206,7 @@ int main(int argc, char **argv)
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "--trace")) w64_trace = 1;
         else if (!strcmp(argv[i], "--info32")) info32 = 1;
+        else if (!strcmp(argv[i], "--info32-all")) info32 = 2;      /* also each function with no 32-bit signature */
         else if (!strcmp(argv[i], "--")) { i++; break; }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) usage();
         else break;

@@ -182,6 +182,7 @@ int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose)
                 if (w64_has_export(dll, name) || done_here(name)) {
                     nh++;
                     if (sig_of(name)) r.ready++;
+                    else if (verbose > 1) printf("    %s!%s: 32비트로 넘기는 법을 아직 모름\n", dll, name);
                 }
                 else if (ml + strlen(name) + 3 < sizeof missing)
                     ml += (size_t)snprintf(missing + ml, sizeof missing - ml, "%s%s", ml ? ", " : "", name);
@@ -277,6 +278,59 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W a32_ConvertStringSidToSidW(uint64_t str, uint64_t out);
+static uint32_t W a32_ConvertSidToStringSidW(uint64_t sidp, uint64_t out);
+static uint32_t W a32_GetSidSubAuthority(uint64_t sid, uint64_t n);
+static uint32_t W a32_GetSidSubAuthorityCount(uint64_t sid);
+static uint32_t W a32_LookupAccount(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g);
+static uint32_t W a32_GetNamedSecurityInfoW(uint64_t name, uint64_t type, uint64_t info, uint64_t owner,
+                                            uint64_t group, uint64_t dacl, uint64_t sacl, uint64_t sd);
+static uint32_t W a32_SetNamedSecurityInfoW(uint64_t name, uint64_t type, uint64_t info, uint64_t owner,
+                                            uint64_t group, uint64_t dacl, uint64_t sacl);
+static uint32_t W a32_SetEntriesInAclW(uint64_t n, uint64_t entries, uint64_t old, uint64_t out);
+static uint32_t W a32_BuildExplicitAccessWithNameW(uint64_t ea, uint64_t name, uint64_t perms, uint64_t mode,
+                                                   uint64_t inherit);
+static uint32_t W sh32_SHFileOperationW(uint64_t op);
+static uint32_t W k32_GetEnvironmentStrings32W(void);
+static uint32_t W k32_GetEnvironmentStrings32A(void);
+static uint32_t W k32_FreeEnvironmentStrings32(uint64_t p);
+static uint32_t W k32_LCMapString32A(uint64_t lcid, uint64_t flags, uint64_t src, uint64_t n, uint64_t out, uint64_t cap);
+static uint32_t W k32_GetStringType32A(uint64_t lcid, uint64_t type, uint64_t src, uint64_t n, uint64_t out);
+static uint32_t W k32_FlsAlloc32(uint64_t cb);
+static uint32_t W u32_PtInRect(uint64_t r, uint64_t x, uint64_t y);
+static uint32_t W u32_MsgWaitForMultipleObjects(uint64_t n, uint64_t hs, uint64_t all, uint64_t ms, uint64_t mask);
+static uint32_t W k32_FormatMessage32W(uint64_t flags, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf,
+                                       uint64_t size, uint64_t args);
+static uint32_t W sh32_SHGetSpecialFolderLocation(uint64_t hwnd, uint64_t csidl, uint64_t out);
+static uint32_t W sh32_SHGetPathFromIDListW(uint64_t pidl, uint64_t buf);
+static uint32_t W sh32_ILFree(uint64_t pidl);
+static uint32_t W sh32_SHBrowseForFolder(uint64_t bi);
+static uint32_t W cd32_GetFileName(uint64_t ofn);
+static uint32_t W cd32_CommDlgExtendedError(void);
+static uint32_t W cc32_ImageList_Create(uint64_t cx, uint64_t cy, uint64_t flags, uint64_t n, uint64_t grow);
+static uint32_t W cc32_ImageList_Destroy(uint64_t h);
+static uint32_t W cc32_ImageList_Add(uint64_t h, uint64_t bmp, uint64_t mask);
+static uint32_t W u32_SetWindowRgn(uint64_t hwnd, uint64_t rgn, uint64_t redraw);
+static uint32_t W g32_GetObject(uint64_t h, uint64_t cb, uint64_t out);
+static uint32_t W u32_RegisterClassW(uint64_t w);
+static uint32_t W u32_RegisterClassA(uint64_t w);
+static uint32_t W u32_RegisterClassExW(uint64_t w);
+static uint32_t W u32_RegisterClassExA(uint64_t w);
+static uint32_t W u32_GetClassInfoW(uint64_t i, uint64_t n, uint64_t o);
+static uint32_t W u32_GetClassInfoA(uint64_t i, uint64_t n, uint64_t o);
+static uint32_t W u32_GetClassInfoExW(uint64_t i, uint64_t n, uint64_t o);
+static uint32_t W u32_GetClassInfoExA(uint64_t i, uint64_t n, uint64_t o);
+static uint32_t W u32_CallWindowProc(uint64_t proc, uint64_t h, uint64_t msg, uint64_t wp, uint64_t lp);
+static uint32_t W u32_GetMessage(uint64_t m, uint64_t h, uint64_t lo, uint64_t hi);
+static uint32_t W u32_PeekMessage(uint64_t m, uint64_t h, uint64_t lo, uint64_t hi, uint64_t flags);
+static uint32_t W u32_DispatchMessage(uint64_t m);
+static uint32_t W u32_TranslateMessage(uint64_t m);
+static uint32_t W u32_IsDialogMessage(uint64_t d, uint64_t m);
+static uint32_t W u32_BeginPaint(uint64_t h, uint64_t ps);
+static uint32_t W u32_EndPaint(uint64_t h, uint64_t ps);
+static void *wp_to64(uint32_t p);
+static HANDLE h32(uint64_t h) { return (HANDLE)(intptr_t)(int32_t)h; }
+static uint32_t wp_to32(void *f);
 static uint32_t W a32_AllocateAndInitializeSid(uint64_t auth, uint64_t n, uint64_t s0, uint64_t s1, uint64_t s2,
                                               uint64_t s3, uint64_t s4, uint64_t s5, uint64_t s6, uint64_t s7,
                                               uint64_t out);
@@ -369,6 +423,177 @@ static void command_line(void);
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
+    { "ConvertStringSidToSidW", "pp", (void *)a32_ConvertStringSidToSidW },
+    { "ConvertSidToStringSidW", "pp", (void *)a32_ConvertSidToStringSidW },
+    { "GetSidSubAuthority", "pu", (void *)a32_GetSidSubAuthority },
+    { "GetSidSubAuthorityCount", "p", (void *)a32_GetSidSubAuthorityCount },
+    { "LookupAccountNameW", "ppppppp", (void *)a32_LookupAccount },
+    { "LookupAccountSidW", "ppppppp", (void *)a32_LookupAccount },
+    { "GetNamedSecurityInfoW", "piuppppp", (void *)a32_GetNamedSecurityInfoW },
+    { "SetNamedSecurityInfoW", "piupppp", (void *)a32_SetNamedSecurityInfoW },
+    { "SetEntriesInAclW", "uppp", (void *)a32_SetEntriesInAclW },
+    { "BuildExplicitAccessWithNameW", "ppuuu", (void *)a32_BuildExplicitAccessWithNameW },
+    { "SHFileOperationW", "p", (void *)sh32_SHFileOperationW },
+    { "GetEnvironmentStringsW", "", (void *)k32_GetEnvironmentStrings32W },
+    { "GetEnvironmentStrings", "", (void *)k32_GetEnvironmentStrings32A },
+    { "GetEnvironmentStringsA", "", (void *)k32_GetEnvironmentStrings32A },
+    { "FreeEnvironmentStringsW", "p", (void *)k32_FreeEnvironmentStrings32 },
+    { "FreeEnvironmentStringsA", "p", (void *)k32_FreeEnvironmentStrings32 },
+    { "GetCPInfo", "up", NULL },
+    { "GetEnvironmentVariableA", "ppu", NULL },
+    { "GetStringTypeW", "upip", NULL },
+    { "GetStringTypeA", "uupip", (void *)k32_GetStringType32A },
+    { "LCMapStringW", "uupipi", NULL },
+    { "LCMapStringA", "uupipi", (void *)k32_LCMapString32A },
+    { "SetHandleCount", "u", NULL },
+    { "SetStdHandle", "uh", NULL },
+    { "TlsAlloc", "", NULL },
+    { "TlsFree", "u", NULL },
+    { "TlsGetValue", "u", NULL },
+    { "TlsSetValue", "uu", NULL },
+    { "FlsAlloc", "p", (void *)k32_FlsAlloc32 },
+    { "FlsFree", "u", NULL },
+    { "FlsGetValue", "u", NULL },
+    { "FlsSetValue", "uu", NULL },
+    { "CryptAcquireContextW", "oppuu", NULL },
+    { "CryptReleaseContext", "hu", NULL },
+    { "GetUserNameW", "pp", NULL },
+    { "GetUserNameA", "pp", NULL },
+    { "CombineRgn", "hhhi", NULL },
+    { "CreateRectRgn", "iiii", NULL },
+    { "DuplicateHandle", "hhhouuu", NULL },
+    { "FormatMessageW", "upuupup", (void *)k32_FormatMessage32W },
+    { "OpenProcess", "uuu", NULL },
+    { "_wcslwr", "p", NULL },
+    { "_wcsupr", "p", NULL },
+    { "OpenClipboard", "h", NULL },
+    { "CloseClipboard", "", NULL },
+    { "EmptyClipboard", "", NULL },
+    { "GetClipboardData", "u", NULL },
+    { "SetClipboardData", "uh", NULL },
+    { "IsClipboardFormatAvailable", "u", NULL },
+    { "DrawFocusRect", "hp", NULL },
+    { "GetClassNameW", "hpi", NULL },
+    { "GetClassNameA", "hpi", NULL },
+    { "MapWindowPoints", "hhpu", NULL },
+    { "ScreenToClient", "hp", NULL },
+    { "ClientToScreen", "hp", NULL },
+    { "GetMessagePos", "", NULL },
+    { "GetMessageTime", "", NULL },
+    { "IsWindowEnabled", "h", NULL },
+    { "SystemParametersInfoW", "uupu", NULL },
+    { "SendMessageTimeoutW", "huuiuuo", NULL },
+    { "WaitForInputIdle", "hu", NULL },
+    { "PtInRect", "pii", (void *)u32_PtInRect },
+    { "MsgWaitForMultipleObjects", "upuuu", (void *)u32_MsgWaitForMultipleObjects },
+    { "SHGetSpecialFolderLocation", "hip", (void *)sh32_SHGetSpecialFolderLocation },
+    { "SHGetPathFromIDListW", "pp", (void *)sh32_SHGetPathFromIDListW },
+    { "ILFree", "p", (void *)sh32_ILFree },
+    { "SHBrowseForFolderW", "p", (void *)sh32_SHBrowseForFolder },
+    { "SHBrowseForFolderA", "p", (void *)sh32_SHBrowseForFolder },
+    { "GetOpenFileNameW", "p", (void *)cd32_GetFileName },
+    { "GetSaveFileNameW", "p", (void *)cd32_GetFileName },
+    { "GetOpenFileNameA", "p", (void *)cd32_GetFileName },
+    { "GetSaveFileNameA", "p", (void *)cd32_GetFileName },
+    { "CommDlgExtendedError", "", (void *)cd32_CommDlgExtendedError },
+    { "ImageList_Create", "iiuii", (void *)cc32_ImageList_Create },
+    { "ImageList_Destroy", "h", (void *)cc32_ImageList_Destroy },
+    { "ImageList_AddMasked", "hhu", (void *)cc32_ImageList_Add },
+    { "ImageList_Add", "hhh", (void *)cc32_ImageList_Add },
+    { "SetWindowRgn", "hhu", (void *)u32_SetWindowRgn },
+    { "OpenSCManagerW", "ppu", NULL },
+    { "OpenSCManagerA", "ppu", NULL },
+    { "OpenServiceW", "hpu", NULL },
+    { "OpenServiceA", "hpu", NULL },
+    { "CloseServiceHandle", "h", NULL },
+    { "QueryServiceStatus", "hp", NULL },
+    { "GetDIBits", "hhuuppu", NULL },
+    { "SetDIBits", "hhuuppu", NULL },
+    { "StretchDIBits", "hiiiiiiiippuu", NULL },
+    { "SetDIBitsToDevice", "hiiuuiiuuppu", NULL },
+    { "CreateDIBitmap", "hpuppu", NULL },
+    { "CreateCompatibleDC", "h", NULL },
+    { "CreateCompatibleBitmap", "hii", NULL },
+    { "DeleteDC", "h", NULL },
+    { "BitBlt", "hiiiihiiu", NULL },
+    { "StretchBlt", "hiiiihiiiiu", NULL },
+    { "SetStretchBltMode", "hi", NULL },
+    { "CreateFontW", "iiiiiuuuuuuuup", NULL },
+    { "CreateSolidBrush", "u", NULL },
+    { "CreatePen", "iiu", NULL },
+    { "Rectangle", "hiiii", NULL },
+    { "FillRect", "hph", NULL },
+    { "FrameRect", "hph", NULL },
+    { "GetStockObject", "i", NULL },
+    { "TextOutW", "hiipi", NULL },
+    { "ExtTextOutW", "hiiuppup", NULL },
+    { "DrawTextW", "hpipu", NULL },
+    { "DrawTextA", "hpipu", NULL },
+    { "GetTextExtentPoint32W", "hpip", NULL },
+    { "GetTextExtentPointW", "hpip", NULL },
+    { "GetTextMetricsW", "hp", NULL },
+    { "GetObjectW", "hip", (void *)g32_GetObject },
+    { "GetObjectA", "hip", (void *)g32_GetObject },
+    { "DestroyIcon", "h", NULL },
+    { "DestroyCursor", "h", NULL },
+    { "CLSIDFromString", "pp", NULL },
+    { "IIDFromString", "pp", NULL },
+    { "StringFromGUID2", "ppi", NULL },
+    { "SetClassLongW", "hii", NULL },
+    { "SetClassLongA", "hii", NULL },
+    { "GetClassLongW", "hi", NULL },
+    { "GetClassLongA", "hi", NULL },
+    { "FindWindowExW", "hhpp", NULL },
+    { "FindWindowExA", "hhpp", NULL },
+    { "FindWindowW", "pp", NULL },
+    { "FindWindowA", "pp", NULL },
+    { "GetLastActivePopup", "h", NULL },
+    { "CreatePopupMenu", "", NULL },
+    { "CreateMenu", "", NULL },
+    { "DestroyMenu", "h", NULL },
+    { "AppendMenuW", "huup", NULL },
+    { "AppendMenuA", "huup", NULL },
+    { "TrackPopupMenu", "huiiihp", NULL },
+    { "TrackPopupMenuEx", "huiihp", NULL },
+    { "GetSystemMenu", "hu", NULL },
+    { "EnableMenuItem", "huu", NULL },
+    { "DeleteMenu", "huu", NULL },
+    { "RemoveMenu", "huu", NULL },
+    { "SetWindowsHookExW", "ipmu", NULL },
+    { "SetWindowsHookExA", "ipmu", NULL },
+    { "UnhookWindowsHookEx", "h", NULL },
+    { "CallNextHookEx", "hiui", NULL },
+    { "ExitWindowsEx", "uu", NULL },
+    { "RegisterClassW", "p", (void *)u32_RegisterClassW },
+    { "RegisterClassA", "p", (void *)u32_RegisterClassA },
+    { "RegisterClassExW", "p", (void *)u32_RegisterClassExW },
+    { "RegisterClassExA", "p", (void *)u32_RegisterClassExA },
+    { "GetClassInfoW", "hpp", (void *)u32_GetClassInfoW },
+    { "GetClassInfoA", "hpp", (void *)u32_GetClassInfoA },
+    { "GetClassInfoExW", "hpp", (void *)u32_GetClassInfoExW },
+    { "GetClassInfoExA", "hpp", (void *)u32_GetClassInfoExA },
+    { "UnregisterClassW", "pm", NULL },
+    { "UnregisterClassA", "pm", NULL },
+    { "CallWindowProcW", "uhuui", (void *)u32_CallWindowProc },
+    { "CallWindowProcA", "uhuui", (void *)u32_CallWindowProc },
+    { "DefWindowProcW", "huui", NULL },
+    { "DefWindowProcA", "huui", NULL },
+    { "DefDlgProcW", "huui", NULL },
+    { "DefDlgProcA", "huui", NULL },
+    { "CreateWindowExW", "uppuiiiihhmp", NULL },
+    { "CreateWindowExA", "uppuiiiihhmp", NULL },
+    { "GetMessageW", "phuu", (void *)u32_GetMessage },
+    { "GetMessageA", "phuu", (void *)u32_GetMessage },
+    { "PeekMessageW", "phuuu", (void *)u32_PeekMessage },
+    { "PeekMessageA", "phuuu", (void *)u32_PeekMessage },
+    { "DispatchMessageW", "p", (void *)u32_DispatchMessage },
+    { "DispatchMessageA", "p", (void *)u32_DispatchMessage },
+    { "TranslateMessage", "p", (void *)u32_TranslateMessage },
+    { "IsDialogMessageW", "hp", (void *)u32_IsDialogMessage },
+    { "IsDialogMessageA", "hp", (void *)u32_IsDialogMessage },
+    { "IsDialogMessage", "hp", (void *)u32_IsDialogMessage },
+    { "BeginPaint", "hp", (void *)u32_BeginPaint },
+    { "EndPaint", "hp", (void *)u32_EndPaint },
     { "OpenThreadToken", "huuo", NULL },
     { "GetTokenInformation", "hipup", NULL },
     { "EqualSid", "pp", NULL },
@@ -472,6 +697,8 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetDiskFreeSpaceW", "ppppp", NULL },
     { "GetDiskFreeSpaceA", "ppppp", NULL },
     { "GetPrivateProfileStringW", "ppppup", NULL },
+    { "GetPrivateProfileIntW", "ppip", NULL },
+    { "GetPrivateProfileIntA", "ppip", NULL },
     { "WritePrivateProfileStringW", "pppp", NULL },
     { "GetFileTime", "hppp", NULL },
     { "SetFileAttributesW", "pu", NULL },
@@ -960,7 +1187,8 @@ static void *fn_of(const char *dll, const char *name)
 }
 
 typedef uint64_t (__attribute__((ms_abi)) *fn12)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
-                                                   uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+                                                   uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                   uint64_t, uint64_t);     /* up to 14 arguments (CreateFont) */
 
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars);
 static __thread uint8_t *cur_vars;   /* the calling thread's variables, for callbacks */
@@ -981,7 +1209,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
                 im->fn ? "32비트로 넘기는 법을 아직 모릅니다" : "winrun에 없는 함수입니다");
         exit(127);
     }
-    uint64_t a[12] = { 0 };
+    uint64_t a[14] = { 0 };
     struct { uint32_t len; uint32_t pad; uint64_t sd; uint32_t inherit; uint32_t pad2; } sa64[2];
     uint64_t out64[4] = { 0 };                          /* 'o': a HANDLE written back, 8 bytes in 64 bits, 4 in 32 */
     uint32_t *out32[4] = { 0 };
@@ -990,7 +1218,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
         a[0] = (uint64_t)(uintptr_t)(st + 1);
         n = 0;
     }
-    for (int k = 0; k < n && k < 12; k++) {
+    for (int k = 0; k < n && k < 14; k++) {
         uint32_t v = st[1 + k];
         switch (im->sig[k]) {
         case 'i': case 'h': a[k] = (uint64_t)(int64_t)(int32_t)v; break;
@@ -1021,7 +1249,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     if (w64_trace)
         fprintf(stderr, "[32] %s!%s(%x %x %x %x)\n", im->dll, im->name, n > 0 ? st[1] : 0, n > 1 ? st[2] : 0,
                 n > 2 ? st[3] : 0, n > 3 ? st[4] : 0);
-    uint64_t r = ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+    uint64_t r = ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
     for (int k = 0; k < nout; k++) *out32[k] = (uint32_t)out64[k];
     if (w64_trace) {
         if (im->fn == (void *)k32_GetProcAddress || im->fn == (void *)k32_LoadLibraryA)
@@ -2524,10 +2752,8 @@ WINAPI LONG_PTR user32_GetWindowLongPtrW(HANDLE hwnd, int i);
 static uint32_t W u32_SetWindowLong(uint64_t h, uint64_t i, uint64_t v)
 {
     int idx = (int)(uint32_t)i;
-    if (idx == -4) {
-        set_error(5);                                   /* ERROR_ACCESS_DENIED */
-        return 0;
-    }
+    if (idx == -4)                                      /* GWL_WNDPROC: subclassing */
+        return wp_to32((void *)user32_SetWindowLongPtrW(h32(h), -4, (LONG_PTR)wp_to64((uint32_t)v)));
     LONG_PTR dv = (LONG_PTR)(int32_t)v;
     if (idx >= 0 && gui_dialog_long((HANDLE)(intptr_t)(int32_t)h, idx, 1, &dv, 1)) return (uint32_t)dv;
     return (uint32_t)user32_SetWindowLongPtrW((HANDLE)(intptr_t)(int32_t)h, idx, (LONG_PTR)(int32_t)v);
@@ -2536,6 +2762,7 @@ static uint32_t W u32_SetWindowLong(uint64_t h, uint64_t i, uint64_t v)
 static uint32_t W u32_GetWindowLong(uint64_t h, uint64_t i)
 {
     LONG_PTR dv = 0;
+    if ((int)(uint32_t)i == -4) return wp_to32((void *)user32_GetWindowLongPtrW(h32(h), -4));
     if ((int)(uint32_t)i >= 0 && gui_dialog_long((HANDLE)(intptr_t)(int32_t)h, (int)(uint32_t)i, 1, &dv, 0))
         return (uint32_t)dv;
     return (uint32_t)user32_GetWindowLongPtrW((HANDLE)(intptr_t)(int32_t)h, (int)(uint32_t)i);
@@ -3343,4 +3570,829 @@ static uint32_t W a32_FreeSid(uint64_t sid)
 {
     h32_free((void *)(uintptr_t)(uint32_t)sid);
     return 0;
+}
+
+/* ---- 32-bit window procedures ----
+ *
+ * winrun's window code calls a window procedure as a 64-bit function.  A
+ * 32-bit program's procedure gets a small 64-bit thunk that calls it with
+ * call32 (wndproc32_bridge); a 64-bit procedure handed to the program
+ * (GetClassInfo, GetWindowLong) gets a 32-bit stub that calls it, so the
+ * program can call it or give it back.  Messages whose parameters are
+ * structures winrun made above 4 GiB are converted (CREATESTRUCT) or get
+ * the default handling. */
+
+WINAPI LRESULT user32_DefWindowProcW(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+WINAPI LRESULT user32_CallWindowProcW(void *proc, HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+WINAPI uint16_t user32_RegisterClassExW(const void *wc);
+WINAPI uint16_t user32_RegisterClassExA(const void *wc);
+WINAPI BOOL user32_GetClassInfoExW(HANDLE inst, const WCHAR *name, void *out);
+WINAPI BOOL user32_GetClassInfoExA(HANDLE inst, const char *name, void *out);
+WINAPI LONG_PTR user32_SetWindowLongPtrW(HANDLE hwnd, int i, LONG_PTR v);
+WINAPI BOOL user32_GetMessageW(MSG *m, HANDLE hwnd, UINT lo, UINT hi);
+WINAPI BOOL user32_PeekMessageW(MSG *m, HANDLE hwnd, UINT lo, UINT hi, UINT flags);
+WINAPI LRESULT user32_DispatchMessageW(const MSG *m);
+WINAPI BOOL user32_TranslateMessage(const MSG *m);
+WINAPI BOOL user32_IsDialogMessageW(HANDLE dlg, MSG *m);
+WINAPI HANDLE user32_BeginPaint(HANDLE hwnd, PAINTSTRUCT *ps);
+WINAPI BOOL user32_EndPaint(HANDLE hwnd, const PAINTSTRUCT *ps);
+
+struct wcx64 {                          /* WNDCLASSEXW as winrun's window code has it */
+    UINT cbSize, style;
+    void *proc;
+    int cls_extra, wnd_extra;
+    HANDLE inst, icon, cursor, brush;
+    const void *menu, *name;
+    HANDLE icon_sm;
+};
+
+#define MAX_WP32 256
+#define WP32_THUNK 64
+static struct { uint32_t p32; uint8_t *thunk; } wp32[MAX_WP32];
+static int nwp32;
+static uint8_t *wp32_code;
+static pthread_mutex_t wp32_lock = PTHREAD_MUTEX_INITIALIZER;
+static const char wp64_name[] = "(창 함수)";     /* the import entry of a 64-bit procedure's stub */
+
+static intptr_t W wndproc32_bridge(uint64_t p, HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+static WCHAR *low_wstr(const WCHAR *s)
+{
+    if (!s || (uintptr_t)s < 0x10000 || !((uintptr_t)s >> 32)) return (WCHAR *)s;
+    size_t n = 0;
+    while (s[n]) n++;
+    WCHAR *d = h32_alloc(2 * (n + 1), 0);
+    if (d) memcpy(d, s, 2 * (n + 1));
+    return d;
+}
+
+static void free_low(const void *orig, void *copy)
+{
+    if (copy && copy != orig) h32_free(copy);
+}
+
+static intptr_t W wndproc32_bridge(uint64_t p, HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if ((uint64_t)(uintptr_t)hwnd >> 32) return user32_DefWindowProcW(hwnd, msg, wp, lp);
+    uint32_t args[4] = { (uint32_t)(uintptr_t)hwnd, msg, (uint32_t)wp, (uint32_t)lp };
+    uint32_t *cs = NULL;
+    WCHAR *name = NULL, *cls = NULL;
+    const uint8_t *c64 = (const uint8_t *)(uintptr_t)lp;
+    int high = (uint64_t)lp >> 32 && (int64_t)lp > 0;
+    if ((msg == 0x0001 || msg == 0x0081) && high) {    /* WM_CREATE, WM_NCCREATE: CREATESTRUCTW */
+        cs = h32_alloc(48, 1);
+        if (!cs) return msg == 0x0081 ? 0 : -1;
+        const WCHAR *n64 = *(const WCHAR *const *)(c64 + 56), *k64 = *(const WCHAR *const *)(c64 + 64);
+        name = low_wstr(n64);
+        cls = low_wstr(k64);
+        cs[0] = (uint32_t)*(const uint64_t *)c64;                 /* lpCreateParams */
+        cs[1] = (uint32_t)*(const uint64_t *)(c64 + 8);           /* hInstance */
+        cs[2] = (uint32_t)*(const uint64_t *)(c64 + 16);          /* hMenu */
+        cs[3] = (uint32_t)*(const uint64_t *)(c64 + 24);          /* hwndParent */
+        memcpy(cs + 4, c64 + 32, 20);                             /* cy, cx, y, x, style */
+        cs[9] = (uint32_t)(uintptr_t)name;
+        cs[10] = (uint32_t)(uintptr_t)cls;
+        cs[11] = *(const uint32_t *)(c64 + 72);                   /* dwExStyle */
+        args[3] = (uint32_t)(uintptr_t)cs;
+    } else if ((uint64_t)wp >> 32 || (int64_t)lp > 0xffffffffll || (int64_t)lp < -0x80000000ll) {
+        return user32_DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    intptr_t r = (intptr_t)(int32_t)call32((uint32_t)p, args, 4);
+    if (cs) {
+        free_low(*(const WCHAR *const *)(c64 + 56), name);
+        free_low(*(const WCHAR *const *)(c64 + 64), cls);
+        h32_free(cs);
+    }
+    return r;
+}
+
+/* The 64-bit procedure for a 32-bit one: its thunk, made once.
+ *   sub rsp,56; mov [rsp+32],r9; mov r9,r8; mov r8,rdx; mov rdx,rcx;
+ *   mov rcx,p; mov rax,bridge; call rax; add rsp,56; ret */
+static void *wp_to64(uint32_t p)
+{
+    if (!p) return NULL;
+    uint32_t s = p - (uint32_t)(uintptr_t)(low + LOW_STUB);
+    if (p >= (uint32_t)(uintptr_t)(low + LOW_STUB) && !(s % 16)) {
+        int i = (int)(s / 16);
+        pthread_mutex_lock(&imports_lock);
+        void *fn = i < nimports && imports[i].name == wp64_name ? imports[i].fn : NULL;
+        pthread_mutex_unlock(&imports_lock);
+        if (fn) return fn;
+    }
+    pthread_mutex_lock(&wp32_lock);
+    for (int i = 0; i < nwp32; i++)
+        if (wp32[i].p32 == p) {
+            pthread_mutex_unlock(&wp32_lock);
+            return wp32[i].thunk;
+        }
+    if (!wp32_code) {
+        void *m = mmap(NULL, MAX_WP32 * WP32_THUNK, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        wp32_code = m == MAP_FAILED ? NULL : m;
+    }
+    if (!wp32_code || nwp32 >= MAX_WP32) {
+        pthread_mutex_unlock(&wp32_lock);
+        w64_die("32비트 창 함수가 너무 많습니다", "too many 32-bit window procedures");
+    }
+    uint8_t *t = wp32_code + WP32_THUNK * nwp32, *q = t;
+    static const uint8_t head[] = { 0x48, 0x83, 0xec, 0x38, 0x4c, 0x89, 0x4c, 0x24, 0x20, 0x4d, 0x89, 0xc1,
+                                    0x49, 0x89, 0xd0, 0x48, 0x89, 0xca, 0x48, 0xb9 };
+    memcpy(q, head, sizeof head);
+    q += sizeof head;
+    uint64_t v = p;
+    memcpy(q, &v, 8);
+    q += 8;
+    *q++ = 0x48;
+    *q++ = 0xb8;
+    v = (uint64_t)(uintptr_t)wndproc32_bridge;
+    memcpy(q, &v, 8);
+    q += 8;
+    static const uint8_t tail[] = { 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x38, 0xc3 };
+    memcpy(q, tail, sizeof tail);
+    wp32[nwp32].p32 = p;
+    wp32[nwp32].thunk = t;
+    __atomic_store_n(&nwp32, nwp32 + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&wp32_lock);
+    return t;
+}
+
+/* The 32-bit procedure for a 64-bit one: the program's own back, or a stub */
+static uint32_t wp_to32(void *f)
+{
+    if (!f) return 0;
+    int n = __atomic_load_n(&nwp32, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (wp32[i].thunk == f) return wp32[i].p32;
+    pthread_mutex_lock(&imports_lock);
+    for (int i = 0; i < nimports; i++)
+        if (imports[i].name == wp64_name && imports[i].fn == f) {
+            pthread_mutex_unlock(&imports_lock);
+            return stub(i);
+        }
+    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+        pthread_mutex_unlock(&imports_lock);
+        return 0;
+    }
+    imports[nimports] = (struct import32){ "user32.dll", wp64_name, f, "huui", 0 };
+    uint32_t at = stub(nimports);
+    __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&imports_lock);
+    return at;
+}
+
+
+/* WNDCLASS(EX) in 32 bits: [cbSize,] style, proc, extra, extra, inst, icon, cursor, brush, menu, name[, icon_sm] */
+static uint32_t register_class32(const uint32_t *w, int ex, int wide)
+{
+    if (!w) { set_error(87); return 0; }
+    const uint32_t *f = ex ? w + 1 : w;
+    struct wcx64 c = { sizeof c, f[0], wp_to64(f[1]), (int)f[2], (int)f[3], h32(f[4] == image32 ? 0 : f[4]),
+                       h32(f[5]), h32(f[6]), h32(f[7]), (const void *)(uintptr_t)f[8], (const void *)(uintptr_t)f[9],
+                       ex ? h32(f[10]) : NULL };
+    return wide ? user32_RegisterClassExW(&c) : user32_RegisterClassExA(&c);
+}
+
+static uint32_t W u32_RegisterClassW(uint64_t w) { return register_class32((const uint32_t *)(uintptr_t)(uint32_t)w, 0, 1); }
+static uint32_t W u32_RegisterClassA(uint64_t w) { return register_class32((const uint32_t *)(uintptr_t)(uint32_t)w, 0, 0); }
+static uint32_t W u32_RegisterClassExW(uint64_t w) { return register_class32((const uint32_t *)(uintptr_t)(uint32_t)w, 1, 1); }
+static uint32_t W u32_RegisterClassExA(uint64_t w) { return register_class32((const uint32_t *)(uintptr_t)(uint32_t)w, 1, 0); }
+
+static uint32_t class_info32(uint64_t inst, uint64_t name, uint64_t out, int ex, int wide)
+{
+    struct wcx64 c;
+    memset(&c, 0, sizeof c);
+    c.cbSize = sizeof c;
+    BOOL ok = wide ? user32_GetClassInfoExW(h32(inst), (const WCHAR *)(uintptr_t)(uint32_t)name, &c)
+                   : user32_GetClassInfoExA(h32(inst), (const char *)(uintptr_t)(uint32_t)name, &c);
+    uint32_t *w = (uint32_t *)(uintptr_t)(uint32_t)out;
+    if (!ok || !w) return 0;
+    uint32_t *f = ex ? w + 1 : w;
+    f[0] = c.style;
+    f[1] = wp_to32(c.proc);
+    f[2] = (uint32_t)c.cls_extra;
+    f[3] = (uint32_t)c.wnd_extra;
+    f[4] = c.inst ? (uint32_t)(uintptr_t)c.inst : (uint32_t)inst;
+    f[5] = (uint32_t)(uintptr_t)c.icon;
+    f[6] = (uint32_t)(uintptr_t)c.cursor;
+    f[7] = (uint32_t)(uintptr_t)c.brush;
+    f[8] = 0;                                           /* menu name */
+    f[9] = (uint32_t)name;                              /* the name asked for */
+    if (ex) f[10] = (uint32_t)(uintptr_t)c.icon_sm;
+    return 1;
+}
+
+static uint32_t W u32_GetClassInfoW(uint64_t i, uint64_t n, uint64_t o) { return class_info32(i, n, o, 0, 1); }
+static uint32_t W u32_GetClassInfoA(uint64_t i, uint64_t n, uint64_t o) { return class_info32(i, n, o, 0, 0); }
+static uint32_t W u32_GetClassInfoExW(uint64_t i, uint64_t n, uint64_t o) { return class_info32(i, n, o, 1, 1); }
+static uint32_t W u32_GetClassInfoExA(uint64_t i, uint64_t n, uint64_t o) { return class_info32(i, n, o, 1, 0); }
+
+static uint32_t W u32_CallWindowProc(uint64_t proc, uint64_t h, uint64_t msg, uint64_t wp, uint64_t lp)
+{
+    void *f = wp_to64((uint32_t)proc);
+    if (!f) return 0;
+    return (uint32_t)user32_CallWindowProcW(f, h32(h), (UINT)msg, (WPARAM)(uint32_t)wp, (LPARAM)(int32_t)lp);
+}
+
+/* MSG in 32 bits: hwnd, message, wParam, lParam, time, pt (28 bytes) */
+static void msg_to32(const MSG *m, uint32_t *o)
+{
+    o[0] = (uint32_t)(uintptr_t)m->hwnd;
+    o[1] = m->message;
+    o[2] = (uint32_t)m->wParam;
+    o[3] = (uint32_t)m->lParam;
+    o[4] = m->time;
+    o[5] = (uint32_t)m->pt.x;
+    o[6] = (uint32_t)m->pt.y;
+}
+
+static void msg_to64(const uint32_t *o, MSG *m)
+{
+    memset(m, 0, sizeof *m);
+    m->hwnd = h32(o[0]);
+    m->message = o[1];
+    m->wParam = o[2];
+    m->lParam = (LPARAM)(int32_t)o[3];
+    m->time = o[4];
+    m->pt.x = (int32_t)o[5];
+    m->pt.y = (int32_t)o[6];
+}
+
+static uint32_t W u32_GetMessage(uint64_t m, uint64_t h, uint64_t lo, uint64_t hi)
+{
+    MSG x;
+    BOOL r = user32_GetMessageW(&x, h32(h), (UINT)lo, (UINT)hi);
+    if (r != -1 && (uint32_t)m) msg_to32(&x, (uint32_t *)(uintptr_t)(uint32_t)m);
+    return (uint32_t)r;
+}
+
+static uint32_t W u32_PeekMessage(uint64_t m, uint64_t h, uint64_t lo, uint64_t hi, uint64_t flags)
+{
+    MSG x;
+    BOOL r = user32_PeekMessageW(&x, h32(h), (UINT)lo, (UINT)hi, (UINT)flags);
+    if (r && (uint32_t)m) msg_to32(&x, (uint32_t *)(uintptr_t)(uint32_t)m);
+    return (uint32_t)r;
+}
+
+static uint32_t W u32_DispatchMessage(uint64_t m)
+{
+    if (!(uint32_t)m) return 0;
+    MSG x;
+    msg_to64((const uint32_t *)(uintptr_t)(uint32_t)m, &x);
+    return (uint32_t)user32_DispatchMessageW(&x);
+}
+
+static uint32_t W u32_TranslateMessage(uint64_t m)
+{
+    if (!(uint32_t)m) return 0;
+    MSG x;
+    msg_to64((const uint32_t *)(uintptr_t)(uint32_t)m, &x);
+    return (uint32_t)user32_TranslateMessage(&x);
+}
+
+static uint32_t W u32_IsDialogMessage(uint64_t d, uint64_t m)
+{
+    if (!(uint32_t)m) return 0;
+    MSG x;
+    msg_to64((const uint32_t *)(uintptr_t)(uint32_t)m, &x);
+    return (uint32_t)user32_IsDialogMessageW(h32(d), &x);
+}
+
+/* PAINTSTRUCT in 32 bits: hdc, fErase, rcPaint, fRestore, fIncUpdate, reserved (64 bytes) */
+static uint32_t W u32_BeginPaint(uint64_t h, uint64_t ps)
+{
+    PAINTSTRUCT p;
+    memset(&p, 0, sizeof p);
+    HANDLE dc = user32_BeginPaint(h32(h), &p);
+    uint32_t *o = (uint32_t *)(uintptr_t)(uint32_t)ps;
+    if (o) {
+        memset(o, 0, 64);
+        o[0] = (uint32_t)(uintptr_t)p.hdc;
+        o[1] = (uint32_t)p.fErase;
+        memcpy(o + 2, &p.rcPaint, 16);
+        o[6] = (uint32_t)p.fRestore;
+        o[7] = (uint32_t)p.fIncUpdate;
+    }
+    return (uint32_t)(uintptr_t)dc;
+}
+
+static uint32_t W u32_EndPaint(uint64_t h, uint64_t ps)
+{
+    const uint32_t *o = (const uint32_t *)(uintptr_t)(uint32_t)ps;
+    PAINTSTRUCT p;
+    memset(&p, 0, sizeof p);
+    if (o) {
+        p.hdc = h32(o[0]);
+        p.fErase = (BOOL)o[1];
+        memcpy(&p.rcPaint, o + 2, 16);
+    }
+    return (uint32_t)user32_EndPaint(h32(h), &p);
+}
+
+WINAPI int gdi32_GetObjectW(HANDLE h, int size, void *out);
+
+/* GetObject: a BITMAP holds a pointer (bmBits), so it is 24 bytes in 32
+ * bits and 32 in 64; the other objects (LOGFONT, LOGPEN, LOGBRUSH) are
+ * the same in both. */
+static uint32_t W g32_GetObject(uint64_t h, uint64_t cb, uint64_t out)
+{
+    uint8_t tmp[128];
+    int n = gdi32_GetObjectW(h32(h), sizeof tmp, tmp);
+    if (n <= 0) return 0;
+    int bitmap = n == 32;
+    int want = bitmap ? 24 : n;
+    uint8_t *o = (uint8_t *)(uintptr_t)(uint32_t)out;
+    if (!o) return (uint32_t)want;
+    if (bitmap) {
+        uint32_t bits = (uint32_t)*(uint64_t *)(tmp + 24);
+        memmove(tmp + 20, &bits, 4);
+    }
+    int c = (int)(uint32_t)cb < want ? (int)(uint32_t)cb : want;
+    memcpy(o, tmp, (size_t)c);
+    return (uint32_t)c;
+}
+
+/* ---- more user32, kernel32 and shell32 for 32-bit programs ---- */
+
+WINAPI BOOL user32_PtInRect(const RECT *r, POINT p);
+WINAPI DWORD user32_MsgWaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms, DWORD mask);
+WINAPI DWORD k32_FormatMessageW(DWORD flags, const void *src, DWORD id, DWORD lang, WCHAR *buf, DWORD size, void *args);
+WINAPI LONG shell32_SHGetFolderPathA(HANDLE hwnd, int csidl, HANDLE token, DWORD flags, char *out);
+
+/* PtInRect takes the POINT by value: two 32-bit words on the stack */
+static uint32_t W u32_PtInRect(uint64_t r, uint64_t x, uint64_t y)
+{
+    if (!(uint32_t)r) return 0;
+    POINT p = { (LONG)(int32_t)x, (LONG)(int32_t)y };
+    return (uint32_t)user32_PtInRect((const RECT *)(uintptr_t)(uint32_t)r, p);
+}
+
+/* handles arrays: 32-bit handles widened */
+static uint32_t W u32_MsgWaitForMultipleObjects(uint64_t n, uint64_t hs, uint64_t all, uint64_t ms, uint64_t mask)
+{
+    HANDLE h[64];
+    uint32_t c = (uint32_t)n;
+    if (c > 64) { set_error(87); return 0xffffffffu; }
+    const uint32_t *in = (const uint32_t *)(uintptr_t)(uint32_t)hs;
+    for (uint32_t i = 0; i < c; i++) h[i] = h32(in[i]);
+    return user32_MsgWaitForMultipleObjects(c, h, (BOOL)all, (DWORD)ms, (DWORD)mask);
+}
+
+/* FormatMessage: with FORMAT_MESSAGE_ALLOCATE_BUFFER the text goes in
+ * memory below 4 GiB, which LocalFree frees */
+static uint32_t W k32_FormatMessage32W(uint64_t flags, uint64_t src, uint64_t id, uint64_t lang, uint64_t buf,
+                                       uint64_t size, uint64_t args)
+{
+    DWORD f = (DWORD)flags | 0x200;                     /* inserts are not filled in (32-bit va_list) */
+    if (!(f & 0x100))
+        return k32_FormatMessageW(f, (const void *)(uintptr_t)(uint32_t)src, (DWORD)id, (DWORD)lang,
+                                  (WCHAR *)(uintptr_t)(uint32_t)buf, (DWORD)size, NULL);
+    WCHAR *t = NULL;
+    DWORD n = k32_FormatMessageW(f, (const void *)(uintptr_t)(uint32_t)src, (DWORD)id, (DWORD)lang, (WCHAR *)&t,
+                                 (DWORD)size, NULL);
+    uint32_t *out = (uint32_t *)(uintptr_t)(uint32_t)buf;
+    if (!n || !t || !out) return 0;
+    WCHAR *low32 = h32_alloc(2 * ((size_t)n + 1), 0);
+    if (!low32) { set_error(8); return 0; }
+    memcpy(low32, t, 2 * ((size_t)n + 1));
+    void *lf = w64_export_fn("kernel32", "LocalFree");  /* the 64-bit LocalAlloc's text */
+    if (lf) ((uint64_t (W *)(uint64_t))lf)((uint64_t)(uintptr_t)t);
+    *out = (uint32_t)(uintptr_t)low32;
+    return n;
+}
+
+/* Item lists (PIDLs) for folders: one item holding the folder's path
+ * ("Ditto" then UTF-16), then the empty item that ends a list. */
+static const uint8_t pidl_tag[6] = { 'D', 'i', 't', 't', 'o', 0 };
+
+static uint32_t make_pidl(const WCHAR *path)
+{
+    size_t n = 0;
+    while (path[n]) n++;
+    size_t cb = 2 + sizeof pidl_tag + 2 * (n + 1);
+    if (cb > 0xfff0) return 0;
+    uint8_t *p = h32_alloc(cb + 2, 1);
+    if (!p) return 0;
+    uint16_t c = (uint16_t)cb;
+    memcpy(p, &c, 2);
+    memcpy(p + 2, pidl_tag, sizeof pidl_tag);
+    memcpy(p + 2 + sizeof pidl_tag, path, 2 * (n + 1));
+    return (uint32_t)(uintptr_t)p;                      /* the zero terminator item follows */
+}
+
+static uint32_t W sh32_SHGetSpecialFolderLocation(uint64_t hwnd, uint64_t csidl, uint64_t out)
+{
+    uint32_t *o = (uint32_t *)(uintptr_t)(uint32_t)out;
+    if (!o) return 0x80070057u;
+    *o = 0;
+    char path[300];
+    WCHAR w[300];
+    if (shell32_SHGetFolderPathA(NULL, (int)(uint32_t)csidl & 0xff, NULL, 0, path)) return 0x80070057u;
+    size_t i = 0;
+    for (; path[i] && i < 299; i++) w[i] = (WCHAR)(unsigned char)path[i];
+    w[i] = 0;
+    *o = make_pidl(w);
+    return *o ? 0 : 0x8007000eu;                         /* E_OUTOFMEMORY */
+}
+
+static uint32_t W sh32_SHGetPathFromIDListW(uint64_t pidl, uint64_t buf)
+{
+    const uint8_t *p = (const uint8_t *)(uintptr_t)(uint32_t)pidl;
+    WCHAR *b = (WCHAR *)(uintptr_t)(uint32_t)buf;
+    if (!p || !b) return 0;
+    uint16_t cb;
+    memcpy(&cb, p, 2);
+    if (cb < 2 + sizeof pidl_tag + 2 || memcmp(p + 2, pidl_tag, sizeof pidl_tag)) {
+        b[0] = 0;
+        return 0;
+    }
+    size_t n = (cb - 2 - sizeof pidl_tag) / 2;
+    if (n > 260) n = 260;
+    memcpy(b, p + 2 + sizeof pidl_tag, 2 * n);
+    b[n - 1] = 0;
+    return 1;
+}
+
+static uint32_t W sh32_ILFree(uint64_t pidl)
+{
+    h32_free((void *)(uintptr_t)(uint32_t)pidl);
+    return 0;
+}
+
+/* Choosing a folder or file in a box of the shell's own: there is none
+ * yet, so the user is taken to have cancelled, and the program keeps
+ * the folder it proposed. */
+static uint32_t W sh32_SHBrowseForFolder(uint64_t bi) { return 0; }
+static uint32_t W cd32_GetFileName(uint64_t ofn) { return 0; }
+static uint32_t W cd32_CommDlgExtendedError(void) { return 0; }
+
+/* Image lists: handles that take images and draw nothing yet */
+static uint32_t image_list_next = 0x7500;
+static uint32_t W cc32_ImageList_Create(uint64_t cx, uint64_t cy, uint64_t flags, uint64_t n, uint64_t grow)
+{
+    return __atomic_fetch_add(&image_list_next, 1, __ATOMIC_RELAXED);
+}
+static uint32_t W cc32_ImageList_Destroy(uint64_t h) { return h != 0; }
+static uint32_t W cc32_ImageList_Add(uint64_t h, uint64_t bmp, uint64_t mask) { return 0; }
+
+/* A window's shape: windows here are rectangles; the region is the system's now, so it is deleted */
+WINAPI BOOL gdi32_DeleteObject(HANDLE h);
+static uint32_t W u32_SetWindowRgn(uint64_t hwnd, uint64_t rgn, uint64_t redraw)
+{
+    if ((uint32_t)rgn) gdi32_DeleteObject(h32(rgn));
+    return 1;
+}
+
+/* FlsAlloc's callback would be a 32-bit function called by winrun's
+ * thread exit: the slot is made without it (fiber data is freed with
+ * the process). */
+WINAPI DWORD k32_FlsAlloc(void *cb);
+static uint32_t W k32_FlsAlloc32(uint64_t cb) { return k32_FlsAlloc(NULL); }
+
+/* The environment block, copied below 4 GiB: "NAME=value" strings, each
+ * ended by a zero, and a zero after the last.  The A form is UTF-8
+ * (winrun's ANSI code page). */
+WINAPI WCHAR *k32_GetEnvironmentStringsW(void);
+WINAPI BOOL k32_FreeEnvironmentStringsW(void *p);
+WINAPI int k32_LCMapStringW(DWORD lcid, DWORD flags, const WCHAR *s, int n, WCHAR *out, int cap);
+WINAPI BOOL k32_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *out);
+
+static uint32_t W k32_GetEnvironmentStrings32W(void)
+{
+    WCHAR *e = k32_GetEnvironmentStringsW();
+    if (!e) return 0;
+    size_t n = 0;
+    while (e[n] || e[n + 1]) n++;
+    n += 2;
+    WCHAR *d = h32_alloc(2 * n, 0);
+    if (d) memcpy(d, e, 2 * n);
+    k32_FreeEnvironmentStringsW(e);
+    return (uint32_t)(uintptr_t)d;
+}
+
+static uint32_t W k32_GetEnvironmentStrings32A(void)
+{
+    WCHAR *e = k32_GetEnvironmentStringsW();
+    if (!e) return 0;
+    size_t cap = 4096, len = 0;
+    char *d = h32_alloc(cap, 0);
+    for (const WCHAR *p = e; d && *p;) {
+        size_t k = 0;
+        while (p[k]) k++;
+        char *u = w2u(p, (int)k);
+        size_t ul = u ? strlen(u) : 0;
+        if (len + ul + 2 > cap) {
+            while (len + ul + 2 > cap) cap *= 2;
+            char *g = h32_realloc(d, cap);
+            if (!g) { h32_free(d); d = NULL; free(u); break; }
+            d = g;
+        }
+        if (u) memcpy(d + len, u, ul);
+        len += ul;
+        d[len++] = 0;
+        free(u);
+        p += k + 1;
+    }
+    if (d) d[len] = 0;
+    k32_FreeEnvironmentStringsW(e);
+    return (uint32_t)(uintptr_t)d;
+}
+
+static uint32_t W k32_FreeEnvironmentStrings32(uint64_t p)
+{
+    h32_free((void *)(uintptr_t)(uint32_t)p);
+    return 1;
+}
+
+/* LCMapStringA, GetStringTypeA: byte by byte through the W forms */
+static uint32_t W k32_LCMapString32A(uint64_t lcid, uint64_t flags, uint64_t src, uint64_t n, uint64_t out, uint64_t cap)
+{
+    const unsigned char *s = (const unsigned char *)(uintptr_t)(uint32_t)src;
+    int c = (int)(int32_t)n;
+    if (!s) return 0;
+    if (c < 0) c = (int)strlen((const char *)s) + 1;
+    WCHAR *w = malloc(2 * (size_t)(c + 1)), *o = malloc(2 * (size_t)(2 * c + 2));
+    if (!w || !o) { free(w); free(o); return 0; }
+    for (int i = 0; i < c; i++) w[i] = s[i];
+    int r = k32_LCMapStringW((DWORD)lcid, (DWORD)flags, w, c, o, 2 * c + 2);
+    char *d = (char *)(uintptr_t)(uint32_t)out;
+    int k = (int)(int32_t)cap;
+    if (r > 0 && d && k) {
+        if (r > k) { free(w); free(o); set_error(122); return 0; }
+        for (int i = 0; i < r; i++) d[i] = (char)(o[i] < 0x100 ? o[i] : '?');
+    }
+    free(w);
+    free(o);
+    return (uint32_t)r;
+}
+
+static uint32_t W k32_GetStringType32A(uint64_t lcid, uint64_t type, uint64_t src, uint64_t n, uint64_t out)
+{
+    const unsigned char *s = (const unsigned char *)(uintptr_t)(uint32_t)src;
+    int c = (int)(int32_t)n;
+    if (!s || !(uint32_t)out) return 0;
+    if (c < 0) c = (int)strlen((const char *)s) + 1;
+    WCHAR *w = malloc(2 * (size_t)(c + 1));
+    if (!w) return 0;
+    for (int i = 0; i < c; i++) w[i] = s[i];
+    BOOL r = k32_GetStringTypeW((DWORD)type, w, c, (WORD *)(uintptr_t)(uint32_t)out);
+    free(w);
+    return (uint32_t)r;
+}
+
+/* ---- security descriptors and access lists for 32-bit programs ----
+ *
+ * Ditto keeps no access lists on files: every file is the user's.  So
+ * the security of a file reads as empty (no owner, no access list, which
+ * Windows takes as access for everyone) and setting it changes nothing
+ * and succeeds.  SIDs as text are real, made below 4 GiB with LocalAlloc's
+ * allocator so LocalFree frees them. */
+
+static const struct { const char *abbr; const char *sid; } sid_abbr[] = {
+    { "WD", "S-1-1-0" }, { "CO", "S-1-3-0" }, { "SY", "S-1-5-18" }, { "LS", "S-1-5-19" }, { "NS", "S-1-5-20" },
+    { "BA", "S-1-5-32-544" }, { "BU", "S-1-5-32-545" }, { "BG", "S-1-5-32-546" }, { "PU", "S-1-5-32-547" },
+    { "AU", "S-1-5-11" }, { "IU", "S-1-5-4" }, { "AC", "S-1-15-2-1" },
+};
+
+static uint8_t *sid_parse(const WCHAR *w)
+{
+    char s[200];
+    size_t i = 0;
+    for (; w[i] && i < sizeof s - 1; i++) s[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    s[i] = 0;
+    for (size_t k = 0; k < sizeof sid_abbr / sizeof *sid_abbr; k++)
+        if (!strcmp(s, sid_abbr[k].abbr)) snprintf(s, sizeof s, "%s", sid_abbr[k].sid);
+    if ((s[0] != 'S' && s[0] != 's') || s[1] != '-') return NULL;
+    char *p = s + 2, *e;
+    unsigned long rev = strtoul(p, &e, 10);
+    if (e == p || *e != '-' || rev != 1) return NULL;
+    p = e + 1;
+    unsigned long long auth = strtoull(p, &e, 10);
+    if (e == p || auth >> 48) return NULL;
+    uint32_t sub[15];
+    int n = 0;
+    while (*e == '-' && n < 15) {
+        p = e + 1;
+        unsigned long long v = strtoull(p, &e, 10);
+        if (e == p || v > 0xffffffffull) return NULL;
+        sub[n++] = (uint32_t)v;
+    }
+    if (*e || !n) return NULL;
+    uint8_t *sid = h32_alloc(8 + 4 * (size_t)n, 1);
+    if (!sid) return NULL;
+    sid[0] = 1;
+    sid[1] = (uint8_t)n;
+    for (int k = 0; k < 6; k++) sid[2 + k] = (uint8_t)(auth >> (8 * (5 - k)));
+    memcpy(sid + 8, sub, 4 * (size_t)n);
+    return sid;
+}
+
+static uint32_t W a32_ConvertStringSidToSidW(uint64_t str, uint64_t out)
+{
+    uint32_t *o = (uint32_t *)(uintptr_t)(uint32_t)out;
+    const WCHAR *w = (const WCHAR *)(uintptr_t)(uint32_t)str;
+    if (!o || !w) { set_error(87); return 0; }
+    uint8_t *sid = sid_parse(w);
+    if (!sid) { set_error(1337); return 0; }             /* ERROR_INVALID_SID */
+    *o = (uint32_t)(uintptr_t)sid;
+    return 1;
+}
+
+static uint32_t W a32_ConvertSidToStringSidW(uint64_t sidp, uint64_t out)
+{
+    const uint8_t *sid = (const uint8_t *)(uintptr_t)(uint32_t)sidp;
+    uint32_t *o = (uint32_t *)(uintptr_t)(uint32_t)out;
+    if (!sid || !o || sid[0] != 1 || sid[1] > 15) { set_error(1337); return 0; }
+    char t[200];
+    uint64_t auth = 0;
+    for (int k = 0; k < 6; k++) auth = auth << 8 | sid[2 + k];
+    int len = snprintf(t, sizeof t, "S-1-%llu", (unsigned long long)auth);
+    for (int k = 0; k < sid[1]; k++) {
+        uint32_t v;
+        memcpy(&v, sid + 8 + 4 * k, 4);
+        len += snprintf(t + len, sizeof t - (size_t)len, "-%u", v);
+    }
+    WCHAR *w = h32_alloc(2 * ((size_t)len + 1), 0);
+    if (!w) { set_error(8); return 0; }
+    for (int k = 0; k <= len; k++) w[k] = (WCHAR)(unsigned char)t[k];
+    *o = (uint32_t)(uintptr_t)w;
+    return 1;
+}
+
+static uint32_t W a32_GetSidSubAuthority(uint64_t sid, uint64_t n)
+{
+    return (uint32_t)sid + 8 + 4 * (uint32_t)n;
+}
+
+static uint32_t W a32_GetSidSubAuthorityCount(uint64_t sid) { return (uint32_t)sid + 1; }
+
+static uint32_t W a32_LookupAccount(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g)
+{
+    set_error(1332);                                    /* ERROR_NONE_MAPPED */
+    return 0;
+}
+
+/* GetNamedSecurityInfo: every output empty, so there is nothing to free */
+static uint32_t W a32_GetNamedSecurityInfoW(uint64_t name, uint64_t type, uint64_t info, uint64_t owner,
+                                            uint64_t group, uint64_t dacl, uint64_t sacl, uint64_t sd)
+{
+    const uint64_t outs[5] = { owner, group, dacl, sacl, sd };
+    for (int k = 0; k < 5; k++)
+        if ((uint32_t)outs[k]) *(uint32_t *)(uintptr_t)(uint32_t)outs[k] = 0;
+    return 0;                                           /* ERROR_SUCCESS */
+}
+
+static uint32_t W a32_SetNamedSecurityInfoW(uint64_t name, uint64_t type, uint64_t info, uint64_t owner,
+                                            uint64_t group, uint64_t dacl, uint64_t sacl)
+{
+    return 0;
+}
+
+static uint32_t W a32_SetEntriesInAclW(uint64_t n, uint64_t entries, uint64_t old, uint64_t out)
+{
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
+    return 0;
+}
+
+static uint32_t W a32_BuildExplicitAccessWithNameW(uint64_t ea, uint64_t name, uint64_t perms, uint64_t mode,
+                                                   uint64_t inherit)
+{
+    return 0;
+}
+
+/* ---- SHFileOperationW for 32-bit programs ----
+ * SHFILEOPSTRUCTW, packed in 32 bits: hwnd 0, wFunc 4, pFrom 8, pTo 12,
+ * fFlags 16 (2 bytes), fAnyOperationsAborted 18, hNameMappings 22,
+ * lpszProgressTitle 26.  pFrom and pTo are lists of paths, each ended by
+ * a zero and the list by another.  Names with * or ? in their last part
+ * stand for every file that matches. */
+WINAPI BOOL k32_CopyFileW(const WCHAR *from, const WCHAR *to, BOOL fail);
+WINAPI BOOL k32_MoveFileExW(const WCHAR *from, const WCHAR *to, DWORD flags);
+WINAPI BOOL k32_DeleteFileW(const WCHAR *p);
+WINAPI BOOL k32_RemoveDirectoryW(const WCHAR *p);
+WINAPI BOOL k32_CreateDirectoryW(const WCHAR *p, void *sa);
+WINAPI DWORD k32_GetFileAttributesW(const WCHAR *p);
+WINAPI HANDLE k32_FindFirstFileW(const WCHAR *p, void *fd);
+WINAPI BOOL k32_FindNextFileW(HANDLE h, void *fd);
+WINAPI BOOL k32_FindClose(HANDLE h);
+
+#define FO_MOVE 1
+#define FO_COPY 2
+#define FO_DELETE 3
+#define FO_RENAME 4
+
+static size_t fo_wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+static WCHAR *wjoin(const WCHAR *dir, size_t dn, const WCHAR *name)
+{
+    size_t nn = fo_wlen(name);
+    WCHAR *r = malloc(2 * (dn + nn + 2));
+    if (!r) return NULL;
+    memcpy(r, dir, 2 * dn);
+    size_t k = dn;
+    if (k && r[k - 1] != '\\' && r[k - 1] != '/') r[k++] = '\\';
+    memcpy(r + k, name, 2 * (nn + 1));
+    return r;
+}
+
+static int fileop_one(int func, const WCHAR *from, const WCHAR *to);
+
+/* a directory's contents, copied or deleted, then the directory itself */
+static int fileop_tree(int func, const WCHAR *from, const WCHAR *to)
+{
+    if (func == FO_COPY && !k32_CreateDirectoryW(to, NULL) && k32_GetFileAttributesW(to) == 0xffffffffu) return 0;
+    WCHAR *pat = wjoin(from, fo_wlen(from), (const WCHAR[]){ '*', 0 });
+    if (!pat) return 0;
+    uint8_t fd[592];                                    /* WIN32_FIND_DATAW */
+    HANDLE h = k32_FindFirstFileW(pat, fd);
+    free(pat);
+    int ok = 1;
+    if (h != (HANDLE)(intptr_t)-1) {
+        do {
+            const WCHAR *n = (const WCHAR *)(fd + 44);
+            if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
+            WCHAR *f = wjoin(from, fo_wlen(from), n), *t = to ? wjoin(to, fo_wlen(to), n) : NULL;
+            if (!f || (to && !t) || !fileop_one(func, f, t)) ok = 0;
+            free(f);
+            free(t);
+        } while (k32_FindNextFileW(h, fd));
+        k32_FindClose(h);
+    }
+    if (func == FO_DELETE && ok) ok = k32_RemoveDirectoryW(from);
+    return ok;
+}
+
+static int fileop_one(int func, const WCHAR *from, const WCHAR *to)
+{
+    DWORD a = k32_GetFileAttributesW(from);
+    if (a == 0xffffffffu) return 0;
+    int dir = (a & 0x10) != 0;                          /* FILE_ATTRIBUTE_DIRECTORY */
+    switch (func) {
+    case FO_DELETE: return dir ? fileop_tree(FO_DELETE, from, NULL) : k32_DeleteFileW(from);
+    case FO_COPY: return dir ? fileop_tree(FO_COPY, from, to) : k32_CopyFileW(from, to, FALSE);
+    case FO_MOVE: case FO_RENAME:
+        if (k32_MoveFileExW(from, to, 3)) return 1;     /* REPLACE_EXISTING | COPY_ALLOWED */
+        return dir && fileop_tree(FO_COPY, from, to) && fileop_tree(FO_DELETE, from, NULL);
+    }
+    return 0;
+}
+
+/* from may end in a pattern; to is the folder the files go in (or, for
+ * one source, the new name, unless that is an existing folder) */
+static int fileop_entry(int func, const WCHAR *from, const WCHAR *to, int many)
+{
+    size_t n = fo_wlen(from), slash = 0;
+    for (size_t k = 0; k < n; k++)
+        if (from[k] == '\\' || from[k] == '/') slash = k + 1;
+    int wild = 0;
+    for (size_t k = slash; k < n; k++)
+        if (from[k] == '*' || from[k] == '?') wild = 1;
+    if (!wild) {
+        if (func == FO_DELETE) return fileop_one(func, from, NULL);
+        DWORD ta = k32_GetFileAttributesW(to);
+        if (many || (ta != 0xffffffffu && (ta & 0x10) && func != FO_RENAME)) {
+            WCHAR *t = wjoin(to, fo_wlen(to), from + slash);
+            int ok = t && fileop_one(func, from, t);
+            free(t);
+            return ok;
+        }
+        return fileop_one(func, from, to);
+    }
+    if (func != FO_DELETE && !k32_CreateDirectoryW(to, NULL) && k32_GetFileAttributesW(to) == 0xffffffffu) return 0;
+    uint8_t fd[592];
+    HANDLE h = k32_FindFirstFileW(from, fd);
+    if (h == (HANDLE)(intptr_t)-1) return 1;            /* nothing matches: nothing to do */
+    int ok = 1;
+    do {
+        const WCHAR *nm = (const WCHAR *)(fd + 44);
+        if (nm[0] == '.' && (!nm[1] || (nm[1] == '.' && !nm[2]))) continue;
+        WCHAR *f = wjoin(from, slash, nm), *t = func == FO_DELETE ? NULL : wjoin(to, fo_wlen(to), nm);
+        if (!f || (func != FO_DELETE && !t) || !fileop_one(func, f, t)) ok = 0;
+        free(f);
+        free(t);
+    } while (k32_FindNextFileW(h, fd));
+    k32_FindClose(h);
+    return ok;
+}
+
+static uint32_t W sh32_SHFileOperationW(uint64_t op)
+{
+    uint8_t *s = (uint8_t *)(uintptr_t)(uint32_t)op;
+    if (!s) return 0x57;                                /* ERROR_INVALID_PARAMETER */
+    uint32_t func, from32, to32;
+    memcpy(&func, s + 4, 4);
+    memcpy(&from32, s + 8, 4);
+    memcpy(&to32, s + 12, 4);
+    const WCHAR *from = (const WCHAR *)(uintptr_t)from32, *to = (const WCHAR *)(uintptr_t)to32;
+    if (!from || func < FO_MOVE || func > FO_RENAME || (func != FO_DELETE && !to)) return 0x57;
+    int count = 0;
+    for (const WCHAR *f = from; *f; f += fo_wlen(f) + 1) count++;
+    int ok = 1;
+    const WCHAR *t = to;
+    for (const WCHAR *f = from; *f; f += fo_wlen(f) + 1) {
+        if (!fileop_entry((int)func, f, t, count > 1)) ok = 0;
+        if (t && t[fo_wlen(t) + 1] && count > 1 && (s[16] & 1)) t += fo_wlen(t) + 1;   /* FOF_MULTIDESTFILES */
+    }
+    uint32_t aborted = 0;
+    memcpy(s + 18, &aborted, 4);
+    return ok ? 0 : 0x7c;                               /* DE_INVALIDFILES-like: some item failed */
 }

@@ -1576,6 +1576,32 @@ WINAPI BOOL advapi32_CheckTokenMembership(HANDLE token, const uint8_t *sid, BOOL
     return TRUE;
 }
 
+/* The service manager: Ditto runs no Windows services, so it opens and
+   finds none (as on a Windows with the service not installed). */
+#define SC_MANAGER_HANDLE ((HANDLE)(intptr_t)0x5c00)
+
+WINAPI HANDLE advapi32_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access) { return SC_MANAGER_HANDLE; }
+WINAPI HANDLE advapi32_OpenSCManagerA(const char *machine, const char *db, DWORD access) { return SC_MANAGER_HANDLE; }
+
+WINAPI HANDLE advapi32_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access)
+{
+    set_error(scm == SC_MANAGER_HANDLE ? 1060 : 6);    /* ERROR_SERVICE_DOES_NOT_EXIST, ERROR_INVALID_HANDLE */
+    return NULL;
+}
+
+WINAPI HANDLE advapi32_OpenServiceA(HANDLE scm, const char *name, DWORD access)
+{
+    return advapi32_OpenServiceW(scm, NULL, access);
+}
+
+WINAPI BOOL advapi32_CloseServiceHandle(HANDLE h) { return h == SC_MANAGER_HANDLE; }
+
+WINAPI BOOL advapi32_QueryServiceStatus(HANDLE h, void *status)
+{
+    set_error(6);
+    return FALSE;
+}
+
 /* ---- time ---- */
 
 static uint64_t ft_now(void)

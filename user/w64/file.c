@@ -2307,3 +2307,39 @@ WINAPI BOOL k32_WritePrivateProfileStringW(const WCHAR *sec, const WCHAR *key, c
     if (!ok) set_error(ERROR_ACCESS_DENIED);
     return ok;
 }
+
+/* An integer from an INI file: its leading digits (a minus sign first,
+   or 0x and hex digits, as Windows reads them), or def when the key is
+   not there. */
+WINAPI UINT k32_GetPrivateProfileIntW(const WCHAR *sec, const WCHAR *key, int def, const WCHAR *file)
+{
+    WCHAR buf[64];
+    static const WCHAR none[] = { 0 };
+    if (!k32_GetPrivateProfileStringW(sec, key, none, buf, 64, file) || !buf[0]) return (UINT)def;
+    const WCHAR *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    int neg = *p == '-';
+    if (neg) p++;
+    unsigned long v = 0;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        for (p += 2;; p++) {
+            int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 :
+                    *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
+            if (d < 0) break;
+            v = v * 16 + (unsigned)d;
+        }
+    } else {
+        for (; *p >= '0' && *p <= '9'; p++) v = v * 10 + (unsigned)(*p - '0');
+    }
+    return (UINT)(neg ? -(long)v : (long)v);
+}
+
+WINAPI UINT k32_GetPrivateProfileIntA(const char *sec, const char *key, int def, const char *file)
+{
+    WCHAR *s = sec ? u2w(sec, -1, NULL) : NULL, *k = key ? u2w(key, -1, NULL) : NULL, *f = file ? u2w(file, -1, NULL) : NULL;
+    UINT r = k32_GetPrivateProfileIntW(s, k, def, f);
+    free(s);
+    free(k);
+    free(f);
+    return r;
+}
