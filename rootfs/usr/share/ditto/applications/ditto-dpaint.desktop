@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Paint
+Name[ko]=그림판
+Exec=dpaint %f
+MimeType=image/x-portable-pixmap;
+Categories=Graphics;

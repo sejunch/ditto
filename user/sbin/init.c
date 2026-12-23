@@ -4,8 +4,9 @@
  *   1. names the machine from /etc/hostname
  *   2. shows the banner and /etc/motd
  *   3. runs /etc/rc, if there is one, and waits for it
- *   4. starts a login shell on the console in a session of its own, and
- *      starts a new one whenever it ends
+ *   4. starts /bin/login on the console in a session of its own (the
+ *      auto-login user's shell, or a name and password), and starts a
+ *      new one whenever it ends
  *   5. collects every orphan that ends (they all become init's children)
  *   6. on SIGTERM or SIGINT reboots, on SIGUSR2 powers off, on SIGUSR1
  *      halts: it asks every process to end (SIGTERM), waits a little,
@@ -170,7 +171,10 @@ static pid_t start_shell(void)
     if (chdir("/root") < 0 && chdir("/") < 0) _exit(1);
     char cwd[256];
     setenv("PWD", getcwd(cwd, sizeof cwd) ? cwd : "/", 1);
-    /* a leading '-' makes it a login shell: /etc/profile, ~/.profile */
+    /* login starts the session Settings asks for: the auto-login user
+     * (root at first) or a name and password; else root's shell here.
+     * A leading '-' makes it a login shell: /etc/profile, ~/.profile. */
+    if (access("/bin/login", X_OK) == 0) execl("/bin/login", "login", (char *)NULL);
     execl("/bin/sh", "-sh", (char *)NULL);
     say("init: /bin/sh: %s\n", ko_strerror(errno));
     _exit(127);

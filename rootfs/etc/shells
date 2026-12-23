@@ -1,0 +1,7 @@
+# /etc/shells: the shells one can log in with (Settings > 사용자, chsh).
+/bin/sh
+/bin/dsh
+/usr/bin/fish
+/bin/bash
+/usr/bin/bash
+/usr/bin/zsh

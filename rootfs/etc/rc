@@ -8,3 +8,8 @@ for dev in $(ifconfig -l); do
         *) dhcp -q -t 5 "$dev" ;;
     esac
 done
+# What Settings keeps (/etc/ditto/settings.conf and the files it writes)
+# that the kernel and the network forget at power-off: a fixed address and
+# DNS, the computer's name, the volume, key repeat, the power button, the
+# mounts in /etc/fstab, the clock from the time server.
+[ -x /bin/settings ] && settings apply boot

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Name[ko]=설정
+Exec=dsettings
+Categories=Settings;

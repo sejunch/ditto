@@ -1,7 +1,12 @@
 # /etc/profile: read by login shells (the console shell, or sh -l).
 export PATH=/bin:/sbin:/usr/bin
-# Korean first; set LANG=en_US.UTF-8 for English messages.
+# The language Settings chose (/etc/locale.conf), Korean first; set
+# LANG=en_US.UTF-8 for English messages.
+[ -r /etc/locale.conf ] && . /etc/locale.conf
 export LANG=${LANG:-ko_KR.UTF-8}
+# Variables for every program: the proxy from Settings > 네트워크.
+if [ -r /etc/environment ]; then set -a; . /etc/environment; set +a; fi
+# The time zone is /etc/localtime (Settings > 날짜와 시간); without one,
 # Korea Standard Time, nine hours ahead of UTC.
-export TZ=${TZ:-KST-9}
+[ -e /etc/localtime ] || export TZ=${TZ:-KST-9}
 export PAGER=more

@@ -23,6 +23,7 @@
 #include "dwin.h"
 #include "fileops.h"
 #include "ui.h"
+#include "../settings/settings.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -269,6 +270,30 @@ static void launch(const char *dir, const char *const argv[], const char *what)
     if (!ui_spawn(dir, argv)) say(true, "%s 열지 못했습니다 (%s)", what, strerror(errno));
 }
 
+
+/* Open path with the app Settings chose for its kind (~/.config/mimeapps.list),
+ * or with the built-in one.  A field code (%f, %u...) takes the path; with
+ * none, the path goes last.  false when no app was chosen. */
+static bool open_with(const char *mime, const char *path, const char *what)
+{
+    char cmd[512];
+    if (!st_default_app(mime, cmd, sizeof cmd)) return false;
+    const char *argv[24];
+    int n = 0;
+    bool used = false;
+    for (char *w = strtok(cmd, " "); w && n < 22; w = strtok(NULL, " ")) {
+        if (w[0] == '%' && w[1] && !w[2]) {
+            if (strchr("fFuU", w[1]) && path && !used) { argv[n++] = path; used = true; }
+            continue;
+        }
+        argv[n++] = w;
+    }
+    if (!n) return false;
+    if (path && !used) argv[n++] = path;
+    argv[n] = NULL;
+    launch(cwd, argv, what);
+    return true;
+}
 static void open_entry(int i)
 {
     if (i < 0 || i >= n) return;
@@ -282,13 +307,13 @@ static void open_entry(int i)
     case FK_DIR: go(p, true); return;
     case FK_TEXT: case FK_HAN: {
         const char *argv[] = { "dedit", p, NULL };
-        launch(cwd, argv, "편집기를");
+        if (!open_with("text/plain", p, "편집기를")) launch(cwd, argv, "편집기를");
         say(false, "텍스트 편집기에서 엽니다: %s", ent[i].name);
         return;
     }
     case FK_IMAGE: {
         const char *argv[] = { "dpaint", p, NULL };
-        launch(cwd, argv, "그림판을");
+        if (!open_with("image/x-portable-pixmap", p, "그림판을")) launch(cwd, argv, "그림판을");
         return;
     }
     case FK_EXEC: {
@@ -483,7 +508,7 @@ static void new_folder(void)
 static void terminal_here(void)
 {
     const char *argv[] = { "dterm", NULL };
-    launch(cwd, argv, "터미널을");
+    if (!open_with("x-scheme-handler/terminal", NULL, "터미널을")) launch(cwd, argv, "터미널을");
 }
 
 static void run_in_terminal(int i)

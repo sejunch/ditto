@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include "../settings/settings.h"
 
 /* The console's terminal emulator, compiled for user space. */
 #include <kernel/term.h>
@@ -265,10 +266,13 @@ static void reap(void)
 
 int main(int argc, char **argv)
 {
-    char *dflt[] = { "/bin/dsh", NULL };
+    /* The shell Settings chose for the terminal, else the login shell. */
+    char shell[256];
+    st_terminal_shell(shell, sizeof shell);
+    char *dflt[] = { shell, NULL };
     char **prog = argc > 1 ? argv + 1 : dflt;
     if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
-        printf("사용법: dterm [프로그램 [인자]...]\n창 안의 터미널입니다. 프로그램을 주지 않으면 셸(/bin/dsh)을 띄웁니다.\n");
+        printf("사용법: dterm [프로그램 [인자]...]\n창 안의 터미널입니다. 프로그램을 주지 않으면 설정에서 고른 셸(없으면 로그인 셸)을 띄웁니다.\n");
         return 0;
     }
     if (dw_connect() < 0) {
