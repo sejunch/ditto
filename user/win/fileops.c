@@ -457,7 +457,17 @@ enum fo_kind fo_kind(const char *path, const struct fentry *e)
     if (n < 0) n = 0;
     if (e->exec && n >= 4 && !memcmp(buf, "\177ELF", 4)) return FK_EXEC;
     if (e->exec && n >= 2 && buf[0] == '#' && buf[1] == '!') return FK_EXEC;
-    if (ends_with(name, ".exe")) return FK_EXEC;
+    /* a Windows program by its header, whatever its name or mode: the kernel
+     * starts one under winrun without an execute bit.  A DLL is not run. */
+    if (n >= 64 && buf[0] == 'M' && buf[1] == 'Z') {
+        uint32_t pe;
+        memcpy(&pe, buf + 0x3c, 4);
+        if (pe <= (uint32_t)n - 24 && !memcmp(buf + pe, "PE\0\0", 4)) {
+            uint16_t ch;
+            memcpy(&ch, buf + pe + 22, 2);       /* IMAGE_FILE_HEADER.Characteristics */
+            return ch & 0x2000 ? FK_OTHER : FK_EXEC;
+        }
+    }
     /* Text: no NUL bytes, and UTF-8 (the end may cut a character). */
     for (ssize_t i = 0; i < n;) {
         unsigned char c = buf[i];
