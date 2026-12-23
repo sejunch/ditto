@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: dist winrun check-claude check-wayland check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: dist winrun check-claude check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -71,7 +71,7 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -312,7 +312,7 @@ $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLI
 # The graphical window system (user/win): the display server dwin and its
 # programs.  The terminal reuses the console's emulator and the Hangul
 # input method from the kernel's sources, compiled again for user space.
-WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dwbench dwl wltest kmstest
+WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dwbench dwl wltest wlbench kmstest
 WIN_BINS   := $(addprefix $(BUILD)/user/win/,$(WIN_PROGS))
 WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H)
 WIN_KSRC   := kernel/core/term.c kernel/lib/utf8.c kernel/lib/hangul.c
@@ -341,6 +341,7 @@ $(BUILD)/user/win/dterm: $(BUILD)/user/win/dterm.o $(BUILD)/user/win/dwin.o $(BU
 $(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dwl: $(BUILD)/user/win/dwl.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/wltest: $(BUILD)/user/win/wltest.o
+$(BUILD)/user/win/wlbench: $(BUILD)/user/win/wlbench.o
 $(BUILD)/user/win/kmstest: $(BUILD)/user/win/kmstest.o
 $(BUILD)/user/win/dwbench: $(BUILD)/user/win/dwbench.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dmon: $(BUILD)/user/win/dmon.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
@@ -898,6 +899,16 @@ check-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 # A Wayland program in a Ditto window through dwl (tools/wltest.py).
 check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1500 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
+
+# How fast Wayland programs, Firefox among them, reach the screen, and
+# whether the pointer stays whole over them (tools/ffbench.c).  Builds the
+# Ubuntu disk with Firefox first (FIREFOX=firefox-*.tar.xz); FFBENCH_DISK=
+# an image built before skips that.  FFBENCH_ARGS: --secs N, --shots N,
+# --no-firefox, --no-synthetic.
+bench-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/ffbench
+	@img=$${FFBENCH_DISK:-$(BUILD)/ffbench.img}; \
+	if [ -z "$$FFBENCH_DISK" ]; then $(TOOLS_DIR)/mkrootfs "$$img" 2560 --with-x --firefox=$(abspath $(FIREFOX)) > /dev/null || exit 1; fi; \
+	timeout 3600 $(TOOLS_DIR)/ffbench $(BUILD)/ditto.bin $(DITTO_CPIO) "$$img" $(FFBENCH_ARGS)
 
 # Node.js and Claude Code (copied from this machine, for the test only) on the Linux programs' disk.
 check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
