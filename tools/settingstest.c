@@ -268,7 +268,7 @@ static void boot(void)
 static bool start_app(const char *args)
 {
     int n = frames_seen();
-    char *c = xasprintf("DSETTINGS_DEBUG=/dev/ttyS0 DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dsettings%s\n", args);
+    char *c = xasprintf("DWIN_USER=root DSETTINGS_DEBUG=/dev/ttyS0 DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dsettings%s\n", args);
     machine_type(&m, c);
     free(c);
     return wait_frame(n, 40);

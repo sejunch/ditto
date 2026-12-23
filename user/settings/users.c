@@ -8,6 +8,7 @@
 #include "settings.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -613,8 +614,17 @@ int users_shells(char (*out)[128], int max, bool only_installed)
         size_t l = strlen(s);
         while (l && (s[l - 1] == ' ' || s[l - 1] == '\r')) s[--l] = 0;
         if (only_installed && access(st_path(s, p, sizeof p), X_OK) < 0) continue;
+        /* the same shell under another folder (/usr/bin/bash for /bin/bash,
+         * one tree's links) is listed once, by its first name */
         bool dup = false;
-        for (int i = 0; i < n; i++) dup |= !strcmp(out[i], s);
+        char rs[512], ro[512];
+        bool have_rs = only_installed && realpath(st_path(s, p, sizeof p), rs);
+        const char *bs = strrchr(s, '/') + 1;
+        for (int i = 0; i < n && !dup; i++) {
+            const char *bo = strrchr(out[i], '/') + 1;
+            dup = !strcmp(out[i], s) ||
+                  (have_rs && !strcmp(bo, bs) && realpath(st_path(out[i], p, sizeof p), ro) && !strcmp(ro, rs));
+        }
         if (dup) continue;
         st_copy(out[n++], 128, s);
     }
