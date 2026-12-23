@@ -71,13 +71,13 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
 $(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest): tools/dfs.c tools/dfs.h
-$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest): tools/disks.c tools/disks.h
+$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test): tools/disks.c tools/disks.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -583,13 +583,13 @@ check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/disktes
 
 # ext2, ext3 and ext4 disks made by the host's mke2fs: Ditto mounts them,
 # runs fsstress (a static Linux program, tools/fsstress.c) from the disk,
-# and e2fsck -fn must find them clean afterwards (tools/ext4test.py).
+# and e2fsck -fn must find them clean afterwards (tools/ext4test.c).
 $(FSSTRESS): tools/fsstress.c
 	$(call msg,MUSL,$@)
 	$(Q)mkdir -p $(dir $@) && musl-gcc -static -O2 -Wall -Wextra -o $@ $<
 
-check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 900 python3 tools/ext4test.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/ext4test
+	@timeout 900 $(TOOLS_DIR)/ext4test $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # FAT12/16/32 against QEMU's vvfat, busybox mkdosfs and tools/fatcheck.py.
 check-fat: kernel $(DITTO_CPIO) $(FSSTRESS)
@@ -702,9 +702,9 @@ check-boot: kernel $(DITTO_CPIO) $(TOOLS_DIR)/boottest
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/boottest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # Sound: boot with an AC'97 card, then HD Audio, recording to a WAV file, run
-# /test/sound, and measure the tones it played.  See tools/soundtest.py.
-check-sound: kernel $(BUILD)/test-initramfs.cpio
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 python3 tools/soundtest.py $(BUILD)/ditto.bin \
+# /test/sound, and measure the tones it played.  See tools/soundtest.c.
+check-sound: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/soundtest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 $(TOOLS_DIR)/soundtest $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio
 
 # Type on the screen console through the QEMU monitor and read the screen
