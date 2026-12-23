@@ -606,6 +606,76 @@ int vfs_symlink_at(struct dentry *base, const char *target, const char *path)
     return make_node(base, path, S_IFLNK | 0777, 0, target, true, false);
 }
 
+/* ---- one file system seen through several trees ----
+ *
+ * A bind mount is a dentry tree of its own over inodes another tree shows
+ * too (the tree it was bound from).  A name removed through one tree must
+ * go from the other's cache as well, or that tree keeps finding it, and
+ * keeps its inode, which then is never freed (e2fsck: "deleted inode has
+ * zero dtime").  Names are not cached as missing, so new names need
+ * nothing.  Only the trees of bind mounts of the same file system are
+ * looked at, along the path from the bind's source down to the directory. */
+
+static bool is_ancestor(struct dentry *a, struct dentry *d);
+
+static struct dentry *tree_root(struct dentry *d)
+{
+    while (d->parent != d) d = d->parent;
+    return d;
+}
+
+/* Drop the cached subtree under d (what is mounted or in use stays alive
+ * through its other references). */
+static void d_prune(struct dentry *d)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &d->children) {
+        struct dentry *c = deck_entry(pos, struct dentry, sibling);
+        if (c->mounted || c->mnt_root) continue;
+        d_prune(c);
+        d_unlink(c);
+    }
+}
+
+/* The cached dentry under `from` that the names from `top` down to d lead
+ * to (d at or under top), or NULL. */
+static struct dentry *d_counterpart(struct dentry *top, struct dentry *d, struct dentry *from)
+{
+    const char *names[64];
+    int n = 0;
+    for (struct dentry *c = d; c != top; c = c->parent) {
+        if (c->parent == c || n == 64) return NULL;
+        names[n++] = c->name;
+    }
+    struct dentry *x = from;
+    while (n > 0 && x) x = d_find(x, names[--n]);
+    return x;
+}
+
+static void d_forget_in(struct dentry *x, const char *name)
+{
+    struct dentry *c = x ? d_find(x, name) : NULL;
+    if (!c || c->mounted || c->mnt_root) return;
+    c->dead = true;
+    d_prune(c);
+    d_unlink(c);
+}
+
+/* name went from dir: forget it in the other trees of dir's file system.
+ * ns_lock held. */
+static void d_forget_elsewhere(struct dentry *dir, const char *name)
+{
+    struct dentry *root = tree_root(dir);
+    struct super *sb = dir->inode->sb;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mounts) {
+        struct mount *m = deck_entry(pos, struct mount, node);
+        if (!m->bind || !m->src || m->sb != sb) continue;
+        if (root == m->root) d_forget_in(d_counterpart(m->root, dir, m->src), name);
+        else if (is_ancestor(m->src, dir)) d_forget_in(d_counterpart(m->src, dir, m->root), name);
+    }
+}
+
 static bool is_mountpoint_or_root(struct dentry *d)
 {
     return d->mounted || d->mnt_root || d == root_dentry;
@@ -638,6 +708,7 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
         inode_touch(di, true, true);
         victim->dead = true;
         d_unlink(victim);
+        d_forget_elsewhere(dir, name);
         /* Linux's order: the link count (IN_ATTRIB), the inode going
          * (IN_DELETE_SELF, IN_IGNORED), then the name (IN_DELETE). */
         if (!want_dir) fsnotify_inode(vi, IN_ATTRIB);
@@ -747,6 +818,8 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
         deck_push_back(&ndir->children, &src->sibling);
         dput(oldp);
         inode_touch(oi, true, true);
+        d_forget_elsewhere(odir, oname);
+        d_forget_elsewhere(ndir, nname);
         if (ndir->inode != oi) inode_touch(ndir->inode, true, true);
         if (fsnotify_active()) {
             /* Linux's order: IN_MOVED_FROM and IN_MOVED_TO (one cookie), the
@@ -877,6 +950,7 @@ static int bind_mount(const char *source, const char *target, uint32_t flags)
     m->root = d_alloc(NULL, "/", inode_get(top->inode));
     m->root->refs = 1;
     m->root->mnt_root = m;
+    m->src = dget(top);
     dput(src);
     struct dentry *at = mp;
     while (at->mounted) at = at->mounted->root;
@@ -1000,6 +1074,8 @@ int vfs_umount(const char *target, int flags)
     m->mountpoint->mounted = NULL;
     deck_remove(&mounts, &m->node);
     dput(d);
+    /* a bind lets go of the directory it showed */
+    if (m->src) { dput(m->src); m->src = NULL; }
     /* The mount point's reference goes too, or the directory it is in
      * would stay busy.  A detached mount keeps it: its users may still
      * walk ".." out through it. */
