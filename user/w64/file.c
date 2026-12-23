@@ -242,6 +242,7 @@ WINAPI HANDLE k32_CreateNamedPipeW(const WCHAR *name, DWORD open_mode, DWORD pip
     pthread_mutex_unlock(&pipes_lock);
     HANDLE h = h_new(H_FILE, NULL, server);
     if (!h) close(server);
+    else if (open_mode & FILE_FLAG_OVERLAPPED) h_get(h, H_FILE)->flags |= HF_OVERLAPPED;
     return h ? h : INVALID_HANDLE_VALUE;
 err:
     free(key);
@@ -259,7 +260,7 @@ WINAPI HANDLE k32_CreateNamedPipeA(const char *name, DWORD open_mode, DWORD pipe
     return h;
 }
 
-static HANDLE pipe_client(const WCHAR *pn)
+static HANDLE pipe_client(const WCHAR *pn, DWORD flags)
 {
     WCHAR *key = wlower_dup(pn);
     if (!key) {
@@ -284,6 +285,7 @@ static HANDLE pipe_client(const WCHAR *pn)
     }
     HANDLE h = h_new(H_FILE, NULL, fd);
     if (!h) close(fd);
+    else if (flags & FILE_FLAG_OVERLAPPED) h_get(h, H_FILE)->flags |= HF_OVERLAPPED;
     return h ? h : INVALID_HANDLE_VALUE;
 }
 
@@ -420,7 +422,7 @@ WINAPI HANDLE k32_CreateFileW(const WCHAR *name, DWORD access, DWORD share, void
 {
     if (name) {
         const WCHAR *pn = pipe_name(name);
-        if (pn) return pipe_client(pn);
+        if (pn) return pipe_client(pn, flags);
     }
     if (!name) {
         set_error(ERROR_INVALID_PARAMETER);
@@ -577,7 +579,16 @@ static long do_write(int fd, const void *buf, size_t n, int64_t *off)
     return done;
 }
 
-WINAPI BOOL k32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, struct overlapped *ov)
+void w64_io_complete(HANDLE h, void *ov, NTSTATUS status, DWORD n);          /* iocp.c */
+int w64_io_read_later(HANDLE h, int fd, void *buf, DWORD n, void *ov);
+
+static int overlapped_handle(HANDLE h)
+{
+    struct handle *e = h_get(h, H_FILE);
+    return e && (e->flags & HF_OVERLAPPED);
+}
+
+static BOOL read_file(HANDLE h, void *buf, DWORD n, DWORD *got, struct overlapped *ov, int later)
 {
     int fd = h_fd(h);
     if (got) *got = 0;
@@ -586,9 +597,15 @@ WINAPI BOOL k32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, struct overla
         return FALSE;
     }
     int64_t off, *po = NULL;
+    int pipe = is_pipe(fd);
     if (ov) {
         off = (int64_t)ov->offset | (int64_t)ov->offset_high << 32;
-        if (!is_pipe(fd) && !isatty(fd)) po = &off;
+        if (!pipe && !isatty(fd)) po = &off;
+        /* an overlapped pipe with nothing in it: the read ends later */
+        if (later && pipe && n && overlapped_handle(h) && w64_io_read_later(h, fd, buf, n, ov)) {
+            set_error(ERROR_IO_PENDING);
+            return FALSE;
+        }
     }
     long r = do_read(fd, buf, n, po);
     if (r < 0) {
@@ -598,12 +615,7 @@ WINAPI BOOL k32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, struct overla
         return FALSE;
     }
     if (got) *got = r;
-    if (ov) {
-        ov->internal = 0;
-        ov->internal_high = r;
-        if (ov->event) w64_event_set(ov->event);
-    }
-    if (r == 0 && n && is_pipe(fd)) {
+    if (r == 0 && n && pipe) {
         set_error(ERROR_BROKEN_PIPE);      /* the writer has gone: EOF on a pipe */
         if (ov) ov->internal = (uint64_t)STATUS_PIPE_BROKEN;
         return FALSE;
@@ -613,7 +625,13 @@ WINAPI BOOL k32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, struct overla
         ov->internal = (uint64_t)STATUS_END_OF_FILE;
         return FALSE;
     }
+    if (ov) w64_io_complete(h, ov, STATUS_SUCCESS, (DWORD)r);
     return TRUE;
+}
+
+WINAPI BOOL k32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, struct overlapped *ov)
+{
+    return read_file(h, buf, n, got, ov, 1);
 }
 
 WINAPI BOOL k32_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, struct overlapped *ov)
@@ -637,11 +655,7 @@ WINAPI BOOL k32_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, struct
         return FALSE;
     }
     if (put) *put = r;
-    if (ov) {
-        ov->internal = 0;
-        ov->internal_high = r;
-        if (ov->event) w64_event_set(ov->event);
-    }
+    if (ov) w64_io_complete(h, ov, STATUS_SUCCESS, (DWORD)r);
     return TRUE;
 }
 
@@ -653,7 +667,7 @@ typedef void (WINAPI *completion_fn)(DWORD err, DWORD n, struct overlapped *ov);
 WINAPI BOOL k32_ReadFileEx(HANDLE h, void *buf, DWORD n, struct overlapped *ov, completion_fn done)
 {
     DWORD got = 0;
-    BOOL ok = k32_ReadFile(h, buf, n, &got, ov);
+    BOOL ok = read_file(h, buf, n, &got, ov, 0);
     DWORD err = ok ? 0 : get_error();
     if (!ok && err != ERROR_BROKEN_PIPE && err != ERROR_HANDLE_EOF) return FALSE;
     void w64_queue_apc_io(completion_fn fn, DWORD err, DWORD n, void *ov);
@@ -670,27 +684,6 @@ WINAPI BOOL k32_WriteFileEx(HANDLE h, const void *buf, DWORD n, struct overlappe
     void w64_queue_apc_io(completion_fn fn, DWORD err, DWORD n, void *ov);
     w64_queue_apc_io(done, 0, put, ov);
     return TRUE;
-}
-
-WINAPI BOOL k32_GetOverlappedResult(HANDLE h, struct overlapped *ov, DWORD *n, BOOL wait)
-{
-    if (n) *n = ov->internal_high;
-    if ((NTSTATUS)ov->internal != STATUS_SUCCESS) {
-        set_error(status_to_win((NTSTATUS)ov->internal));
-        return FALSE;
-    }
-    return TRUE;
-}
-
-WINAPI BOOL k32_CancelIo(HANDLE h)
-{
-    return TRUE;
-}
-
-WINAPI BOOL k32_CancelIoEx(HANDLE h, void *ov)
-{
-    set_error(1168);    /* ERROR_NOT_FOUND: nothing is pending */
-    return FALSE;
 }
 
 struct io_status {
@@ -2354,4 +2347,205 @@ WINAPI UINT k32_GetPrivateProfileIntA(const char *sec, const char *key, int def,
     free(k);
     free(f);
     return r;
+}
+
+/* CreateFile2: CreateFileW with its attributes and flags in a struct */
+struct createfile2_params {
+    DWORD size, attributes, flags, qos;
+    void *sa;
+    HANDLE tmpl;
+};
+
+WINAPI HANDLE k32_CreateFile2(const WCHAR *name, DWORD access, DWORD share, DWORD disp,
+                              const struct createfile2_params *p)
+{
+    DWORD flags = p ? p->attributes | p->flags | p->qos : 0;
+    return k32_CreateFileW(name, access, share, p ? p->sa : NULL, disp, flags, p ? p->tmpl : NULL);
+}
+
+struct copyfile2_params {
+    DWORD size, flags;
+    BOOL *cancel;
+    void *progress, *ctx;
+};
+
+#define COPY_FILE_FAIL_IF_EXISTS 1
+
+/* CopyFile2: an HRESULT; the progress callback is not called */
+WINAPI LONG k32_CopyFile2(const WCHAR *from, const WCHAR *to, const struct copyfile2_params *p)
+{
+    if (k32_CopyFileW(from, to, p && (p->flags & COPY_FILE_FAIL_IF_EXISTS))) return 0;
+    DWORD e = get_error();
+    return e ? (LONG)(0x80070000u | (e & 0xffff)) : (LONG)0x80004005;
+}
+
+/* ---- volumes ----
+ * Ditto's whole tree is drive C:, one fixed disk. */
+
+static int is_c_root(const WCHAR *root)
+{
+    if (!root) return 1;            /* the current directory's drive */
+    if (root[0] == '\\' || root[0] == '/') return 1;
+    return (root[0] == 'C' || root[0] == 'c') && root[1] == ':';
+}
+
+WINAPI UINT k32_GetDriveTypeW(const WCHAR *root)
+{
+    return is_c_root(root) ? 3 : 1;     /* DRIVE_FIXED, DRIVE_NO_ROOT_DIR */
+}
+
+WINAPI UINT k32_GetDriveTypeA(const char *root)
+{
+    WCHAR w[4] = {0};
+    for (int i = 0; root && i < 3 && root[i]; i++) w[i] = (unsigned char)root[i];
+    return k32_GetDriveTypeW(root ? w : NULL);
+}
+
+WINAPI DWORD k32_GetLogicalDrives(void)
+{
+    return 1u << 2;
+}
+
+WINAPI DWORD k32_GetLogicalDriveStringsW(DWORD cap, WCHAR *buf)
+{
+    static const WCHAR drives[] = {'C', ':', '\\', 0, 0};
+    if (cap < 5) return 5;
+    memcpy(buf, drives, sizeof drives);
+    return 4;
+}
+
+static BOOL put_name(const char *s, WCHAR *buf, DWORD cap)
+{
+    size_t n = strlen(s);
+    if (!buf) return TRUE;
+    if (cap < n + 1) {
+        set_error(ERROR_FILENAME_EXCED_RANGE);
+        return FALSE;
+    }
+    for (size_t i = 0; i <= n; i++) buf[i] = (unsigned char)s[i];
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetVolumePathNameW(const WCHAR *path, WCHAR *buf, DWORD cap)
+{
+    if (!path) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return put_name("C:\\", buf, cap);
+}
+
+#define FILE_CASE_SENSITIVE_SEARCH 0x1
+#define FILE_CASE_PRESERVED_NAMES 0x2
+#define FILE_UNICODE_ON_DISK 0x4
+#define FILE_SUPPORTS_HARD_LINKS 0x400000
+
+WINAPI BOOL k32_GetVolumeInformationW(const WCHAR *root, WCHAR *name, DWORD name_cap, DWORD *serial, DWORD *max_comp,
+                                      DWORD *flags, WCHAR *fs, DWORD fs_cap)
+{
+    if (!is_c_root(root)) {
+        set_error(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+    if (name && !put_name("Ditto", name, name_cap)) return FALSE;
+    if (fs && !put_name("NTFS", fs, fs_cap)) return FALSE;
+    if (serial) *serial = 0x44697474;   /* "Ditt" */
+    if (max_comp) *max_comp = 255;
+    if (flags) *flags = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK |
+                        FILE_SUPPORTS_HARD_LINKS;
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD name_cap, DWORD *serial,
+                                              DWORD *max_comp, DWORD *flags, WCHAR *fs, DWORD fs_cap)
+{
+    return k32_GetVolumeInformationW(NULL, name, name_cap, serial, max_comp, flags, fs, fs_cap);
+}
+
+/* the native name of drive C: */
+WINAPI DWORD k32_QueryDosDeviceW(const WCHAR *dev, WCHAR *buf, DWORD cap)
+{
+    static const char target[] = "\\Device\\HarddiskVolume1";
+    if (dev && !is_c_root(dev)) {
+        set_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    const char *s = dev ? target : "C:";
+    size_t n = strlen(s);
+    if (cap < n + 2) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    for (size_t i = 0; i <= n; i++) buf[i] = (unsigned char)s[i];
+    buf[n + 1] = 0;                 /* a list: two zeros end it */
+    return (DWORD)n + 2;
+}
+
+WINAPI BOOL k32_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *buf, DWORD cap)
+{
+    if (!is_c_root(mount)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return put_name("\\\\?\\Volume{44697474-6f00-0000-0000-000000000001}\\", buf, cap);
+}
+
+/* ---- byte-range locks ----
+ * POSIX record locks: a range one process locks is locked against the
+ * others (not, as on Windows, against this process's other handles).
+ * Where the kernel keeps no such locks, a lock is always granted. */
+
+#define LOCKFILE_FAIL_IMMEDIATELY 1
+#define LOCKFILE_EXCLUSIVE_LOCK 2
+#define ERROR_LOCK_VIOLATION 33
+#define ERROR_NOT_LOCKED 158
+
+static BOOL range_lock(HANDLE h, uint64_t off, uint64_t len, int type, int wait)
+{
+    int fd = h_fd(h);
+    if (fd < 0) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    struct flock fl = {0};
+    fl.l_type = (short)type;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = (off_t)off;
+    fl.l_len = len > (uint64_t)INT64_MAX ? 0 : (off_t)len;     /* 0: to the end */
+    int r;
+    do r = fcntl(fd, wait ? F_SETLKW : F_SETLK, &fl);
+    while (r < 0 && errno == EINTR);
+    if (r == 0) return TRUE;
+    if (errno == ENOSYS || errno == EINVAL || errno == ENOLCK || errno == EOPNOTSUPP) return TRUE;
+    if (errno == EAGAIN || errno == EACCES || errno == EDEADLK) {
+        set_error(type == F_UNLCK ? ERROR_NOT_LOCKED : ERROR_LOCK_VIOLATION);
+        return FALSE;
+    }
+    return fail_errno();
+}
+
+WINAPI BOOL k32_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD len_lo, DWORD len_hi, struct overlapped *ov)
+{
+    uint64_t off = ov ? ((uint64_t)ov->offset_high << 32 | ov->offset) : 0;
+    uint64_t len = (uint64_t)len_hi << 32 | len_lo;
+    BOOL ok = range_lock(h, off, len, (flags & LOCKFILE_EXCLUSIVE_LOCK) ? F_WRLCK : F_RDLCK,
+                         !(flags & LOCKFILE_FAIL_IMMEDIATELY));
+    if (ok && ov) w64_io_complete(h, ov, STATUS_SUCCESS, 0);
+    return ok;
+}
+
+WINAPI BOOL k32_UnlockFileEx(HANDLE h, DWORD reserved, DWORD len_lo, DWORD len_hi, struct overlapped *ov)
+{
+    uint64_t off = ov ? ((uint64_t)ov->offset_high << 32 | ov->offset) : 0;
+    return range_lock(h, off, (uint64_t)len_hi << 32 | len_lo, F_UNLCK, 0);
+}
+
+WINAPI BOOL k32_LockFile(HANDLE h, DWORD off_lo, DWORD off_hi, DWORD len_lo, DWORD len_hi)
+{
+    return range_lock(h, (uint64_t)off_hi << 32 | off_lo, (uint64_t)len_hi << 32 | len_lo, F_WRLCK, 0);
+}
+
+WINAPI BOOL k32_UnlockFile(HANDLE h, DWORD off_lo, DWORD off_hi, DWORD len_lo, DWORD len_hi)
+{
+    return range_lock(h, (uint64_t)off_hi << 32 | off_lo, (uint64_t)len_hi << 32 | len_lo, F_UNLCK, 0);
 }

@@ -185,7 +185,7 @@ static void protect(struct pe_image *im, const struct pe_section *s, int nsec)
 
 /* ---- exports ---- */
 
-static void *resolve(const char *dll, const char *name, struct pe_image *for_im);
+static void *resolve(const char *dll, const char *name, struct pe_image *for_im, int delay);
 
 /* the export `name` ("#N" or a pointer below 0x10000 for an ordinal) */
 void *w64_module_export(struct pe_image *im, const char *name)
@@ -225,7 +225,7 @@ void *w64_module_export(struct pe_image *im, const char *name)
     if (!dot || dot == fwd || dot - fwd > 100) return NULL;
     char dll[112];
     snprintf(dll, sizeof dll, "%.*s", (int)(dot - fwd), fwd);
-    return resolve(dll, dot + 1, im);
+    return resolve(dll, dot + 1, im, 0);
 }
 
 /* ---- finding a DLL's file ---- */
@@ -260,6 +260,36 @@ static char *dir_of(const char *path)
     return d;
 }
 
+/* The folders SetDllDirectory and AddDllDirectory name, searched after
+ * the program's own folder (Ditto paths, malloc'd; [0] is SetDllDirectory's) */
+#define DLL_DIRS 16
+static char *dll_dirs[DLL_DIRS];
+
+/* slot 0 replaces SetDllDirectory's folder (NULL clears it); otherwise a
+ * new slot, whose number+1 is the cookie, or 0 when they're all taken */
+int w64_dll_dir(int slot, const char *upath)
+{
+    loader_lock();
+    int r = 0;
+    if (slot == 0) {
+        free(dll_dirs[0]);
+        dll_dirs[0] = upath ? strdup(upath) : NULL;
+        r = 1;
+    } else if (slot < 0) {
+        for (int i = 1; i < DLL_DIRS && !r; i++)
+            if (!dll_dirs[i]) {
+                dll_dirs[i] = strdup(upath);
+                r = i + 1;
+            }
+    } else if (slot - 1 < DLL_DIRS && slot > 1 && dll_dirs[slot - 1]) {
+        free(dll_dirs[slot - 1]);
+        dll_dirs[slot - 1] = NULL;
+        r = 1;
+    }
+    loader_unlock();
+    return r;
+}
+
 /* name as a program gives it: "x.dll", "x", "sub\x.dll", "C:\...\x.dll" */
 static char *find_dll(const char *name, const struct pe_image *importer)
 {
@@ -287,6 +317,8 @@ static char *find_dll(const char *name, const struct pe_image *importer)
         if (dir) r = find_in(dir, file);
         free(dir);
     }
+    for (int i = 0; i < DLL_DIRS && !r; i++)
+        if (dll_dirs[i]) r = find_in(dll_dirs[i], file);
     if (!r) r = find_in(".", file);
     const char *path = getenv("PATH");
     if (!r && path) {
@@ -305,14 +337,28 @@ static int bind_imports(struct pe_image *im);
 static int missing_count;
 static char missing_list[2048];
 
-/* a function a module imports from dll */
-static void *resolve(const char *dll, const char *name, struct pe_image *for_im)
+/* WINRUN_VERBOSE=2: each missing import on a line of its own, also for
+ * the DLLs loaded later with LoadLibrary */
+static void note_missing(const char *key, const char *name, const struct pe_image *for_im)
+{
+    const char *v = getenv("WINRUN_VERBOSE");
+    if (v && atoi(v) >= 2) {
+        const char *b = strrchr(for_im->path, '/');
+        dprintf(2, "winrun: %s: %s!%s\n", b ? b + 1 : for_im->path, key, name);
+    }
+}
+
+/* a function a module imports from dll.  delay: a delay-loaded import,
+ * which Windows binds only when it is first called, so a DLL that isn't
+ * there stops the program then and not at the start. */
+static void *resolve(const char *dll, const char *name, struct pe_image *for_im, int delay)
 {
     char key[64];
     w64_dll_base(dll, key, sizeof key);
     if (w64_known_dll(key)) {
         void *fn = w64_lookup(key, name);
         if (fn) return fn;
+        note_missing(key, name, for_im);
         missing_count++;
         size_t l = strlen(missing_list);
         if (l < sizeof missing_list - 80)
@@ -321,7 +367,8 @@ static void *resolve(const char *dll, const char *name, struct pe_image *for_im)
     }
     struct pe_image *m = w64_load_module(dll, for_im);
     if (!m) {
-        if (!getenv("WINRUN_LAX")) return NULL;
+        if (!delay && !getenv("WINRUN_LAX")) return NULL;
+        note_missing(key, name, for_im);
         missing_count++;
         return w64_missing_stub(key, name);
     }
@@ -331,7 +378,7 @@ static void *resolve(const char *dll, const char *name, struct pe_image *for_im)
     return fn;
 }
 
-static void *bind_one(const char *dll, struct pe_image *im, uint64_t thunk)
+static void *bind_one(const char *dll, struct pe_image *im, uint64_t thunk, int delay)
 {
     char name[256];
     if (thunk >> 63) {
@@ -341,7 +388,7 @@ static void *bind_one(const char *dll, struct pe_image *im, uint64_t thunk)
         if (!in_module(im, n, 1)) return NULL;
         snprintf(name, sizeof name, "%s", n);
     }
-    return resolve(dll, name, im);
+    return resolve(dll, name, im, delay);
 }
 
 static int bind_imports(struct pe_image *im)
@@ -353,7 +400,7 @@ static int bind_imports(struct pe_image *im)
             uint64_t *names = rva(im, imp->original_first_thunk ? imp->original_first_thunk : imp->first_thunk);
             uint64_t *iat = rva(im, imp->first_thunk);
             for (size_t i = 0; names[i]; i++) {
-                void *fn = bind_one(dll, im, names[i]);
+                void *fn = bind_one(dll, im, names[i], 0);
                 if (!fn) return -1;
                 iat[i] = (uint64_t)fn;
             }
@@ -367,7 +414,7 @@ static int bind_imports(struct pe_image *im)
             uint64_t *names = rva(im, dl->import_name_table);
             uint64_t *iat = rva(im, dl->import_address_table);
             for (size_t i = 0; names[i]; i++) {
-                void *fn = bind_one(dll, im, names[i]);
+                void *fn = bind_one(dll, im, names[i], 1);
                 if (!fn) return -1;
                 iat[i] = (uint64_t)fn;
             }

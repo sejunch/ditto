@@ -964,3 +964,25 @@ WINAPI BOOL wininet_InternetGetConnectedState(DWORD *flags, DWORD reserved)
     if (flags) *flags = 0x20;           /* INTERNET_CONNECTION_OFFLINE */
     return FALSE;
 }
+
+/* ---- the service-provider catalogue ----
+ * No layered service providers are installed, and the catalogue lists
+ * none: a program that looks for them finds none. */
+
+WINAPI int ws2_WSCEnumProtocols(const int *protocols, void *buf, DWORD *len, int *err)
+{
+    if (len) *len = 0;
+    return 0;
+}
+
+WINAPI int ws2_WSCGetProviderPath(const void *id, WCHAR *path, int *len, int *err)
+{
+    if (err) *err = 10022;          /* WSAEINVAL: no such provider */
+    return -1;
+}
+
+WINAPI int ws2_WSCGetProviderInfo(const void *id, int type, void *info, size_t *size, DWORD flags, int *err)
+{
+    if (err) *err = 10022;
+    return -1;
+}

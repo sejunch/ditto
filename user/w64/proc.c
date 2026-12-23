@@ -649,6 +649,88 @@ WINAPI DWORD k32_GetProcessId(HANDLE h)
     return p ? (DWORD)p->pid : 0;
 }
 
+/* The program file a process runs, as Ditto knows it: a Windows program
+ * is run by winrun, whose first argument that isn't an option is the
+ * program. */
+static char *process_image(DWORD pid)
+{
+    char path[64], buf[4096];
+    if (pid == (DWORD)getpid()) return strdup(w64_image.path);
+    snprintf(path, sizeof path, "/proc/%u/exe", pid);
+    ssize_t n = readlink(path, buf, sizeof buf - 1);
+    if (n <= 0) return NULL;
+    buf[n] = 0;
+    const char *b = strrchr(buf, '/');
+    if (strcmp(b ? b + 1 : buf, "winrun")) return strdup(buf);
+    snprintf(path, sizeof path, "/proc/%u/cmdline", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return NULL;
+    buf[n] = 0;
+    for (char *a = buf + strlen(buf) + 1; a < buf + n; a += strlen(a) + 1) {
+        if (a[0] == '-') continue;
+        char *r = realpath(a, NULL);
+        return r ? r : strdup(a);
+    }
+    return NULL;
+}
+
+#define PROCESS_NAME_NATIVE 1
+
+WINAPI BOOL k32_QueryFullProcessImageNameW(HANDLE h, DWORD flags, WCHAR *buf, DWORD *size)
+{
+    DWORD pid = k32_GetProcessId(h);
+    char *u = pid ? process_image(pid) : NULL;
+    if (!u) {
+        set_error(pid ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    char *win = unix_to_win(u);
+    free(u);
+    if (!win) return fail_errno();
+    char *name = win;
+    char *native = NULL;
+    if ((flags & PROCESS_NAME_NATIVE) && win[0] && win[1] == ':') {
+        if (asprintf(&native, "\\Device\\HarddiskVolume1%s", win + 2) < 0) native = NULL;
+        if (native) name = native;
+    }
+    size_t n;
+    WCHAR *w = u2w(name, -1, &n);
+    free(win);
+    free(native);
+    if (!w) return fail_errno();
+    if (n + 1 > *size) {
+        free(w);
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, w, (n + 1) * 2);
+    *size = (DWORD)n;
+    free(w);
+    return TRUE;
+}
+
+WINAPI BOOL k32_QueryFullProcessImageNameA(HANDLE h, DWORD flags, char *buf, DWORD *size)
+{
+    WCHAR w[1024];
+    DWORD n = 1024;
+    if (!k32_QueryFullProcessImageNameW(h, flags, w, &n)) return FALSE;
+    char *u = w2u(w, n);
+    if (!u) return fail_errno();
+    size_t l = strlen(u);
+    if (l + 1 > *size) {
+        free(u);
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, u, l + 1);
+    *size = (DWORD)l;
+    free(u);
+    return TRUE;
+}
+
 #define STILL_ACTIVE 259
 
 WINAPI BOOL k32_GetExitCodeProcess(HANDLE h, DWORD *code)
@@ -1146,6 +1228,49 @@ WINAPI HMODULE k32_LoadLibraryExA(const char *name, HANDLE file, DWORD flags)
     return k32_LoadLibraryA(name);
 }
 
+int w64_dll_dir(int slot, const char *upath);   /* module.c */
+
+WINAPI BOOL k32_SetDllDirectoryW(const WCHAR *path)
+{
+    if (!path || !*path) return w64_dll_dir(0, NULL);
+    char *u = wwin_to_unix(path);
+    BOOL r = u && w64_dll_dir(0, u);
+    free(u);
+    return r;
+}
+
+WINAPI BOOL k32_SetDllDirectoryA(const char *path)
+{
+    if (!path || !*path) return w64_dll_dir(0, NULL);
+    char *u = win_to_unix(path);
+    BOOL r = u && w64_dll_dir(0, u);
+    free(u);
+    return r;
+}
+
+/* LOAD_LIBRARY_SEARCH_* for later loads: the folders are searched in
+ * winrun's one order whatever is asked */
+WINAPI BOOL k32_SetDefaultDllDirectories(DWORD flags)
+{
+    return TRUE;
+}
+
+WINAPI void *k32_AddDllDirectory(const WCHAR *path)
+{
+    char *u = path ? wwin_to_unix(path) : NULL;
+    int cookie = u ? w64_dll_dir(-1, u) : 0;
+    free(u);
+    if (!cookie) set_error(ERROR_INVALID_PARAMETER);
+    return (void *)(uintptr_t)cookie;
+}
+
+WINAPI BOOL k32_RemoveDllDirectory(void *cookie)
+{
+    if (w64_dll_dir((int)(uintptr_t)cookie, NULL)) return TRUE;
+    set_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
 WINAPI BOOL k32_FreeLibrary(HMODULE m)
 {
     struct pe_image *im = w64_module_at(m);
@@ -1164,9 +1289,14 @@ WINAPI void *k32_GetProcAddress(HMODULE m, const char *name)
         return f;
     }
     const char *dll = fake_name(m);
-    if (!dll || (uintptr_t)name < 0x10000) {
+    if (!dll) {
         set_error(ERROR_PROC_NOT_FOUND);
         return NULL;
+    }
+    char num[16];
+    if ((uintptr_t)name < 0x10000) {            /* by number */
+        snprintf(num, sizeof num, "#%u", (unsigned)(uintptr_t)name);
+        name = num;
     }
     void *f = w64_lookup(dll, name);
     if (!f) {
@@ -1290,6 +1420,15 @@ WINAPI DWORD k32_GetVersion(void)
 WINAPI BOOL k32_IsWow64Process(HANDLE h, BOOL *wow)
 {
     *wow = FALSE;
+    return TRUE;
+}
+
+/* every process is x64 on an x64 machine (32-bit programs run as their own
+ * x64 winrun, not under WoW64) */
+WINAPI BOOL k32_IsWow64Process2(HANDLE h, WORD *machine, WORD *native)
+{
+    if (machine) *machine = 0;          /* IMAGE_FILE_MACHINE_UNKNOWN: not WoW64 */
+    if (native) *native = 0x8664;       /* IMAGE_FILE_MACHINE_AMD64 */
     return TRUE;
 }
 
@@ -1479,75 +1618,6 @@ WINAPI BOOL psapi_EnumProcesses(DWORD *ids, DWORD cb, DWORD *needed)
     return k32_K32EnumProcesses(ids, cb, needed);
 }
 
-WINAPI BOOL advapi32_OpenProcessToken(HANDLE p, DWORD access, HANDLE *out)
-{
-    *out = (HANDLE)(intptr_t)-4;    /* the current process's token, as a pseudo handle */
-    return TRUE;
-}
-
-/* Tokens.  Ditto has one kind of user and no access lists, so the
-   process's token is an administrator's that is already elevated, as
-   on Windows with UAC off: installers then install where they mean to,
-   without asking to restart themselves elevated. */
-WINAPI BOOL advapi32_OpenThreadToken(HANDLE t, DWORD access, BOOL self, HANDLE *out)
-{
-    if (out) *out = NULL;
-    set_error(1008);                    /* ERROR_NO_TOKEN: the thread impersonates no one */
-    return FALSE;
-}
-
-enum { TOKEN_ELEVATION_TYPE = 18, TOKEN_ELEVATION = 20, TOKEN_INTEGRITY_LEVEL = 25 };
-
-WINAPI BOOL advapi32_GetTokenInformation(HANDLE token, int cls, void *buf, DWORD len, DWORD *ret)
-{
-    DWORD v;
-    switch (cls) {
-    case TOKEN_ELEVATION_TYPE: v = 1; break;            /* TokenElevationTypeDefault: no split token */
-    case TOKEN_ELEVATION: v = 1; break;                 /* TokenIsElevated */
-    default:
-        set_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (ret) *ret = sizeof v;
-    if (!buf || len < sizeof v) {
-        set_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    memcpy(buf, &v, sizeof v);
-    return TRUE;
-}
-
-/* SIDs: revision, count, a 6-byte authority, count 32-bit sub-authorities */
-static size_t sid_len(const uint8_t *sid)
-{
-    return 8 + 4 * (size_t)sid[1];
-}
-
-WINAPI BOOL advapi32_EqualSid(const uint8_t *a, const uint8_t *b)
-{
-    if (!a || !b) return FALSE;
-    return sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a));
-}
-
-WINAPI DWORD advapi32_GetLengthSid(const uint8_t *sid)
-{
-    return sid ? (DWORD)sid_len(sid) : 0;
-}
-
-WINAPI BOOL advapi32_IsValidSid(const uint8_t *sid)
-{
-    return sid && sid[0] == 1 && sid[1] <= 15;
-}
-
-/* Every group the program asks about holds this user: it is the
-   machine's one user, and its administrator. */
-WINAPI BOOL advapi32_CheckTokenMembership(HANDLE token, const uint8_t *sid, BOOL *is)
-{
-    if (!is) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *is = sid != NULL;
-    return TRUE;
-}
-
 /* The service manager: Ditto runs no Windows services, so it opens and
    finds none (as on a Windows with the service not installed). */
 #define SC_MANAGER_HANDLE ((HANDLE)(intptr_t)0x5c00)
@@ -1702,7 +1772,23 @@ WINAPI DWORD k32_GetTickCount(void)
     return (DWORD)(mono_100ns() / 10000);
 }
 
-WINAPI void k32_QueryUnbiasedInterruptTime(uint64_t *t)
+WINAPI BOOL k32_QueryUnbiasedInterruptTime(uint64_t *t)
+{
+    *t = mono_100ns();
+    return TRUE;
+}
+
+WINAPI void k32_QueryUnbiasedInterruptTimePrecise(uint64_t *t)
+{
+    *t = mono_100ns();
+}
+
+WINAPI void k32_QueryInterruptTime(uint64_t *t)
+{
+    *t = mono_100ns();
+}
+
+WINAPI void k32_QueryInterruptTimePrecise(uint64_t *t)
 {
     *t = mono_100ns();
 }

@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "dwin.h"
@@ -708,6 +709,7 @@ typedef struct {
 
 typedef struct queue {
     pthread_t thread;
+    long tid;                           /* the thread, as Windows numbers it */
     MSG *m;
     int n, cap;
     int quit, quit_code;
@@ -729,6 +731,7 @@ static queue *my_queue(void)
     queue *q = calloc(1, sizeof *q);
     if (!q) w64_die("메모리가 모자랍니다", "out of memory");
     q->thread = pthread_self();
+    q->tid = syscall(SYS_gettid);
     if (pipe2(q->wake, O_CLOEXEC | O_NONBLOCK) < 0) q->wake[0] = q->wake[1] = -1;
     gui_lock();
     q->next = queues;
@@ -1877,9 +1880,16 @@ WINAPI BOOL user32_LockSetForegroundWindow(UINT code)
    which for a program's windows here is its main thread. */
 WINAPI DWORD user32_GetWindowThreadProcessId(HANDLE hwnd, DWORD *pid)
 {
-    if (!hwnd) return 0;
+    gui_lock();
+    wnd *w = W(hwnd);
+    DWORD tid = w ? (w->q ? (DWORD)w->q->tid : (DWORD)getpid()) : 0;
+    gui_unlock();
+    if (!w) {
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     if (pid) *pid = (DWORD)getpid();
-    return (DWORD)getpid();
+    return tid;
 }
 
 WINAPI BOOL user32_SetForegroundWindow(HANDLE hwnd)
@@ -4204,4 +4214,811 @@ static LRESULT WINAPI progress_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (g->pos > g->hi) g->pos = g->hi;
     user32_InvalidateRect(hwnd, NULL, FALSE);
     return old;
+}
+
+/* ---- finding windows: enumeration, relatives, z-order ----
+ * The windows' order is the order they were made in: the first made is
+ * the top of the z-order among its siblings. */
+
+typedef BOOL(WINAPI *WNDENUMPROC)(HANDLE, LPARAM);
+
+/* the handles of the windows that match, taken under the lock so the
+ * callbacks run without it */
+static int collect(HANDLE *out, int cap, HANDLE parent, int top_level, long tid)
+{
+    int n = 0;
+    gui_lock();
+    for (int i = 0; i < MAX_WINDOWS && n < cap; i++) {
+        wnd *w = &windows[i];
+        if (!w->h || w->destroying) continue;
+        int child = (w->style & WS_CHILD) != 0;
+        if (top_level && child) continue;
+        if (!top_level) {
+            /* every descendant of parent */
+            int under = 0;
+            for (wnd *p = child ? W(w->parent) : NULL; p; p = (p->style & WS_CHILD) ? W(p->parent) : NULL)
+                if (p->h == parent) {
+                    under = 1;
+                    break;
+                }
+            if (!under) continue;
+        }
+        if (tid && (!w->q || w->q->tid != tid)) continue;
+        out[n++] = w->h;
+    }
+    gui_unlock();
+    return n;
+}
+
+WINAPI BOOL user32_EnumWindows(WNDENUMPROC fn, LPARAM lp)
+{
+    static HANDLE hs[MAX_WINDOWS];
+    HANDLE *list = malloc(sizeof hs);
+    if (!list) return FALSE;
+    int n = collect(list, MAX_WINDOWS, NULL, 1, 0);
+    for (int i = 0; i < n; i++)
+        if (!fn(list[i], lp)) break;
+    free(list);
+    return TRUE;
+}
+
+WINAPI BOOL user32_EnumThreadWindows(DWORD tid, WNDENUMPROC fn, LPARAM lp)
+{
+    HANDLE *list = malloc(MAX_WINDOWS * sizeof *list);
+    if (!list) return FALSE;
+    int n = collect(list, MAX_WINDOWS, NULL, 1, tid ? tid : (long)syscall(SYS_gettid));
+    for (int i = 0; i < n; i++)
+        if (!fn(list[i], lp)) break;
+    free(list);
+    return n > 0;
+}
+
+WINAPI BOOL user32_EnumChildWindows(HANDLE parent, WNDENUMPROC fn, LPARAM lp)
+{
+    if (!parent) return user32_EnumWindows(fn, lp);
+    HANDLE *list = malloc(MAX_WINDOWS * sizeof *list);
+    if (!list) return FALSE;
+    int n = collect(list, MAX_WINDOWS, parent, 0, 0);
+    for (int i = 0; i < n; i++)
+        if (!fn(list[i], lp)) break;
+    free(list);
+    return TRUE;
+}
+
+#define GW_HWNDFIRST 0
+#define GW_HWNDLAST 1
+#define GW_HWNDNEXT 2
+#define GW_HWNDPREV 3
+#define GW_OWNER 4
+#define GW_CHILD 5
+#define GW_ENABLEDPOPUP 6
+
+/* whether w is a sibling of the windows under parent (NULL: top level) */
+static int sibling_of(wnd *w, HANDLE parent)
+{
+    if (!w->h || w->destroying) return 0;
+    if (!parent) return !(w->style & WS_CHILD);
+    return (w->style & WS_CHILD) && w->parent == parent;
+}
+
+WINAPI HANDLE user32_GetWindow(HANDLE hwnd, UINT cmd)
+{
+    gui_lock();
+    wnd *w = W(hwnd);
+    HANDLE r = NULL;
+    if (!w) {
+        gui_unlock();
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return NULL;
+    }
+    HANDLE parent = (w->style & WS_CHILD) ? w->parent : NULL;
+    int me = (int)(w - windows);
+    switch (cmd) {
+    case GW_HWNDFIRST:
+        for (int i = 0; i < MAX_WINDOWS && !r; i++)
+            if (sibling_of(&windows[i], parent)) r = windows[i].h;
+        break;
+    case GW_HWNDLAST:
+        for (int i = MAX_WINDOWS; i-- > 0 && !r;)
+            if (sibling_of(&windows[i], parent)) r = windows[i].h;
+        break;
+    case GW_HWNDNEXT:
+        for (int i = me + 1; i < MAX_WINDOWS && !r; i++)
+            if (sibling_of(&windows[i], parent)) r = windows[i].h;
+        break;
+    case GW_HWNDPREV:
+        for (int i = me; i-- > 0 && !r;)
+            if (sibling_of(&windows[i], parent)) r = windows[i].h;
+        break;
+    case GW_OWNER:
+        r = (w->style & WS_CHILD) ? NULL : w->owner;
+        break;
+    case GW_CHILD:
+        for (int i = 0; i < MAX_WINDOWS && !r; i++)
+            if (sibling_of(&windows[i], hwnd)) r = windows[i].h;
+        break;
+    case GW_ENABLEDPOPUP:
+        break;
+    }
+    gui_unlock();
+    return r;
+}
+
+WINAPI HANDLE user32_GetTopWindow(HANDLE hwnd)
+{
+    if (!hwnd) {
+        HANDLE r = NULL;
+        gui_lock();
+        for (int i = 0; i < MAX_WINDOWS && !r; i++)
+            if (sibling_of(&windows[i], NULL)) r = windows[i].h;
+        gui_unlock();
+        return r;
+    }
+    return user32_GetWindow(hwnd, GW_CHILD);
+}
+
+WINAPI HANDLE user32_GetNextWindow(HANDLE hwnd, UINT cmd)
+{
+    return user32_GetWindow(hwnd, cmd);
+}
+
+/* SetParent: a child moves under another window; NULL (or the desktop)
+ * makes it a top-level window's child of nothing */
+WINAPI HANDLE user32_SetParent(HANDLE hwnd, HANDLE parent)
+{
+    gui_lock();
+    wnd *w = W(hwnd);
+    if (!w || (parent && parent != DESKTOP && !W(parent))) {
+        gui_unlock();
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return NULL;
+    }
+    HANDLE old = (w->style & WS_CHILD) ? w->parent : DESKTOP;
+    if (parent == DESKTOP) parent = NULL;
+    if (w->style & WS_CHILD) w->parent = parent;
+    else w->owner = parent;
+    gui_unlock();
+    return old;
+}
+
+/* ---- window properties (SetProp) ---- */
+
+#define MAX_PROPS 1024
+static struct {
+    HANDLE hwnd;
+    WCHAR *name;                /* NULL: by atom */
+    ATOM atom;
+    HANDLE data;
+} props[MAX_PROPS];
+
+static int prop_match(int i, HANDLE hwnd, const WCHAR *name)
+{
+    if (props[i].hwnd != hwnd) return 0;
+    if (is_atom(name)) return !props[i].name && props[i].atom == (ATOM)(uintptr_t)name;
+    return props[i].name && wcieq(props[i].name, name);
+}
+
+WINAPI BOOL user32_SetPropW(HANDLE hwnd, const WCHAR *name, HANDLE data)
+{
+    gui_lock();
+    if (!W(hwnd) || !name) {
+        gui_unlock();
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    int free_slot = -1;
+    for (int i = 0; i < MAX_PROPS; i++) {
+        if (props[i].hwnd && !W(props[i].hwnd)) {           /* its window has gone */
+            free(props[i].name);
+            props[i].hwnd = NULL;
+            props[i].name = NULL;
+        }
+        if (prop_match(i, hwnd, name)) {
+            props[i].data = data;
+            gui_unlock();
+            return TRUE;
+        }
+        if (!props[i].hwnd && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) {
+        gui_unlock();
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    props[free_slot].hwnd = hwnd;
+    props[free_slot].data = data;
+    if (is_atom(name)) {
+        props[free_slot].name = NULL;
+        props[free_slot].atom = (ATOM)(uintptr_t)name;
+    } else {
+        size_t n = wlen(name);
+        props[free_slot].name = malloc((n + 1) * sizeof(WCHAR));
+        if (props[free_slot].name) memcpy(props[free_slot].name, name, (n + 1) * sizeof(WCHAR));
+    }
+    gui_unlock();
+    return TRUE;
+}
+
+WINAPI HANDLE user32_GetPropW(HANDLE hwnd, const WCHAR *name)
+{
+    HANDLE r = NULL;
+    gui_lock();
+    for (int i = 0; i < MAX_PROPS && name; i++)
+        if (prop_match(i, hwnd, name)) {
+            r = props[i].data;
+            break;
+        }
+    gui_unlock();
+    return r;
+}
+
+WINAPI HANDLE user32_RemovePropW(HANDLE hwnd, const WCHAR *name)
+{
+    HANDLE r = NULL;
+    gui_lock();
+    for (int i = 0; i < MAX_PROPS && name; i++)
+        if (prop_match(i, hwnd, name)) {
+            r = props[i].data;
+            free(props[i].name);
+            props[i].hwnd = NULL;
+            props[i].name = NULL;
+            break;
+        }
+    gui_unlock();
+    return r;
+}
+
+WINAPI BOOL user32_SetPropA(HANDLE hwnd, const char *name, HANDLE data)
+{
+    WCHAR buf[256];
+    return user32_SetPropW(hwnd, name_a2w(name, buf, 256), data);
+}
+
+WINAPI HANDLE user32_GetPropA(HANDLE hwnd, const char *name)
+{
+    WCHAR buf[256];
+    return user32_GetPropW(hwnd, name_a2w(name, buf, 256));
+}
+
+WINAPI HANDLE user32_RemovePropA(HANDLE hwnd, const char *name)
+{
+    WCHAR buf[256];
+    return user32_RemovePropW(hwnd, name_a2w(name, buf, 256));
+}
+
+/* ---- placement ---- */
+
+typedef struct {
+    UINT length, flags, show_cmd;
+    POINT min_pos, max_pos;
+    RECT normal;
+} WINDOWPLACEMENT;
+
+WINAPI BOOL user32_GetWindowPlacement(HANDLE hwnd, WINDOWPLACEMENT *p)
+{
+    RECT r;
+    if (!user32_GetWindowRect(hwnd, &r)) return FALSE;
+    p->flags = 0;
+    p->show_cmd = user32_IsWindowVisible(hwnd) ? 1 : 0;     /* SW_SHOWNORMAL, SW_HIDE */
+    p->min_pos = (POINT){-1, -1};
+    p->max_pos = (POINT){-1, -1};
+    p->normal = r;
+    return TRUE;
+}
+
+WINAPI BOOL user32_SetWindowPlacement(HANDLE hwnd, const WINDOWPLACEMENT *p)
+{
+    if (!W(hwnd)) {
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    const RECT *r = &p->normal;
+    user32_SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, 0x0014);
+    user32_ShowWindow(hwnd, (int)p->show_cmd);
+    return TRUE;
+}
+
+/* AnimateWindow: shown or hidden at once, with no animation */
+#define AW_HIDE 0x00010000
+
+WINAPI BOOL user32_AnimateWindow(HANDLE hwnd, DWORD ms, DWORD flags)
+{
+    if (!W(hwnd)) {
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    user32_ShowWindow(hwnd, (flags & AW_HIDE) ? SW_HIDE : 5 /* SW_SHOW */);
+    return TRUE;
+}
+
+typedef struct {
+    UINT size;
+    HANDLE hwnd;
+    DWORD flags;
+    UINT count;
+    DWORD timeout;
+} FLASHWINFO;
+
+/* the window system has no flashing: it says the window wasn't active */
+WINAPI BOOL user32_FlashWindowEx(const FLASHWINFO *f) { return FALSE; }
+WINAPI BOOL user32_FlashWindow(HANDLE hwnd, BOOL invert) { return FALSE; }
+
+/* window regions: every window is its whole rectangle */
+WINAPI int user32_GetWindowRgn(HANDLE hwnd, HANDLE rgn) { return 0; }      /* ERROR: none set */
+WINAPI int user32_SetWindowRgn(HANDLE hwnd, HANDLE rgn, BOOL redraw) { return 1; }
+WINAPI int user32_GetWindowRgnBox(HANDLE hwnd, RECT *r) { return 0; }
+
+/* layered windows aren't composed with what is under them: each is drawn
+ * as an ordinary window */
+WINAPI BOOL user32_SetLayeredWindowAttributes(HANDLE hwnd, COLORREF key, BYTE alpha, DWORD flags) { return TRUE; }
+WINAPI BOOL user32_GetLayeredWindowAttributes(HANDLE hwnd, COLORREF *key, BYTE *alpha, DWORD *flags)
+{
+    set_error(ERROR_INVALID_PARAMETER);         /* not a layered window */
+    return FALSE;
+}
+WINAPI BOOL user32_UpdateLayeredWindow(HANDLE hwnd, HANDLE dst, POINT *pos, SIZE *size, HANDLE src, POINT *src_pos,
+                                       COLORREF key, void *blend, DWORD flags)
+{
+    set_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
+WINAPI BOOL user32_PrintWindow(HANDLE hwnd, HANDLE dc, UINT flags) { return FALSE; }
+
+/* ---- the caret ----
+ * Kept, not drawn: Ditto's window system shows no caret of its own. */
+
+static struct {
+    HANDLE hwnd;
+    int x, y, w, h, shown;
+} caret;
+
+WINAPI BOOL user32_CreateCaret(HANDLE hwnd, HANDLE bitmap, int w, int h)
+{
+    caret.hwnd = hwnd;
+    caret.w = w;
+    caret.h = h;
+    caret.shown = 0;
+    return TRUE;
+}
+
+WINAPI BOOL user32_DestroyCaret(void)
+{
+    caret.hwnd = NULL;
+    return TRUE;
+}
+
+WINAPI BOOL user32_ShowCaret(HANDLE hwnd) { caret.shown++; return TRUE; }
+WINAPI BOOL user32_HideCaret(HANDLE hwnd) { caret.shown--; return TRUE; }
+
+WINAPI BOOL user32_SetCaretPos(int x, int y)
+{
+    caret.x = x;
+    caret.y = y;
+    return TRUE;
+}
+
+WINAPI BOOL user32_GetCaretPos(POINT *p)
+{
+    p->x = caret.x;
+    p->y = caret.y;
+    return TRUE;
+}
+
+WINAPI UINT user32_GetCaretBlinkTime(void) { return 530; }
+WINAPI BOOL user32_SetCaretBlinkTime(UINT ms) { return TRUE; }
+WINAPI UINT user32_GetDoubleClickTime(void) { return 500; }
+
+/* ---- what the thread and the input are doing ---- */
+
+typedef struct {
+    DWORD size, flags;
+    HANDLE active, focus, capture, menu_owner, move_size, caret;
+    RECT caret_rect;
+} GUITHREADINFO;
+
+WINAPI BOOL user32_GetGUIThreadInfo(DWORD tid, GUITHREADINFO *g)
+{
+    if (!g || g->size != sizeof *g) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    gui_lock();
+    g->flags = caret.shown > 0 ? 1 : 0;         /* GUI_CARETBLINKING */
+    g->active = active_wnd;
+    g->focus = focus_wnd;
+    g->capture = capture_wnd;
+    g->menu_owner = g->move_size = NULL;
+    g->caret = caret.hwnd;
+    g->caret_rect = (RECT){caret.x, caret.y, caret.x + caret.w, caret.y + caret.h};
+    gui_unlock();
+    return TRUE;
+}
+
+typedef struct {
+    UINT size;
+    DWORD time;
+} LASTINPUTINFO;
+
+/* the time of the last input (TickCount) */
+static DWORD last_input_tick;
+
+WINAPI BOOL user32_GetLastInputInfo(LASTINPUTINFO *l)
+{
+    if (!l || l->size != sizeof *l) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WINAPI DWORD k32_GetTickCount(void);
+    l->time = last_input_tick ? last_input_tick : k32_GetTickCount();
+    return TRUE;
+}
+
+typedef struct {
+    DWORD size, flags;
+    HANDLE cursor;
+    POINT pos;
+} CURSORINFO;
+
+WINAPI BOOL user32_GetCursorInfo(CURSORINFO *c)
+{
+    if (!c) return FALSE;
+    c->flags = cursor_shown >= 0 ? 1 : 0;      /* CURSOR_SHOWING */
+    c->cursor = cur_cursor;
+    user32_GetCursorPos(&c->pos);
+    return TRUE;
+}
+
+WINAPI BOOL user32_IsGUIThread(BOOL convert)
+{
+    if (convert) my_queue();
+    return my_q != NULL || convert;
+}
+
+#define ISMEX_NOSEND 0
+WINAPI DWORD user32_InSendMessageEx(void *reserved) { return ISMEX_NOSEND; }
+WINAPI BOOL user32_ReplyMessage(LRESULT r) { return FALSE; }        /* not in a sent message from another thread */
+
+WINAPI WORD user32_GetClassWord(HANDLE hwnd, int i)
+{
+    gui_lock();
+    wnd *w = W(hwnd);
+    WORD r = 0;
+    if (w && i == -32) r = w->cls->atom;    /* GCW_ATOM */
+    gui_unlock();
+    if (!w) set_error(ERROR_INVALID_WINDOW_HANDLE);
+    return r;
+}
+
+/* ---- accessibility events: nobody listens ---- */
+
+WINAPI void user32_NotifyWinEvent(DWORD event, HANDLE hwnd, LONG obj, LONG child) {}
+WINAPI HANDLE user32_SetWinEventHook(DWORD min, DWORD max, HANDLE mod, void *fn, DWORD pid, DWORD tid, DWORD flags)
+{
+    static uintptr_t next = 0x6200;
+    return (HANDLE)__atomic_add_fetch(&next, 4, __ATOMIC_SEQ_CST);
+}
+WINAPI BOOL user32_UnhookWinEvent(HANDLE h) { return h != NULL; }
+
+/* ---- devices, power, touch and pens ----
+ * The window system gives a keyboard and a mouse; there are no other
+ * input devices, touch screens or pens, and no device or power events. */
+
+WINAPI HANDLE user32_RegisterDeviceNotificationW(HANDLE to, void *filter, DWORD flags)
+{
+    static uintptr_t next = 0x6300;
+    return (HANDLE)__atomic_add_fetch(&next, 4, __ATOMIC_SEQ_CST);
+}
+WINAPI BOOL user32_UnregisterDeviceNotification(HANDLE h) { return TRUE; }
+WINAPI HANDLE user32_RegisterPowerSettingNotification(HANDLE to, const void *guid, DWORD flags)
+{
+    return user32_RegisterDeviceNotificationW(to, NULL, flags);
+}
+WINAPI BOOL user32_UnregisterPowerSettingNotification(HANDLE h) { return TRUE; }
+WINAPI HANDLE user32_RegisterSuspendResumeNotification(HANDLE to, DWORD flags)
+{
+    return user32_RegisterDeviceNotificationW(to, NULL, flags);
+}
+WINAPI BOOL user32_UnregisterSuspendResumeNotification(HANDLE h) { return TRUE; }
+
+WINAPI BOOL user32_RegisterRawInputDevices(const void *devs, UINT n, UINT size) { return TRUE; }
+WINAPI UINT user32_GetRawInputDeviceList(void *list, UINT *n, UINT size)
+{
+    if (n) *n = 0;
+    return 0;
+}
+WINAPI UINT user32_GetRawInputData(HANDLE raw, UINT cmd, void *data, UINT *size, UINT header)
+{
+    set_error(ERROR_INVALID_HANDLE);
+    return (UINT)-1;
+}
+WINAPI UINT user32_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, UINT *size)
+{
+    set_error(ERROR_INVALID_HANDLE);
+    return (UINT)-1;
+}
+WINAPI UINT user32_GetRawInputDeviceInfoA(HANDLE dev, UINT cmd, void *data, UINT *size)
+{
+    return user32_GetRawInputDeviceInfoW(dev, cmd, data, size);
+}
+
+WINAPI BOOL user32_RegisterTouchWindow(HANDLE hwnd, ULONG flags) { return TRUE; }
+WINAPI BOOL user32_UnregisterTouchWindow(HANDLE hwnd) { return TRUE; }
+WINAPI BOOL user32_GetTouchInputInfo(HANDLE h, UINT n, void *in, int size)
+{
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+WINAPI BOOL user32_CloseTouchInputHandle(HANDLE h) { return TRUE; }
+WINAPI BOOL user32_GetGestureInfo(HANDLE h, void *info)
+{
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+WINAPI BOOL user32_CloseGestureInfoHandle(HANDLE h) { return TRUE; }
+WINAPI BOOL user32_SetGestureConfig(HANDLE hwnd, DWORD r, UINT n, void *cfg, UINT size) { return TRUE; }
+WINAPI BOOL user32_GetPointerType(uint32_t id, DWORD *type)
+{
+    if (type) *type = 4;            /* PT_MOUSE */
+    return TRUE;
+}
+WINAPI BOOL user32_GetPointerFrameTouchInfo(uint32_t id, uint32_t *n, void *info)
+{
+    set_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+WINAPI HANDLE user32_CreateSyntheticPointerDevice(int type, ULONG max, int mode)
+{
+    set_error(ERROR_NOT_SUPPORTED);
+    return NULL;
+}
+WINAPI BOOL user32_InjectSyntheticPointerInput(HANDLE dev, const void *info, uint32_t n)
+{
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+WINAPI BOOL user32_EnableMouseInPointer(BOOL on) { return !on; }
+WINAPI BOOL user32_IsMouseInPointerEnabled(void) { return FALSE; }
+
+#define AR_NOSENSOR 0x10
+WINAPI BOOL user32_GetAutoRotationState(DWORD *state)
+{
+    if (!state) return FALSE;
+    *state = AR_NOSENSOR;
+    return TRUE;
+}
+
+/* ---- the keyboard layout: US English ---- */
+
+#define HKL_US ((HANDLE)(uintptr_t)0x04090409)
+
+WINAPI HANDLE user32_GetKeyboardLayout(DWORD tid) { return HKL_US; }
+WINAPI int user32_GetKeyboardLayoutList(int n, HANDLE *list)
+{
+    if (n > 0 && list) list[0] = HKL_US;
+    return 1;
+}
+WINAPI HANDLE user32_ActivateKeyboardLayout(HANDLE hkl, UINT flags) { return HKL_US; }
+WINAPI HANDLE user32_LoadKeyboardLayoutW(const WCHAR *id, UINT flags) { return HKL_US; }
+WINAPI HANDLE user32_LoadKeyboardLayoutA(const char *id, UINT flags) { return HKL_US; }
+WINAPI BOOL user32_UnloadKeyboardLayout(HANDLE hkl) { return TRUE; }
+WINAPI BOOL user32_GetKeyboardLayoutNameW(WCHAR *buf)
+{
+    static const char id[] = "00000409";
+    for (int i = 0; i < 9; i++) buf[i] = (WCHAR)id[i];
+    return TRUE;
+}
+WINAPI BOOL user32_GetKeyboardLayoutNameA(char *buf)
+{
+    memcpy(buf, "00000409", 9);
+    return TRUE;
+}
+WINAPI UINT user32_MapVirtualKeyExW(UINT code, UINT type, HANDLE hkl) { return user32_MapVirtualKeyW(code, type); }
+WINAPI UINT user32_MapVirtualKeyExA(UINT code, UINT type, HANDLE hkl) { return user32_MapVirtualKeyW(code, type); }
+
+/* what the key types with the given key state, on the US layout */
+WINAPI int user32_ToUnicodeEx(UINT vk, UINT scan, const BYTE *state, WCHAR *buf, int n, UINT flags, HANDLE hkl)
+{
+    if (scan & 0x8000) return 0;    /* a key going up */
+    uint8_t saved[3] = {keys[VK_SHIFT], keys[VK_CAPITAL], keys[VK_CONTROL]};
+    if (state) {
+        keys[VK_SHIFT] = state[VK_SHIFT];
+        keys[VK_CAPITAL] = state[VK_CAPITAL];
+        keys[VK_CONTROL] = state[VK_CONTROL];
+    }
+    WCHAR c = char_of_vk(vk);
+    keys[VK_SHIFT] = saved[0];
+    keys[VK_CAPITAL] = saved[1];
+    keys[VK_CONTROL] = saved[2];
+    if (!c) return 0;
+    if (n > 0 && buf) {
+        buf[0] = c;
+        if (n > 1) buf[1] = 0;
+    }
+    return 1;
+}
+
+WINAPI int user32_ToUnicode(UINT vk, UINT scan, const BYTE *state, WCHAR *buf, int n, UINT flags)
+{
+    return user32_ToUnicodeEx(vk, scan, state, buf, n, flags, HKL_US);
+}
+
+WINAPI int16_t user32_VkKeyScanExW(WCHAR c, HANDLE hkl)
+{
+    for (unsigned vk = 1; vk < 256; vk++) {
+        uint8_t saved = keys[VK_SHIFT];
+        keys[VK_SHIFT] = 0;
+        WCHAR a = char_of_vk(vk);
+        keys[VK_SHIFT] = 0x80;
+        WCHAR b = char_of_vk(vk);
+        keys[VK_SHIFT] = saved;
+        if (a == c) return (int16_t)vk;
+        if (b == c) return (int16_t)(vk | 0x100);
+    }
+    return -1;
+}
+
+WINAPI int16_t user32_VkKeyScanW(WCHAR c) { return user32_VkKeyScanExW(c, HKL_US); }
+
+/* ---- the displays ---- */
+
+typedef struct {
+    DWORD cb;
+    WCHAR name[32], string[128];
+    DWORD flags;
+    WCHAR id[128], key[128];
+} DISPLAY_DEVICEW;
+
+static void wput(WCHAR *d, const char *s, int cap)
+{
+    int i = 0;
+    for (; s[i] && i < cap - 1; i++) d[i] = (unsigned char)s[i];
+    d[i] = 0;
+}
+
+/* one display adapter, with one monitor on it */
+WINAPI BOOL user32_EnumDisplayDevicesW(const WCHAR *dev, DWORD i, DISPLAY_DEVICEW *d, DWORD flags)
+{
+    if (i != 0 || !d || d->cb < sizeof *d) return FALSE;
+    memset((uint8_t *)d + 4, 0, sizeof *d - 4);
+    if (!dev) {
+        wput(d->name, "\\\\.\\DISPLAY1", 32);
+        wput(d->string, "Ditto Display Adapter", 128);
+        d->flags = 0x1 | 0x4;       /* DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | PRIMARY_DEVICE */
+        wput(d->id, "PCI\\VEN_1234&DEV_1111", 128);
+    } else {
+        wput(d->name, "\\\\.\\DISPLAY1\\Monitor0", 32);
+        wput(d->string, "Ditto Monitor", 128);
+        d->flags = 0x1 | 0x2;       /* DISPLAY_DEVICE_ACTIVE | ATTACHED */
+        wput(d->id, "MONITOR\\DIT0001", 128);
+    }
+    return TRUE;
+}
+
+WINAPI BOOL user32_EnumDisplaySettingsExW(const WCHAR *dev, DWORD mode, BYTE *dm, DWORD flags)
+{
+    return user32_EnumDisplaySettingsW(dev, mode, dm);
+}
+
+/* the newer display configuration API isn't there (as before Windows 7) */
+WINAPI LONG user32_GetDisplayConfigBufferSizes(UINT flags, uint32_t *paths, uint32_t *modes)
+{
+    return ERROR_NOT_SUPPORTED;
+}
+WINAPI LONG user32_QueryDisplayConfig(UINT flags, uint32_t *np, void *paths, uint32_t *nm, void *modes, void *topo)
+{
+    return ERROR_NOT_SUPPORTED;
+}
+WINAPI LONG user32_DisplayConfigGetDeviceInfo(void *packet) { return ERROR_NOT_SUPPORTED; }
+
+WINAPI BOOL user32_SetSysColors(int n, const int *which, const COLORREF *colors) { return TRUE; }
+
+/* no other desktop program hears the message; one did */
+WINAPI LONG user32_BroadcastSystemMessageW(DWORD flags, DWORD *recipients, UINT msg, WPARAM wp, LPARAM lp)
+{
+    return 1;
+}
+
+/* ---- DPI awareness contexts: handles -1 to -5 ---- */
+
+static __thread HANDLE thread_dpi_ctx;
+
+WINAPI HANDLE user32_GetThreadDpiAwarenessContext(void)
+{
+    return thread_dpi_ctx ? thread_dpi_ctx : (HANDLE)(intptr_t)-4;     /* PER_MONITOR_AWARE_V2 */
+}
+
+WINAPI BOOL user32_AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b) { return a == b; }
+WINAPI BOOL user32_IsValidDpiAwarenessContext(HANDLE c) { return (intptr_t)c >= -5 && (intptr_t)c <= -1; }
+WINAPI int user32_GetAwarenessFromDpiAwarenessContext(HANDLE c)
+{
+    intptr_t v = (intptr_t)c;
+    return v == -1 ? 0 : v == -2 ? 1 : v == -5 ? 0 : 2;     /* unaware, system, per monitor */
+}
+WINAPI HANDLE user32_GetWindowDpiAwarenessContext(HANDLE hwnd) { return (HANDLE)(intptr_t)-4; }
+
+/* ---- strings ---- */
+
+WINAPI WCHAR *user32_CharLowerW(WCHAR *s)
+{
+    if ((uintptr_t)s < 0x10000) {
+        WCHAR c = (WCHAR)(uintptr_t)s;
+        return (WCHAR *)(uintptr_t)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    for (WCHAR *p = s; *p; p++)
+        if (*p >= 'A' && *p <= 'Z') *p += 32;
+    return s;
+}
+
+WINAPI WCHAR *user32_CharUpperW(WCHAR *s)
+{
+    if ((uintptr_t)s < 0x10000) return (WCHAR *)(uintptr_t)wupper((WCHAR)(uintptr_t)s);
+    for (WCHAR *p = s; *p; p++) *p = wupper(*p);
+    return s;
+}
+
+WINAPI DWORD user32_CharUpperBuffW(WCHAR *s, DWORD n)
+{
+    for (DWORD i = 0; i < n; i++) s[i] = wupper(s[i]);
+    return n;
+}
+
+WINAPI DWORD user32_CharLowerBuffW(WCHAR *s, DWORD n)
+{
+    for (DWORD i = 0; i < n; i++)
+        if (s[i] >= 'A' && s[i] <= 'Z') s[i] += 32;
+    return n;
+}
+
+/* ---- icons made from bitmaps ---- */
+
+typedef struct {
+    BOOL icon;
+    DWORD hot_x, hot_y;
+    HANDLE mask, color;
+} ICONINFO;
+
+/* an icon or cursor from bitmaps: a handle like the stock ones, which
+ * draws as the window system's arrow */
+WINAPI HANDLE user32_CreateIconIndirect(const ICONINFO *ii)
+{
+    static uintptr_t next = 0x48000;
+    if (!ii) return NULL;
+    return (HANDLE)__atomic_add_fetch(&next, 4, __ATOMIC_SEQ_CST);
+}
+
+WINAPI BOOL user32_GetIconInfo(HANDLE icon, ICONINFO *ii)
+{
+    if (!ii) return FALSE;
+    memset(ii, 0, sizeof *ii);
+    ii->icon = TRUE;
+    ii->hot_x = ii->hot_y = 16;
+    set_error(ERROR_INVALID_PARAMETER);     /* its bitmaps can't be given back */
+    return FALSE;
+}
+
+WINAPI int user32_GetClipboardFormatNameW(UINT fmt, WCHAR *buf, int cap)
+{
+    if (cap > 0 && buf) buf[0] = 0;
+    return 0;
+}
+
+/* ---- menus: windows here have no menu bars ---- */
+
+WINAPI HANDLE user32_GetMenu(HANDLE hwnd) { return NULL; }
+WINAPI BOOL user32_SetMenu(HANDLE hwnd, HANDLE menu) { return menu == NULL; }
+WINAPI BOOL user32_SetMenuItemInfoW(HANDLE menu, UINT item, BOOL by_pos, const void *mii)
+{
+    set_error(1401);                /* ERROR_INVALID_MENU_HANDLE */
+    return FALSE;
+}
+WINAPI BOOL user32_GetMenuItemInfoW(HANDLE menu, UINT item, BOOL by_pos, void *mii)
+{
+    set_error(1401);
+    return FALSE;
+}
+WINAPI int user32_GetMenuItemCount(HANDLE menu)
+{
+    set_error(1401);
+    return -1;
 }

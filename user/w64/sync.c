@@ -284,18 +284,131 @@ static HANDLE new_obj(enum h_kind k, struct wobj *o)
     return h;
 }
 
+
+/* ---- named objects ----
+ * An event, mutex or semaphore made with a name can be opened again by
+ * that name, by this process: the name stays with the object for as
+ * long as the process lives.  Another process is another winrun and
+ * doesn't see it. */
+
+#define NNAMED 256
+static struct {
+    WCHAR *name;
+    enum h_kind kind;
+    struct wobj *obj;
+} named[NNAMED];
+
+static int wsame_name(const WCHAR *a, const WCHAR *b)
+{
+    while (*a && *a == *b) a++, b++;
+    return *a == *b;
+}
+
+/* a new handle to the object of that name, or NULL; *other: the name is
+ * taken by an object of another kind (call with g_lock held) */
+static HANDLE named_open(enum h_kind k, const WCHAR *name, int *other)
+{
+    if (other) *other = 0;
+    if (!name || !*name) return NULL;
+    for (int i = 0; i < NNAMED; i++) {
+        if (!named[i].name || !wsame_name(named[i].name, name)) continue;
+        if (named[i].kind != k) {
+            if (other) *other = 1;
+            return NULL;
+        }
+        __atomic_add_fetch(&named[i].obj->refs, 1, __ATOMIC_SEQ_CST);
+        HANDLE h = h_new(k, named[i].obj, -1);
+        if (!h) __atomic_sub_fetch(&named[i].obj->refs, 1, __ATOMIC_SEQ_CST);
+        return h;
+    }
+    return NULL;
+}
+
+static void named_keep(enum h_kind k, const WCHAR *name, HANDLE h)
+{
+    if (!name || !*name || !h) return;
+    struct wobj *o = h_obj(h, k);
+    size_t n = wlen(name);
+    for (int i = 0; i < NNAMED && o; i++) {
+        if (named[i].name) continue;
+        named[i].name = malloc((n + 1) * sizeof(WCHAR));
+        if (!named[i].name) return;
+        memcpy(named[i].name, name, (n + 1) * sizeof(WCHAR));
+        named[i].kind = k;
+        named[i].obj = o;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
+}
+
+static pthread_mutex_t named_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Create*: the existing object of that name with ERROR_ALREADY_EXISTS,
+ * or NULL (and *bad set when the name is another kind's) */
+static HANDLE named_existing(enum h_kind k, const WCHAR *name, int *bad)
+{
+    int other;
+    HANDLE h = named_open(k, name, &other);
+    *bad = other;
+    if (other) set_error(ERROR_INVALID_HANDLE);
+    if (h) set_error(ERROR_ALREADY_EXISTS);
+    return h;
+}
+
+static HANDLE open_named(enum h_kind k, const WCHAR *name)
+{
+    pthread_mutex_lock(&named_lock);
+    int other;
+    HANDLE h = named_open(k, name, &other);
+    pthread_mutex_unlock(&named_lock);
+    if (!h) set_error(other ? ERROR_INVALID_HANDLE : ERROR_FILE_NOT_FOUND);
+    return h;
+}
+
+static HANDLE open_named_a(enum h_kind k, const char *name)
+{
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = open_named(k, w);
+    free(w);
+    return h;
+}
+
+WINAPI HANDLE k32_OpenEventW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_EVENT, name); }
+WINAPI HANDLE k32_OpenEventA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_EVENT, name); }
+WINAPI HANDLE k32_OpenMutexW(DWORD access, BOOL inherit, const WCHAR *name) { return open_named(H_MUTEX, name); }
+WINAPI HANDLE k32_OpenMutexA(DWORD access, BOOL inherit, const char *name) { return open_named_a(H_MUTEX, name); }
+WINAPI HANDLE k32_OpenSemaphoreW(DWORD access, BOOL inherit, const WCHAR *name)
+{
+    return open_named(H_SEMAPHORE, name);
+}
+WINAPI HANDLE k32_OpenSemaphoreA(DWORD access, BOOL inherit, const char *name)
+{
+    return open_named_a(H_SEMAPHORE, name);
+}
+
 WINAPI HANDLE k32_CreateEventW(void *sa, BOOL manual, BOOL initial, const WCHAR *name)
 {
-    struct event *e = calloc(1, sizeof *e);
-    e->manual = manual;
-    e->signaled = initial;
-    set_error(0);
-    return new_obj(H_EVENT, &e->o);
+    int bad;
+    pthread_mutex_lock(&named_lock);
+    HANDLE h = named_existing(H_EVENT, name, &bad);
+    if (!h && !bad) {
+        struct event *e = calloc(1, sizeof *e);
+        e->manual = manual;
+        e->signaled = initial;
+        h = new_obj(H_EVENT, &e->o);
+        named_keep(H_EVENT, name, h);
+        set_error(0);
+    }
+    pthread_mutex_unlock(&named_lock);
+    return h;
 }
 
 WINAPI HANDLE k32_CreateEventA(void *sa, BOOL manual, BOOL initial, const char *name)
 {
-    return k32_CreateEventW(sa, manual, initial, NULL);
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = k32_CreateEventW(sa, manual, initial, w);
+    free(w);
+    return h;
 }
 
 WINAPI HANDLE k32_CreateEventExW(void *sa, const WCHAR *name, DWORD flags, DWORD access)
@@ -343,18 +456,34 @@ WINAPI BOOL k32_PulseEvent(HANDLE h)
 
 WINAPI HANDLE k32_CreateMutexW(void *sa, BOOL owned, const WCHAR *name)
 {
-    struct mutex *m = calloc(1, sizeof *m);
-    if (owned) {
-        m->owner = syscall(SYS_gettid);
-        m->count = 1;
+    int bad;
+    pthread_mutex_lock(&named_lock);
+    HANDLE h = named_existing(H_MUTEX, name, &bad);
+    if (!h && !bad) {
+        struct mutex *m = calloc(1, sizeof *m);
+        if (owned) {
+            m->owner = syscall(SYS_gettid);
+            m->count = 1;
+        }
+        h = new_obj(H_MUTEX, &m->o);
+        named_keep(H_MUTEX, name, h);
+        set_error(0);
     }
-    set_error(0);
-    return new_obj(H_MUTEX, &m->o);
+    pthread_mutex_unlock(&named_lock);
+    return h;
 }
 
 WINAPI HANDLE k32_CreateMutexA(void *sa, BOOL owned, const char *name)
 {
-    return k32_CreateMutexW(sa, owned, NULL);
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = k32_CreateMutexW(sa, owned, w);
+    free(w);
+    return h;
+}
+
+WINAPI HANDLE k32_CreateMutexExW(void *sa, const WCHAR *name, DWORD flags, DWORD access)
+{
+    return k32_CreateMutexW(sa, flags & 1, name);   /* CREATE_MUTEX_INITIAL_OWNER */
 }
 
 WINAPI BOOL k32_ReleaseMutex(HANDLE h)
@@ -382,11 +511,27 @@ WINAPI HANDLE k32_CreateSemaphoreW(void *sa, LONG initial, LONG max, const WCHAR
         set_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    struct semaphore *s = calloc(1, sizeof *s);
-    s->count = initial;
-    s->max = max;
-    set_error(0);
-    return new_obj(H_SEMAPHORE, &s->o);
+    int bad;
+    pthread_mutex_lock(&named_lock);
+    HANDLE h = named_existing(H_SEMAPHORE, name, &bad);
+    if (!h && !bad) {
+        struct semaphore *s = calloc(1, sizeof *s);
+        s->count = initial;
+        s->max = max;
+        h = new_obj(H_SEMAPHORE, &s->o);
+        named_keep(H_SEMAPHORE, name, h);
+        set_error(0);
+    }
+    pthread_mutex_unlock(&named_lock);
+    return h;
+}
+
+WINAPI HANDLE k32_CreateSemaphoreA(void *sa, LONG initial, LONG max, const char *name)
+{
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = k32_CreateSemaphoreW(sa, initial, max, w);
+    free(w);
+    return h;
 }
 
 WINAPI HANDLE k32_CreateSemaphoreExW(void *sa, LONG initial, LONG max, const WCHAR *name, DWORD f, DWORD a)
@@ -981,6 +1126,78 @@ WINAPI void k32_InitOnceInitialize(uint64_t *once)
     *once = 0;
 }
 
+#define INIT_ONCE_CHECK_ONLY 1
+#define INIT_ONCE_ASYNC 2
+#define INIT_ONCE_INIT_FAILED 4
+
+/* The two halves of InitOnceExecuteOnce, for a caller that runs the
+ * initialization itself.  State 3: an asynchronous initialization that
+ * any number of threads may be racing to finish. */
+WINAPI BOOL k32_InitOnceBeginInitialize(uint64_t *once, DWORD flags, BOOL *pending, void **ctx)
+{
+    for (;;) {
+        uint64_t v = __atomic_load_n(once, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2) {
+            *pending = FALSE;
+            if (ctx) *ctx = (void *)(v & ~3ull);
+            return TRUE;
+        }
+        if (flags & INIT_ONCE_CHECK_ONLY) {
+            set_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (flags & INIT_ONCE_ASYNC) {
+            if (v == 1) {               /* a synchronous one is running */
+                set_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (v == 3 || __atomic_compare_exchange_n(once, &v, 3, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                *pending = TRUE;
+                return TRUE;
+            }
+            continue;
+        }
+        if (v == 3) {
+            set_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (v == 0 && __atomic_compare_exchange_n(once, &v, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            *pending = TRUE;
+            return TRUE;
+        }
+        futex(once, FUTEX_WAIT, 1, NULL);
+    }
+}
+
+WINAPI BOOL k32_InitOnceComplete(uint64_t *once, DWORD flags, void *ctx)
+{
+    if ((uintptr_t)ctx & 3) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int failed = (flags & INIT_ONCE_INIT_FAILED) != 0;
+    uint64_t v = __atomic_load_n(once, __ATOMIC_ACQUIRE);
+    if (flags & INIT_ONCE_ASYNC) {
+        if (v != 3 || failed) {
+            set_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        uint64_t done = ((uint64_t)ctx & ~3ull) | 2;
+        if (!__atomic_compare_exchange_n(once, &v, done, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            set_error(1307);        /* another thread finished it first */
+            return FALSE;
+        }
+        return TRUE;
+    }
+    if (v != 1) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    __atomic_store_n(once, failed ? 0 : ((uint64_t)ctx & ~3ull) | 2, __ATOMIC_RELEASE);
+    futex(once, FUTEX_WAKE, INT_MAX, NULL);
+    return TRUE;
+}
+
 /* ---- threads ---- */
 
 static void thread_destroy(struct wobj *o)
@@ -1249,4 +1466,85 @@ HANDLE w64_current_thread_handle(void)
     HANDLE h = h_new(H_THREAD, th, -1);
     if (!h) __atomic_sub_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
     return h;
+}
+
+WINAPI HANDLE k32_CreateWaitableTimerExA(void *sa, const char *name, DWORD flags, DWORD access)
+{
+    WCHAR *w = name ? u2w(name, -1, NULL) : NULL;
+    HANDLE h = k32_CreateWaitableTimerExW(sa, w, flags, access);
+    free(w);
+    return h;
+}
+
+/* the thread's whole stack, as its TEB gives it (the guard pages
+ * included in the low end, as on Windows) */
+WINAPI void k32_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
+{
+    struct teb *t = w64_teb();
+    *low = (ULONG_PTR)t->stack_limit;
+    *high = (ULONG_PTR)t->stack_base;
+}
+
+/* ---- NtQueryInformationThread ---- */
+
+struct thread_basic_information {
+    NTSTATUS exit_status;
+    void *teb;
+    ULONG_PTR pid, tid;         /* CLIENT_ID */
+    ULONG_PTR affinity;
+    LONG priority, base_priority;
+};
+
+#define STATUS_INVALID_INFO_CLASS_ ((NTSTATUS)0xC0000003)
+#define STATUS_INFO_LENGTH_MISMATCH_ ((NTSTATUS)0xC0000004)
+
+WINAPI NTSTATUS nt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    struct teb *teb = NULL;
+    long tid = 0;
+    int done = 0;
+    DWORD code = 0;
+    void *start = NULL;
+    if (h == PSEUDO_THREAD) {
+        teb = w64_teb();
+        tid = syscall(SYS_gettid);
+        struct thread *self = TP(teb)->thread;
+        if (self) start = (void *)self->fn;
+    } else {
+        struct thread *th = h_obj(h, H_THREAD);
+        if (!th) return STATUS_INVALID_HANDLE;
+        teb = th->teb;
+        tid = th->tid;
+        done = th->done;
+        code = th->code;
+        start = (void *)th->fn;
+    }
+    switch (cls) {
+    case 0: {                   /* ThreadBasicInformation */
+        struct thread_basic_information t = {0};
+        t.exit_status = done ? (NTSTATUS)code : STATUS_PENDING;
+        t.teb = teb;
+        t.pid = (ULONG_PTR)getpid();
+        t.tid = (ULONG_PTR)tid;
+        t.affinity = 1;
+        t.priority = t.base_priority = 8;
+        if (ret) *ret = sizeof t;
+        if (len < sizeof t) return STATUS_INFO_LENGTH_MISMATCH_;
+        memcpy(buf, &t, sizeof t);
+        return STATUS_SUCCESS;
+    }
+    case 9:                     /* ThreadQuerySetWin32StartAddress */
+        if (ret) *ret = sizeof start;
+        if (len < sizeof start) return STATUS_INFO_LENGTH_MISMATCH_;
+        memcpy(buf, &start, sizeof start);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_INFO_CLASS_;
+}
+
+WINAPI DWORD k32_GetProcessIdOfThread(HANDLE h)
+{
+    if (h == PSEUDO_THREAD || h_obj(h, H_THREAD)) return getpid();
+    set_error(ERROR_INVALID_HANDLE);
+    return 0;
 }
