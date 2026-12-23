@@ -205,6 +205,7 @@ extern struct pe_image w64_image;
 extern struct peb w64_peb;
 extern int w64_trace;
 int w64_has_export(const char *dll, const char *name);   /* exports.c */
+void w64_dll_exports(const char *dll, void (*cb)(void *ctx, const char *name, void *fn), void *ctx);
 int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose);   /* pe32.c */
 int pe32_run(const char *path, const uint8_t *f, size_t fsize);                  /* pe32.c */
 void pe32_args(int argc, char **argv);
@@ -252,11 +253,14 @@ void *w64_lookup(const char *dll, const char *name);
 void *w64_missing_stub(const char *dll, const char *name);
 int w64_known_dll(const char *dll);
 void w64_dll_base(const char *dll, char *out, size_t n);
+/* dlls.c: the functions of the DLLs listed there by hand, in any order */
+extern const struct w64_export w64_more_exports[];
+extern const size_t w64_nmore_exports;
 
 /* handles (handle.c) */
 enum h_kind {
     H_FREE, H_FILE, H_DIR_SEARCH, H_THREAD, H_PROCESS, H_MUTEX, H_EVENT, H_SEMAPHORE,
-    H_MAPPING, H_TIMER, H_MODULE, H_SNAPSHOT, H_JOB, H_REGKEY
+    H_MAPPING, H_TIMER, H_MODULE, H_SNAPSHOT, H_JOB, H_REGKEY, H_TOKEN, H_PORT
 };
 struct handle;
 HANDLE h_new(enum h_kind kind, void *obj, int fd);

@@ -29,17 +29,51 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | pnpm의 `fastlist-x64.exe` | C++, MSVC | toolhelp API로 프로세스 목록, 자기 자신 포함 |
 | setuptools의 `cli-64.exe` | C, MSVC | 옆의 `-script.py`를 `#!` 줄의 해석기로 실행하고 종료 상태 전달 |
 | distlib의 `t64.exe` | C, MSVC | 자기 뒤에 붙은 `#!` 명령 실행 |
-| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프 등 64가지 |
+| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 87가지 |
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
-| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox 71가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리 74가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 앱 런처에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
 
 ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
 도구에 딸려 온 것을 찾아서 씁니다. Ditto 저장소에는 들어 있지 않습니다.
+
+### 윈도우판 Firefox
+
+윈도우용 설치 프로그램이 깔아 둔 64비트 `firefox.exe`(162.0.2)가 Wine 없이
+winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·이용 약관 창까지
+그립니다(약관의 "계속"은 누르지 않았습니다). 지금까지는 리눅스 호스트에서
+`build/user/w64/winrun firefox.exe`로 확인했습니다. 그 과정에서 생긴 것:
+
+- **DirectWrite(dwrite.dll)**: 글꼴 폴더(`C:\Windows\Fonts`, `/usr/share/fonts`
+  등)의 글꼴 모음, 글꼴 면, 글리프 측정과 윤곽선, 글리프 줄 래스터화. 트루타입
+  윤곽선과 CFF(Type 2 charstring, CID 글꼴 포함) 윤곽선을 모두 읽습니다
+  (`sfnt.c`). 글자 배치(`CreateTextFormat`, `CreateTextLayout`)는 아직 없습니다.
+- **창**: `WM_NCCALCSIZE`로 창이 스스로 테두리를 정하고(Firefox는 제목 줄을 직접
+  그림), `SetWindowPos`가 `WM_WINDOWPOSCHANGING`·`WM_WINDOWPOSCHANGED`를 보내며
+  `DefWindowProc`가 그것을 `WM_SIZE`·`WM_MOVE`로 바꿉니다.
+- **그 밖에**: OLE 끌어놓기·클립보드·메모리 스트림, CryptoAPI와 CNG의
+  MD5·SHA-1·SHA-2·HMAC, 완료 포트(IOCP), 스레드 풀, 이름 있는 이벤트·뮤텍스,
+  보안 식별자(SID)·ACL·토큰, 알려진 폴더, `OpenThread` 등.
+
+창 시스템 없이 돌릴 때 `WINRUN_SHOT=폴더`를 주면 최상위 창의 그림이
+`폴더/window<번호>.ppm`으로 저장되어 무엇이 그려졌는지 볼 수 있습니다.
+
+환경 변수 없이 그대로 띄우면 브라우저 창과 시작 그림까지 나오고, 탭 내용을
+그릴 내용 프로세스를 띄우지 못해 거기서 멈춥니다. 자식 프로세스(내용·GPU·소켓
+프로세스)는 부모와 이름 있는 파이프로 이어져야 하는데, winrun의 핸들과 이름 있는 파이프는 프로세스
+안에서만 통하고 자식에게는 표준 입출력 말고는 핸들이 넘어가지 않아서, 자식이
+연결에 실패합니다. 그래서 지금은 한 프로세스로 돌립니다:
+`MOZ_FORCE_DISABLE_E10S=162.0.2`,
+샌드박스를 끄는 `MOZ_DISABLE_*_SANDBOX` 환경 변수와, 프로필의 `user.js`에
+`layers.gpu-process.enabled`, `network.process.enabled`,
+`media.rdd-process.enabled`, `media.utility-process.enabled`,
+`extensions.webextensions.remote`를 `false`로 둡니다. 시스템 DLL 자리 모듈에는
+내보내기 표가 있어서(샌드박스는 ntdll의 표를 직접 읽음) 샌드박스를 켠 채로도
+멈추지 않지만, 샌드박스 안의 자식도 부모와 이어지지 못합니다.
 
 ## 어떻게 동작하나
 
@@ -442,11 +476,17 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 - **C++ 표준 라이브러리 DLL(msvcp140.dll)**: 없습니다. iostream이나 `std::string`을
   DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
   프로그램은 됩니다).
-- **COM(ole32), 레지스트리**: 함수가 거의 없습니다. 소켓은 IPv4 위주이고
+- **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는
+  함수가 많지 않고, COM 개체를 만드는 `CoCreateInstance`는 등록된 클래스가 없습니다.
+  소켓은 IPv4 위주이고
   `WSAAsyncSelect`, 겹친 입출력(`WSARecv`의 overlapped)은 없습니다.
 - **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),
   MIDI(`midiOut`)는 없습니다. 한 번에 한 프로그램만 카드를 쓰고, 둘째부터는
   무음 장치로 갑니다.
+- **프로세스 사이의 핸들**: 자식에게 넘어가는 핸들은 표준 입출력 셋뿐이고, 이름 있는
+  파이프와 `DuplicateHandle`은 한 프로세스 안에서만 통합니다. 그래서 자식과
+  파이프로 이야기하는 프로그램(Firefox의 여러 프로세스 등)은 한 프로세스로만
+  돕니다.
 - **32비트(x86)와 ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다.
 - **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
   변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).

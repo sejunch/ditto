@@ -101,11 +101,74 @@ WINAPI int32_t oleaut32_VariantCopy(uint16_t *dst, const uint16_t *src)
 
 /* ---- ole32: COM's start and stop; no COM objects yet ---- */
 
-WINAPI int32_t ole32_CoInitializeEx(void *reserved, DWORD flags) { return 0; }       /* S_OK */
-WINAPI int32_t ole32_CoInitialize(void *reserved) { return 0; }
-WINAPI void ole32_CoUninitialize(void) {}
-WINAPI int32_t ole32_OleInitialize(void *reserved) { return 0; }
-WINAPI void ole32_OleUninitialize(void) {}
+/* Each thread's apartment: COINIT_APARTMENTTHREADED (2) makes it a
+ * single-threaded one, anything else the multithreaded one.  A second
+ * CoInitialize in the same kind says S_FALSE, in the other kind
+ * RPC_E_CHANGED_MODE, as on Windows. */
+static __thread int co_inits, co_sta;
+static int mta_users;
+
+#define S_FALSE_ 1
+#define RPC_E_CHANGED_MODE ((int32_t)0x80010106)
+#define CO_E_NOTINITIALIZED ((int32_t)0x800401F0)
+
+WINAPI int32_t ole32_CoInitializeEx(void *reserved, DWORD flags)
+{
+    int sta = (flags & 2) != 0;
+    if (co_inits) {
+        if (sta != co_sta) return RPC_E_CHANGED_MODE;
+        co_inits++;
+        return S_FALSE_;
+    }
+    co_inits = 1;
+    co_sta = sta;
+    return 0;
+}
+
+WINAPI int32_t ole32_CoInitialize(void *reserved) { return ole32_CoInitializeEx(reserved, 2); }
+WINAPI void ole32_CoUninitialize(void)
+{
+    if (co_inits) co_inits--;
+}
+WINAPI int32_t ole32_OleInitialize(void *reserved)
+{
+    int32_t r = ole32_CoInitializeEx(reserved, 2);
+    return r < 0 ? r : 0;
+}
+WINAPI void ole32_OleUninitialize(void) { ole32_CoUninitialize(); }
+
+/* APTTYPE_STA 0, APTTYPE_MTA 1, APTTYPE_MAINSTA 3; a thread that hasn't
+ * joined one is in the MTA while another thread keeps it alive */
+WINAPI int32_t ole32_CoGetApartmentType(int *type, int *qualifier)
+{
+    if (!type || !qualifier) return ((int32_t)0x80070057);
+    *qualifier = 0;                     /* APTTYPEQUALIFIER_NONE */
+    if (co_inits) {
+        *type = co_sta ? 0 : 1;
+        return 0;
+    }
+    if (__atomic_load_n(&mta_users, __ATOMIC_SEQ_CST)) {
+        *type = 1;
+        *qualifier = 1;                 /* APTTYPEQUALIFIER_IMPLICIT_MTA */
+        return 0;
+    }
+    *type = -1;                         /* APTTYPE_CURRENT: none */
+    return CO_E_NOTINITIALIZED;
+}
+
+WINAPI int32_t ole32_CoIncrementMTAUsage(void **cookie)
+{
+    if (!cookie) return ((int32_t)0x80070057);
+    __atomic_add_fetch(&mta_users, 1, __ATOMIC_SEQ_CST);
+    *cookie = (void *)(uintptr_t)1;
+    return 0;
+}
+
+WINAPI int32_t ole32_CoDecrementMTAUsage(void *cookie)
+{
+    if (cookie) __atomic_sub_fetch(&mta_users, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
 WINAPI void *ole32_CoTaskMemAlloc(SIZE_T n) { return malloc(n ? n : 1); }
 WINAPI void *ole32_CoTaskMemRealloc(void *p, SIZE_T n) { return realloc(p, n ? n : 1); }
 WINAPI void ole32_CoTaskMemFree(void *p) { free(p); }
@@ -191,4 +254,127 @@ WINAPI int ole32_StringFromGUID2(const void *guid, WCHAR *buf, int cch)
              g[12], g[13], g[14], g[15]);
     for (int i = 0; i < 39; i++) buf[i] = (WCHAR)(unsigned char)t[i];
     return 39;
+}
+
+/* COM's process-wide settings: there are no other processes' objects
+ * to call, so nothing is checked against them. */
+WINAPI int32_t ole32_CoInitializeSecurity(void *sd, LONG nauth, void *auth, void *reserved, DWORD level,
+                                          DWORD imp, void *list, DWORD caps, void *reserved3)
+{
+    return 0;
+}
+
+WINAPI int32_t ole32_CoAllowSetForegroundWindow(void *unk, void *reserved)
+{
+    return 0;
+}
+
+/* SetOaNoCache: BSTRs are never cached here anyway */
+WINAPI void oleaut32_SetOaNoCache(void)
+{
+}
+
+/* ---- Windows Runtime: strings and classes ----
+ * An HSTRING is a pointer to this, made by WindowsCreateString or kept
+ * by the caller in its HSTRING_HEADER (24 bytes) for a reference string,
+ * which isn't copied and needn't be freed. */
+struct hstring {
+    uint32_t flags;             /* 1: a reference string */
+    uint32_t len;
+    const WCHAR *buf;
+    int32_t refs;
+    uint32_t pad;
+};
+
+#define E_INVALIDARG ((int32_t)0x80070057)
+#define E_OUTOFMEMORY ((int32_t)0x8007000E)
+
+WINAPI int32_t ole32_WindowsCreateString(const WCHAR *s, uint32_t len, struct hstring **out)
+{
+    if (!out || (!s && len)) return E_INVALIDARG;
+    *out = NULL;
+    if (!len) return 0;                     /* the empty string is NULL */
+    struct hstring *h = malloc(sizeof *h + ((size_t)len + 1) * 2);
+    if (!h) return E_OUTOFMEMORY;
+    WCHAR *b = (WCHAR *)(h + 1);
+    memcpy(b, s, (size_t)len * 2);
+    b[len] = 0;
+    h->flags = 0;
+    h->len = len;
+    h->buf = b;
+    h->refs = 1;
+    *out = h;
+    return 0;
+}
+
+WINAPI int32_t ole32_WindowsCreateStringReference(const WCHAR *s, uint32_t len, struct hstring *header,
+                                                  struct hstring **out)
+{
+    if (!out || !header || (!s && len) || (s && s[len])) return E_INVALIDARG;
+    *out = NULL;
+    if (!len) return 0;
+    header->flags = 1;
+    header->len = len;
+    header->buf = s;
+    header->refs = 0;
+    *out = header;
+    return 0;
+}
+
+WINAPI int32_t ole32_WindowsDeleteString(struct hstring *h)
+{
+    if (h && !(h->flags & 1) && !__atomic_sub_fetch(&h->refs, 1, __ATOMIC_SEQ_CST)) free(h);
+    return 0;
+}
+
+WINAPI int32_t ole32_WindowsDuplicateString(struct hstring *h, struct hstring **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!h) {
+        *out = NULL;
+        return 0;
+    }
+    if (h->flags & 1) return ole32_WindowsCreateString(h->buf, h->len, out);
+    __atomic_add_fetch(&h->refs, 1, __ATOMIC_SEQ_CST);
+    *out = h;
+    return 0;
+}
+
+WINAPI const WCHAR *ole32_WindowsGetStringRawBuffer(struct hstring *h, uint32_t *len)
+{
+    if (len) *len = h ? h->len : 0;
+    return h ? h->buf : (const WCHAR *)L"";
+}
+
+WINAPI uint32_t ole32_WindowsGetStringLen(struct hstring *h)
+{
+    return h ? h->len : 0;
+}
+
+WINAPI BOOL ole32_WindowsIsStringEmpty(struct hstring *h)
+{
+    return !h || !h->len;
+}
+
+/* No Windows Runtime classes are registered: the program learns that
+ * the class it wants isn't on this system, as on Windows 7. */
+WINAPI int32_t ole32_RoGetActivationFactory(struct hstring *cls, const void *iid, void **out)
+{
+    if (out) *out = NULL;
+    return (int32_t)0x80040154;             /* REGDB_E_CLASSNOTREG */
+}
+
+WINAPI int32_t ole32_RoActivateInstance(struct hstring *cls, void **out)
+{
+    if (out) *out = NULL;
+    return (int32_t)0x80040154;
+}
+
+WINAPI int32_t ole32_RoInitialize(int type)
+{
+    return 0;
+}
+
+WINAPI void ole32_RoUninitialize(void)
+{
 }

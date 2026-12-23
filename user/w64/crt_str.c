@@ -1750,3 +1750,6 @@ WINAPI unsigned crt__mbctoupper(unsigned c) { return c < 0x80 ? (unsigned)upper_
 WINAPI int crt__ismbcdigit(unsigned c) { return c >= '0' && c <= '9'; }
 WINAPI int crt__ismbcspace(unsigned c) { return is_space(c); }
 WINAPI int crt__ismbcalpha(unsigned c) { return c < 0x80 ? (cflags(c) & C_ALPHA) != 0 : 0; }
+
+/* __strncnt: the old CRT's strnlen */
+WINAPI size_t crt___strncnt(const char *s, size_t n) { return strnlen(s, n); }

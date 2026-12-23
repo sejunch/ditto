@@ -10,6 +10,8 @@
  * SPDX-License-Identifier: MIT
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <malloc.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -335,6 +337,54 @@ struct mbi {
     DWORD state, protect, type, pad2;
 };
 
+/* The mapping that holds addr, as the kernel lists it in /proc/self/maps:
+ * its start and end, its protection in Windows' terms, and where its
+ * allocation starts (a no-access guard mapping just below it, as under a
+ * thread's stack, is part of it).  0 when the kernel has no such list or
+ * the address isn't mapped. */
+static int kernel_mapping(uintptr_t addr, uintptr_t *start, uintptr_t *end, DWORD *protect, uintptr_t *alloc)
+{
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[8192];
+    size_t have = 0;
+    int found = 0;
+    uintptr_t prev_end = 0, prev_start = 0;
+    int prev_none = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + have, sizeof buf - 1 - have);
+        if (n <= 0) break;
+        have += (size_t)n;
+        buf[have] = 0;
+        char *line = buf, *nl;
+        while ((nl = memchr(line, '\n', buf + have - line))) {
+            *nl = 0;
+            unsigned long s, e;
+            char perms[8] = "";
+            if (sscanf(line, "%lx-%lx %7s", &s, &e, perms) == 3) {
+                if (addr >= s && addr < e) {
+                    *start = s;
+                    *end = e;
+                    int r = perms[0] == 'r', w = perms[1] == 'w', x = perms[2] == 'x';
+                    *protect = x ? (w ? 0x40 : r ? 0x20 : 0x10) : w ? 0x04 : r ? 0x02 : 0x01;
+                    *alloc = prev_none && prev_end == s ? prev_start : s;
+                    found = 1;
+                    break;
+                }
+                prev_none = perms[0] == '-' && perms[1] == '-' && perms[2] == '-';
+                prev_start = s;
+                prev_end = e;
+            }
+            line = nl + 1;
+        }
+        if (found) break;
+        have = (size_t)(buf + have - line);
+        memmove(buf, line, have);
+    }
+    close(fd);
+    return found;
+}
+
 WINAPI SIZE_T k32_VirtualQuery(const void *addr, struct mbi *m, SIZE_T len)
 {
     if (len < sizeof *m) {
@@ -362,9 +412,18 @@ WINAPI SIZE_T k32_VirtualQuery(const void *addr, struct mbi *m, SIZE_T len)
         m->protect = 0x20;
         m->type = MEM_IMAGE;
     } else {
-        /* mincore says whether the page is mapped */
+        /* the kernel says what is mapped there, or mincore whether it is */
         unsigned char v;
-        if (mincore((void *)page, 4096, &v) == 0) {
+        uintptr_t s, e, alloc;
+        DWORD prot;
+        if (kernel_mapping(page, &s, &e, &prot, &alloc)) {
+            m->alloc_base = (void *)alloc;
+            m->alloc_protect = prot;
+            m->size = e - page;
+            m->state = prot == 0x01 ? MEM_RESERVE : MEM_COMMIT;
+            m->protect = prot == 0x01 ? 0 : prot;
+            m->type = MEM_PRIVATE;
+        } else if (mincore((void *)page, 4096, &v) == 0) {
             m->alloc_base = (void *)page;
             m->alloc_protect = 0x04;
             m->size = 4096;
@@ -610,4 +669,83 @@ WINAPI void k32_GlobalMemoryStatus(SIZE_T *m)
     m[4] = x.avail_page;
     m[5] = x.total_virt;
     m[6] = x.avail_virt;
+}
+
+/* ---- another process's memory ----
+ * Only the current process can be reached this way: another Windows
+ * program is another winrun, whose memory this one can't see. */
+
+WINAPI DWORD k32_GetProcessId(HANDLE h);
+
+static int own_process(HANDLE h)
+{
+    if (h == PSEUDO_PROCESS || k32_GetProcessId(h) == (DWORD)getpid()) return 1;
+    set_error(ERROR_ACCESS_DENIED);
+    return 0;
+}
+
+WINAPI void *k32_VirtualAllocEx(HANDLE h, void *addr, SIZE_T size, DWORD type, DWORD protect)
+{
+    return own_process(h) ? k32_VirtualAlloc(addr, size, type, protect) : NULL;
+}
+
+WINAPI BOOL k32_VirtualFreeEx(HANDLE h, void *addr, SIZE_T size, DWORD type)
+{
+    return own_process(h) && k32_VirtualFree(addr, size, type);
+}
+
+WINAPI BOOL k32_VirtualProtectEx(HANDLE h, void *addr, SIZE_T size, DWORD protect, DWORD *old)
+{
+    return own_process(h) && k32_VirtualProtect(addr, size, protect, old);
+}
+
+WINAPI SIZE_T k32_VirtualQueryEx(HANDLE h, const void *addr, struct mbi *m, SIZE_T len)
+{
+    return own_process(h) ? k32_VirtualQuery(addr, m, len) : 0;
+}
+
+WINAPI BOOL k32_ReadProcessMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
+{
+    if (done) *done = 0;
+    if (!own_process(h)) return FALSE;
+    WINAPI NTSTATUS nt_NtReadVirtualMemory(HANDLE process, const void *a, void *b, SIZE_T k, SIZE_T *d);
+    if (nt_NtReadVirtualMemory(h, addr, buf, n, done)) {
+        set_error(299);             /* ERROR_PARTIAL_COPY */
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* writing to the program's own code is allowed, as on Windows, by
+ * making the pages writable for the time of the copy */
+WINAPI BOOL k32_WriteProcessMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
+{
+    if (done) *done = 0;
+    if (!own_process(h)) return FALSE;
+    struct mbi m;
+    if (!k32_VirtualQuery(addr, &m, sizeof m) || (m.state == MEM_COMMIT && (m.protect & 0x101))) {
+        set_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    uint8_t *start = (uint8_t *)((uintptr_t)addr & ~0xfffull);
+    uint8_t *end = (uint8_t *)(((uintptr_t)addr + n + 0xfff) & ~0xfffull);
+    DWORD old = 0;
+    int changed = !(m.state == MEM_COMMIT && (m.protect & 0xcc)) && k32_VirtualProtect(start, end - start, 0x40, &old);
+    memcpy(addr, buf, n);
+    if (changed) k32_VirtualProtect(start, end - start, old ? old : 0x20, &old);
+    if (done) *done = n;
+    return TRUE;
+}
+
+/* a file mapping's size, for NtQuerySection; 0 when h isn't one */
+int w64_mapping_size(HANDLE h, uint64_t *size)
+{
+    struct mapping *m = h_obj(h, H_MAPPING);
+    if (!m) return 0;
+    *size = m->size;
+    if (!*size && m->fd >= 0) {
+        struct stat st;
+        if (fstat(m->fd, &st) == 0) *size = (uint64_t)st.st_size;
+    }
+    return 1;
 }

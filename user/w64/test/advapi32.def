@@ -6,3 +6,9 @@ RegCloseKey
 CryptAcquireContextA
 CryptGenRandom
 CryptReleaseContext
+CryptCreateHash
+CryptHashData
+CryptGetHashParam
+CryptDestroyHash
+ConvertStringSidToSidW
+ConvertSidToStringSidW

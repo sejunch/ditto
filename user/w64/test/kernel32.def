@@ -108,3 +108,9 @@ PeekConsoleInputW
 GetNumberOfConsoleInputEvents
 FlushConsoleInputBuffer
 GetCurrentProcessId
+OpenThread
+GetThreadId
+CreateIoCompletionPort
+PostQueuedCompletionStatus
+GetQueuedCompletionStatus
+OpenEventW

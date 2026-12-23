@@ -1221,3 +1221,14 @@ WINAPI LONG advapi32_RegNotifyChangeKeyValue(HANDLE key, BOOL tree, DWORD filter
 {
     return 0;
 }
+
+/* the predefined keys (HKEY_CURRENT_USER ...) aren't cached here */
+WINAPI LONG advapi32_RegDisablePredefinedCache(void)
+{
+    return 0;
+}
+
+WINAPI LONG advapi32_RegDisablePredefinedCacheEx(void)
+{
+    return 0;
+}

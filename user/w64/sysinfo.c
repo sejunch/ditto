@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "handle.h"
@@ -722,5 +723,316 @@ WINAPI BOOL k32_TerminateJobObject(HANDLE hj, UINT code)
         return FALSE;
     }
     for (size_t i = 0; i < j->n; i++) kill(j->pids[i], SIGKILL);
+    return TRUE;
+}
+
+/* ---- what a large program asks of the system as it starts ---- */
+
+#define PRODUCT_PROFESSIONAL 0x30
+
+/* Windows 10 Pro */
+WINAPI BOOL k32_GetProductInfo(DWORD major, DWORD minor, DWORD sp_major, DWORD sp_minor, DWORD *type)
+{
+    if (!type) return FALSE;
+    *type = PRODUCT_PROFESSIONAL;
+    return TRUE;
+}
+
+/* Process mitigation policies (no dynamic code, signed DLLs only and
+ * the rest) aren't enforced by Ditto: each reads as off, and setting one
+ * says it isn't supported, so a program doesn't count on it. */
+WINAPI BOOL k32_GetProcessMitigationPolicy(HANDLE h, int policy, void *buf, SIZE_T len)
+{
+    if (!buf || len < 4 || len > 64) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset(buf, 0, len);
+    return TRUE;
+}
+
+WINAPI BOOL k32_SetProcessMitigationPolicy(int policy, const void *buf, SIZE_T len)
+{
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+/* thread hints (memory priority, power throttling) are taken and kept
+ * as the scheduler's business */
+WINAPI BOOL k32_SetThreadInformation(HANDLE h, int cls, const void *buf, DWORD len)
+{
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetThreadInformation(HANDLE h, int cls, void *buf, DWORD len)
+{
+    if (buf && len) memset(buf, 0, len);
+    return TRUE;
+}
+
+WINAPI BOOL k32_SetProcessInformation(HANDLE h, int cls, const void *buf, DWORD len)
+{
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetProcessHandleCount(HANDLE h, DWORD *count)
+{
+    if (!count) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DIR *d = opendir("/proc/self/fd");
+    DWORD n = 0;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) n += e->d_name[0] != '.';
+        closedir(d);
+    }
+    *count = n;
+    return TRUE;
+}
+
+/* Programs not installed from a package (MSIX) have no package name. */
+#define APPMODEL_ERROR_NO_PACKAGE 15700
+
+WINAPI LONG k32_GetCurrentPackageFullName(UINT *len, WCHAR *name)
+{
+    if (len) *len = 0;
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+WINAPI LONG k32_GetCurrentPackageId(UINT *len, BYTE *buf)
+{
+    if (len) *len = 0;
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+WINAPI LONG k32_GetCurrentPackageFamilyName(UINT *len, WCHAR *name)
+{
+    if (len) *len = 0;
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+WINAPI LONG k32_GetCurrentPackagePath(UINT *len, WCHAR *path)
+{
+    if (len) *len = 0;
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+WINAPI LONG k32_GetPackageFamilyName(HANDLE process, UINT *len, WCHAR *name)
+{
+    if (len) *len = 0;
+    return APPMODEL_ERROR_NO_PACKAGE;
+}
+
+/* Windows Error Reporting's hooks: there is no reporting service to
+ * tell, so the module is noted as registered and nothing calls it. */
+WINAPI LONG k32_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
+{
+    return 0;
+}
+
+WINAPI LONG k32_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
+{
+    return 0;
+}
+
+WINAPI LONG k32_WerSetFlags(DWORD flags)
+{
+    return 0;
+}
+
+WINAPI LONG k32_WerRegisterMemoryBlock(void *p, DWORD n)
+{
+    return 0;
+}
+
+WINAPI LONG k32_WerRegisterAppLocalDump(const WCHAR *dir)
+{
+    return 0;
+}
+
+/* IsBadReadPtr: whether any byte of the range can't be read */
+WINAPI BOOL k32_IsBadReadPtr(const void *p, ULONG_PTR n)
+{
+    if (!n) return FALSE;
+    if (!p) return TRUE;
+    WINAPI SIZE_T k32_VirtualQuery(const void *addr, void *m, SIZE_T len);
+    struct {
+        void *base, *alloc_base;
+        DWORD alloc_protect;
+        WORD partition, pad;
+        SIZE_T size;
+        DWORD state, protect, type, pad2;
+    } m;
+    for (uintptr_t a = (uintptr_t)p & ~0xfffull; a < (uintptr_t)p + n; a += 0x1000) {
+        if (!k32_VirtualQuery((void *)a, &m, sizeof m)) return TRUE;
+        if (m.state && (m.protect & 0x101)) return TRUE;        /* PAGE_NOACCESS, PAGE_GUARD */
+        if (!m.state && !w64_module_at((void *)a)) {
+            /* not one of winrun's regions: ask the kernel whether it's mapped */
+            unsigned char v;
+            if (mincore((void *)a, 0x1000, &v) < 0) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+WINAPI BOOL k32_IsBadWritePtr(void *p, ULONG_PTR n)
+{
+    return k32_IsBadReadPtr(p, n);
+}
+
+WINAPI BOOL k32_IsBadCodePtr(const void *p)
+{
+    return k32_IsBadReadPtr(p, 1);
+}
+
+/* The processors, as GetLogicalProcessorInformationEx lists them: each a
+ * core of its own in one package, one NUMA node, one group. */
+enum { REL_CORE = 0, REL_NUMA = 1, REL_CACHE = 2, REL_PACKAGE = 3, REL_GROUP = 4, REL_ALL = 0xffff };
+
+static uint8_t *lpi_head(uint8_t *p, DWORD rel, DWORD size)
+{
+    memset(p, 0, size);
+    memcpy(p, &rel, 4);
+    memcpy(p + 4, &size, 4);
+    return p + 8;
+}
+
+/* one GROUP_AFFINITY: mask, group 0 */
+static void group_affinity(uint8_t *p, uint64_t mask)
+{
+    memcpy(p, &mask, 8);
+}
+
+WINAPI BOOL k32_GetLogicalProcessorInformationEx(DWORD rel, uint8_t *buf, DWORD *len)
+{
+    if (!len) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 64) ncpu = 64;
+    uint64_t all = ncpu == 64 ? ~0ull : (1ull << ncpu) - 1;
+    int core = rel == REL_ALL || rel == REL_CORE, numa = rel == REL_ALL || rel == REL_NUMA;
+    int pkg = rel == REL_ALL || rel == REL_PACKAGE, grp = rel == REL_ALL || rel == REL_GROUP;
+    int cache = rel == REL_ALL || rel == REL_CACHE;
+    DWORD need = (core ? 48 * (DWORD)ncpu : 0) + (numa ? 48 : 0) + (pkg ? 48 : 0) + (grp ? 80 : 0) +
+                 (cache ? 56 * (3 * (DWORD)ncpu + 1) : 0);
+    if (!buf || *len < need) {
+        *len = need;
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    uint8_t *p = buf;
+    if (core)
+        for (long i = 0; i < ncpu; i++) {
+            uint8_t *r = lpi_head(p, REL_CORE, 48);
+            r[22] = 1;                          /* GroupCount (Flags 0: one thread per core) */
+            group_affinity(r + 24, 1ull << i);
+            p += 48;
+        }
+    if (cache) {
+        /* L1 data and instructions and L2 per core, L3 shared */
+        static const struct { BYTE level; WORD line; DWORD size; DWORD type; } kinds[] = {
+            {1, 64, 32 << 10, 2}, {1, 64, 32 << 10, 1}, {2, 64, 512 << 10, 0}, {3, 64, 16 << 20, 0}};
+        for (long i = 0; i <= 3 * ncpu; i++) {
+            int k = i == 3 * ncpu ? 3 : (int)(i % 3);
+            uint8_t *r = lpi_head(p, REL_CACHE, 56);
+            r[0] = kinds[k].level;
+            r[1] = 8;                           /* Associativity */
+            memcpy(r + 2, &kinds[k].line, 2);
+            memcpy(r + 4, &kinds[k].size, 4);
+            memcpy(r + 8, &kinds[k].type, 4);   /* CacheUnified 0, Instruction 1, Data 2 */
+            r[30] = 1;                          /* GroupCount */
+            group_affinity(r + 32, k == 3 ? all : 1ull << (i / 3));
+            p += 56;
+        }
+    }
+    if (pkg) {
+        uint8_t *r = lpi_head(p, REL_PACKAGE, 48);
+        r[22] = 1;
+        group_affinity(r + 24, all);
+        p += 48;
+    }
+    if (numa) {
+        uint8_t *r = lpi_head(p, REL_NUMA, 48);
+        r[22] = 1;                              /* node 0, GroupCount */
+        group_affinity(r + 24, all);
+        p += 48;
+    }
+    if (grp) {
+        uint8_t *r = lpi_head(p, REL_GROUP, 80);
+        r[0] = 1;                               /* MaximumGroupCount */
+        r[2] = 1;                               /* ActiveGroupCount */
+        r[24] = (BYTE)ncpu;                     /* MaximumProcessorCount */
+        r[25] = (BYTE)ncpu;                     /* ActiveProcessorCount */
+        memcpy(r + 24 + 40, &all, 8);           /* ActiveProcessorMask */
+        p += 80;
+    }
+    *len = need;
+    return TRUE;
+}
+
+/* CPU sets: one per processor, all in group 0, node 0, one cache */
+WINAPI BOOL k32_GetSystemCpuSetInformation(uint8_t *buf, ULONG len, ULONG *ret, HANDLE process, ULONG flags)
+{
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 64) ncpu = 64;
+    ULONG need = 32 * (ULONG)ncpu;
+    if (ret) *ret = need;
+    if (!buf || len < need) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(buf, 0, need);
+    for (long i = 0; i < ncpu; i++) {
+        uint8_t *e = buf + 32 * i;
+        DWORD size = 32, id = 0x100 + (DWORD)i;
+        memcpy(e, &size, 4);            /* Size; Type 0: CpuSetInformation */
+        memcpy(e + 8, &id, 4);
+        e[14] = (uint8_t)i;             /* LogicalProcessorIndex */
+        e[15] = (uint8_t)i;             /* CoreIndex */
+    }
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG n, ULONG *count)
+{
+    if (count) *count = 0;              /* none chosen: every CPU */
+    return TRUE;
+}
+
+WINAPI BOOL k32_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids, ULONG n) { return TRUE; }
+WINAPI BOOL k32_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, ULONG n) { return TRUE; }
+
+/* the old form: cores, the package and the NUMA node */
+WINAPI BOOL k32_GetLogicalProcessorInformation(uint8_t *buf, DWORD *len)
+{
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 64) ncpu = 64;
+    uint64_t all = ncpu == 64 ? ~0ull : (1ull << ncpu) - 1;
+    DWORD need = 32 * ((DWORD)ncpu + 2);
+    if (!len) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!buf || *len < need) {
+        *len = need;
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(buf, 0, need);
+    for (long i = 0; i <= ncpu + 1; i++) {
+        uint8_t *e = buf + 32 * i;
+        uint64_t mask = i < ncpu ? 1ull << i : all;
+        DWORD rel = i < ncpu ? REL_CORE : i == ncpu ? REL_PACKAGE : REL_NUMA;
+        memcpy(e, &mask, 8);
+        memcpy(e + 8, &rel, 4);
+    }
+    *len = need;
     return TRUE;
 }

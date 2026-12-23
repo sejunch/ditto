@@ -480,10 +480,10 @@ $(BUILD)/user/w64/%.o: user/w64/%.c $(W64_H)
 # winrun loads far above 0x400000, which Windows programs built without
 # relocations (MinGW's default) must have for themselves.
 WINRUN_BASE := 0x7e0000000000
-$(WINRUN): $(W64_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
+$(WINRUN): $(W64_OBJS) $(BUILD)/user/tls/sha2.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
-	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(BUILD)/user/tls/sha2.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
 
 winrun: $(WINRUN)
 

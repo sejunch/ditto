@@ -602,3 +602,35 @@ WINAPI BOOL shlwapi_IsOS(DWORD id)
     }
     return FALSE;
 }
+
+/* Ditto's paths are all on its own disk: none is on the network */
+WINAPI BOOL shlwapi_PathIsNetworkPathW(const WCHAR *path)
+{
+    return path && path[0] == '\\' && path[1] == '\\' && path[2] != '?' && path[2] != '.';
+}
+
+/* "C:\home\a\x" with %USERPROFILE% for the part that is the profile */
+WINAPI BOOL shlwapi_PathUnExpandEnvStringsW(const WCHAR *path, WCHAR *out, UINT cap)
+{
+    static const char *const vars[] = {"APPDATA", "LOCALAPPDATA", "USERPROFILE", "ProgramFiles", "SystemRoot"};
+    WINAPI DWORD k32_GetEnvironmentVariableW(const WCHAR *name, WCHAR *buf, DWORD cap);
+    for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) {
+        WCHAR name[32], val[1024];
+        size_t k = 0;
+        for (; vars[i][k]; k++) name[k] = (WCHAR)vars[i][k];
+        name[k] = 0;
+        DWORD n = k32_GetEnvironmentVariableW(name, val, 1024);
+        if (!n || n >= 1024) continue;
+        size_t j = 0;
+        while (j < n && path[j] && wupper(path[j]) == wupper(val[j])) j++;
+        if (j < n || (path[j] && path[j] != '\\')) continue;
+        size_t rest = wlen(path + j);
+        if (k + 2 + rest + 1 > cap) return FALSE;
+        out[0] = '%';
+        memcpy(out + 1, name, k * 2);
+        out[k + 1] = '%';
+        memcpy(out + k + 2, path + j, (rest + 1) * 2);
+        return TRUE;
+    }
+    return FALSE;
+}

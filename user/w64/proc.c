@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -649,6 +650,88 @@ WINAPI DWORD k32_GetProcessId(HANDLE h)
     return p ? (DWORD)p->pid : 0;
 }
 
+/* The program file a process runs, as Ditto knows it: a Windows program
+ * is run by winrun, whose first argument that isn't an option is the
+ * program. */
+static char *process_image(DWORD pid)
+{
+    char path[64], buf[4096];
+    if (pid == (DWORD)getpid()) return strdup(w64_image.path);
+    snprintf(path, sizeof path, "/proc/%u/exe", pid);
+    ssize_t n = readlink(path, buf, sizeof buf - 1);
+    if (n <= 0) return NULL;
+    buf[n] = 0;
+    const char *b = strrchr(buf, '/');
+    if (strcmp(b ? b + 1 : buf, "winrun")) return strdup(buf);
+    snprintf(path, sizeof path, "/proc/%u/cmdline", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return NULL;
+    buf[n] = 0;
+    for (char *a = buf + strlen(buf) + 1; a < buf + n; a += strlen(a) + 1) {
+        if (a[0] == '-') continue;
+        char *r = realpath(a, NULL);
+        return r ? r : strdup(a);
+    }
+    return NULL;
+}
+
+#define PROCESS_NAME_NATIVE 1
+
+WINAPI BOOL k32_QueryFullProcessImageNameW(HANDLE h, DWORD flags, WCHAR *buf, DWORD *size)
+{
+    DWORD pid = k32_GetProcessId(h);
+    char *u = pid ? process_image(pid) : NULL;
+    if (!u) {
+        set_error(pid ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    char *win = unix_to_win(u);
+    free(u);
+    if (!win) return fail_errno();
+    char *name = win;
+    char *native = NULL;
+    if ((flags & PROCESS_NAME_NATIVE) && win[0] && win[1] == ':') {
+        if (asprintf(&native, "\\Device\\HarddiskVolume1%s", win + 2) < 0) native = NULL;
+        if (native) name = native;
+    }
+    size_t n;
+    WCHAR *w = u2w(name, -1, &n);
+    free(win);
+    free(native);
+    if (!w) return fail_errno();
+    if (n + 1 > *size) {
+        free(w);
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, w, (n + 1) * 2);
+    *size = (DWORD)n;
+    free(w);
+    return TRUE;
+}
+
+WINAPI BOOL k32_QueryFullProcessImageNameA(HANDLE h, DWORD flags, char *buf, DWORD *size)
+{
+    WCHAR w[1024];
+    DWORD n = 1024;
+    if (!k32_QueryFullProcessImageNameW(h, flags, w, &n)) return FALSE;
+    char *u = w2u(w, n);
+    if (!u) return fail_errno();
+    size_t l = strlen(u);
+    if (l + 1 > *size) {
+        free(u);
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, u, l + 1);
+    *size = (DWORD)l;
+    free(u);
+    return TRUE;
+}
+
 #define STILL_ACTIVE 259
 
 WINAPI BOOL k32_GetExitCodeProcess(HANDLE h, DWORD *code)
@@ -989,16 +1072,50 @@ WINAPI void k32_DeleteProcThreadAttributeList(void *list)
 
 /* ---- modules ---- */
 
-/* Each system DLL a program asks for by name gets a small stand-in image
- * (an MZ and PE header), so code that looks at a module's headers finds
- * something sensible. */
+/* Each system DLL a program asks for by name gets a stand-in image: an
+ * MZ and PE header, one section, and an export directory naming the
+ * functions winrun has for that DLL, so code that reads a module's
+ * headers or walks its exports itself finds something sensible.  Each
+ * export's address is a jump in the image to winrun's function (an
+ * export's address must be within the image's 4 GB). */
 struct fake_module {
     char name[64];
     uint8_t *base;
+    size_t size;
 };
 static struct fake_module fakes[64];
 static int nfakes;
 static pthread_mutex_t fake_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct fake_exports {
+    int n, cap;
+    size_t names;               /* bytes of the names, NULs included */
+    struct fake_export {
+        const char *name;
+        void *fn;
+    } *e;
+};
+
+static void fake_add(void *ctx, const char *name, void *fn)
+{
+    struct fake_exports *x = ctx;
+    if (x->n == x->cap) {
+        int cap = x->cap ? x->cap * 2 : 256;
+        struct fake_export *e = realloc(x->e, (size_t)cap * sizeof *e);
+        if (!e) return;
+        x->e = e;
+        x->cap = cap;
+    }
+    char *copy = strdup(name);     /* the caller's name may be its own buffer */
+    if (!copy) return;
+    x->e[x->n++] = (struct fake_export){copy, fn};
+    x->names += strlen(name) + 1;
+}
+
+static int fake_cmp(const void *a, const void *b)
+{
+    return strcmp(((const struct fake_export *)a)->name, ((const struct fake_export *)b)->name);
+}
 
 static HMODULE fake_module(const char *key)
 {
@@ -1013,20 +1130,87 @@ static HMODULE fake_module(const char *key)
         pthread_mutex_unlock(&fake_lock);
         return NULL;
     }
-    uint8_t *b = aligned_alloc(65536, 4096);
-    memset(b, 0, 4096);
+    struct fake_exports x = {0};
+    w64_dll_exports(key, fake_add, &x);
+    if (x.n) qsort(x.e, (size_t)x.n, sizeof *x.e, fake_cmp);
+    /* the layout: headers, then at 0x1000 the export directory, its
+     * three tables, the names, and the jumps */
+    char dllname[72];
+    snprintf(dllname, sizeof dllname, "%s.dll", key);
+    size_t dir = 0x1000, funcs = dir + 40, names = funcs + 4 * (size_t)x.n, ords = names + 4 * (size_t)x.n;
+    size_t strs = ords + 2 * (size_t)x.n, jumps = (strs + strlen(dllname) + 1 + x.names + 15) & ~(size_t)15;
+    size_t size = (jumps + 16 * (size_t)x.n + 0xfff) & ~(size_t)0xfff;
+    uint8_t *b = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (b == MAP_FAILED) {
+        for (int i = 0; i < x.n; i++) free((char *)x.e[i].name);
+        free(x.e);
+        pthread_mutex_unlock(&fake_lock);
+        return NULL;
+    }
     b[0] = 'M';
     b[1] = 'Z';
     *(uint32_t *)(b + 0x3c) = 0x80;
     memcpy(b + 0x80, "PE\0\0", 4);
     *(uint16_t *)(b + 0x84) = 0x8664;           /* machine */
+    *(uint16_t *)(b + 0x86) = 1;                /* one section */
     *(uint16_t *)(b + 0x94) = 240;              /* optional header size */
     *(uint16_t *)(b + 0x96) = 0x2022;           /* a DLL */
-    *(uint16_t *)(b + 0x98) = 0x20b;            /* PE32+ */
-    *(uint64_t *)(b + 0x98 + 24) = (uint64_t)b; /* image base */
-    *(uint32_t *)(b + 0x98 + 56) = 4096;        /* size of image */
+    uint8_t *opt = b + 0x98;
+    *(uint16_t *)opt = 0x20b;                   /* PE32+ */
+    *(uint32_t *)(opt + 20) = 0x1000;           /* base of code */
+    *(uint64_t *)(opt + 24) = (uint64_t)b;      /* image base */
+    *(uint32_t *)(opt + 32) = 0x1000;           /* section alignment */
+    *(uint32_t *)(opt + 36) = 0x1000;           /* file alignment */
+    *(uint16_t *)(opt + 40) = 10;               /* OS version 10.0 */
+    *(uint16_t *)(opt + 48) = 10;               /* subsystem version 10.0 */
+    *(uint32_t *)(opt + 56) = (uint32_t)size;   /* size of image */
+    *(uint32_t *)(opt + 60) = 0x1000;           /* size of headers */
+    *(uint16_t *)(opt + 68) = 3;                /* console subsystem, as ntdll's */
+    *(uint32_t *)(opt + 108) = 16;              /* data directories */
+    if (x.n) {
+        *(uint32_t *)(opt + 112) = (uint32_t)dir;               /* the export directory */
+        *(uint32_t *)(opt + 116) = (uint32_t)(jumps - dir);
+    }
+    uint8_t *sec = opt + 240;
+    memcpy(sec, ".text", 5);
+    *(uint32_t *)(sec + 8) = (uint32_t)(size - 0x1000);         /* virtual size */
+    *(uint32_t *)(sec + 12) = 0x1000;                           /* virtual address */
+    *(uint32_t *)(sec + 16) = (uint32_t)(size - 0x1000);        /* raw size */
+    *(uint32_t *)(sec + 20) = 0x1000;                           /* raw pointer */
+    *(uint32_t *)(sec + 36) = 0x60000020;                       /* code, readable, executable */
+    if (x.n) {
+        uint8_t *d = b + dir;
+        size_t s = strs;
+        memcpy(b + s, dllname, strlen(dllname) + 1);
+        *(uint32_t *)(d + 12) = (uint32_t)s;                    /* the DLL's name */
+        s += strlen(dllname) + 1;
+        *(uint32_t *)(d + 16) = 1;                              /* ordinal base */
+        *(uint32_t *)(d + 20) = (uint32_t)x.n;                  /* functions */
+        *(uint32_t *)(d + 24) = (uint32_t)x.n;                  /* names */
+        *(uint32_t *)(d + 28) = (uint32_t)funcs;
+        *(uint32_t *)(d + 32) = (uint32_t)names;
+        *(uint32_t *)(d + 36) = (uint32_t)ords;
+        for (int i = 0; i < x.n; i++) {
+            size_t l = strlen(x.e[i].name) + 1;
+            memcpy(b + s, x.e[i].name, l);
+            ((uint32_t *)(b + names))[i] = (uint32_t)s;
+            s += l;
+            ((uint16_t *)(b + ords))[i] = (uint16_t)i;
+            uint8_t *j = b + jumps + 16 * (size_t)i;
+            /* jmp [rip+0]; the address */
+            j[0] = 0xff;
+            j[1] = 0x25;
+            memset(j + 2, 0, 4);
+            uint64_t to = (uint64_t)x.e[i].fn;
+            memcpy(j + 6, &to, 8);
+            ((uint32_t *)(b + funcs))[i] = (uint32_t)(jumps + 16 * (size_t)i);
+        }
+    }
+    for (int i = 0; i < x.n; i++) free((char *)x.e[i].name);
+    free(x.e);
     snprintf(fakes[nfakes].name, sizeof fakes[nfakes].name, "%s", key);
-    fakes[nfakes++].base = b;
+    fakes[nfakes].base = b;
+    fakes[nfakes++].size = size;
     pthread_mutex_unlock(&fake_lock);
     return b;
 }
@@ -1062,7 +1246,7 @@ HMODULE w64_module_of(const void *addr)
     struct pe_image *im = w64_module_at(addr);
     if (im) return im->base;
     for (int i = 0; i < nfakes; i++)
-        if ((const uint8_t *)addr >= fakes[i].base && (const uint8_t *)addr < fakes[i].base + 4096) return fakes[i].base;
+        if ((const uint8_t *)addr >= fakes[i].base && (const uint8_t *)addr < fakes[i].base + fakes[i].size) return fakes[i].base;
     extern char __executable_start[], etext[];
     if ((const char *)addr >= __executable_start && (const char *)addr < etext) return fake_module("kernel32");
     return NULL;
@@ -1146,6 +1330,49 @@ WINAPI HMODULE k32_LoadLibraryExA(const char *name, HANDLE file, DWORD flags)
     return k32_LoadLibraryA(name);
 }
 
+int w64_dll_dir(int slot, const char *upath);   /* module.c */
+
+WINAPI BOOL k32_SetDllDirectoryW(const WCHAR *path)
+{
+    if (!path || !*path) return w64_dll_dir(0, NULL);
+    char *u = wwin_to_unix(path);
+    BOOL r = u && w64_dll_dir(0, u);
+    free(u);
+    return r;
+}
+
+WINAPI BOOL k32_SetDllDirectoryA(const char *path)
+{
+    if (!path || !*path) return w64_dll_dir(0, NULL);
+    char *u = win_to_unix(path);
+    BOOL r = u && w64_dll_dir(0, u);
+    free(u);
+    return r;
+}
+
+/* LOAD_LIBRARY_SEARCH_* for later loads: the folders are searched in
+ * winrun's one order whatever is asked */
+WINAPI BOOL k32_SetDefaultDllDirectories(DWORD flags)
+{
+    return TRUE;
+}
+
+WINAPI void *k32_AddDllDirectory(const WCHAR *path)
+{
+    char *u = path ? wwin_to_unix(path) : NULL;
+    int cookie = u ? w64_dll_dir(-1, u) : 0;
+    free(u);
+    if (!cookie) set_error(ERROR_INVALID_PARAMETER);
+    return (void *)(uintptr_t)cookie;
+}
+
+WINAPI BOOL k32_RemoveDllDirectory(void *cookie)
+{
+    if (w64_dll_dir((int)(uintptr_t)cookie, NULL)) return TRUE;
+    set_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
 WINAPI BOOL k32_FreeLibrary(HMODULE m)
 {
     struct pe_image *im = w64_module_at(m);
@@ -1164,9 +1391,14 @@ WINAPI void *k32_GetProcAddress(HMODULE m, const char *name)
         return f;
     }
     const char *dll = fake_name(m);
-    if (!dll || (uintptr_t)name < 0x10000) {
+    if (!dll) {
         set_error(ERROR_PROC_NOT_FOUND);
         return NULL;
+    }
+    char num[16];
+    if ((uintptr_t)name < 0x10000) {            /* by number */
+        snprintf(num, sizeof num, "#%u", (unsigned)(uintptr_t)name);
+        name = num;
     }
     void *f = w64_lookup(dll, name);
     if (!f) {
@@ -1290,6 +1522,15 @@ WINAPI DWORD k32_GetVersion(void)
 WINAPI BOOL k32_IsWow64Process(HANDLE h, BOOL *wow)
 {
     *wow = FALSE;
+    return TRUE;
+}
+
+/* every process is x64 on an x64 machine (32-bit programs run as their own
+ * x64 winrun, not under WoW64) */
+WINAPI BOOL k32_IsWow64Process2(HANDLE h, WORD *machine, WORD *native)
+{
+    if (machine) *machine = 0;          /* IMAGE_FILE_MACHINE_UNKNOWN: not WoW64 */
+    if (native) *native = 0x8664;       /* IMAGE_FILE_MACHINE_AMD64 */
     return TRUE;
 }
 
@@ -1479,75 +1720,6 @@ WINAPI BOOL psapi_EnumProcesses(DWORD *ids, DWORD cb, DWORD *needed)
     return k32_K32EnumProcesses(ids, cb, needed);
 }
 
-WINAPI BOOL advapi32_OpenProcessToken(HANDLE p, DWORD access, HANDLE *out)
-{
-    *out = (HANDLE)(intptr_t)-4;    /* the current process's token, as a pseudo handle */
-    return TRUE;
-}
-
-/* Tokens.  Ditto has one kind of user and no access lists, so the
-   process's token is an administrator's that is already elevated, as
-   on Windows with UAC off: installers then install where they mean to,
-   without asking to restart themselves elevated. */
-WINAPI BOOL advapi32_OpenThreadToken(HANDLE t, DWORD access, BOOL self, HANDLE *out)
-{
-    if (out) *out = NULL;
-    set_error(1008);                    /* ERROR_NO_TOKEN: the thread impersonates no one */
-    return FALSE;
-}
-
-enum { TOKEN_ELEVATION_TYPE = 18, TOKEN_ELEVATION = 20, TOKEN_INTEGRITY_LEVEL = 25 };
-
-WINAPI BOOL advapi32_GetTokenInformation(HANDLE token, int cls, void *buf, DWORD len, DWORD *ret)
-{
-    DWORD v;
-    switch (cls) {
-    case TOKEN_ELEVATION_TYPE: v = 1; break;            /* TokenElevationTypeDefault: no split token */
-    case TOKEN_ELEVATION: v = 1; break;                 /* TokenIsElevated */
-    default:
-        set_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (ret) *ret = sizeof v;
-    if (!buf || len < sizeof v) {
-        set_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    memcpy(buf, &v, sizeof v);
-    return TRUE;
-}
-
-/* SIDs: revision, count, a 6-byte authority, count 32-bit sub-authorities */
-static size_t sid_len(const uint8_t *sid)
-{
-    return 8 + 4 * (size_t)sid[1];
-}
-
-WINAPI BOOL advapi32_EqualSid(const uint8_t *a, const uint8_t *b)
-{
-    if (!a || !b) return FALSE;
-    return sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a));
-}
-
-WINAPI DWORD advapi32_GetLengthSid(const uint8_t *sid)
-{
-    return sid ? (DWORD)sid_len(sid) : 0;
-}
-
-WINAPI BOOL advapi32_IsValidSid(const uint8_t *sid)
-{
-    return sid && sid[0] == 1 && sid[1] <= 15;
-}
-
-/* Every group the program asks about holds this user: it is the
-   machine's one user, and its administrator. */
-WINAPI BOOL advapi32_CheckTokenMembership(HANDLE token, const uint8_t *sid, BOOL *is)
-{
-    if (!is) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *is = sid != NULL;
-    return TRUE;
-}
-
 /* The service manager: Ditto runs no Windows services, so it opens and
    finds none (as on a Windows with the service not installed). */
 #define SC_MANAGER_HANDLE ((HANDLE)(intptr_t)0x5c00)
@@ -1702,7 +1874,23 @@ WINAPI DWORD k32_GetTickCount(void)
     return (DWORD)(mono_100ns() / 10000);
 }
 
-WINAPI void k32_QueryUnbiasedInterruptTime(uint64_t *t)
+WINAPI BOOL k32_QueryUnbiasedInterruptTime(uint64_t *t)
+{
+    *t = mono_100ns();
+    return TRUE;
+}
+
+WINAPI void k32_QueryUnbiasedInterruptTimePrecise(uint64_t *t)
+{
+    *t = mono_100ns();
+}
+
+WINAPI void k32_QueryInterruptTime(uint64_t *t)
+{
+    *t = mono_100ns();
+}
+
+WINAPI void k32_QueryInterruptTimePrecise(uint64_t *t)
 {
     *t = mono_100ns();
 }

@@ -36,10 +36,12 @@ void w64_dll_base(const char *dll, char *out, size_t n)
     if (k > 4 && !strcmp(out + k - 4, ".dll")) out[k - 4] = 0;
 }
 
-static const char *const groups[][5] = {
+#define GROUP_MAX 10        /* a DLL and the places its functions are looked for */
+
+static const char *const groups[][GROUP_MAX] = {
     {"kernel32", "kernel32", "ntdll", "advapi32"},
     {"kernelbase", "kernel32", "ntdll", "advapi32"},
-    {"ntdll", "ntdll", "kernel32", NULL},
+    {"ntdll", "ntdll", "kernel32", "crt"},
     {"advapi32", "advapi32", "kernel32", NULL},
     {"bcryptprimitives", "bcryptprimitives", NULL, NULL},
     {"bcrypt", "bcrypt", NULL, NULL},
@@ -57,6 +59,7 @@ static const char *const groups[][5] = {
     {"comctl32", "comctl32", NULL, NULL},
     {"comdlg32", "comdlg32", NULL, NULL},
     {"ole32", "ole32", NULL, NULL},
+    {"combase", "ole32", NULL, NULL},
     {"oleaut32", "oleaut32", NULL, NULL},
     {"shlwapi", "shlwapi", NULL, NULL},
     {"psapi", "psapi", "kernel32", NULL},
@@ -64,6 +67,22 @@ static const char *const groups[][5] = {
     {"version", "version", NULL, NULL},
     {"wininet", "wininet", NULL, NULL},
     {"sspicli", "secur32", NULL, NULL},
+    /* listed by hand in dlls.c */
+    {"dbghelp", "dbghelp"},
+    {"cfgmgr32", "cfgmgr32"},
+    {"iphlpapi", "iphlpapi"},
+    {"uxtheme", "uxtheme"},
+    {"shcore", "shcore"},
+    {"setupapi", "setupapi"},
+    {"dwmapi", "dwmapi"},
+    {"dwrite", "dwrite"},
+    {"crypt32", "crypt32"},
+    {"wtsapi32", "wtsapi32"},
+    {"imm32", "imm32"},
+    {"ktmw32", "ktmw32"},
+    {"propsys", "propsys"},
+    {"rpcrt4", "rpcrt4"},
+    {"windowscodecs", "windowscodecs"},
     {"vcruntime140", "vcruntime140", "crt", "ntdll"},
     {"vcruntime140_1", "vcruntime140", "crt", "ntdll"},
     {"msvcrt", "mscrt", "crt", "ntdll", "vcruntime140"},
@@ -78,8 +97,9 @@ static const char *const groups[][5] = {
 
 static const char *const *group(const char *dll)
 {
-    static const char *const api_set[] = {"api-ms", "kernel32", "ntdll", "advapi32", NULL};
-    static const char *const crt[] = {"api-ms-win-crt", "crt", "ntdll", NULL, NULL};
+    static const char *const api_set[GROUP_MAX] = {"api-ms", "kernel32", "ntdll", "advapi32", "version",
+                                                   "user32", "ole32", "shell32", "shcore"};
+    static const char *const crt[GROUP_MAX] = {"api-ms-win-crt", "crt", "ntdll"};
     if (!strncmp(dll, "api-ms-win-crt-", 15)) return crt;
     if (!strncmp(dll, "api-ms-win-", 11) || !strncmp(dll, "ext-ms-win-", 11)) return api_set;
     for (size_t i = 0; i < sizeof groups / sizeof *groups; i++)
@@ -92,18 +112,48 @@ int w64_known_dll(const char *dll)
     return group(dll) != NULL;
 }
 
-static const struct w64_export *find(const char *dll, const char *name)
+static const struct w64_export *find_in(const struct w64_export *t, long n, const char *dll, const char *name)
 {
-    long lo = 0, hi = NEXPORTS - 1;
+    long lo = 0, hi = n - 1;
     while (lo <= hi) {
         long mid = (lo + hi) / 2;
-        int c = strcmp(w64_exports[mid].dll, dll);
-        if (!c) c = strcmp(w64_exports[mid].name, name);
-        if (!c) return &w64_exports[mid];
+        int c = strcmp(t[mid].dll, dll);
+        if (!c) c = strcmp(t[mid].name, name);
+        if (!c) return &t[mid];
         if (c < 0) lo = mid + 1;
         else hi = mid - 1;
     }
     return NULL;
+}
+
+/* The DLLs whose functions are listed by hand in dlls.c, sorted here
+ * once like the made table. */
+static struct w64_export *more;
+static long nmore;
+static pthread_once_t more_once = PTHREAD_ONCE_INIT;
+
+static int export_cmp(const void *a, const void *b)
+{
+    const struct w64_export *x = a, *y = b;
+    int c = strcmp(x->dll, y->dll);
+    return c ? c : strcmp(x->name, y->name);
+}
+
+static void sort_more(void)
+{
+    more = malloc(w64_nmore_exports * sizeof *more);
+    if (!more) return;
+    memcpy(more, w64_more_exports, w64_nmore_exports * sizeof *more);
+    qsort(more, w64_nmore_exports, sizeof *more, export_cmp);
+    nmore = (long)w64_nmore_exports;
+}
+
+static const struct w64_export *find(const char *dll, const char *name)
+{
+    const struct w64_export *e = find_in(w64_exports, NEXPORTS, dll, name);
+    if (e) return e;
+    pthread_once(&more_once, sort_more);
+    return find_in(more, nmore, dll, name);
 }
 
 /* ---- small pieces of machine code, made at load time ---- */
@@ -248,8 +298,46 @@ static const char *const cxx_names[][2] = {
     {"??_V@YAXPEAX_K@Z", "free"},
 };
 
+/* Functions a program imports by number, not by name: the numbers the
+ * system DLLs have kept since they were first given out. */
+static const struct {
+    const char *dll;
+    unsigned ordinal;
+    const char *name;
+} ordinals[] = {
+    {"oleaut32", 2, "SysAllocString"}, {"oleaut32", 3, "SysReAllocString"},
+    {"oleaut32", 4, "SysAllocStringLen"}, {"oleaut32", 5, "SysReAllocStringLen"},
+    {"oleaut32", 6, "SysFreeString"}, {"oleaut32", 7, "SysStringLen"},
+    {"oleaut32", 8, "VariantInit"}, {"oleaut32", 9, "VariantClear"},
+    {"oleaut32", 10, "VariantCopy"}, {"oleaut32", 149, "SysStringByteLen"},
+    {"oleaut32", 150, "SysAllocStringByteLen"}, {"oleaut32", 327, "SetOaNoCache"},
+    {"ws2_32", 1, "accept"}, {"ws2_32", 2, "bind"}, {"ws2_32", 3, "closesocket"},
+    {"ws2_32", 4, "connect"}, {"ws2_32", 5, "getpeername"}, {"ws2_32", 6, "getsockname"},
+    {"ws2_32", 7, "getsockopt"}, {"ws2_32", 8, "htonl"}, {"ws2_32", 9, "htons"},
+    {"ws2_32", 10, "ioctlsocket"}, {"ws2_32", 11, "inet_addr"}, {"ws2_32", 12, "inet_ntoa"},
+    {"ws2_32", 13, "listen"}, {"ws2_32", 14, "ntohl"}, {"ws2_32", 15, "ntohs"},
+    {"ws2_32", 16, "recv"}, {"ws2_32", 17, "recvfrom"}, {"ws2_32", 18, "select"},
+    {"ws2_32", 19, "send"}, {"ws2_32", 20, "sendto"}, {"ws2_32", 21, "setsockopt"},
+    {"ws2_32", 22, "shutdown"}, {"ws2_32", 23, "socket"}, {"ws2_32", 51, "gethostbyaddr"},
+    {"ws2_32", 52, "gethostbyname"}, {"ws2_32", 57, "gethostname"}, {"ws2_32", 111, "WSAGetLastError"},
+    {"ws2_32", 112, "WSASetLastError"}, {"ws2_32", 115, "WSAStartup"}, {"ws2_32", 116, "WSACleanup"},
+    {"ws2_32", 151, "__WSAFDIsSet"},
+};
+
+/* "#N" for a DLL with numbered functions: the function's name */
+static const char *by_ordinal(const char *dll, const char *name)
+{
+    if (name[0] != '#') return name;
+    unsigned n = (unsigned)strtoul(name + 1, NULL, 10);
+    const char *d = !strcmp(dll, "wsock32") ? "ws2_32" : dll;
+    for (size_t i = 0; i < sizeof ordinals / sizeof *ordinals; i++)
+        if (ordinals[i].ordinal == n && !strcmp(ordinals[i].dll, d)) return ordinals[i].name;
+    return name;
+}
+
 void *w64_lookup(const char *dll, const char *name)
 {
+    name = by_ordinal(dll, name);
     if (name[0] == '?') {
         for (size_t i = 0; i < sizeof cxx_names / sizeof *cxx_names; i++)
             if (!strcmp(name, cxx_names[i][0])) {
@@ -262,7 +350,7 @@ void *w64_lookup(const char *dll, const char *name)
     if (!strcmp(g[1], "mscrt")) crt_msvcrt = 1;
     const struct w64_export *e = NULL;
     const char *where = NULL;
-    for (int i = 1; i < 5 && g[i] && !e; i++) {
+    for (int i = 1; i < GROUP_MAX && g[i] && !e; i++) {
         e = find(g[i], name);
         where = g[i];
     }
@@ -279,7 +367,7 @@ int w64_has_export(const char *dll, const char *name)
     w64_dll_base(dll, base, sizeof base);
     const char *const *g = group(base);
     if (!g) return 0;
-    for (int i = 1; i < 5 && g[i]; i++)
+    for (int i = 1; i < GROUP_MAX && g[i]; i++)
         if (find(g[i], name)) return 1;
     return 0;
 }
@@ -291,10 +379,79 @@ void *w64_export_fn(const char *dll, const char *name)
     w64_dll_base(dll, base, sizeof base);
     const char *const *g = group(base);
     if (!g) return NULL;
-    for (int i = 1; i < 5 && g[i]; i++) {
+    for (int i = 1; i < GROUP_MAX && g[i]; i++) {
         const struct w64_export *e = find(g[i], name);
         if (e) return e->data ? NULL : e->fn;
     }
     return NULL;
 }
 
+
+/* ---- the export directory of a system DLL's stand-in module ---- */
+
+/* the C library functions Windows' ntdll exports too */
+static const char *const ntdll_crt[] = {
+    "_snprintf", "_snwprintf", "_stricmp", "_strnicmp", "_vsnprintf", "_vsnwprintf", "_wcsicmp", "_wcsnicmp",
+    "_wtoi", "abs", "atoi", "bsearch", "isalpha", "isdigit", "isspace", "iswalpha", "iswdigit", "iswspace",
+    "labs", "memchr", "memcmp", "memcpy", "memmove", "memset", "qsort", "sprintf", "strchr", "strcmp", "strcpy_s",
+    "strlen", "strncmp", "strrchr", "strstr", "strtoul", "swprintf_s", "tolower", "toupper", "towlower",
+    "towupper", "wcscat_s", "wcschr", "wcscmp", "wcscpy_s", "wcslen", "wcsncmp", "wcsrchr", "wcsstr", "wcstoul",
+};
+
+/* the prefixes of ntdll's own functions that winrun keeps with kernel32's */
+static int ntdll_name(const char *n)
+{
+    static const char *const pre[] = {"Rtl", "Nt", "Zw", "Ldr", "Etw", "Tp", "Dbg", "Ver", "Wer", "Csr"};
+    for (size_t i = 0; i < sizeof pre / sizeof *pre; i++)
+        if (!strncmp(n, pre[i], strlen(pre[i])) && n[strlen(pre[i])] >= 'A' && n[strlen(pre[i])] <= 'Z') return 1;
+    return 0;
+}
+
+/* Every function winrun has under a system DLL's own name, for the
+ * export directory of the module that stands for that DLL (proc.c), so
+ * a program that reads a DLL's exports itself, as Chromium's sandbox
+ * does with ntdll's, finds them.  cb gets each name once.  ntdll also
+ * gets its functions that live with kernel32's here, their Zw names, and
+ * the C library functions it has on Windows. */
+void w64_dll_exports(const char *dll, void (*cb)(void *ctx, const char *name, void *fn), void *ctx)
+{
+    const char *const *g = group(dll);
+    if (!g || !strncmp(dll, "api-ms", 6) || !strncmp(dll, "ext-ms", 6)) return;
+    pthread_once(&more_once, sort_more);
+    const char *own = g[1];
+    int nt = !strcmp(own, "ntdll");
+    const struct w64_export *tables[2] = {w64_exports, more};
+    long counts[2] = {(long)NEXPORTS, nmore};
+    for (int t = 0; t < 2; t++)
+        for (long i = 0; i < counts[t]; i++) {
+            const struct w64_export *e = &tables[t][i];
+            if (e->data) continue;
+            if (!strcmp(e->dll, own)) {
+                if (t == 1 && find_in(w64_exports, NEXPORTS, own, e->name)) continue;
+                cb(ctx, e->name, e->fn);
+            } else if (nt && !strcmp(e->dll, "kernel32") && ntdll_name(e->name) &&
+                       !find_in(w64_exports, NEXPORTS, "ntdll", e->name) && !find_in(more, nmore, "ntdll", e->name)) {
+                cb(ctx, e->name, e->fn);
+            }
+        }
+    if (!nt) return;
+    /* ZwX for each NtX */
+    for (int t = 0; t < 2; t++)
+        for (long i = 0; i < counts[t]; i++) {
+            const struct w64_export *e = &tables[t][i];
+            if (e->data || strncmp(e->name, "Nt", 2) || (strcmp(e->dll, "ntdll") && strcmp(e->dll, "kernel32"))) continue;
+            if (!strcmp(e->dll, "kernel32") && (find_in(w64_exports, NEXPORTS, "ntdll", e->name) ||
+                                                 find_in(more, nmore, "ntdll", e->name)))
+                continue;
+            if (t == 1 && find_in(w64_exports, NEXPORTS, e->dll, e->name)) continue;
+            char zw[128];
+            snprintf(zw, sizeof zw, "Zw%s", e->name + 2);
+            if (find("ntdll", zw) || find("kernel32", zw)) continue;
+            cb(ctx, zw, e->fn);
+        }
+    for (size_t i = 0; i < sizeof ntdll_crt / sizeof *ntdll_crt; i++) {
+        if (find("ntdll", ntdll_crt[i])) continue;
+        const struct w64_export *e = find("crt", ntdll_crt[i]);
+        if (e && !e->data) cb(ctx, ntdll_crt[i], e->fn);
+    }
+}

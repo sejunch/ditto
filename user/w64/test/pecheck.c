@@ -571,6 +571,155 @@ static void check_process(const WCHAR *self)
     }
 }
 
+/* a digest as lower-case hex, to compare with the published values */
+static int hex_is(const BYTE *d, DWORD n, const char *want)
+{
+    for (DWORD i = 0; i < n; i++) {
+        if (want[2 * i] != "0123456789abcdef"[d[i] >> 4] || want[2 * i + 1] != "0123456789abcdef"[d[i] & 15])
+            return 0;
+    }
+    return want[2 * n] == 0;
+}
+
+typedef long(WINAPI *stream_rw)(void *, void *, ULONG, ULONG *);
+typedef long(WINAPI *stream_seek)(void *, LONGLONG, DWORD, ULONGLONG *);
+typedef ULONG(WINAPI *com_rel)(void *);
+
+static DWORD WINAPI sleeper(void *p)
+{
+    WaitForSingleObject(p, 10000);
+    return 0;
+}
+
+static void check_newer(void)
+{
+    /* CryptoAPI's digests of "abc" (FIPS 180 and RFC 1321) */
+    static const struct {
+        unsigned alg;
+        DWORD len;
+        const char *hex;
+    } want[] = {
+        {0x8003, 16, "900150983cd24fb0d6963f7d28e17f72"},
+        {0x8004, 20, "a9993e364706816aba3e25717850c26c9cd0d89d"},
+        {0x800c, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+    };
+    ULONG_PTR prov = 0;
+    CryptAcquireContextA(&prov, NULL, NULL, 1, 0xF0000000);
+    int all = 1;
+    for (int i = 0; i < 3; i++) {
+        ULONG_PTR h = 0;
+        BYTE d[64];
+        DWORD n = sizeof d;
+        int ok = CryptCreateHash(prov, want[i].alg, 0, 0, &h) && CryptHashData(h, (const BYTE *)"abc", 3, 0) &&
+                 CryptGetHashParam(h, 2, d, &n, 0) && n == want[i].len && hex_is(d, n, want[i].hex);
+        if (h) CryptDestroyHash(h);
+        all &= ok;
+    }
+    check(all, "CryptCreateHash: MD5, SHA-1, SHA-256");
+    CryptReleaseContext(prov, 0);
+
+    /* CNG's HMAC-SHA-256, RFC 4231 test case 2 */
+    void *alg = NULL, *hh = NULL;
+    BYTE mac[32];
+    int ok = BCryptOpenAlgorithmProvider(&alg, L"SHA256", NULL, 8) == 0 &&
+             BCryptCreateHash(alg, &hh, NULL, 0, (const BYTE *)"Jefe", 4, 0) == 0 &&
+             BCryptHashData(hh, (const BYTE *)"what do ya want for nothing?", 28, 0) == 0 &&
+             BCryptFinishHash(hh, mac, 32, 0) == 0 &&
+             hex_is(mac, 32, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    if (hh) BCryptDestroyHash(hh);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    check(ok, "BCryptCreateHash: HMAC-SHA-256");
+
+    /* a stream in memory: write, go back, read */
+    void *s = NULL;
+    char back[8] = {0};
+    ULONG got = 0;
+    ok = CreateStreamOnHGlobal(NULL, TRUE, &s) == 0;
+    if (ok) {
+        void **vt = *(void ***)s;
+        ok = ((stream_rw)vt[4])(s, "stream", 6, &got) == 0 && got == 6 &&
+             ((stream_seek)vt[5])(s, 1, 0, NULL) == 0 && ((stream_rw)vt[3])(s, back, 5, &got) == 0 && got == 5 &&
+             ceq(back, "tream");
+        ((com_rel)vt[2])(s);
+    }
+    check(ok, "CreateStreamOnHGlobal: 쓰고 되돌아가 읽음");
+
+    static const BYTE iid_unknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    LPWSTR gs = NULL;
+    check(StringFromCLSID(iid_unknown, &gs) == 0 && gs && weq(gs, L"{00000000-0000-0000-C000-000000000046}"),
+          "StringFromCLSID");
+    if (gs) CoTaskMemFree(gs);
+
+    /* a completion port: a posted packet comes back as it went */
+    HANDLE port = CreateIoCompletionPort((HANDLE)(LONG_PTR)-1, NULL, 0, 1);
+    DWORD n = 0;
+    ULONG_PTR key = 0;
+    void *ov = NULL;
+    check(port && PostQueuedCompletionStatus(port, 42, 7, (void *)0x1234) &&
+              GetQueuedCompletionStatus(port, &n, &key, &ov, 1000) && n == 42 && key == 7 && ov == (void *)0x1234,
+          "PostQueuedCompletionStatus와 GetQueuedCompletionStatus");
+    check(!GetQueuedCompletionStatus(port, &n, &key, &ov, 10) && GetLastError() == 258 /* WAIT_TIMEOUT */,
+          "빈 완료 포트는 시간이 다 되면 끝남");
+    CloseHandle(port);
+
+    /* a named event, opened again by its name */
+    HANDLE e = CreateEventW(NULL, TRUE, FALSE, L"pecheck-이름있는-이벤트");
+    HANDLE e2 = OpenEventW(0x1F0003, FALSE, L"pecheck-이름있는-이벤트");
+    check(e && e2 && SetEvent(e2) && WaitForSingleObject(e, 0) == 0, "이름 있는 이벤트를 OpenEventW로 다시 엶");
+
+    /* a thread, opened again by its id */
+    DWORD tid = 0;
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, sleeper, go, 0, &tid);
+    HANDLE t2 = OpenThread(0x1F03FF, FALSE, tid);
+    SetEvent(go);
+    check(t2 && GetThreadId(t2) == tid && WaitForSingleObject(t2, 10000) == 0, "OpenThread는 스레드를 id로 찾음");
+    CloseHandle(go);
+    CloseHandle(t2);
+    CloseHandle(t);
+    CloseHandle(e2);
+    CloseHandle(e);
+
+    /* a SID as text, and back */
+    void *sid = NULL;
+    LPWSTR text = NULL;
+    check(ConvertStringSidToSidW(L"S-1-5-32-544", &sid) && ConvertSidToStringSidW(sid, &text) &&
+              weq(text, L"S-1-5-32-544"),
+          "ConvertStringSidToSidW와 ConvertSidToStringSidW");
+    if (sid) LocalFree(sid);
+    if (text) LocalFree(text);
+}
+
+
+/* a function found the way Chromium's sandbox finds ntdll's: by walking
+ * the module's export directory, not through GetProcAddress */
+static void *export_by_walk(HMODULE m, const char *want)
+{
+    const BYTE *b = (const BYTE *)m;
+    const BYTE *nt = b + *(const DWORD *)(b + 0x3c);
+    DWORD rva = *(const DWORD *)(nt + 24 + 112);
+    if (!rva) return NULL;
+    const DWORD *d = (const DWORD *)(b + rva);
+    DWORD n = d[6];
+    const DWORD *names = (const DWORD *)(b + d[8]), *funcs = (const DWORD *)(b + d[7]);
+    const WORD *ords = (const WORD *)(b + d[9]);
+    for (DWORD i = 0; i < n; i++)
+        if (ceq((const char *)(b + names[i]), want)) return (void *)(b + funcs[ords[i]]);
+    return NULL;
+}
+
+typedef NTSTATUS(WINAPI *nt_close_fn)(HANDLE);
+
+static void check_exports(void)
+{
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    nt_close_fn close = (nt_close_fn)export_by_walk(nt, "NtClose");
+    HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(close && close(e) == 0, "ntdll의 내보내기 표를 직접 읽어 찾은 NtClose");
+    check(export_by_walk(nt, "RtlGetVersion") && export_by_walk(nt, "ZwClose") && export_by_walk(nt, "memcpy"),
+          "ntdll의 내보내기 표에 Rtl, Zw, C 라이브러리 함수");
+}
+
 static int child(void)
 {
     int argc;
@@ -611,6 +760,8 @@ void start(void)
     check_seh();
     check_system();
     check_process(argv[0]);
+    check_newer();
+    check_exports();
     put("검사 ");
     putn(checks);
     put("개 중 실패 ");

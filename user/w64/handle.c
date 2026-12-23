@@ -87,6 +87,10 @@ BOOL h_close(HANDLE h)
     for (int s = 0; s < 3; s++)
         if (std_handles[s] == h) std_handles[s] = NULL;
     pthread_mutex_unlock(&lock);
+    if (e.kind == H_FILE) {
+        void w64_io_forget(HANDLE h);       /* iocp.c: its pending reads end */
+        w64_io_forget(h);
+    }
     if (e.kind == H_FILE && e.fd >= 0) close(e.fd);
     h_release_obj(&e);
     return TRUE;

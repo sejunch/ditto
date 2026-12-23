@@ -414,3 +414,178 @@ WINAPI BOOL user32_MessageBeep(UINT type)
     return TRUE;
 }
 
+
+/* ---- window stations and desktops ----
+ * Ditto's window system is one window station, WinSta0, with one
+ * desktop, Default, that every program draws on.  Their handles are
+ * fixed; no other station or desktop can be made (a sandbox that would
+ * put its children on a desktop of their own then keeps them on this
+ * one). */
+
+#define WINSTA0 ((HANDLE)(intptr_t)0x5f00)
+#define DESKTOP_DEFAULT ((HANDLE)(intptr_t)0x5f04)
+
+#define UOI_FLAGS 1
+#define UOI_NAME 2
+#define UOI_TYPE 3
+#define UOI_USER_SID 4
+#define UOI_IO 6
+
+WINAPI HANDLE user32_GetProcessWindowStation(void)
+{
+    return WINSTA0;
+}
+
+WINAPI HANDLE user32_GetThreadDesktop(DWORD tid)
+{
+    return DESKTOP_DEFAULT;
+}
+
+WINAPI HANDLE user32_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access)
+{
+    return DESKTOP_DEFAULT;
+}
+
+WINAPI HANDLE user32_OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access)
+{
+    static const char def[] = "Default";
+    for (int i = 0; name && i < 8; i++)
+        if ((name[i] | (name[i] < 0x80 ? 0x20 : 0)) != (WCHAR)(def[i] | (def[i] ? 0x20 : 0))) {
+            set_error(ERROR_FILE_NOT_FOUND);
+            return NULL;
+        }
+    return DESKTOP_DEFAULT;
+}
+
+WINAPI HANDLE user32_OpenWindowStationW(const WCHAR *name, BOOL inherit, DWORD access)
+{
+    return WINSTA0;
+}
+
+WINAPI HANDLE user32_CreateDesktopW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access,
+                                    void *sa)
+{
+    set_error(ERROR_ACCESS_DENIED);
+    return NULL;
+}
+
+WINAPI HANDLE user32_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa)
+{
+    set_error(ERROR_ACCESS_DENIED);
+    return NULL;
+}
+
+WINAPI BOOL user32_CloseDesktop(HANDLE h)
+{
+    return h == DESKTOP_DEFAULT;
+}
+
+WINAPI BOOL user32_CloseWindowStation(HANDLE h)
+{
+    return h == WINSTA0;
+}
+
+WINAPI BOOL user32_SetProcessWindowStation(HANDLE h)
+{
+    if (h == WINSTA0) return TRUE;
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+WINAPI BOOL user32_SetThreadDesktop(HANDLE h)
+{
+    if (h == DESKTOP_DEFAULT) return TRUE;
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+WINAPI BOOL user32_GetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len, DWORD *need)
+{
+    if (h != WINSTA0 && h != DESKTOP_DEFAULT) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    uint8_t tmp[64];
+    DWORD n = 0;
+    const char *text = NULL;
+    switch (index) {
+    case UOI_FLAGS: {
+        DWORD v[3] = {0, 0, h == WINSTA0 ? 1u : 0u};        /* inherit, reserved, WSF_VISIBLE */
+        memcpy(tmp, v, sizeof v);
+        n = sizeof v;
+        break;
+    }
+    case UOI_NAME: text = h == WINSTA0 ? "WinSta0" : "Default"; break;
+    case UOI_TYPE: text = h == WINSTA0 ? "WindowStation" : "Desktop"; break;
+    case UOI_IO: {
+        BOOL v = TRUE;
+        memcpy(tmp, &v, 4);
+        n = 4;
+        break;
+    }
+    case UOI_USER_SID: n = 0; break;
+    default:
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (text) {
+        size_t k = strlen(text);
+        for (size_t i = 0; i <= k; i++) ((WCHAR *)tmp)[i] = (WCHAR)text[i];
+        n = (DWORD)(k + 1) * 2;
+    }
+    if (need) *need = n;
+    if (len < n || (n && !buf)) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(buf, tmp, n);
+    return TRUE;
+}
+
+WINAPI BOOL user32_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
+{
+    return h == WINSTA0 || h == DESKTOP_DEFAULT;
+}
+
+/* ---- wsprintf: at most 1024 characters, as Windows' ---- */
+
+#include "crt.h"
+
+WINAPI int crt__vsnwprintf(WCHAR *buf, size_t n, const WCHAR *fmt, char *ap);
+WINAPI int crt__vsnprintf(char *buf, size_t n, const char *fmt, char *ap);
+
+WINAPI int user32_wvsprintfW(WCHAR *buf, const WCHAR *fmt, char *ap)
+{
+    int r = crt__vsnwprintf(buf, 1024, fmt, ap);
+    if (r < 0) {
+        buf[1023] = 0;
+        r = 1023;
+    }
+    return r;
+}
+
+WINAPI int user32_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...)
+{
+    MS_VA_START(ap, fmt);
+    int r = user32_wvsprintfW(buf, fmt, ap);
+    MS_VA_END(ap);
+    return r;
+}
+
+WINAPI int user32_wvsprintfA(char *buf, const char *fmt, char *ap)
+{
+    int r = crt__vsnprintf(buf, 1024, fmt, ap);
+    if (r < 0) {
+        buf[1023] = 0;
+        r = 1023;
+    }
+    return r;
+}
+
+WINAPI int user32_wsprintfA(char *buf, const char *fmt, ...)
+{
+    MS_VA_START(ap, fmt);
+    int r = user32_wvsprintfA(buf, fmt, ap);
+    MS_VA_END(ap);
+    return r;
+}

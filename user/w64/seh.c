@@ -173,8 +173,10 @@ struct dyn_table {
     const struct pe_runtime_function *t;
     uint32_t count;
     uint64_t base;
+    uint64_t end;                       /* growable tables: the code they may cover */
 };
-static struct dyn_table dyn[64];
+#define NDYN 256
+static struct dyn_table dyn[NDYN];
 static int ndyn;
 static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -200,8 +202,8 @@ static const struct pe_runtime_function *dyn_lookup(uint64_t pc, uint64_t *base)
 WINAPI BOOL nt_RtlAddFunctionTable(const struct pe_runtime_function *t, uint32_t count, uint64_t base)
 {
     pthread_mutex_lock(&dyn_lock);
-    BOOL ok = ndyn < 64;
-    if (ok) dyn[ndyn++] = (struct dyn_table){t, count, base};
+    BOOL ok = ndyn < NDYN;
+    if (ok) dyn[ndyn++] = (struct dyn_table){t, count, base, 0};
     pthread_mutex_unlock(&dyn_lock);
     return ok;
 }
@@ -220,6 +222,34 @@ WINAPI BOOL nt_RtlDeleteFunctionTable(const struct pe_runtime_function *t)
     return ok;
 }
 
+
+/* A growable table: entries are added at its end as the code grows (a
+ * JIT's).  The handle is its first entry, which stays where it is. */
+WINAPI NTSTATUS nt_RtlAddGrowableFunctionTable(void **handle, const struct pe_runtime_function *t, uint32_t count,
+                                               uint32_t max, uint64_t base, uint64_t end)
+{
+    pthread_mutex_lock(&dyn_lock);
+    NTSTATUS s = ndyn < NDYN ? STATUS_SUCCESS : (NTSTATUS)0xC0000017;       /* STATUS_NO_MEMORY */
+    if (!s) {
+        dyn[ndyn++] = (struct dyn_table){t, count, base, end};
+        *handle = (void *)t;
+    }
+    pthread_mutex_unlock(&dyn_lock);
+    return s;
+}
+
+WINAPI void nt_RtlGrowFunctionTable(void *handle, uint32_t count)
+{
+    pthread_mutex_lock(&dyn_lock);
+    for (int i = 0; i < ndyn; i++)
+        if (dyn[i].t == handle) dyn[i].count = count;
+    pthread_mutex_unlock(&dyn_lock);
+}
+
+WINAPI void nt_RtlDeleteGrowableFunctionTable(void *handle)
+{
+    nt_RtlDeleteFunctionTable(handle);
+}
 /* a callback that makes entries on demand: Ditto doesn't call it, and says so */
 WINAPI BOOL nt_RtlInstallFunctionTableCallback(uint64_t id, uint64_t base, uint32_t len, void *cb, void *ctx,
                                                const WCHAR *dll)
