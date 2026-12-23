@@ -25,52 +25,12 @@
 #include <string.h>
 
 static struct vm vm;
-static int passed, failed;
 
-static void check(const char *name, bool ok, const char *detail)
-{
-    if (ok) {
-        passed++;
-        printf("    ok   boot.%s\n", name);
-    } else {
-        failed++;
-        printf("    FAIL boot.%s %s\n", name, detail ? detail : "");
-    }
-}
+static bool prompt(double timeout) { return vm_prompt(&vm, timeout); }
 
-static bool prompt(double timeout) { return vm_wait_re(&vm, "[#$] ", timeout, NULL); }
-
-/* Python's repr() of a string, closely enough for a message */
-static char *repr(const char *s)
-{
-    if (!s) return xstrdup("None");
-    struct buf b = {0};
-    buf_addc(&b, '\'');
-    for (const char *p = s; *p; p++) {
-        if (*p == '\'' || *p == '\\') buf_printf(&b, "\\%c", *p);
-        else if (*p == '\n') buf_adds(&b, "\\n");
-        else if (*p == '\r') buf_adds(&b, "\\r");
-        else if (*p == '\t') buf_adds(&b, "\\t");
-        else if ((unsigned char)*p < 0x20 || *p == 0x7f) buf_printf(&b, "\\x%02x", (unsigned char)*p);
-        else buf_addc(&b, *p);
-    }
-    buf_addc(&b, '\'');
-    return (char *)b.data;
-}
-
-/* Run `echo "<$(cmd)>"` and compare what is between < and >. */
 static void ask(const char *name, const char *cmd, const char *expect, double timeout)
 {
-    char *line = xasprintf("echo \"<$(%s)>\"", cmd);
-    vm_type(&vm, line);
-    free(line);
-    struct vm_match m;
-    char *got = vm_wait_re(&vm, "\r?\n<([^\r\n]*)>\r?\n", timeout, &m) ? vm_group(&vm, &m, 1) : NULL;
-    bool ok = got && re_full(expect, got);
-    char *r = repr(got), *detail = xasprintf("expected /%s/, got %s", expect, r);
-    check(name, ok, detail);
-    free(r), free(detail), free(got);
-    prompt(10);
+    free(vm_ask(&vm, name, cmd, expect, timeout));
 }
 
 static char *in_dir_of(const char *path, const char *name)
@@ -83,6 +43,7 @@ static char *in_dir_of(const char *path, const char *name)
 int main(int argc, char **argv)
 {
     tool_name = "boottest";
+    check_prefix = "boot";
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 3) die("usage: boottest KERNEL INITRD | --disk IMAGE | --uefi IMAGE");
     bool uefi = !strcmp(argv[1], "--uefi");
@@ -222,6 +183,6 @@ int main(int argc, char **argv)
     if (vars_dir) remove_tree(vars_dir);
     fclose(log);
 
-    printf("boot: %d개 중 %d개 통과, %d개 실패 (기록: %s)\n", passed + failed, passed, failed, log_path);
-    return failed ? 1 : 0;
+    printf("boot: %d개 중 %d개 통과, %d개 실패 (기록: %s)\n", checks_passed + checks_failed, checks_passed, checks_failed, log_path);
+    return checks_failed ? 1 : 0;
 }

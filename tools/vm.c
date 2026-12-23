@@ -5,13 +5,18 @@
  */
 #include "vm.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -429,7 +434,7 @@ char **argv_get(struct argv *a)
     return a->v;
 }
 
-int run_prog(char *const argv[], struct buf *out, bool merge_err)
+int run_prog(char *const argv[], struct buf *out, int err)
 {
     int p[2];
     if (out && pipe(p)) die_errno("pipe");
@@ -439,8 +444,12 @@ int run_prog(char *const argv[], struct buf *out, bool merge_err)
     if (pid == 0) {
         if (out) {
             dup2(p[1], 1);
-            if (merge_err) dup2(p[1], 2);
+            if (err == ERR_MERGE) dup2(p[1], 2);
             close(p[0]), close(p[1]);
+        }
+        if (err == ERR_NULL) {
+            int null = open("/dev/null", O_WRONLY);
+            if (null >= 0) dup2(null, 2);
         }
         execvp(argv[0], argv);
         _exit(127);
@@ -532,4 +541,336 @@ char *rstrip(char *s)
     size_t n = strlen(s);
     while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
     return s;
+}
+
+const char *src_dir(void) { return env_or("DITTO_SRC", "."); }
+
+/* ---- a small HTTP server ---- */
+
+struct http_conn {
+    int fd;
+    const char *dir;
+};
+
+static int hexdig(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void send_all(int fd, const void *p, size_t n)
+{
+    const char *b = p;
+    while (n) {
+        ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return;
+        }
+        b += w, n -= w;
+    }
+}
+
+static void *http_conn(void *arg)
+{
+    struct http_conn *c = arg;
+    char req[8192];
+    size_t got = 0;
+    while (got < sizeof req - 1) {
+        ssize_t n = recv(c->fd, req + got, sizeof req - 1 - got, 0);
+        if (n <= 0) break;
+        got += n;
+        req[got] = 0;
+        if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) break;
+    }
+    req[got] = 0;
+    char method[16] = "", target[4096] = "";
+    if (sscanf(req, "%15s %4095s", method, target) != 2) goto out;
+    bool head = !strcmp(method, "HEAD");
+    /* the path: no query, %XX decoded, without "." and empty parts */
+    char *q = strpbrk(target, "?#");
+    if (q) *q = 0;
+    struct buf path = {0};
+    buf_adds(&path, c->dir);
+    bool bad = false;
+    char *save;
+    for (char *part = strtok_r(target, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        struct buf dec = {0};
+        buf_reserve(&dec, 0);
+        for (char *p = part; *p; p++) {
+            if (*p == '%' && hexdig(p[1]) >= 0 && hexdig(p[2]) >= 0) {
+                buf_addc(&dec, hexdig(p[1]) << 4 | hexdig(p[2]));
+                p += 2;
+            } else {
+                buf_addc(&dec, *p);
+            }
+        }
+        if (!strcmp((char *)dec.data, ".") || !dec.len) {
+        } else if (!strcmp((char *)dec.data, "..") || strchr((char *)dec.data, '/')) {
+            bad = true;
+        } else {
+            buf_addc(&path, '/');
+            buf_adds(&path, (char *)dec.data);
+        }
+        buf_free(&dec);
+    }
+    size_t len = 0;
+    struct stat st;
+    uint8_t *data = NULL;
+    if (!bad && (!strcmp(method, "GET") || head) && stat((char *)path.data, &st) == 0 && S_ISREG(st.st_mode))
+        data = try_read_file((char *)path.data, &len);
+    if (data) {
+        char *h = xasprintf("HTTP/1.0 200 OK\r\nServer: ditto-test\r\nContent-Type: application/octet-stream\r\n"
+                            "Content-Length: %zu\r\nConnection: close\r\n\r\n", len);
+        send_all(c->fd, h, strlen(h));
+        if (!head) send_all(c->fd, data, len);
+        free(h);
+        free(data);
+    } else {
+        static const char nf[] = "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n"
+                                 "Connection: close\r\n\r\nnot found\n";
+        send_all(c->fd, nf, head ? strlen(nf) - 10 : strlen(nf));
+    }
+    buf_free(&path);
+out:
+    shutdown(c->fd, SHUT_WR);
+    close(c->fd);
+    free(c);
+    return NULL;
+}
+
+struct http_srv {
+    int fd;
+    char *dir;
+};
+
+static void *http_accept(void *arg)
+{
+    struct http_srv *s = arg;
+    for (;;) {
+        int fd = accept(s->fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            return NULL;
+        }
+        struct http_conn *c = xmalloc(sizeof *c);
+        c->fd = fd;
+        c->dir = s->dir;
+        pthread_t t;
+        if (pthread_create(&t, NULL, http_conn, c)) {
+            close(fd);
+            free(c);
+            continue;
+        }
+        pthread_detach(t);
+    }
+}
+
+int http_serve_dir(const char *dir, bool all_addresses)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) die_errno("socket");
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = 0};
+    a.sin_addr.s_addr = htonl(all_addresses ? INADDR_ANY : INADDR_LOOPBACK);
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) die_errno("bind");
+    socklen_t al = sizeof a;
+    getsockname(fd, (struct sockaddr *)&a, &al);
+    struct http_srv *s = xmalloc(sizeof *s);
+    s->fd = fd;
+    s->dir = xstrdup(dir);
+    pthread_t t;
+    if (pthread_create(&t, NULL, http_accept, s)) die("pthread_create failed");
+    pthread_detach(t);
+    return ntohs(a.sin_port);
+}
+
+char *sha256_hex(const void *data, size_t len)
+{
+    char *tmp = make_temp_dir("sha256-"), *f = xasprintf("%s/data", tmp);
+    write_file(f, data, len);
+    char *argv[] = {"sha256sum", f, NULL};
+    struct buf out = {0};
+    if (run_prog(argv, &out, false) || out.len < 64) die("sha256sum failed");
+    char *h = xstrndup((char *)out.data, 64);
+    buf_free(&out);
+    remove_tree(tmp);
+    free(f), free(tmp);
+    return h;
+}
+
+char *last_line(const char *s)
+{
+    char *c = xstrdup(s ? s : "");
+    rstrip(c);
+    char *nl = strrchr(c, '\n');
+    char *l = nl ? nl + 1 : c;
+    if (!nl)
+        while (*l == ' ' || *l == '\t' || *l == '\n' || *l == '\r') l++;
+    char *r = xstrdup(l);
+    free(c);
+    return r;
+}
+
+void print_last_lines(const char *prefix, const char *text, size_t n)
+{
+    char *c = xstrdup(text);
+    size_t len = strlen(c);
+    if (len && c[len - 1] == '\n') c[--len] = 0;
+    char **lines = NULL;
+    size_t nl = 0;
+    for (char *line = c, *next; line; line = next) {
+        next = strpbrk(line, "\r\n");
+        if (next) {
+            if (next[0] == '\r' && next[1] == '\n') *next++ = 0;
+            *next++ = 0;
+        }
+        lines = xrealloc(lines, (nl + 1) * sizeof *lines);
+        lines[nl++] = line;
+    }
+    if (len == 0) nl = 0;
+    for (size_t i = nl > n ? nl - n : 0; i < nl; i++) printf("%s%s\n", prefix, lines[i]);
+    free(lines);
+    free(c);
+}
+
+/* ---- checks and questions ---- */
+
+const char *check_prefix = "test";
+int checks_passed, checks_failed;
+
+void check(const char *name, bool ok, const char *detail)
+{
+    if (ok) {
+        checks_passed++;
+        printf("    ok   %s.%s\n", check_prefix, name);
+    } else {
+        checks_failed++;
+        printf("    FAIL %s.%s %s\n", check_prefix, name, detail ? detail : "");
+    }
+}
+
+bool vm_prompt(struct vm *vm, double timeout) { return vm_wait_re(vm, "[#$] ", timeout, NULL); }
+
+char *vm_ask(struct vm *vm, const char *name, const char *cmd, const char *expect, double timeout)
+{
+    char *line = xasprintf("echo \"<$(%s)>\"", cmd);
+    vm_type(vm, line);
+    free(line);
+    struct vm_match m;
+    char *got = vm_wait_re(vm, "\r?\n<([^\r\n]*)>\r?\n", timeout, &m) ? vm_group(vm, &m, 1) : NULL;
+    bool ok = got && re_full(expect, got);
+    char *r = py_repr(got), *detail = xasprintf("expected /%s/, got %s", expect, r);
+    check(name, ok, detail);
+    free(r), free(detail);
+    vm_prompt(vm, 10);
+    return got;
+}
+
+void vm_cmd(struct vm *vm, const char *cmd, double timeout)
+{
+    vm_type(vm, cmd);
+    vm_prompt(vm, timeout);
+}
+
+static char *repr_of(const char *p, size_t n, bool bytes)
+{
+    struct buf b = {0};
+    bool dq = memchr(p, '\'', n) && !memchr(p, '"', n);
+    char q = dq ? '"' : '\'';
+    if (bytes) buf_addc(&b, 'b');
+    buf_addc(&b, q);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = p[i];
+        if (c == q || c == '\\') buf_printf(&b, "\\%c", c);
+        else if (c == '\n') buf_adds(&b, "\\n");
+        else if (c == '\r') buf_adds(&b, "\\r");
+        else if (c == '\t') buf_adds(&b, "\\t");
+        else if (c < 0x20 || c == 0x7f || (bytes && c >= 0x80)) buf_printf(&b, "\\x%02x", c);
+        else buf_addc(&b, c);
+    }
+    buf_addc(&b, q);
+    return (char *)b.data;
+}
+
+char *py_repr(const char *s) { return s ? repr_of(s, strlen(s), false) : xstrdup("None"); }
+
+char *py_repr_bytes(const void *p, size_t n) { return repr_of(p, n, true); }
+
+char *ere_escape(const char *s)
+{
+    struct buf b = {0};
+    buf_reserve(&b, 0);
+    for (; *s; s++) {
+        if (strchr(".[]()*+?{}|^$\\", *s)) buf_addc(&b, '\\');
+        buf_addc(&b, *s);
+    }
+    return (char *)b.data;
+}
+
+int http_get(int port, const char *path, double timeout, struct buf *body)
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = {(time_t)timeout, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a)) {
+        close(fd);
+        return -1;
+    }
+    char *req = xasprintf("GET %s HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: 127.0.0.1:%d\r\n"
+                          "User-Agent: ditto-test\r\nConnection: close\r\n\r\n", path, port);
+    send_all(fd, req, strlen(req));
+    free(req);
+    struct buf r = {0};
+    char tmp[65536];
+    for (;;) {
+        ssize_t n = recv(fd, tmp, sizeof tmp, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        buf_add(&r, tmp, n);
+    }
+    close(fd);
+    buf_reserve(&r, 0);
+    char *end = strstr((char *)r.data, "\r\n\r\n");
+    int status = -1;
+    if (!end || sscanf((char *)r.data, "HTTP/%*s %d", &status) != 1) {
+        buf_free(&r);
+        return -1;
+    }
+    *end = 0;
+    const uint8_t *b = (uint8_t *)end + 4, *lim = r.data + r.len;
+    bool chunked = false;
+    long clen = -1;
+    for (char *h = (char *)r.data, *next; h; h = next) {
+        next = strstr(h, "\r\n");
+        if (next) *next = 0, next += 2;
+        if (!strncasecmp(h, "transfer-encoding:", 18) && strcasestr(h, "chunked")) chunked = true;
+        if (!strncasecmp(h, "content-length:", 15)) clen = atol(h + 15);
+    }
+    buf_reserve(body, 0);
+    if (chunked) {
+        while (b < lim) {
+            char *e;
+            long n = strtol((const char *)b, &e, 16);
+            const uint8_t *data = memmem(b, lim - b, "\r\n", 2);
+            if (!data || n <= 0) break;
+            data += 2;
+            if (data + n > lim) n = lim - data;
+            buf_add(body, data, n);
+            b = data + n + 2;
+        }
+    } else {
+        size_t n = lim - b;
+        if (clen >= 0 && (size_t)clen < n) n = clen;
+        buf_add(body, b, n);
+    }
+    buf_free(&r);
+    return status;
 }

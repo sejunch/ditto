@@ -103,9 +103,12 @@ void argv_split(struct argv *a, const char *s);
 char **argv_get(struct argv *a);
 
 /* Run a program and wait; its output into *out when out is given (stderr
-   too when merge_err), otherwise inherited.  Returns the exit code, or -1
+   too with ERR_MERGE, or thrown away with ERR_NULL), otherwise inherited.  Returns the exit code, or -1
    when it could not run or was killed. */
-int run_prog(char *const argv[], struct buf *out, bool merge_err);
+int run_prog(char *const argv[], struct buf *out, int err);
+#define ERR_KEEP 0      /* stderr stays ours */
+#define ERR_MERGE 1     /* into *out with stdout */
+#define ERR_NULL 2      /* thrown away */
 /* Run "sh -c CMD"; the same. */
 int run_sh(const char *cmd, struct buf *out);
 /* Whether a program is on PATH. */
@@ -115,10 +118,47 @@ char *make_temp_dir(const char *prefix);
 void remove_tree(const char *path);
 /* Copy a file (contents and mode). */
 void copy_file(const char *src, const char *dst);
+/* The source tree, for the files the tests put on disks: DITTO_SRC, or
+   the current folder (make runs the tests from the top of the tree). */
+const char *src_dir(void);
 /* The environment variable, or def when unset or empty. */
 const char *env_or(const char *name, const char *def);
 /* The folder of a path ("." when it has none). */
 char *dir_of(const char *path);
+/* A small HTTP server for the files in a folder (GET and HEAD, one
+   thread a connection), on 127.0.0.1 or all addresses; returns its port. */
+int http_serve_dir(const char *dir, bool all_addresses);
+/* The SHA-256 of bytes, as 64 hex digits (sha256sum does the work). */
+char *sha256_hex(const void *data, size_t len);
+/* The last line of s that is not blank, stripped (empty when none). */
+char *last_line(const char *s);
+/* Print the last n lines of text (as Python's splitlines()[-n:]), each after prefix. */
+void print_last_lines(const char *prefix, const char *text, size_t n);
+/* ---- checks and questions at the serial console, as the boot and net
+   tests ask them ---- */
+
+/* The word before each check's name ("boot", "net"), and the counts. */
+extern const char *check_prefix;
+extern int checks_passed, checks_failed;
+/* Print "    ok   PREFIX.name" or "    FAIL PREFIX.name detail" and count it. */
+void check(const char *name, bool ok, const char *detail);
+/* Wait for the shell's prompt. */
+bool vm_prompt(struct vm *vm, double timeout);
+/* Run `echo "<$(cmd)>"`, compare what is between < and > with the regex
+   (all of it), check it, wait for the prompt; returns what came (NULL: nothing). */
+char *vm_ask(struct vm *vm, const char *name, const char *cmd, const char *expect, double timeout);
+/* Type cmd and wait for the prompt. */
+void vm_cmd(struct vm *vm, const char *cmd, double timeout);
+/* Python's repr() of a string (None for NULL), for messages. */
+char *py_repr(const char *s);
+/* The same of bytes (b'...'). */
+char *py_repr_bytes(const void *p, size_t n);
+/* A regex that matches s literally. */
+char *ere_escape(const char *s);
+/* GET http://127.0.0.1:port/path (HTTP/1.1, Connection: close): the status
+   (-1 when it could not connect or read) and the body. */
+int http_get(int port, const char *path, double timeout, struct buf *body);
+
 /* Strip trailing white space (in place). */
 char *rstrip(char *s);
 /* Whether s holds sub. */

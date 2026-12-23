@@ -64,17 +64,18 @@ TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont 
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
+export DITTO_SRC   := $(CURDIR)
 $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -605,12 +606,12 @@ check-iso: kernel $(DITTO_CPIO) $(FSSTRESS)
 	@timeout 900 python3 tools/isotest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
-check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
-	@timeout 2400 python3 tools/linuxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
+	@timeout 2400 $(TOOLS_DIR)/linuxtest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
-check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk
-	@timeout 2400 python3 tools/apttest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/apttest
+	@timeout 2400 $(TOOLS_DIR)/apttest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
@@ -897,8 +898,8 @@ check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1500 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 # Node.js and Claude Code (copied from this machine, for the test only) on the Linux programs' disk.
-check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
-	@timeout 1800 python3 tools/claudetest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
+	@timeout 1800 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 check-win: kernel $(DITTO_CPIO)
 	@timeout 400 python3 tools/wintest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
@@ -1031,10 +1032,10 @@ check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test $(TOOLS_DIR
 	    $(TOOLS_DIR)/boottest --uefi $(UEFI_COPY_IMG)
 
 # Boot with a virtio-net card on QEMU's user network and use it: DHCP,
-# ping, HTTP both ways, nc, UDP.  See tools/nettest.py.
+# ping, HTTP both ways, nc, UDP.  See tools/nettest.c.
 # Every card driver: virtio-net and the Intel PRO/1000 family.
 NET_CARDS ?= virtio-net-pci e1000 e1000e
-check-net: kernel $(DITTO_CPIO)
+check-net: kernel $(DITTO_CPIO) $(TOOLS_DIR)/nettest
 	@for c in $(NET_CARDS); do \
 	    timeout 400 env NET_CARD=$$c QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
-	        python3 tools/nettest.py $(BUILD)/ditto.bin $(DITTO_CPIO) || exit 1; done
+	        $(TOOLS_DIR)/nettest $(BUILD)/ditto.bin $(DITTO_CPIO) || exit 1; done
