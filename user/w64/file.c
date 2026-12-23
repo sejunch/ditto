@@ -1523,6 +1523,7 @@ struct find {
     int single;         /* the pattern named one file: already returned */
     int basic;          /* FindExInfoBasic: no 8.3 name */
     int dirs_only;
+    int dots;           /* "." and ".." given so far; a drive's root has neither (2) */
 };
 
 static void find_destroy(struct wobj *o)
@@ -1591,8 +1592,15 @@ static int fill_find(struct find *f, const char *name, struct find_data *d)
 static int find_next(struct find *f, struct find_data *d)
 {
     if (!f->dir) return -1;
+    /* Windows lists "." and ".." first, and programs walking folders
+       count on it; then the rest in the directory's order */
+    while (f->dots < 2) {
+        const char *n = f->dots++ ? ".." : ".";
+        if (wild(f->mask, n) && fill_find(f, n, d) == 0) return 0;
+    }
     struct dirent *de;
     while ((de = readdir(f->dir))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (!wild(f->mask, de->d_name)) continue;
         if (fill_find(f, de->d_name, d) == 0) return 0;
     }
@@ -1608,10 +1616,13 @@ WINAPI HANDLE k32_FindFirstFileExW(const WCHAR *pattern, int level, struct find_
     for (char *q = u; *q; q++)
         if (*q == '\\' || *q == '/') sep = q;
     char *dirw, *mask;
+    int root = 0;
     if (sep) {
         mask = strdup(sep + 1);
-        if (sep == u || (sep == u + 2 && u[1] == ':')) sep[1] = 0;
-        else *sep = 0;
+        if (sep == u || (sep == u + 2 && u[1] == ':')) {
+            sep[1] = 0;
+            root = 1;
+        } else *sep = 0;
         dirw = strdup(u);
     } else if (u[0] && u[1] == ':') {
         mask = strdup(u + 2);
@@ -1628,6 +1639,7 @@ WINAPI HANDLE k32_FindFirstFileExW(const WCHAR *pattern, int level, struct find_
     f->mask = mask;
     f->basic = level == 1;
     f->dirs_only = search_op == 1;
+    f->dots = root ? 2 : 0;
     free(dirw);
     if (!*mask) {
         set_error(ERROR_FILE_NOT_FOUND);

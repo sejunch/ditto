@@ -278,6 +278,9 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W sh32_NoPropertyStore(uint64_t a, uint64_t b, uint64_t c, uint64_t out);
+static uint32_t W ver32_VerQueryValueW(uint64_t b, uint64_t s, uint64_t out, uint64_t len);
+static uint32_t W ver32_VerQueryValueA(uint64_t b, uint64_t s, uint64_t out, uint64_t len);
 static uint32_t W a32_ConvertStringSidToSidW(uint64_t str, uint64_t out);
 static uint32_t W a32_ConvertSidToStringSidW(uint64_t sidp, uint64_t out);
 static uint32_t W a32_GetSidSubAuthority(uint64_t sid, uint64_t n);
@@ -407,6 +410,7 @@ static uint32_t W k32_WaitForMultipleObjects32(uint64_t n, uint64_t hs, uint64_t
 static uint32_t W k32_GetModuleFileNameW(uint64_t m, uint64_t buf, uint64_t cap);
 static uint32_t W k32_GetModuleFileNameA(uint64_t m, uint64_t buf, uint64_t cap);
 static uint32_t W k32_true1(uint64_t a);
+static uint32_t W k32_same(uint64_t a);
 static uint32_t W k32_FindFirstStreamW(uint64_t name, uint64_t level, uint64_t data, uint64_t flags);
 static uint32_t W k32_FindNextStreamW(uint64_t h, uint64_t data);
 static uint32_t W k32_FindResourceA(uint64_t m, uint64_t name, uint64_t type);
@@ -423,6 +427,23 @@ static void command_line(void);
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
+    { "InternetOpenW", "puppu", NULL },
+    { "InternetOpenA", "puppu", NULL },
+    { "InternetCloseHandle", "h", NULL },
+    { "InternetGetConnectedState", "pu", NULL },
+    { "SHGetPropertyStoreFromParsingName", "pppp", (void *)sh32_NoPropertyStore },
+    { "EncodePointer", "p", (void *)k32_same },
+    { "DecodePointer", "p", (void *)k32_same },
+    { "EncodeSystemPointer", "p", (void *)k32_same },
+    { "DecodeSystemPointer", "p", (void *)k32_same },
+    { "GetFileVersionInfoSizeW", "pp", NULL },
+    { "GetFileVersionInfoSizeA", "pp", NULL },
+    { "GetFileVersionInfoW", "puup", NULL },
+    { "GetFileVersionInfoA", "puup", NULL },
+    { "GetFileVersionInfoSizeExW", "upp", NULL },
+    { "GetFileVersionInfoExW", "upuup", NULL },
+    { "VerQueryValueW", "pppp", (void *)ver32_VerQueryValueW },
+    { "VerQueryValueA", "pppp", (void *)ver32_VerQueryValueA },
     { "ConvertStringSidToSidW", "pp", (void *)a32_ConvertStringSidToSidW },
     { "ConvertSidToStringSidW", "pp", (void *)a32_ConvertSidToStringSidW },
     { "GetSidSubAuthority", "pu", (void *)a32_GetSidSubAuthority },
@@ -1239,6 +1260,12 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
             break;
         default: a[k] = v; break;
         }
+    }
+    if (w64_trace && st[1] > 0x10000 && (!strcmp(im->name, "FindFirstFileW") || !strcmp(im->name, "CreateFileW") ||
+                                         !strcmp(im->name, "GetFileAttributesW") || !strcmp(im->name, "CreateProcessW"))) {
+        char *x = w2u((const WCHAR *)(uintptr_t)st[1], -1);
+        fprintf(stderr, "[32]   \"%s\"\n", x ? x : "");
+        free(x);
     }
     if (w64_trace && (!strcmp(im->name, "lstrcmpiW") || !strcmp(im->name, "lstrcmpW")) && st[1] && st[2]) {
         char *x = w2u((const WCHAR *)(uintptr_t)st[1], -1), *y = w2u((const WCHAR *)(uintptr_t)st[2], -1);
@@ -2579,6 +2606,8 @@ static uint32_t W u32_LoadStringA(uint64_t m, uint64_t id, uint64_t buf, uint64_
 }
 
 static uint32_t W k32_true1(uint64_t a) { return 1; }
+/* EncodePointer and its kin: kept as they are (no secret to mix in yet) */
+static uint32_t W k32_same(uint64_t a) { return (uint32_t)a; }
 
 /* Alternate data streams: files here have none (beyond their contents,
  * which FindFirstStreamW would list as ::$DATA; programs use it to look
@@ -4395,4 +4424,35 @@ static uint32_t W sh32_SHFileOperationW(uint64_t op)
     uint32_t aborted = 0;
     memcpy(s + 18, &aborted, 4);
     return ok ? 0 : 0x7c;                               /* DE_INVALIDFILES-like: some item failed */
+}
+
+/* VerQueryValue: the pointer it gives is into the caller's block (below
+ * 4 GiB), written back in 4 bytes */
+WINAPI BOOL version_VerQueryValueW(const void *block, const WCHAR *sub, void **out, UINT *len);
+WINAPI BOOL version_VerQueryValueA(const void *block, const char *sub, void **out, UINT *len);
+
+static uint32_t W ver32_VerQueryValueW(uint64_t b, uint64_t s, uint64_t out, uint64_t len)
+{
+    void *p = NULL;
+    BOOL r = version_VerQueryValueW((const void *)(uintptr_t)(uint32_t)b, (const WCHAR *)(uintptr_t)(uint32_t)s, &p,
+                                    (UINT *)(uintptr_t)(uint32_t)len);
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = (uint32_t)(uintptr_t)p;
+    return (uint32_t)r;
+}
+
+static uint32_t W ver32_VerQueryValueA(uint64_t b, uint64_t s, uint64_t out, uint64_t len)
+{
+    void *p = NULL;
+    BOOL r = version_VerQueryValueA((const void *)(uintptr_t)(uint32_t)b, (const char *)(uintptr_t)(uint32_t)s, &p,
+                                    (UINT *)(uintptr_t)(uint32_t)len);
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = (uint32_t)(uintptr_t)p;
+    return (uint32_t)r;
+}
+
+/* A file's property store (COM): not there yet; the caller goes without
+ * (ApplicationID sets taskbar ids on shortcuts with it) */
+static uint32_t W sh32_NoPropertyStore(uint64_t a, uint64_t b, uint64_t c, uint64_t out)
+{
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
+    return 0x80004001u;                                 /* E_NOTIMPL */
 }

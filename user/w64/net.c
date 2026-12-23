@@ -937,3 +937,30 @@ WINAPI int ws2_WSAIoctl(SOCKET s, DWORD code, void *in, DWORD inlen, void *out, 
     }
     return fail_with(10045);
 }
+
+/* wininet: Ditto has no WinINet yet, so opening a session fails the way
+   it does on a machine that cannot reach the network; programs (an
+   installer's report that it finished, an updater) go on without it. */
+WINAPI HANDLE wininet_InternetOpenW(const WCHAR *agent, DWORD access, const WCHAR *proxy, const WCHAR *bypass, DWORD flags)
+{
+    set_error(12029);                   /* ERROR_INTERNET_CANNOT_CONNECT */
+    return NULL;
+}
+
+WINAPI HANDLE wininet_InternetOpenA(const char *agent, DWORD access, const char *proxy, const char *bypass, DWORD flags)
+{
+    set_error(12029);
+    return NULL;
+}
+
+WINAPI BOOL wininet_InternetCloseHandle(HANDLE h)
+{
+    set_error(6);
+    return FALSE;
+}
+
+WINAPI BOOL wininet_InternetGetConnectedState(DWORD *flags, DWORD reserved)
+{
+    if (flags) *flags = 0x20;           /* INTERNET_CONNECTION_OFFLINE */
+    return FALSE;
+}
