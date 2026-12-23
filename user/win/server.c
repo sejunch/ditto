@@ -30,6 +30,7 @@
 #include "../lib/deck.h"
 #include "appsearch.h"
 #include "desktop.h"
+#include "stats.h"
 #include <dirent.h>
 
 #include <errno.h>
@@ -865,17 +866,6 @@ static uint32_t to_screen(uint32_t c)
            (b >> (8 - fb_b.length)) << fb_b.offset;
 }
 
-static void put_pixel(int x, int y, uint32_t c)
-{
-    if (fb_native) {
-        fb[(long)y * fb_stride + x] = c;
-        return;
-    }
-    uint32_t v = to_screen(c);
-    uint8_t *d = fb_bytes + (long)y * fb_line + (long)x * fb_bpp;
-    for (int i = 0; i < fb_bpp; i++) d[i] = (uint8_t)(v >> (8 * i));
-}
-
 /* Copy r of the back picture to a screen of another format. */
 static void convert_rect(rect r)
 {
@@ -893,7 +883,7 @@ static void convert_rect(rect r)
     }
 }
 
-/* Draw the pointer straight onto the screen, within r. */
+/* Draw the pointer into the back picture, within r (at most 32x32). */
 static void draw_pointer(rect r)
 {
     const struct shape *s = &shapes[shape_now];
@@ -904,8 +894,8 @@ static void draw_pointer(rect r)
             const char *row = s->rows[y - all.y];
             int i = x - all.x;
             char c = i < (int)strlen(row) ? row[i] : ' ';
-            if (c == 'X') put_pixel(x, y, 0x000000);
-            else if (c == '.') put_pixel(x, y, 0xffffff);
+            if (c == 'X') back.px[(long)y * back.stride + x] = 0x000000;
+            else if (c == '.') back.px[(long)y * back.stride + x] = 0xffffff;
         }
 }
 
@@ -929,12 +919,34 @@ static uint64_t st_flushes, st_pixels, st_compose_ns, st_copy_ns, st_since, st_f
 static uint64_t key_t0, key_n, key_sum_ns, key_worst_ns;
 static uint32_t key_win;
 static bool key_drawn;
+/* What SIGUSR1 reports (and then starts over): pointer move to screen,
+ * wheel to the window's answer on screen, a program's damage to screen,
+ * and each update's time and size (tools/ffbench.c). */
+static struct series sr_ptr, sr_wheel, sr_dmg, sr_flush, sr_flush_px;
+static uint64_t ptr_t0, wheel_t0, dmg_t0;
+static uint32_t wheel_win;
+static bool wheel_drawn;
+static volatile sig_atomic_t report_asked;
+
+static void on_usr1(int sig) { (void)sig; report_asked = 1; }
+
+static void stats_dump(void)
+{
+    FILE *f = fdopen(dup(stats_fd), "w");
+    if (!f) return;
+    series_report(f, "dwin", "pointer_to_screen_us", &sr_ptr);
+    series_report(f, "dwin", "wheel_to_screen_us", &sr_wheel);
+    series_report(f, "dwin", "damage_to_screen_us", &sr_dmg);
+    series_report(f, "dwin", "update_us", &sr_flush);
+    series_report(f, "dwin", "update_px", &sr_flush_px);
+    fclose(f);
+}
 
 /* DWIN_VERIFY=1 (with DWIN_STATS): put every fast update together the slow
  * way too and count the pixels that differ, so a test can show the fast
  * way draws exactly the same picture. */
 static bool verify_fast;
-static bool compose_fast(rect r, rect *rest, int *nrest);
+static bool compose_fast(rect r, rect *rest, int *nrest, surface *to);
 static uint64_t st_wrong;
 static void compose_slow(rect r);
 
@@ -964,7 +976,7 @@ static void check_fast(rect r)
         memcpy(saved + (size_t)y * r.w, back.px + (long)(r.y + y) * back.stride + r.x, (size_t)r.w * 4);
     rect rest[2];
     int nrest;
-    if (!compose_fast(r, rest, &nrest)) return;
+    if (!compose_fast(r, rest, &nrest, &back)) return;
     for (int i = 0; i < nrest; i++) compose_slow(rest[i]);
     for (int y = 0; y < r.h; y++)
         for (int x = 0; x < r.w; x++)
@@ -974,8 +986,9 @@ static void check_fast(rect r)
 /* The fast way for the common case of a program redrawing its picture
  * (a game, a video): when nothing but one window's own picture shows in r,
  * copy that picture and skip the wallpaper, the shadows and the windows
- * below it. */
-static bool compose_fast(rect r, rect *rest, int *nrest)
+ * below it.  `to` is the back picture or the screen itself (both at screen
+ * coordinates); the corners in `rest` are left to the caller. */
+static bool compose_fast(rect r, rect *rest, int *nrest, surface *to)
 {
     *nrest = 0;
     if (drag_mode == RESIZING || r.y + r.h > H - BAR_H) return false;
@@ -1018,9 +1031,8 @@ static bool compose_fast(rect r, rect *rest, int *nrest)
             }
         }
         for (int i = 0; i < nb; i++) {
-            surface v = view_of(band[i]);
-            blit(&v, 0, 0, &w->pic, mkrect(band[i].x - w->x, band[i].y - w->y, band[i].w, band[i].h),
-                 surface_rect(&v));
+            blit(to, band[i].x, band[i].y, &w->pic, mkrect(band[i].x - w->x, band[i].y - w->y, band[i].w, band[i].h),
+                 band[i]);
         }
         *nrest = n;
         return true;
@@ -1032,13 +1044,69 @@ static void compose(rect r)
 {
     rect rest[2];
     int nrest;
-    if (compose_fast(r, rest, &nrest)) {
+    if (compose_fast(r, rest, &nrest, &back)) {
         st_fast++;
         for (int i = 0; i < nrest; i++) compose_slow(rest[i]);
         if (verify_fast) check_fast(r);
         return;
     }
     compose_slow(r);
+}
+
+static void to_screen_rect(rect r)
+{
+    if (fb_native) copy_rect(fb, fb_stride, &back, r);
+    else convert_rect(r);
+}
+
+/* Put r on the screen.  The pointer is drawn into the back picture before
+ * anything is copied and taken out again after, so the screen never holds
+ * r without it: a pointer drawn onto the screen after the copy was missing
+ * from it in between, and a window redrawn under it all the time (Firefox,
+ * a game) made it flicker.  When one window's picture is all r shows and
+ * the pointer is not in r, the picture goes to the screen directly, one
+ * copy fewer than through the back picture. */
+static void show_rect(rect r)
+{
+    rect pr = rect_and(pointer_rect(), r);
+    rect rest[2];
+    int nrest;
+    if (rect_empty(pr) && fb_native && !verify_fast) {
+        surface screen = { fb, W, H, fb_stride };
+        if (compose_fast(r, rest, &nrest, &screen)) {
+            st_fast++;
+            for (int i = 0; i < nrest; i++) {
+                compose_slow(rest[i]);
+                to_screen_rect(rest[i]);
+            }
+            return;
+        }
+    }
+    if (!rect_empty(pr) && fb_native && !verify_fast && (pr.w < r.w || pr.h < r.h)) {
+        /* Around the pointer by itself (the direct way, if it can), then
+         * the pointer's square through the back picture. */
+        rect around[4] = {
+            mkrect(r.x, r.y, r.w, pr.y - r.y),
+            mkrect(r.x, pr.y + pr.h, r.w, r.y + r.h - pr.y - pr.h),
+            mkrect(r.x, pr.y, pr.x - r.x, pr.h),
+            mkrect(pr.x + pr.w, pr.y, r.x + r.w - pr.x - pr.w, pr.h),
+        };
+        for (int i = 0; i < 4; i++)
+            if (!rect_empty(around[i])) show_rect(around[i]);
+        r = pr;
+    }
+    compose(r);
+    if (rect_empty(pr)) {
+        to_screen_rect(r);
+        return;
+    }
+    static uint32_t saved[32 * 32];
+    for (int y = 0; y < pr.h; y++)
+        memcpy(saved + y * pr.w, back.px + (long)(pr.y + y) * back.stride + pr.x, (size_t)pr.w * 4);
+    draw_pointer(pr);
+    to_screen_rect(r);
+    for (int y = 0; y < pr.h; y++)
+        memcpy(back.px + (long)(pr.y + y) * back.stride + pr.x, saved + y * pr.w, (size_t)pr.w * 4);
 }
 
 static void compose_slow(rect r)
@@ -1086,14 +1154,12 @@ static void flush_screen(void)
 {
     if (!ndamage) return;
     uint64_t t0 = stats_fd >= 0 ? mono_ns() : 0, tc = 0;
+    uint64_t px = 0;
     for (int i = 0; i < ndamage; i++) {
         rect r = damage[i];
         uint64_t a = stats_fd >= 0 ? mono_ns() : 0;
-        compose(r);
-        if (stats_fd >= 0) { tc += mono_ns() - a; st_pixels += (uint64_t)r.w * r.h; }
-        if (fb_native) copy_rect(fb, fb_stride, &back, r);
-        else convert_rect(r);
-        draw_pointer(r);
+        show_rect(r);
+        if (stats_fd >= 0) { tc += mono_ns() - a; st_pixels += (uint64_t)r.w * r.h; px += (uint64_t)r.w * r.h; }
     }
     ndamage = 0;
     if (stats_fd >= 0) {
@@ -1106,6 +1172,11 @@ static void flush_screen(void)
             key_t0 = 0;
             key_drawn = false;
         }
+        if (ptr_t0) { series_add(&sr_ptr, (t1 - ptr_t0) / 1000); ptr_t0 = 0; }
+        if (dmg_t0) { series_add(&sr_dmg, (t1 - dmg_t0) / 1000); dmg_t0 = 0; }
+        if (wheel_drawn) { series_add(&sr_wheel, (t1 - wheel_t0) / 1000); wheel_t0 = 0; wheel_drawn = false; }
+        series_add(&sr_flush, (t1 - t0) / 1000);
+        series_add(&sr_flush_px, px);
         st_flushes++;
         st_compose_ns += tc;
         st_copy_ns += (t1 - t0) - tc;
@@ -1120,6 +1191,7 @@ static void move_pointer(int x, int y)
     if (x > W - 1) x = W - 1;
     if (y > H - 1) y = H - 1;
     if (x == px_ && y == py_) return;
+    if (stats_fd >= 0 && !ptr_t0) ptr_t0 = mono_ns();
     damage_add(pointer_rect());
     px_ = x;
     py_ = y;
@@ -1671,7 +1743,10 @@ static void mouse_packet(const uint8_t *p)
     if (debug_fd >= 0) dprintf(debug_fd, "dwin: pointer %d %d\n", px_, py_);
     if (dz) {
         struct window *w = grab ? grab : window_at(px_, py_);
-        if (w && in_picture(w, px_, py_)) send_mouse(w, DW_MOUSE_WHEEL, 0, -dz);
+        if (w && in_picture(w, px_, py_)) {
+            send_mouse(w, DW_MOUSE_WHEEL, 0, -dz);
+            if (stats_fd >= 0 && !wheel_t0) { wheel_t0 = mono_ns(); wheel_win = w->id; wheel_drawn = false; }
+        }
     }
 }
 
@@ -1775,6 +1850,8 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
         r.y += w->y;
         damage_add(r);
         if (key_t0 && w->id == key_win) key_drawn = true;
+        if (wheel_t0 && w->id == wheel_win) wheel_drawn = true;
+        if (stats_fd >= 0 && !dmg_t0) dmg_t0 = mono_ns();
         break;
     }
     case DW_TITLE: {
@@ -2038,8 +2115,9 @@ int main(int argc, char **argv)
     signal(SIGCHLD, SIG_IGN);                   /* programs we start need no waiting for */
 
     if (getenv("DWIN_DEBUG")) debug_fd = open(getenv("DWIN_DEBUG"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
-    if (getenv("DWIN_STATS")) stats_fd = open(getenv("DWIN_STATS"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
+    if (getenv("DWIN_STATS")) stats_fd = open(getenv("DWIN_STATS"), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOCTTY);
     verify_fast = stats_fd >= 0 && getenv("DWIN_VERIFY");
+    if (stats_fd >= 0) signal(SIGUSR1, on_usr1);
     make_wallpaper();
     px_ = W / 2;
     py_ = H / 2;
@@ -2079,6 +2157,7 @@ int main(int argc, char **argv)
         update_clock();
         update_shape();
         flush_screen();
+        if (report_asked) { report_asked = 0; stats_dump(); }
     }
     restore();
     /* Tell the programs: their connection ends with us. */
