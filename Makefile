@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -71,12 +71,13 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
-$(addprefix $(TOOLS_DIR)/,dfstest disktest): tools/dfs.c tools/dfs.h
+$(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest): tools/dfs.c tools/dfs.h
+$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest): tools/disks.c tools/disks.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -560,14 +561,14 @@ check-fs: $(DFS_HOST) $(TOOLS_DIR)/dfstest
 	@$(TOOLS_DIR)/dfstest $(BUILD)/host
 
 # SATA disks and a CD drive on QEMU's ICH9 AHCI controller, in a pc and a
-# q35 machine (tools/ahcitest.py).
-check-ahci: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" timeout 900 python3 tools/ahcitest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+# q35 machine (tools/ahcitest.c).
+check-ahci: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/ahcitest $(TOOLS_DIR)/mkiso
+	@QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/ahcitest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
 # NVMe SSDs: 512-byte and 4K-block disks, partitions, DittoFS, dd across
-# block edges, a clean shutdown, four CPUs, q35 (tools/nvmetest.py).
-check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" timeout 900 python3 tools/nvmetest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+# block edges, a clean shutdown, four CPUs, q35 (tools/nvmetest.c).
+check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/nvmetest
+	@QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/nvmetest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
 # USB on xHCI with no PS/2 controller: keyboard (typing, Caps Lock, Hangul,
 # key repeat), mouse, tablet, a hub, SuperSpeed and 4K-block disks, DittoFS,
@@ -602,9 +603,9 @@ check-exfat: kernel $(DITTO_CPIO) $(FSSTRESS)
 check-ntfs: kernel $(DITTO_CPIO) $(FSSTRESS)
 	@timeout 1800 python3 tools/ntfstest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
-# ISO 9660 (Rock Ridge, Joliet, plain) from tools/mkiso.py, read-only.
-check-iso: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 900 python3 tools/isotest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+# ISO 9660 (Rock Ridge, Joliet, plain) from tools/mkiso.c, read-only.
+check-iso: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/isotest $(TOOLS_DIR)/mkiso
+	@timeout 900 $(TOOLS_DIR)/isotest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
 check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest

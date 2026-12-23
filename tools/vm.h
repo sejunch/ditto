@@ -161,6 +161,8 @@ char *ere_escape(const char *s);
    (-1 when it could not connect or read) and the body. */
 int http_get(int port, const char *path, double timeout, struct buf *body);
 
+/* CRC-32 (IEEE, as zlib's crc32) of bytes. */
+uint32_t crc32_ieee(const void *data, size_t n);
 /* Strip trailing white space (in place). */
 char *rstrip(char *s);
 /* Whether s holds sub. */
