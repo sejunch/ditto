@@ -1,7 +1,7 @@
 /*
  * glslrun: draws one triangle with a GLSL program on the build host, with
  * gl.c's compiler and a small rasterizer of its own, to compare with Mesa
- * (tools/glsltest.py draws the same with llvmpipe).
+ * (tools/glsltest.c draws the same with llvmpipe).
  *
  *   glslrun SPEC OUT
  *

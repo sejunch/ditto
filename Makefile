@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls glsltest
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -68,7 +68,7 @@ export DITTO_SRC   := $(CURDIR)
 $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
-	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lm
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lm $(if $(filter glsltest,$(notdir $@)),-ldl)
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
@@ -290,16 +290,16 @@ MUSL_LIB  := $(or $(patsubst %/libc.a,%,$(firstword $(wildcard /usr/lib/x86_64-l
 MUSL_CPIO := usr/ usr/lib/ usr/lib/musl/ $(foreach f,crt1.o crti.o crtn.o libc.a,usr/lib/musl/$(f)=$(MUSL_LIB)/$(f))
 
 # gl.c's GLSL compiler against Mesa: the same programs drawn by both, every
-# pixel compared (tools/glsltest.py).  Needs Xvfb and Mesa on the host.
+# pixel compared (tools/glsltest.c).  Needs Xvfb and Mesa on the host.
 GLSL_HOST := $(BUILD)/host/glslrun
 GLSL_SRCS := $(addprefix user/w64/glsl_,pp.c parse.c gen.c link.c exec.c)
 $(GLSL_HOST): $(GLSL_SRCS) user/w64/test/glsl/glslrun.c $(wildcard user/w64/glsl*.h)
 	@mkdir -p $(dir $@)
 	$(Q)$(HOST_CC) -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter \
 		-Wno-sign-compare -Iuser/w64 -Iuser/win -o $@ user/w64/test/glsl/glslrun.c $(GLSL_SRCS) -lm
-check-glsl: $(GLSL_HOST)
+check-glsl: $(GLSL_HOST) $(TOOLS_DIR)/glsltest
 	@if command -v xvfb-run >/dev/null; then LIBGL_ALWAYS_SOFTWARE=1 ASAN_OPTIONS=detect_leaks=0 \
-		xvfb-run -a python3 tools/glsltest.py $(GLSL_HOST); else echo "check-glsl: skipped (needs xvfb-run)"; fi
+		xvfb-run -a $(TOOLS_DIR)/glsltest $(GLSL_HOST); else echo "check-glsl: skipped (needs xvfb-run)"; fi
 
 # dld against GNU ld: link C programs both ways and compare what they do.
 check-dld: $(DLD_HOST)
