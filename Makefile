@@ -74,7 +74,7 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest
+SCREEN_NAMES := screentest wintest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test
 TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -408,13 +408,13 @@ check-3d: kernel $(DITTO_CPIO) $(TOOLS_DIR)/g3dtest
 # is not in the tree: QUAKE_GAME=DIR names a directory with id1/ in it
 # (ports/quake/data.sh builds LibreQuake's).  See ports/quake/README.md.
 QUAKE_OUT ?= $(BUILD)/quake
-check-quake: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/mkimports
+check-quake: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/quaketest $(TOOLS_DIR)/mkimports
 	@if [ -z "$(QUAKE_GAME)" ]; then echo "check-quake: skipped (set QUAKE_GAME=DIR with id1/ in it, see ports/quake/README.md)"; \
 	elif ! command -v $(PE_CC) >/dev/null || ! command -v $(PE_LINK) >/dev/null || ! command -v $(PE_DLLTOOL) >/dev/null; then \
 	    echo "check-quake: skipped (needs clang, lld-link and llvm-dlltool)"; \
 	else \
 	    { [ $(QUAKE_OUT)/glquake.exe -nt ports/quake/glquake-ditto.patch ] || sh ports/quake/build.sh $(QUAKE_OUT); } && \
-	    timeout 3600 python3 tools/quaketest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) \
+	    timeout 3600 $(TOOLS_DIR)/quaketest $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) \
 	        $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME) $(if $(QUAKE_ALL_MAPS),--all-maps); \
 	fi
 
@@ -425,13 +425,13 @@ check-quake: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/mkimports
 # The data is not in the tree: Q3_GAME=DIR names a directory with baseoa/
 # in it (ports/ioq3/data.sh fetches OpenArena's).  See ports/ioq3/README.md.
 Q3_OUT ?= $(BUILD)/ioq3
-check-q3: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/mkimports
+check-q3: kernel $(DITTO_CPIO) $(WINRUN) $(TOOLS_DIR)/q3test $(TOOLS_DIR)/mkimports
 	@if [ -z "$(Q3_GAME)" ]; then echo "check-q3: skipped (set Q3_GAME=DIR with baseoa/ in it, see ports/ioq3/README.md)"; \
 	elif ! command -v $(PE_CC) >/dev/null || ! command -v $(PE_LINK) >/dev/null || ! command -v $(PE_DLLTOOL) >/dev/null; then \
 	    echo "check-q3: skipped (needs clang, lld-link and llvm-dlltool)"; \
 	else \
 	    { [ $(Q3_OUT)/ioquake3.exe -nt ports/ioq3/sdl_ditto.c ] || sh ports/ioq3/build.sh $(Q3_OUT); } && \
-	    timeout 7200 python3 tools/q3test.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) $(Q3_OUT) $(Q3_GAME); \
+	    timeout 7200 $(TOOLS_DIR)/q3test $(BUILD)/ditto.bin $(DITTO_CPIO) $(WINRUN) $(Q3_OUT) $(Q3_GAME); \
 	fi
 
 $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/ditto/rr.h kernel/sys/syscall_names.inc
@@ -691,7 +691,7 @@ $(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS
 image: $(DITTO_CPIO)
 
 # CPUs the virtual machine gets: `make test CPUS=4`.  The tools that start
-# their own machine (tools/dittovm.py) read the same number from DITTO_CPUS.
+# their own machine (tools/vm.c) read the same number from DITTO_CPUS.
 CPUS ?= $(or $(DITTO_CPUS),1)
 export DITTO_CPUS := $(CPUS)
 # CPU=EPYC-Genoa (Zen 4), CPU=max...: run on that CPU model.  QEMU's default

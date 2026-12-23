@@ -11,7 +11,7 @@ cat /proc/ditto/smp            # CPU마다 한 일, 커널 잠금을 기다린 �
 ```
 
 부팅 옵션 `cpus=N`은 CPU를 N개까지만 켜고, `nosmp`는 부트 CPU 하나로만
-돕니다. `tools/vm.c`나 `tools/dittovm.py`를 쓰는 시험(`check-pe`, `check-q3` 등)은
+돕니다. `tools/vm.c`를 쓰는 시험(`check-pe`, `check-q3` 등)은
 `DITTO_CPUS=4`로 같은 일을 합니다.
 
 ## 설계: 큰 커널 잠금 하나
