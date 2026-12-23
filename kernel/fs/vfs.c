@@ -328,7 +328,7 @@ static int walk(struct dentry *start, const char *path, int flags,
         } else if (strcmp(comp, "..") == 0) {
             if (cur != proc_root()) {
                 /* Climb out of mounted roots first. */
-                while (cur->mnt_root && cur != proc_root()) {
+                while (cur->mnt_root && cur->mnt_root->mountpoint != cur && cur != proc_root()) {
                     struct dentry *mp = dget(cur->mnt_root->mountpoint);
                     dput(cur);
                     cur = mp;
@@ -389,7 +389,7 @@ int vfs_path_of(struct dentry *d, char *buf, size_t len)
     *p = 0;
     struct dentry *cur = d;
     while (cur != root) {
-        if (cur->mnt_root) {            /* cross back to the parent tree */
+        if (cur->mnt_root && cur->mnt_root->mountpoint != cur) {          /* cross back to the parent tree */
             cur = cur->mnt_root->mountpoint;
             continue;
         }
@@ -851,6 +851,7 @@ static struct fs_type *fs_find(const char *name)
 #define MS_RDONLY  1
 #define MS_REMOUNT 0x20
 #define MS_BIND    0x1000
+#define MS_MOVE    0x2000
 
 /* mount --bind: the directory `source` (on any mounted file system) seen
  * again at target.  The view has its own dentries over the same inodes;
@@ -899,11 +900,15 @@ static int remount(const char *target, uint32_t flags)
         struct mount *m = d->mnt_root;
         if (!m || d != m->root) r = -EINVAL;
         else if (!(flags & MS_BIND)) {
+            const struct super_ops *ops = m->sb->ops;
             if (flags & MS_RDONLY) {
-                if (m->sb->ops && m->sb->ops->sync) m->sb->ops->sync(m->sb);
+                if (ops && ops->remount) ops->remount(m->sb, true);
+                else if (ops && ops->sync) ops->sync(m->sb);
                 m->sb->readonly = true;
             } else if (m->sb->readonly) {
-                r = -EROFS;             /* the file system chose read-only itself */
+                /* back to read-write, when the file system can */
+                r = ops && ops->remount ? ops->remount(m->sb, false) : -EROFS;
+                if (!r) m->sb->readonly = false;
             }
         }
         dput(d);
@@ -912,10 +917,13 @@ static int remount(const char *target, uint32_t flags)
     return r;
 }
 
+static int move_mount(const char *source, const char *target);
+
 int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
               const void *data)
 {
     if (flags & MS_REMOUNT) return remount(target, flags);
+    if ((flags & MS_MOVE) && root_dentry) return move_mount(source, target);
     if ((flags & MS_BIND) && root_dentry) return bind_mount(source, target, flags);
     struct fs_type *t = fs_find(fstype);
     if (!t) return -ENODEV;
@@ -969,6 +977,104 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
     return 0;
 }
 
+/* Is d at or below top in the tree (crossing mounts upward)? */
+static bool below(struct dentry *d, struct dentry *top)
+{
+    for (int guard = 0; guard < 4096; guard++) {
+        if (d == top) return true;
+        if (d->mnt_root && d->mnt_root->mountpoint != d) {
+            d = d->mnt_root->mountpoint;
+            continue;
+        }
+        if (d->parent == d) return false;
+        d = d->parent;
+    }
+    return false;
+}
+
+/* mount --move: the file system mounted at source hangs at target from
+ * now on, with whatever is mounted inside it.  Used to carry /dev and
+ * /proc into a new root before pivot_root. */
+static int move_mount(const char *source, const char *target)
+{
+    struct dentry *src, *mp;
+    mutex_lock(&ns_lock);
+    int r = walk(proc_cwd(), source, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &src, NULL, 0);
+    if (!r) {
+        r = walk(proc_cwd(), target, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &mp, NULL, 0);
+        if (r) dput(src);
+    }
+    if (r) { mutex_unlock(&ns_lock); return r; }
+    struct mount *m = src->mnt_root;
+    if (!m || src != m->root || src == root_dentry) r = -EINVAL;
+    else if (below(mp, m->root)) r = -ELOOP;        /* into itself */
+    if (r) { dput(src); dput(mp); mutex_unlock(&ns_lock); return r; }
+    struct dentry *old = m->mountpoint;
+    old->mounted = NULL;
+    mp->mounted = m;                    /* walk followed mounts: mp is the top */
+    m->mountpoint = mp;                 /* keeps the walk's reference */
+    dput(old);                          /* the old mount point's */
+    dput(src);
+    mutex_unlock(&ns_lock);
+    return 0;
+}
+
+struct pivot { struct dentry *from, *to; };
+
+static void pivot_task(struct task *t, void *arg)
+{
+    struct pivot *p = arg;
+    struct fs_ctx *c = t->fs;
+    if (!c) return;
+    spin_lock(&c->lock);
+    if (c->root == p->from) { c->root = dget(p->to); dput(p->from); }
+    if (c->cwd == p->from) { c->cwd = dget(p->to); dput(p->from); }
+    spin_unlock(&c->lock);
+}
+
+/* pivot_root(new_root, put_old): the file system mounted at new_root
+ * becomes "/", and the old root hangs at put_old, a directory under
+ * new_root.  Processes whose root or working directory was the old root
+ * get the new one (as on Linux).  The first stage of the boot uses it to
+ * move from the initramfs to the root on the disk. */
+int vfs_pivot_root(const char *new_root, const char *put_old)
+{
+    struct dentry *nr, *po;
+    mutex_lock(&ns_lock);
+    struct dentry *old = root_dentry;
+    if (proc_root() != old) { mutex_unlock(&ns_lock); return -EINVAL; }   /* inside a chroot */
+    int r = walk(proc_cwd(), new_root, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &nr, NULL, 0);
+    if (!r) {
+        r = walk(proc_cwd(), put_old, LOOKUP_FOLLOW | LOOKUP_DIRECTORY, &po, NULL, 0);
+        if (r) dput(nr);
+    }
+    if (r) { mutex_unlock(&ns_lock); return r; }
+    struct mount *m1 = nr->mnt_root, *m0 = NULL;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mounts) {
+        struct mount *m = deck_entry(pos, struct mount, node);
+        if (m->root == old) m0 = m;
+    }
+    if (!m1 || nr != m1->root || nr == old || !m0) r = -EINVAL;
+    else if (po == nr || !below(po, nr)) r = -EINVAL;   /* put_old must be under new_root */
+    if (r) { dput(nr); dput(po); mutex_unlock(&ns_lock); return r; }
+    /* Take the new root off its mount point... */
+    struct dentry *was = m1->mountpoint;
+    was->mounted = NULL;
+    m1->mountpoint = nr;
+    root_dentry = nr;
+    /* ...and hang the old one at put_old. */
+    old->mnt_root = m0;
+    po->mounted = m0;
+    m0->mountpoint = po;                /* keeps the walk's reference */
+    dput(was);
+    struct pivot p = { old, nr };
+    for_each_task(pivot_task, &p);
+    dput(nr);
+    mutex_unlock(&ns_lock);
+    printk("vfs: new root %s, the old one at %s\n", m1->source, put_old);
+    return 0;
+}
 /* Users of a dentry: references beyond the tree's own and its children's. */
 static bool subtree_busy(struct dentry *d, int extra)
 {

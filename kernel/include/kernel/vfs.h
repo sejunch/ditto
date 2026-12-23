@@ -206,6 +206,9 @@ struct super_ops {
     /* Unmounted and nothing uses it any more: write everything out and
      * let go of the device.  The super itself is not freed. */
     void (*put_super)(struct super *sb);
+    /* mount -o remount,ro / rw: a disk file system marks itself cleanly
+     * unmounted (ro) or in use again (rw).  Optional; 0 or an error. */
+    int (*remount)(struct super *sb, bool readonly);
 };
 
 struct super {
@@ -347,6 +350,7 @@ void vfs_fill_stat(struct inode *ino, struct linux_stat *st);
 int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,
               const void *data);
 int vfs_umount(const char *target, int flags);
+int vfs_pivot_root(const char *new_root, const char *put_old);
 
 int64_t vfs_read(struct file *f, void *buf, uint64_t len, bool user);
 int64_t vfs_write(struct file *f, const void *buf, uint64_t len, bool user);

@@ -57,6 +57,7 @@ void ext4_error(struct ext4_fs *fs, const char *what, uint64_t n)
            fs->readonly ? "" : "; now read-only, run e2fsck");
     if (fs->readonly) return;
     fs->readonly = true;
+    fs->ro_forced = true;
     if (fs->sb) fs->sb->readonly = true;
     fs->es.state |= EXT4_STATE_ERRORS;
     fs->sb_dirty = true;
@@ -318,11 +319,41 @@ static void ext4_put_super(struct super *sb)
     printk("ext4: %s: unmounted\n", fs->bd->name);
 }
 
+/* mount -o remount,ro: written out and marked cleanly unmounted, as at
+ * umount (the root is never unmounted: shutdown remounts it read-only);
+ * remount,rw: in use again, unless the driver chose read-only itself. */
+static int ext4_remount(struct super *sb, bool readonly)
+{
+    struct ext4_fs *fs = sb->priv;
+    int r = 0;
+    ext4_lock(fs);
+    if (readonly && !fs->readonly) {
+        if (!(fs->es.state & EXT4_STATE_ERRORS)) fs->es.state |= EXT4_STATE_VALID;
+        fs->sb_dirty = true;
+        r = ext4_flush(fs);
+        fs->readonly = true;
+    } else if (!readonly && fs->readonly) {
+        if (fs->ro_forced || fs->bd->readonly) {
+            r = -EROFS;
+        } else {
+            fs->readonly = false;
+            fs->es.state &= ~(uint16_t)EXT4_STATE_VALID;
+            fs->es.mnt_count++;
+            fs->sb_dirty = true;
+            r = ext4_flush(fs);
+            if (!fs->flusher) fs->flusher = kthread_run(flusher, fs, "ext4");
+        }
+    }
+    ext4_unlock(fs);
+    return r;
+}
+
 static const struct super_ops ext4_sops = {
     .evict = ext4_evict,
     .sync = ext4_sync,
     .statfs = ext4_statfs,
     .put_super = ext4_put_super,
+    .remount = ext4_remount,
 };
 
 /* ---- mounting ---- */
@@ -387,6 +418,7 @@ static int read_super(struct ext4_fs *fs, bool *want_ro)
     else if (s->state & EXT4_STATE_ERRORS) why = "it has errors (run e2fsck)";
     else if (s->feature_compat & COMPAT_HAS_JOURNAL && s->journal_inum == 0) why = "it keeps its journal on another device";
     if (why) {
+        fs->ro_forced = true;
         if (!*want_ro) printk("ext4: %s: mounting read-only: %s\n", fs->bd->name, why);
         *want_ro = true;
     }

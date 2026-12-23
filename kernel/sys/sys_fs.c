@@ -1035,15 +1035,33 @@ int64_t sys_mount(const char *usource, const char *utarget, const char *utype, u
     char src[64] = "none", type[32];
     if (usource && strncpy_from_user(src, usource, sizeof src) < 0) return -EFAULT;
     src[sizeof src - 1] = 0;
-    if (!utype) return -EINVAL;
-    long n = strncpy_from_user(type, utype, sizeof type);
-    if (n < 0) return n;
-    if (n >= (long)sizeof type) return -ENODEV;
+    /* moving, binding and remounting need no type (Linux ignores it) */
+    if (!utype) {
+        if (!(flags & (0x2000 | 0x1000 | 0x20))) return -EINVAL;     /* MS_MOVE, MS_BIND, MS_REMOUNT */
+        strlcpy(type, "none", sizeof type);
+    } else {
+        long n = strncpy_from_user(type, utype, sizeof type);
+        if (n < 0) return n;
+        if (n >= (long)sizeof type) return -ENODEV;
+    }
     char *target = user_path_alloc(utarget, false);
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);
     int r = vfs_mount(src, target, type, (uint32_t)flags, NULL);
     kfree(target);
     (void)data;
+    return r;
+}
+
+int64_t sys_pivot_root(const char *unew, const char *uold)
+{
+    if (!capable()) return -EPERM;
+    char *nr = user_path_alloc(unew, false);
+    if (IS_ERR_VALUE(nr)) return PTR_ERR(nr);
+    char *po = user_path_alloc(uold, false);
+    if (IS_ERR_VALUE(po)) { kfree(nr); return PTR_ERR(po); }
+    int r = vfs_pivot_root(nr, po);
+    kfree(nr);
+    kfree(po);
     return r;
 }
 

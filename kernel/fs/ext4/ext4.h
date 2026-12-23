@@ -223,7 +223,7 @@ struct ext4_fs {
     uint8_t *gdt;                       /* groups * desc_size bytes */
     uint8_t *gd_dirty;                  /* per group: needs writing */
     bool sb_dirty;
-    bool readonly, has_csum, has_gdt_csum, has_64bit, has_extents;
+    bool readonly, ro_forced, has_csum, has_gdt_csum, has_64bit, has_extents;
     uint32_t csum_seed;
     struct deck dirty_meta, dirty_data; /* buffers changed and not yet written */
     struct deck ihash[EXT4_IHASH];
