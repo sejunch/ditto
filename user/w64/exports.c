@@ -67,6 +67,8 @@ static const char *const groups[][GROUP_MAX] = {
     {"secur32", "secur32", NULL, NULL},
     {"version", "version", NULL, NULL},
     {"wininet", "wininet", NULL, NULL},
+    {"winhttp", "winhttp", NULL, NULL},
+    {"gdiplus", "gdiplus", NULL, NULL},
     {"sspicli", "secur32", NULL, NULL},
     /* listed by hand in dlls.c */
     {"dbghelp", "dbghelp"},

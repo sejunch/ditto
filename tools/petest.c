@@ -41,6 +41,7 @@
  * checks Windows Sockets over Ditto's loopback (UDP and TCP, select,
  * non-blocking sockets, names, overlapped sockets: AcceptEx, ConnectEx and
  * WSARecv through a completion port, events and completion routines),
+ * WinHTTP against a server of its own (chunks, redirects, POST, async),
  * winmm's timers and wave output, and console input records; all its
  * checks must pass.
  *
@@ -55,8 +56,9 @@
  * program checks user32 and gdi32 with no window system running: classes,
  * windows and child buttons, messages and timers, keys and clicks made with
  * SendInput, painting and text, read back pixel by pixel, and the standard
- * controls (EDIT, LISTBOX, COMBOBOX, BUTTON's kinds); all its checks must
- * pass.
+ * controls (EDIT, LISTBOX, COMBOBOX, BUTTON's kinds, list and tree views)
+ * and GDI+ (drawing on a bitmap and a DC, PNG and BMP files); all its checks
+ * must pass.
  *
  * Other unmodified Windows programs, each optional (name=path), are run
  * too when they are given (the Makefile looks for copies that come with
@@ -931,11 +933,11 @@ static int test(const char *tmp)
     if (extra("cxxcheck4")) check_cxx("cxxcheck4", "FH4");
     if (extra("dlltest")) check_dlltest();
     if (extra("guicheck"))
-        counted("guicheck.exe", "/mnt/guicheck.exe", 95,
-                " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox, standard controls)");
+        counted("guicheck.exe", "/mnt/guicheck.exe", 115,
+                " (windows, messages, SendInput, timers, GDI drawing read back, MessageBox, standard controls, GDI+)");
     if (extra("glcheck")) check_gl();
     if (extra("netcheck"))
-        summed("netcheck", 60, "Windows Sockets on the loopback, overlapped sockets, winmm timers and wave output, console input");
+        summed("netcheck", 68, "Windows Sockets on the loopback, overlapped sockets, WinHTTP, winmm timers and wave output, console input");
     if (extra("xproccheck"))
         summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
     check_others();

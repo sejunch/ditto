@@ -1,0 +1,16 @@
+LIBRARY winhttp.dll
+EXPORTS
+WinHttpOpen
+WinHttpConnect
+WinHttpOpenRequest
+WinHttpAddRequestHeaders
+WinHttpSendRequest
+WinHttpWriteData
+WinHttpReceiveResponse
+WinHttpQueryHeaders
+WinHttpQueryDataAvailable
+WinHttpReadData
+WinHttpCloseHandle
+WinHttpCrackUrl
+WinHttpSetStatusCallback
+WinHttpSetOption

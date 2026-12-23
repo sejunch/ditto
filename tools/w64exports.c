@@ -44,6 +44,8 @@ static const char *const prefix[][2] = {
     {"secur32", "secur32"},
     {"version", "version"},
     {"wininet", "wininet"},
+    {"winhttp", "winhttp"},
+    {"gdiplus", "gdiplus"},
     {"vcr", "vcruntime140"},
     {"crt", "crt"},     /* the C runtime: msvcrt, ucrtbase, api-ms-win-crt-*, vcruntime140 */
     {"mscrt", "mscrt"}, /* where old msvcrt.dll differs from ucrt (searched first for msvcrt) */

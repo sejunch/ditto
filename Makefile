@@ -518,10 +518,10 @@ $(BUILD)/user/w64/%.o: user/w64/%.c $(W64_H)
 # winrun loads far above 0x400000, which Windows programs built without
 # relocations (MinGW's default) must have for themselves.
 WINRUN_BASE := 0x7e0000000000
-$(WINRUN): $(W64_OBJS) $(BUILD)/user/tls/sha2.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
+$(WINRUN): $(W64_OBJS) $(TLS_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(USER_PROGRAMS_LINK_DEP)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
-	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(BUILD)/user/tls/sha2.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Wl,-Ttext-segment=$(WINRUN_BASE) $(W64_OBJS) $(TLS_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o -lm -o $@
 
 winrun: $(WINRUN)
 
@@ -850,7 +850,7 @@ $(PE_DIR)/guicheck.obj: user/w64/test/guicheck.c user/w64/test/win.h user/w64/te
 	$(call msg,PECC,$<)
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fms-extensions -ffreestanding -fno-stack-protector \
 	    -fno-builtin -mno-stack-arg-probe -Wall -Wextra -Wno-missing-field-initializers $(WERROR) -c $< -o $@
-$(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib
+$(PE_GUICHECK): $(PE_DIR)/guicheck.obj $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/gdi32.lib $(PE_DIR)/gdiplus.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
@@ -878,7 +878,7 @@ $(PE_DIR)/netcheck.obj: user/w64/test/netcheck.c $(wildcard user/w64/test/inc/*.
 	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
 	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
-$(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ws2_32.lib \
+$(PE_NETCHECK): $(PE_DIR)/netcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/ws2_32.lib $(PE_DIR)/winhttp.lib \
 	    $(PE_DIR)/winmm.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^

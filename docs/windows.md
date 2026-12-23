@@ -62,7 +62,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
 | `dlltest.exe`와 DLL 셋 (Ditto 것) | C, clang | 프로그램이 가져온 DLL 불러오기 30가지 |
-| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리, EDIT·LISTBOX·COMBOBOX·BUTTON, 목록·트리 보기와 공용 컨트롤 109가지 |
+| `guicheck.exe` (Ditto 것) | C, clang | 창, 메시지, 입력(SendInput), 타이머, GDI 그림을 다시 읽어 맞추기, MessageBox, 스스로 그리는 테두리, EDIT·LISTBOX·COMBOBOX·BUTTON, 목록·트리 보기와 공용 컨트롤, GDI+ 120가지 |
 | `dcave.exe` (Ditto 것) | C, clang | 3D 게임 "빛 동굴"을 윈도우 프로그램으로 빌드한 것. 마지막 그림이 리눅스판과 비트 하나까지 같은지, 앱 런처에서 창으로 열려 걷고 지도 보고 Esc로 끝나는지 (`make check-3d`) |
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
@@ -84,6 +84,20 @@ winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·
 - **창**: `WM_NCCALCSIZE`로 창이 스스로 테두리를 정하고(Firefox는 제목 줄을 직접
   그림), `SetWindowPos`가 `WM_WINDOWPOSCHANGING`·`WM_WINDOWPOSCHANGED`를 보내며
   `DefWindowProc`가 그것을 `WM_SIZE`·`WM_MOVE`로 바꿉니다.
+- **WinHTTP(winhttp.dll)**: HTTP/1.1을 Ditto의 소켓과 Ditto의 TLS 클라이언트
+  (`user/tls`: TLS 1.3과 1.2, 시스템 루트 인증서로 확인; `SSL_CERT_FILE`이 있으면 그 파일)
+  위에 짰습니다(`winhttp.c`). 요청 헤더 더하기, 본문을 나눠 보내기(`WinHttpWriteData`),
+  Content-Length·청크·연결이 닫힐 때까지 읽기, 윈도우처럼 리디렉션 따라가기(https에서 http로는
+  기본으로 안 감), `WinHttpQueryHeaders`(번호, 이름, 원본 헤더), `WinHttpCrackUrl`, Basic 인증.
+  `WINHTTP_FLAG_ASYNC` 세션은 단계마다 스레드 풀에서 하고 상태 콜백에 알립니다. 프록시는 세션의
+  것, 기본·자동이면 환경의 `HTTPS_PROXY`·`HTTP_PROXY`(`NO_PROXY` 따름)이고, https는 CONNECT로
+  지나갑니다. 인증서 오류를 무시하라는 옵션은 받기만 하고 확인은 그대로 합니다.
+- **GDI+(gdiplus.dll)**: 평면 API의 기본(`gdiplus.c`): DC·창·비트맵 위의 그래픽, 단색 브러시와
+  펜, 사각형·타원·선·다각형(짝홀·감김), 이동과 크기 바꾸기 변환, 32비트 ARGB 비트맵(만들기,
+  픽셀, `LockBits` 24·32비트), PNG(모든 색 형식, 인터레이스, 투명도)와 BMP 파일 읽기, 그림
+  그리기(창에는 `AlphaBlend`로 반투명하게), 글꼴과 `DrawString`·`MeasureString`(GDI 글자를
+  가림막으로 써서 비트맵에 섞음). 안티에일리어싱, 그러데이션, 경로, 영역, JPEG와 저장은 아직
+  없습니다.
 - **그 밖에**: OLE 끌어놓기·클립보드·메모리 스트림, CryptoAPI와 CNG의
   MD5·SHA-1·SHA-2·HMAC, 완료 포트(IOCP), 스레드 풀, 이름 있는 이벤트·뮤텍스,
   보안 식별자(SID)·ACL·토큰, 알려진 폴더, `OpenThread` 등.
@@ -508,8 +522,10 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   `PulseEvent`, `ChangeDisplaySettings`(창 모드로 남음), `InitCommonControls`.
 
 `netcheck.exe`(`user/w64/test/netcheck.c`)가 루프백으로 UDP와 TCP(10만 바이트
-왕복), `select`, 이름 풀이, 완료 포트로 받는 `AcceptEx`·`ConnectEx`·`WSARecv`, 타이머,
-소리 버퍼, 콘솔 입력 레코드를 65가지로 확인합니다.
+왕복), `select`, 이름 풀이, 완료 포트로 받는 `AcceptEx`·`ConnectEx`·`WSARecv`, 자기 서버에 대는
+WinHTTP(청크, 리디렉션, POST, 비동기), 타이머, 소리 버퍼, 콘솔 입력 레코드를 73가지로 확인합니다.
+HTTPS는 빌드 머신에서 시험 루트로 서명한 OpenSSL `s_server`에 대어 TLS 1.3과 1.2, 모르는 루트의
+거절을 손으로 확인했습니다.
 
 ## 32비트 프로그램
 

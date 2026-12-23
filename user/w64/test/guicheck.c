@@ -1178,6 +1178,211 @@ static void common_control_checks(void)
     pump();
 }
 
+/* ---- GDI+: a bitmap drawn on and read back, images from files, a window's DC ---- */
+
+typedef struct {
+    UINT version;
+    void *debug_cb;
+    BOOL no_thread, no_codecs;
+} GdiplusStartupInput;
+typedef struct {
+    UINT w, h;
+    int stride, format;
+    void *scan0;
+    ULONG_PTR reserved;
+} BitmapData;
+typedef struct {
+    float x, y, w, h;
+} RectF;
+IMP int WINAPI GdiplusStartup(ULONG_PTR *, const GdiplusStartupInput *, void *);
+IMP void WINAPI GdiplusShutdown(ULONG_PTR);
+IMP int WINAPI GdipCreateBitmapFromScan0(int, int, int, int, BYTE *, void **);
+IMP int WINAPI GdipCreateBitmapFromFile(const WCHAR *, void **);
+IMP int WINAPI GdipDisposeImage(void *);
+IMP int WINAPI GdipGetImageWidth(void *, UINT *);
+IMP int WINAPI GdipGetImageHeight(void *, UINT *);
+IMP int WINAPI GdipGetImageGraphicsContext(void *, void **);
+IMP int WINAPI GdipCreateFromHDC(HDC, void **);
+IMP int WINAPI GdipDeleteGraphics(void *);
+IMP int WINAPI GdipGraphicsClear(void *, DWORD);
+IMP int WINAPI GdipCreateSolidFill(DWORD, void **);
+IMP int WINAPI GdipDeleteBrush(void *);
+IMP int WINAPI GdipCreatePen1(DWORD, float, int, void **);
+IMP int WINAPI GdipDeletePen(void *);
+IMP int WINAPI GdipFillRectangleI(void *, void *, int, int, int, int);
+IMP int WINAPI GdipFillEllipse(void *, void *, float, float, float, float);
+IMP int WINAPI GdipDrawLineI(void *, void *, int, int, int, int);
+IMP int WINAPI GdipDrawRectangleI(void *, void *, int, int, int, int);
+IMP int WINAPI GdipBitmapGetPixel(void *, int, int, DWORD *);
+IMP int WINAPI GdipBitmapLockBits(void *, const int *, UINT, int, BitmapData *);
+IMP int WINAPI GdipBitmapUnlockBits(void *, BitmapData *);
+IMP int WINAPI GdipDrawImageI(void *, void *, int, int);
+IMP int WINAPI GdipTranslateWorldTransform(void *, float, float, int);
+IMP int WINAPI GdipCreateFontFamilyFromName(const WCHAR *, void *, void **);
+IMP int WINAPI GdipCreateFont(void *, float, int, int, void **);
+IMP int WINAPI GdipDeleteFont(void *);
+IMP int WINAPI GdipDeleteFontFamily(void *);
+IMP int WINAPI GdipDrawString(void *, const WCHAR *, int, void *, const RectF *, void *, void *);
+IMP int WINAPI GdipCreateHBITMAPFromBitmap(void *, HBITMAP *, DWORD);
+#define GetRValue(c) ((BYTE)(c))
+#define GetBValue(c) ((BYTE)((c) >> 16))
+typedef struct {
+    LONG bmType, bmWidth, bmHeight, bmWidthBytes;
+    WORD bmPlanes, bmBitsPixel;
+    void *bmBits;
+} BITMAP;
+IMP int WINAPI GetObjectW(HANDLE, int, void *);
+
+/* small images made with ImageMagick: a 6x4 RGBA PNG (left three columns red, the rest
+ * blue at half alpha), a 9x7 interlaced palette PNG (white, green from 3,2), a 5x3 BMP */
+static const BYTE a_png[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x04, 0x08, 0x06, 0x00, 0x00, 0x00, 0xad, 0x04, 0x4e,
+    0x43, 0x00, 0x00, 0x00, 0x20, 0x63, 0x48, 0x52, 0x4d, 0x00, 0x00, 0x7a, 0x26, 0x00, 0x00, 0x80,
+    0x84, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0x80, 0xe8, 0x00, 0x00, 0x75, 0x30, 0x00, 0x00, 0xea,
+    0x60, 0x00, 0x00, 0x3a, 0x98, 0x00, 0x00, 0x17, 0x70, 0x9c, 0xba, 0x51, 0x3c, 0x00, 0x00, 0x00,
+    0x06, 0x62, 0x4b, 0x47, 0x44, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0xa0, 0xbd, 0xa7, 0x93, 0x00,
+    0x00, 0x00, 0x07, 0x74, 0x49, 0x4d, 0x45, 0x07, 0xea, 0x0c, 0x17, 0x13, 0x13, 0x3a, 0xca, 0xb6,
+    0x95, 0x6a, 0x00, 0x00, 0x00, 0x1b, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xfc, 0xcf, 0xc0,
+    0xf0, 0x9f, 0x01, 0x0a, 0x18, 0x19, 0xfe, 0x37, 0xc0, 0xd8, 0x4c, 0x0c, 0x38, 0x00, 0xe9, 0x12,
+    0x00, 0x43, 0x42, 0x03, 0x86, 0xb7, 0xa6, 0x27, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
+};
+static const BYTE b_png[] = {
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x07, 0x08, 0x03, 0x00, 0x00, 0x01, 0x9a, 0x42, 0xa7,
+    0xc4, 0x00, 0x00, 0x00, 0x20, 0x63, 0x48, 0x52, 0x4d, 0x00, 0x00, 0x7a, 0x26, 0x00, 0x00, 0x80,
+    0x84, 0x00, 0x00, 0xfa, 0x00, 0x00, 0x00, 0x80, 0xe8, 0x00, 0x00, 0x75, 0x30, 0x00, 0x00, 0xea,
+    0x60, 0x00, 0x00, 0x3a, 0x98, 0x00, 0x00, 0x17, 0x70, 0x9c, 0xba, 0x51, 0x3c, 0x00, 0x00, 0x00,
+    0x06, 0x50, 0x4c, 0x54, 0x45, 0xff, 0xff, 0xff, 0x00, 0xff, 0x00, 0xc6, 0xe6, 0x2e, 0x0c, 0x00,
+    0x00, 0x00, 0x01, 0x62, 0x4b, 0x47, 0x44, 0x00, 0x88, 0x05, 0x1d, 0x48, 0x00, 0x00, 0x00, 0x07,
+    0x74, 0x49, 0x4d, 0x45, 0x07, 0xea, 0x0c, 0x17, 0x13, 0x13, 0x3b, 0xbd, 0xb1, 0xa5, 0xfc, 0x00,
+    0x00, 0x00, 0x1c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0x60, 0x00, 0x03, 0x46, 0x46, 0x08,
+    0x05, 0x66, 0x22, 0x48, 0x06, 0x18, 0x0b, 0x41, 0x20, 0x03, 0x46, 0x30, 0x40, 0xb0, 0x00, 0x04,
+    0x14, 0x00, 0x1f, 0xde, 0xb6, 0x25, 0x93, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+    0x42, 0x60, 0x82,
+};
+static const BYTE c_bmp[] = {
+    0x42, 0x4d, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00, 0x28, 0x00,
+    0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x18, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56,
+    0x34, 0x12, 0x00, 0x88, 0xff, 0x00, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56,
+    0x34, 0x12, 0x56, 0x34, 0x12, 0x00, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56, 0x34, 0x12, 0x56,
+    0x34, 0x12, 0x56, 0x34, 0x12, 0x00,
+};
+
+static void *load_bytes(const BYTE *d, DWORD n, const WCHAR *name)
+{
+    HANDLE f = CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD put = 0;
+    WriteFile(f, d, n, &put, NULL);
+    CloseHandle(f);
+    void *img = NULL;
+    GdipCreateBitmapFromFile(name, &img);
+    DeleteFileW(name);
+    return img;
+}
+
+static DWORD px_of(void *img, int x, int y)
+{
+    DWORD c = 0;
+    GdipBitmapGetPixel(img, x, y, &c);
+    return c;
+}
+
+static void gdiplus_checks(void)
+{
+    GdiplusStartupInput in = {1, NULL, FALSE, FALSE};
+    ULONG_PTR token = 0;
+    check(GdiplusStartup(&token, &in, NULL) == 0 && token, "GDI+: GdiplusStartup");
+    void *bmp = NULL, *g = NULL, *red = NULL, *blue = NULL, *pen = NULL;
+    GdipCreateBitmapFromScan0(64, 64, 0, 0x26200A /* PixelFormat32bppARGB */, NULL, &bmp);
+    GdipGetImageGraphicsContext(bmp, &g);
+    GdipGraphicsClear(g, 0xFFFFFFFF);
+    GdipCreateSolidFill(0xFFFF0000, &red);
+    GdipCreateSolidFill(0x800000FF, &blue);
+    GdipFillRectangleI(g, red, 10, 10, 20, 20);
+    check(px_of(bmp, 10, 10) == 0xFFFF0000 && px_of(bmp, 29, 29) == 0xFFFF0000 && px_of(bmp, 30, 30) == 0xFFFFFFFF &&
+              px_of(bmp, 9, 15) == 0xFFFFFFFF,
+          "GDI+: Clear와 FillRectangle을 비트맵에서 다시 읽음");
+    GdipFillEllipse(g, blue, 40, 40, 20, 20);
+    DWORD mix = px_of(bmp, 50, 50);
+    check(px_of(bmp, 41, 41) == 0xFFFFFFFF && (mix >> 24) == 0xFF && (mix & 0xFF) == 0xFF && ((mix >> 16) & 0xFF) > 0x70 &&
+              ((mix >> 16) & 0xFF) < 0x90,
+          "GDI+: 반투명 타원은 바탕과 섞임");
+    GdipCreatePen1(0xFF00FF00, 1.0f, 2 /* UnitPixel */, &pen);
+    GdipDrawLineI(g, pen, 0, 5, 63, 5);
+    GdipTranslateWorldTransform(g, 2, 0, 0);
+    GdipDrawRectangleI(g, pen, 0, 34, 4, 4);
+    check(px_of(bmp, 30, 5) == 0xFF00FF00 && px_of(bmp, 30, 6) == 0xFFFFFFFF && px_of(bmp, 2, 36) == 0xFF00FF00 &&
+              px_of(bmp, 1, 36) == 0xFFFFFFFF,
+          "GDI+: 선과 사각형 테두리, 이동한 세계 변환");
+    BitmapData bd;
+    int r[4] = {10, 10, 2, 2};
+    int ok = GdipBitmapLockBits(bmp, r, 3 /* read | write */, 0x21808 /* PixelFormat24bppRGB */, &bd) == 0;
+    BYTE *p = bd.scan0;
+    ok = ok && p[0] == 0 && p[1] == 0 && p[2] == 0xFF;
+    if (ok) p[3] = 0x11, p[4] = 0x22, p[5] = 0x33;
+    ok = ok && GdipBitmapUnlockBits(bmp, &bd) == 0;
+    check(ok && px_of(bmp, 11, 10) == 0xFF332211, "GDI+: LockBits로 24비트로 읽고 쓰기");
+
+    void *fam = NULL, *font = NULL, *black = NULL;
+    GdipCreateFontFamilyFromName(L"Noto Sans CJK KR", NULL, &fam);
+    GdipCreateFont(fam, 14, 0, 2, &font);
+    GdipCreateSolidFill(0xFF000000, &black);
+    RectF lay = {0, 40, 40, 24};
+    GdipGraphicsClear(g, 0xFFFFFFFF);
+    GdipDrawString(g, L"글자 A", -1, font, &lay, NULL, black);
+    int dark = 0;
+    for (int y = 40; y < 64; y++)
+        for (int x = 0; x < 40; x++) dark += (px_of(bmp, x, y) & 0xFF) < 0x80;
+    check(dark > 10 && px_of(bmp, 60, 20) == 0xFFFFFFFF, "GDI+: DrawString으로 비트맵에 글자");
+
+    void *a = load_bytes(a_png, sizeof a_png, L"gp_a.png"), *b = load_bytes(b_png, sizeof b_png, L"gp_b.png"),
+         *c = load_bytes(c_bmp, sizeof c_bmp, L"gp_c.bmp");
+    UINT w = 0, h = 0;
+    if (a) GdipGetImageWidth(a, &w), GdipGetImageHeight(a, &h);
+    check(a && w == 6 && h == 4 && px_of(a, 0, 0) == 0xFFFF0000 && px_of(a, 2, 3) == 0xFFFF0000 &&
+              (px_of(a, 5, 3) & 0xFFFFFF) == 0x0000FF && (px_of(a, 5, 3) >> 24) > 0x70 && (px_of(a, 5, 3) >> 24) < 0x90,
+          "GDI+: PNG (RGBA, 반투명) 읽기");
+    check(b && px_of(b, 0, 0) == 0xFFFFFFFF && px_of(b, 4, 3) == 0xFF00FF00 && px_of(b, 8, 6) == 0xFF00FF00 &&
+              px_of(b, 2, 2) == 0xFFFFFFFF,
+          "GDI+: PNG (팔레트, 인터레이스) 읽기");
+    check(c && px_of(c, 0, 0) == 0xFF123456 && px_of(c, 4, 2) == 0xFFFF8800, "GDI+: BMP 읽기");
+
+    /* on a window's DC */
+    HDC dc = GetDC(main_wnd);
+    void *wg = NULL;
+    GdipCreateFromHDC(dc, &wg);
+    GdipFillRectangleI(wg, red, 200, 10, 10, 10);
+    if (a) GdipDrawImageI(wg, a, 220, 10);
+    GdipDeleteGraphics(wg);
+    ReleaseDC(main_wnd, dc);
+    COLORREF blended = pixel(main_wnd, 225, 12);
+    check(pixel(main_wnd, 205, 15) == RGB(255, 0, 0) && pixel(main_wnd, 220, 10) == RGB(255, 0, 0) &&
+              GetBValue(blended) > 0xC0 && GetRValue(blended) > 0x60 && GetRValue(blended) < 0xA0,
+          "GDI+: 창의 DC에 채우기와 반투명 그림");
+    HBITMAP hb = NULL;
+    BITMAP bm;
+    memset(&bm, 0, sizeof bm);
+    check(GdipCreateHBITMAPFromBitmap(bmp, &hb, 0xFF000000) == 0 && GetObjectW(hb, sizeof bm, &bm) && bm.bmWidth == 64,
+          "GDI+: GdipCreateHBITMAPFromBitmap");
+    DeleteObject(hb);
+    GdipDeleteFont(font);
+    GdipDeleteFontFamily(fam);
+    GdipDeleteBrush(black);
+    GdipDeleteBrush(red);
+    GdipDeleteBrush(blue);
+    GdipDeletePen(pen);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage(bmp);
+    if (a) GdipDisposeImage(a);
+    if (b) GdipDisposeImage(b);
+    if (c) GdipDisposeImage(c);
+    GdiplusShutdown(token);
+}
+
 void start(void)
 {
     out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1185,6 +1390,7 @@ void start(void)
     timer_checks();
     input_checks();
     memory_dc_checks();
+    gdiplus_checks();
     ansi_checks();
     frame_checks();
     control_checks();
