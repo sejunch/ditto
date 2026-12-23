@@ -2639,3 +2639,169 @@ HANDLE gdi_dc_window(HANDLE dc)
 WINAPI HANDLE user32_WindowFromDC(HANDLE dc) { return gdi_dc_window(dc); }
 
 const uint8_t *gdi_glyph(uint32_t cp, int *w) { return glyph(cp, w); }
+
+/* ---- what GDI doesn't do here, answered the Windows way ----
+ * No colour profiles, no world transforms (GM_COMPATIBLE), no paths, no
+ * outline (TrueType) fonts, no printers. */
+
+#define GDI_ERROR 0xFFFFFFFFu
+#define SP_ERROR (-1)
+
+WINAPI BOOL gdi32_GetICMProfileW(HANDLE dc, DWORD *size, WCHAR *buf)
+{
+    set_error(ERROR_FILE_NOT_FOUND);        /* no profile is set for the screen */
+    return FALSE;
+}
+
+WINAPI BOOL gdi32_GetICMProfileA(HANDLE dc, DWORD *size, char *buf)
+{
+    set_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+WINAPI int gdi32_SetICMMode(HANDLE dc, int mode) { return 1; }      /* ICM_OFF stays off */
+
+WINAPI int gdi32_GetGraphicsMode(HANDLE dc) { return 1; }           /* GM_COMPATIBLE */
+
+typedef struct {
+    float m11, m12, m21, m22, dx, dy;
+} XFORM;
+
+WINAPI BOOL gdi32_GetWorldTransform(HANDLE dc, XFORM *x)
+{
+    *x = (XFORM){1, 0, 0, 1, 0, 0};
+    return TRUE;
+}
+
+/* GM_COMPATIBLE DCs take no world transform */
+WINAPI BOOL gdi32_SetWorldTransform(HANDLE dc, const XFORM *x) { return FALSE; }
+WINAPI BOOL gdi32_ModifyWorldTransform(HANDLE dc, const XFORM *x, DWORD mode) { return mode == 1; }  /* MWT_IDENTITY */
+
+/* paths */
+WINAPI BOOL gdi32_BeginPath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_EndPath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_AbortPath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_CloseFigure(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_FillPath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_StrokePath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_StrokeAndFillPath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_WidenPath(HANDLE dc) { return FALSE; }
+WINAPI BOOL gdi32_SelectClipPath(HANDLE dc, int mode) { return FALSE; }
+WINAPI BOOL gdi32_SetMiterLimit(HANDLE dc, float limit, float *old)
+{
+    if (old) *old = 10.0f;
+    return TRUE;
+}
+WINAPI BOOL gdi32_PolyBezierTo(HANDLE dc, const POINT *p, DWORD n) { return FALSE; }
+WINAPI BOOL gdi32_PolyDraw(HANDLE dc, const POINT *p, const BYTE *types, int n) { return FALSE; }
+
+/* Ditto's bitmap font has no outlines and no font file to read */
+WINAPI DWORD gdi32_GetFontData(HANDLE dc, DWORD table, DWORD off, void *buf, DWORD n) { return GDI_ERROR; }
+WINAPI DWORD gdi32_GetFontUnicodeRanges(HANDLE dc, void *gs) { return 0; }
+WINAPI UINT gdi32_GetOutlineTextMetricsW(HANDLE dc, UINT n, void *otm) { return 0; }
+WINAPI UINT gdi32_GetOutlineTextMetricsA(HANDLE dc, UINT n, void *otm) { return 0; }
+WINAPI DWORD gdi32_GetGlyphOutlineW(HANDLE dc, UINT c, UINT fmt, void *gm, DWORD n, void *buf, const void *mat)
+{
+    return GDI_ERROR;
+}
+
+/* a glyph is its character's code point here */
+WINAPI DWORD gdi32_GetGlyphIndicesW(HANDLE dc, const WCHAR *s, int n, WORD *out, DWORD flags)
+{
+    for (int i = 0; i < n; i++) out[i] = s[i];
+    return (DWORD)n;
+}
+
+WINAPI BOOL gdi32_GetCharWidth32A(HANDLE dc, UINT first, UINT last, int *w)
+{
+    return gdi32_GetCharWidth32W(dc, first, last, w);
+}
+
+/* regions: the rectangle ones gdi32 keeps */
+WINAPI int gdi32_OffsetRgn(HANDLE h, int dx, int dy)
+{
+    gobj *o = O_type(h, O_REGION);
+    if (!o) return 0;
+    o->u.rgn.left += dx;
+    o->u.rgn.right += dx;
+    o->u.rgn.top += dy;
+    o->u.rgn.bottom += dy;
+    return r_empty(o->u.rgn) ? 1 : 2;     /* NULLREGION, SIMPLEREGION */
+}
+
+/* RGNDATA: a header and the rectangles */
+WINAPI DWORD gdi32_GetRegionData(HANDLE h, DWORD n, void *buf)
+{
+    gobj *o = O_type(h, O_REGION);
+    if (!o) return 0;
+    int empty = r_empty(o->u.rgn);
+    DWORD need = 32 + (empty ? 0 : 16);
+    if (!buf) return need;
+    if (n < need) return 0;
+    uint8_t *p = buf;
+    memset(p, 0, need);
+    DWORD hdr = 32, type = 1, count = empty ? 0 : 1, size = empty ? 0 : 16;     /* RDH_RECTANGLES */
+    memcpy(p, &hdr, 4);
+    memcpy(p + 4, &type, 4);
+    memcpy(p + 8, &count, 4);
+    memcpy(p + 12, &size, 4);
+    memcpy(p + 16, &o->u.rgn, 16);
+    if (!empty) memcpy(p + 32, &o->u.rgn, 16);
+    return need;
+}
+
+/* a region from rectangles: here the box around them */
+WINAPI HANDLE gdi32_ExtCreateRegion(const void *xf, DWORD n, const void *data)
+{
+    const uint8_t *p = data;
+    if (!p || n < 32) return NULL;
+    DWORD count;
+    memcpy(&count, p + 8, 4);
+    RECT box = {0, 0, 0, 0};
+    for (DWORD i = 0; i < count && 32 + 16 * (i + 1) <= n; i++) {
+        RECT r;
+        memcpy(&r, p + 32 + 16 * i, 16);
+        if (r_empty(box)) box = r;
+        else {
+            if (r.left < box.left) box.left = r.left;
+            if (r.top < box.top) box.top = r.top;
+            if (r.right > box.right) box.right = r.right;
+            if (r.bottom > box.bottom) box.bottom = r.bottom;
+        }
+    }
+    return gdi32_CreateRectRgn(box.left, box.top, box.right, box.bottom);
+}
+
+/* GetClipRgn: 0 when the DC has no clipping region of its own */
+WINAPI int gdi32_GetClipRgn(HANDLE dc, HANDLE rgn) { return 0; }
+
+/* GetRandomRgn(SYSRGN): the DC's visible area, its clip box */
+WINAPI int gdi32_GetRandomRgn(HANDLE dc, HANDLE rgn, int which)
+{
+    RECT r;
+    if (gdi32_GetClipBox(dc, &r) == 0) return -1;
+    return gdi32_SetRectRgn(rgn, r.left, r.top, r.right, r.bottom) ? 1 : -1;
+}
+
+/* an information context is a DC that is only asked questions */
+WINAPI HANDLE gdi32_CreateICW(const WCHAR *driver, const WCHAR *dev, const WCHAR *port, const void *dm)
+{
+    return gdi32_CreateDCW(driver, dev, port, dm);
+}
+
+WINAPI HANDLE gdi32_CreateICA(const char *driver, const char *dev, const char *port, const void *dm)
+{
+    return gdi32_CreateDCA(driver, dev, port, dm);
+}
+
+/* escapes to the driver: none is supported */
+WINAPI int gdi32_ExtEscape(HANDLE dc, int code, int nin, const char *in, int nout, char *out) { return 0; }
+WINAPI int gdi32_Escape(HANDLE dc, int code, int nin, const char *in, void *out) { return 0; }
+
+/* printing: there are no printers */
+WINAPI int gdi32_StartDocW(HANDLE dc, const void *di) { return SP_ERROR; }
+WINAPI int gdi32_StartDocA(HANDLE dc, const void *di) { return SP_ERROR; }
+WINAPI int gdi32_EndDoc(HANDLE dc) { return SP_ERROR; }
+WINAPI int gdi32_AbortDoc(HANDLE dc) { return SP_ERROR; }
+WINAPI int gdi32_StartPage(HANDLE dc) { return SP_ERROR; }
+WINAPI int gdi32_EndPage(HANDLE dc) { return SP_ERROR; }

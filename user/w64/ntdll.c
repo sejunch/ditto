@@ -636,3 +636,165 @@ WINAPI void k32_FlushProcessWriteBuffers(void)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&m);
 }
+
+/* ---- more of the native calls, as the sandbox and the DLL blocklist
+ * of a browser look them up ---- */
+
+#define STATUS_NO_TOKEN ((NTSTATUS)0xC000007C)
+#define STATUS_SECTION_NOT_IMAGE ((NTSTATUS)0xC0000049)
+#define STATUS_CONFLICTING_ADDRESSES ((NTSTATUS)0xC0000018)
+
+WINAPI void *k32_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect);
+WINAPI BOOL k32_VirtualFree(void *addr, SIZE_T size, DWORD type);
+WINAPI BOOL k32_VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *old);
+WINAPI HANDLE k32_OpenProcess(DWORD access, BOOL inherit, DWORD pid);
+WINAPI BOOL advapi32_OpenProcessToken(HANDLE p, DWORD access, HANDLE *out);
+WINAPI DWORD k32_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable);
+WINAPI BOOL k32_SetEvent(HANDLE h);
+WINAPI BOOL k32_ReleaseMutex(HANDLE h);
+WINAPI BOOL k32_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev);
+WINAPI HANDLE k32_HeapCreate(DWORD opts, SIZE_T initial, SIZE_T max);
+WINAPI BOOL k32_HeapDestroy(HANDLE h);
+int w64_mapping_size(HANDLE h, uint64_t *size);         /* mem.c */
+
+WINAPI NTSTATUS nt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size,
+                                           ULONG type, ULONG protect)
+{
+    if (!is_self(process)) return STATUS_ACCESS_DENIED;
+    if (!base || !size) return STATUS_INVALID_PARAMETER;
+    void *p = k32_VirtualAlloc(*base, *size, type, protect);
+    if (!p) return *base ? STATUS_CONFLICTING_ADDRESSES : STATUS_NO_MEMORY;
+    if (!*base) *base = p;
+    *size = (*size + 0xfff) & ~(SIZE_T)0xfff;
+    return STATUS_SUCCESS;
+}
+
+WINAPI NTSTATUS nt_NtFreeVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
+{
+    if (!is_self(process)) return STATUS_ACCESS_DENIED;
+    if (!base || !size) return STATUS_INVALID_PARAMETER;
+    return k32_VirtualFree(*base, *size, type) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+WINAPI NTSTATUS nt_NtProtectVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG protect, ULONG *old)
+{
+    if (!is_self(process)) return STATUS_ACCESS_DENIED;
+    if (!base || !size) return STATUS_INVALID_PARAMETER;
+    uintptr_t start = (uintptr_t)*base & ~(uintptr_t)0xfff;
+    uintptr_t end = ((uintptr_t)*base + *size + 0xfff) & ~(uintptr_t)0xfff;
+    DWORD o = 0;
+    if (!k32_VirtualProtect((void *)start, end - start, protect, &o)) return STATUS_INVALID_PARAMETER;
+    if (old) *old = o;
+    *base = (void *)start;
+    *size = end - start;
+    return STATUS_SUCCESS;
+}
+
+struct client_id {
+    ULONG_PTR pid, tid;
+};
+
+WINAPI NTSTATUS nt_NtOpenProcess(HANDLE *out, DWORD access, struct object_attributes *oa, struct client_id *id)
+{
+    if (!out || !id) return STATUS_INVALID_PARAMETER;
+    HANDLE h = k32_OpenProcess(access, FALSE, (DWORD)id->pid);
+    if (!h) return STATUS_INVALID_PARAMETER;       /* STATUS_INVALID_CID would be more exact */
+    *out = h;
+    return STATUS_SUCCESS;
+}
+
+WINAPI NTSTATUS nt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *out)
+{
+    return advapi32_OpenProcessToken(process, access, out) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+}
+
+WINAPI NTSTATUS nt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *out)
+{
+    return nt_NtOpenProcessToken(process, access, out);
+}
+
+WINAPI NTSTATUS nt_NtOpenThreadToken(HANDLE thread, DWORD access, BYTE self, HANDLE *out)
+{
+    if (out) *out = NULL;
+    return STATUS_NO_TOKEN;
+}
+
+WINAPI NTSTATUS nt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BYTE self, ULONG attrs, HANDLE *out)
+{
+    if (out) *out = NULL;
+    return STATUS_NO_TOKEN;
+}
+
+WINAPI NTSTATUS nt_NtImpersonateAnonymousToken(HANDLE thread)
+{
+    return STATUS_SUCCESS;          /* no impersonation is kept: there is the one user */
+}
+
+/* ThreadHideFromDebugger, ThreadImpersonationToken and the rest: taken */
+WINAPI NTSTATUS nt_NtSetInformationThread(HANDLE thread, int cls, const void *buf, ULONG len)
+{
+    return STATUS_SUCCESS;
+}
+
+/* a native time-out: NULL for ever, negative relative in 100 ns units,
+ * positive an absolute FILETIME */
+static DWORD timeout_ms(const int64_t *t)
+{
+    if (!t) return 0xffffffffu;
+    if (*t >= 0) {
+        uint64_t now;
+        WINAPI void k32_GetSystemTimeAsFileTime(uint64_t *ft);
+        k32_GetSystemTimeAsFileTime(&now);
+        return (uint64_t)*t > now ? (DWORD)(((uint64_t)*t - now) / 10000) : 0;
+    }
+    return (DWORD)((-*t + 9999) / 10000);
+}
+
+/* WAIT_* and STATUS_* have the same numbers */
+WINAPI NTSTATUS nt_NtWaitForSingleObject(HANDLE h, BYTE alertable, const int64_t *timeout)
+{
+    DWORD r = k32_WaitForSingleObjectEx(h, timeout_ms(timeout), alertable);
+    return r == 0xffffffffu ? STATUS_INVALID_HANDLE : (NTSTATUS)r;
+}
+
+WINAPI NTSTATUS nt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait, BYTE alertable, const int64_t *timeout)
+{
+    if (!k32_SetEvent(sig) && !k32_ReleaseMutex(sig) && !k32_ReleaseSemaphore(sig, 1, NULL))
+        return STATUS_INVALID_HANDLE;
+    return nt_NtWaitForSingleObject(wait, alertable, timeout);
+}
+
+/* SectionBasicInformation: base, attributes, size */
+WINAPI NTSTATUS nt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
+{
+    uint64_t size;
+    if (!w64_mapping_size(h, &size)) return STATUS_INVALID_HANDLE;
+    if (cls == 1) return STATUS_SECTION_NOT_IMAGE;  /* SectionImageInformation */
+    if (cls != 0) return STATUS_INVALID_INFO_CLASS;
+    if (ret) *ret = 24;
+    if (len < 24) return STATUS_INFO_LENGTH_MISMATCH;
+    uint8_t *p = buf;
+    memset(p, 0, 24);
+    ULONG attrs = 0x8000000;                        /* SEC_COMMIT */
+    memcpy(p + 8, &attrs, 4);
+    memcpy(p + 16, &size, 8);
+    return STATUS_SUCCESS;
+}
+
+/* sections by name aren't kept */
+WINAPI NTSTATUS nt_NtOpenSection(HANDLE *out, DWORD access, struct object_attributes *oa)
+{
+    if (out) *out = NULL;
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+WINAPI HANDLE nt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, SIZE_T commit, void *lock, void *params)
+{
+    if (base) return NULL;                          /* a heap at the caller's memory: not made */
+    return k32_HeapCreate(flags & 0x5, commit, reserve);
+}
+
+WINAPI HANDLE nt_RtlDestroyHeap(HANDLE heap)
+{
+    return k32_HeapDestroy(heap) ? NULL : heap;
+}

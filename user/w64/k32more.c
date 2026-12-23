@@ -856,3 +856,57 @@ WINAPI BOOL k32_GetTimeZoneInformationForYear(WORD year, const void *dtzi, void 
     if (k32_GetTimeZoneInformation(tzi) == 0xffffffffu) return FALSE;
     return TRUE;
 }
+
+WINAPI BOOL k32_GetComputerNameA(char *buf, DWORD *size)
+{
+    return k32_GetComputerNameExA(0, buf, size);
+}
+
+WINAPI BOOL k32_GetVolumeInformationW(const WCHAR *root, WCHAR *name, DWORD name_cap, DWORD *serial, DWORD *max_comp,
+                                      DWORD *flags, WCHAR *fs, DWORD fs_cap);
+
+WINAPI BOOL k32_GetVolumeInformationA(const char *root, char *name, DWORD name_cap, DWORD *serial, DWORD *max_comp,
+                                      DWORD *flags, char *fs, DWORD fs_cap)
+{
+    WCHAR *r = wide(root), wn[64], wf[64];
+    BOOL ok = k32_GetVolumeInformationW(r, wn, 64, serial, max_comp, flags, wf, 64);
+    free(r);
+    if (!ok) return FALSE;
+    char *un = w2u(wn, -1), *uf = w2u(wf, -1);
+    if (name && name_cap) snprintf(name, name_cap, "%s", un ? un : "");
+    if (fs && fs_cap) snprintf(fs, fs_cap, "%s", uf ? uf : "");
+    free(un);
+    free(uf);
+    return TRUE;
+}
+
+/* ---- debugging a thread ---- */
+
+WINAPI void k32_DebugBreak(void)
+{
+    __asm__ volatile("int3");
+}
+
+WINAPI void k32_RtlCaptureContext(void *ctx);
+WINAPI DWORD k32_GetCurrentThreadId(void);
+WINAPI DWORD k32_GetThreadId(HANDLE h);
+
+/* GetThreadContext: the calling thread's own registers; another thread
+ * would have to be stopped first, and SuspendThread can't do that here */
+WINAPI BOOL k32_GetThreadContext(HANDLE h, void *ctx)
+{
+    if (h == PSEUDO_THREAD || k32_GetThreadId(h) == k32_GetCurrentThreadId()) {
+        DWORD flags = *(DWORD *)((uint8_t *)ctx + 0x30);    /* ContextFlags */
+        k32_RtlCaptureContext(ctx);
+        *(DWORD *)((uint8_t *)ctx + 0x30) = flags;
+        return TRUE;
+    }
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+WINAPI BOOL k32_SetThreadContext(HANDLE h, const void *ctx)
+{
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}

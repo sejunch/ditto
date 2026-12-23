@@ -639,7 +639,223 @@ WINAPI LONG dwmapi_DwmSetIconicLivePreviewBitmap(HANDLE hwnd, HANDLE bitmap, voi
 {
     return DWM_E_COMPOSITIONDISABLED;
 }
+
+/* ---- crypt32: certificate stores ----
+ * Ditto keeps no Windows certificate stores: a store opens, and it is
+ * empty (a program's own certificates, as Firefox's, come from its own
+ * files).  Messages and objects in PKCS #7 or Authenticode form aren't
+ * read. */
+
+#define CERT_STORE ((HANDLE)(intptr_t)0x6600)
+#define CRYPT_E_NOT_FOUND 0x80092004u
+
+WINAPI HANDLE crypt32_CertOpenStore(const char *provider, DWORD enc, HANDLE prov, DWORD flags, const void *para)
+{
+    return CERT_STORE;
+}
+
+WINAPI HANDLE crypt32_CertOpenSystemStoreW(HANDLE prov, const WCHAR *name)
+{
+    return CERT_STORE;
+}
+
+WINAPI HANDLE crypt32_CertOpenSystemStoreA(HANDLE prov, const char *name)
+{
+    return CERT_STORE;
+}
+
+WINAPI BOOL crypt32_CertCloseStore(HANDLE store, DWORD flags)
+{
+    return TRUE;
+}
+
+WINAPI void *crypt32_CertEnumCertificatesInStore(HANDLE store, void *prev)
+{
+    set_error(CRYPT_E_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI void *crypt32_CertFindCertificateInStore(HANDLE store, DWORD enc, DWORD flags, DWORD type, const void *para,
+                                                void *prev)
+{
+    set_error(CRYPT_E_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI void *crypt32_CertFindChainInStore(HANDLE store, DWORD enc, DWORD flags, DWORD type, const void *para,
+                                          void *prev)
+{
+    set_error(CRYPT_E_NOT_FOUND);
+    return NULL;
+}
+
+WINAPI BOOL crypt32_CertFreeCertificateContext(void *cert)
+{
+    return TRUE;
+}
+
+WINAPI void *crypt32_CertDuplicateCertificateContext(void *cert)
+{
+    return cert;
+}
+
+WINAPI BOOL crypt32_CertGetEnhancedKeyUsage(void *cert, DWORD flags, void *usage, DWORD *size)
+{
+    set_error(CRYPT_E_NOT_FOUND);
+    return FALSE;
+}
+
+/* the name of a certificate there can't be: the empty string */
+WINAPI DWORD crypt32_CertGetNameStringW(void *cert, DWORD type, DWORD flags, void *para, WCHAR *buf, DWORD n)
+{
+    if (buf && n) buf[0] = 0;
+    return 1;
+}
+
+WINAPI DWORD crypt32_CertNameToStrA(DWORD enc, const void *name, DWORD type, char *buf, DWORD n)
+{
+    if (buf && n) buf[0] = 0;
+    return 1;
+}
+
+WINAPI BOOL crypt32_CryptAcquireCertificatePrivateKey(void *cert, DWORD flags, void *para, void *key, DWORD *spec,
+                                                      BOOL *free_it)
+{
+    set_error(CRYPT_E_NOT_FOUND);
+    return FALSE;
+}
+
+/* CryptBinaryToString: base64 (CRYPT_STRING_BASE64 1, with CRLFs unless
+ * CRYPT_STRING_NOCRLF 0x40000000) and hex (CRYPT_STRING_HEX 4, HEXRAW 12) */
+WINAPI BOOL crypt32_CryptBinaryToStringW(const uint8_t *bin, DWORD n, DWORD flags, WCHAR *out, DWORD *len)
+{
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    DWORD fmt = flags & 0xffff;
+    int crlf = !(flags & 0x40000000);
+    size_t need;
+    if (fmt == 1) need = (n + 2) / 3 * 4 + (crlf ? ((n + 47) / 48) * 2 : 0);
+    else if (fmt == 12) need = (size_t)n * 2;
+    else {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!out) {
+        *len = (DWORD)need + 1;
+        return TRUE;
+    }
+    if (*len < need + 1) {
+        *len = (DWORD)need + 1;
+        set_error(ERROR_MORE_DATA);
+        return FALSE;
+    }
+    size_t o = 0;
+    if (fmt == 1) {
+        for (DWORD i = 0; i < n; i += 3) {
+            uint32_t v = (uint32_t)bin[i] << 16 | (i + 1 < n ? (uint32_t)bin[i + 1] << 8 : 0) | (i + 2 < n ? bin[i + 2] : 0);
+            out[o++] = (WCHAR)b64[v >> 18 & 63];
+            out[o++] = (WCHAR)b64[v >> 12 & 63];
+            out[o++] = i + 1 < n ? (WCHAR)b64[v >> 6 & 63] : '=';
+            out[o++] = i + 2 < n ? (WCHAR)b64[v & 63] : '=';
+            if (crlf && ((i + 3) % 48 == 0 || i + 3 >= n)) {
+                out[o++] = '\r';
+                out[o++] = '\n';
+            }
+        }
+    } else {
+        static const char hex[] = "0123456789abcdef";
+        for (DWORD i = 0; i < n; i++) {
+            out[o++] = (WCHAR)hex[bin[i] >> 4];
+            out[o++] = (WCHAR)hex[bin[i] & 15];
+        }
+    }
+    out[o] = 0;
+    *len = (DWORD)o;
+    return TRUE;
+}
+
+WINAPI BOOL crypt32_CryptQueryObject(DWORD type, const void *obj, DWORD content, DWORD format, DWORD flags,
+                                     DWORD *enc, DWORD *ctype, DWORD *ftype, HANDLE *store, HANDLE *msg,
+                                     const void **ctx)
+{
+    set_error(CRYPT_E_NOT_FOUND);
+    return FALSE;
+}
+
+WINAPI HANDLE crypt32_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type, HANDLE prov, void *info, void *stream)
+{
+    set_error(ERROR_NOT_SUPPORTED);
+    return NULL;
+}
+
+WINAPI BOOL crypt32_CryptMsgUpdate(HANDLE msg, const BYTE *data, DWORD n, BOOL final)
+{
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+WINAPI BOOL crypt32_CryptMsgGetParam(HANDLE msg, DWORD type, DWORD index, void *data, DWORD *n)
+{
+    set_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+WINAPI BOOL crypt32_CryptMsgClose(HANDLE msg)
+{
+    return TRUE;
+}
+
+/* ---- wtsapi32: sessions ----
+ * One session, never locked, switched or disconnected: the window
+ * registers and is told of nothing. */
+
+WINAPI BOOL wtsapi32_WTSRegisterSessionNotification(HANDLE hwnd, DWORD flags) { return TRUE; }
+WINAPI BOOL wtsapi32_WTSUnRegisterSessionNotification(HANDLE hwnd) { return TRUE; }
+WINAPI BOOL wtsapi32_WTSRegisterSessionNotificationEx(HANDLE server, HANDLE hwnd, DWORD flags) { return TRUE; }
+WINAPI BOOL wtsapi32_WTSUnRegisterSessionNotificationEx(HANDLE server, HANDLE hwnd) { return TRUE; }
+
+WINAPI BOOL wtsapi32_WTSQuerySessionInformationW(HANDLE server, DWORD session, int cls, WCHAR **buf, DWORD *len)
+{
+    if (buf) *buf = NULL;
+    if (len) *len = 0;
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+WINAPI void wtsapi32_WTSFreeMemory(void *p) { free(p); }
+
+/* ---- imm32: input method editors ----
+ * The keyboard layout is US English, which has no IME: windows have no
+ * input context, and there is nothing to compose. */
+
+WINAPI HANDLE imm32_ImmGetContext(HANDLE hwnd) { return NULL; }
+WINAPI BOOL imm32_ImmReleaseContext(HANDLE hwnd, HANDLE ctx) { return TRUE; }
+WINAPI HANDLE imm32_ImmAssociateContext(HANDLE hwnd, HANDLE ctx) { return NULL; }
+WINAPI BOOL imm32_ImmAssociateContextEx(HANDLE hwnd, HANDLE ctx, DWORD flags) { return TRUE; }
+WINAPI HANDLE imm32_ImmGetDefaultIMEWnd(HANDLE hwnd) { return NULL; }
+WINAPI BOOL imm32_ImmIsIME(HANDLE hkl) { return FALSE; }
+WINAPI BOOL imm32_ImmGetOpenStatus(HANDLE ctx) { return FALSE; }
+WINAPI BOOL imm32_ImmSetOpenStatus(HANDLE ctx, BOOL open) { return FALSE; }
+WINAPI BOOL imm32_ImmGetConversionStatus(HANDLE ctx, DWORD *conv, DWORD *sentence) { return FALSE; }
+WINAPI BOOL imm32_ImmSetConversionStatus(HANDLE ctx, DWORD conv, DWORD sentence) { return FALSE; }
+WINAPI LONG imm32_ImmGetCompositionStringW(HANDLE ctx, DWORD index, void *buf, DWORD len) { return -1; }   /* IMM_ERROR_NODATA */
+WINAPI LONG imm32_ImmGetCompositionStringA(HANDLE ctx, DWORD index, void *buf, DWORD len) { return -1; }
+WINAPI BOOL imm32_ImmSetCompositionStringW(HANDLE ctx, DWORD index, const void *comp, DWORD clen, const void *read,
+                                           DWORD rlen)
+{
+    return FALSE;
+}
+WINAPI BOOL imm32_ImmSetCompositionWindow(HANDLE ctx, const void *form) { return FALSE; }
+WINAPI BOOL imm32_ImmSetCandidateWindow(HANDLE ctx, const void *form) { return FALSE; }
+WINAPI BOOL imm32_ImmGetCompositionFontW(HANDLE ctx, void *lf) { return FALSE; }
+WINAPI BOOL imm32_ImmSetCompositionFontW(HANDLE ctx, const void *lf) { return FALSE; }
+WINAPI DWORD imm32_ImmGetProperty(HANDLE hkl, DWORD index) { return 0; }
+WINAPI BOOL imm32_ImmNotifyIME(HANDLE ctx, DWORD action, DWORD index, DWORD value) { return FALSE; }
+WINAPI UINT imm32_ImmGetDescriptionW(HANDLE hkl, WCHAR *buf, UINT len) { return 0; }
+WINAPI UINT imm32_ImmGetIMEFileNameW(HANDLE hkl, WCHAR *buf, UINT len) { return 0; }
+WINAPI BOOL imm32_ImmDisableIME(DWORD tid) { return TRUE; }
 /* ---- the table ---- */
+
+WINAPI int32_t dwrite_DWriteCreateFactory(int type, const void *iid, void **out);     /* dwrite.c */
 
 #define MORE_EXPORTS(X) \
     X(cfgmgr32, CM_Get_DevNode_PropertyW) \
@@ -649,6 +865,26 @@ WINAPI LONG dwmapi_DwmSetIconicLivePreviewBitmap(HANDLE hwnd, HANDLE bitmap, voi
     X(cfgmgr32, CM_Locate_DevNodeW) \
     X(cfgmgr32, CM_Register_Notification) \
     X(cfgmgr32, CM_Unregister_Notification) \
+    X(crypt32, CertCloseStore) \
+    X(crypt32, CertDuplicateCertificateContext) \
+    X(crypt32, CertEnumCertificatesInStore) \
+    X(crypt32, CertFindCertificateInStore) \
+    X(crypt32, CertFindChainInStore) \
+    X(crypt32, CertFreeCertificateContext) \
+    X(crypt32, CertGetEnhancedKeyUsage) \
+    X(crypt32, CertGetNameStringW) \
+    X(crypt32, CertNameToStrA) \
+    X(crypt32, CertOpenStore) \
+    X(crypt32, CertOpenSystemStoreA) \
+    X(crypt32, CertOpenSystemStoreW) \
+    X(crypt32, CryptAcquireCertificatePrivateKey) \
+    X(crypt32, CryptBinaryToStringW) \
+    X(crypt32, CryptMsgClose) \
+    X(crypt32, CryptMsgGetParam) \
+    X(crypt32, CryptMsgOpenToDecode) \
+    X(crypt32, CryptMsgUpdate) \
+    X(crypt32, CryptQueryObject) \
+    X(dwrite, DWriteCreateFactory) \
     X(dwmapi, DwmDefWindowProc) \
     X(dwmapi, DwmEnableBlurBehindWindow) \
     X(dwmapi, DwmExtendFrameIntoClientArea) \
@@ -679,6 +915,28 @@ WINAPI LONG dwmapi_DwmSetIconicLivePreviewBitmap(HANDLE hwnd, HANDLE bitmap, voi
     X(dbghelp, SymInitializeW) \
     X(dbghelp, SymLoadModule64) \
     X(dbghelp, SymSetOptions) \
+    X(imm32, ImmGetContext) \
+    X(imm32, ImmReleaseContext) \
+    X(imm32, ImmAssociateContext) \
+    X(imm32, ImmAssociateContextEx) \
+    X(imm32, ImmGetDefaultIMEWnd) \
+    X(imm32, ImmIsIME) \
+    X(imm32, ImmGetOpenStatus) \
+    X(imm32, ImmSetOpenStatus) \
+    X(imm32, ImmGetConversionStatus) \
+    X(imm32, ImmSetConversionStatus) \
+    X(imm32, ImmGetCompositionStringW) \
+    X(imm32, ImmGetCompositionStringA) \
+    X(imm32, ImmSetCompositionStringW) \
+    X(imm32, ImmSetCompositionWindow) \
+    X(imm32, ImmSetCandidateWindow) \
+    X(imm32, ImmGetCompositionFontW) \
+    X(imm32, ImmSetCompositionFontW) \
+    X(imm32, ImmGetProperty) \
+    X(imm32, ImmNotifyIME) \
+    X(imm32, ImmGetDescriptionW) \
+    X(imm32, ImmGetIMEFileNameW) \
+    X(imm32, ImmDisableIME) \
     X(iphlpapi, CancelMibChangeNotify2) \
     X(iphlpapi, FreeMibTable) \
     X(iphlpapi, GetAdaptersAddresses) \
@@ -724,7 +982,13 @@ WINAPI LONG dwmapi_DwmSetIconicLivePreviewBitmap(HANDLE hwnd, HANDLE bitmap, voi
     X(uxtheme, OpenThemeDataForDpi) \
     X(uxtheme, SetThemeAppProperties) \
     X(uxtheme, SetWindowTheme) \
-    X(uxtheme, UpdatePanningFeedback)
+    X(uxtheme, UpdatePanningFeedback) \
+    X(wtsapi32, WTSFreeMemory) \
+    X(wtsapi32, WTSQuerySessionInformationW) \
+    X(wtsapi32, WTSRegisterSessionNotification) \
+    X(wtsapi32, WTSRegisterSessionNotificationEx) \
+    X(wtsapi32, WTSUnRegisterSessionNotification) \
+    X(wtsapi32, WTSUnRegisterSessionNotificationEx)
 
 /* functions made elsewhere under names the made table doesn't find (by a
  * macro that pastes the name together) */

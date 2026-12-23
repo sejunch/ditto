@@ -965,6 +965,25 @@ WINAPI BOOL wininet_InternetGetConnectedState(DWORD *flags, DWORD reserved)
     return FALSE;
 }
 
+WINAPI BOOL wininet_InternetGetConnectedStateExW(DWORD *flags, WCHAR *name, DWORD len, DWORD reserved)
+{
+    if (name && len) name[0] = 0;
+    return wininet_InternetGetConnectedState(flags, reserved);
+}
+
+WINAPI BOOL wininet_InternetGetConnectedStateExA(DWORD *flags, char *name, DWORD len, DWORD reserved)
+{
+    if (name && len) name[0] = 0;
+    return wininet_InternetGetConnectedState(flags, reserved);
+}
+
+/* no option can be read without a session */
+WINAPI BOOL wininet_InternetQueryOptionW(HANDLE h, DWORD option, void *buf, DWORD *len)
+{
+    set_error(12018);                   /* ERROR_INTERNET_INCORRECT_HANDLE_TYPE */
+    return FALSE;
+}
+
 /* ---- the service-provider catalogue ----
  * No layered service providers are installed, and the catalogue lists
  * none: a program that looks for them finds none. */

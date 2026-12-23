@@ -235,4 +235,28 @@ IMP BOOL WINAPI CryptReleaseContext(ULONG_PTR, DWORD);
 IMP long WINAPI SHGetFolderPathA(HANDLE, int, HANDLE, DWORD, char *);
 IMP BOOL WINAPI EnumProcesses(DWORD *, DWORD, DWORD *);
 
+/* what a large program asks of Windows once it runs: digests, streams in
+   memory, completion ports, named events, threads by id, SIDs as text */
+IMP HANDLE WINAPI OpenThread(DWORD, BOOL, DWORD);
+IMP DWORD WINAPI GetThreadId(HANDLE);
+IMP HANDLE WINAPI CreateIoCompletionPort(HANDLE, HANDLE, ULONG_PTR, DWORD);
+IMP BOOL WINAPI PostQueuedCompletionStatus(HANDLE, DWORD, ULONG_PTR, void *);
+IMP BOOL WINAPI GetQueuedCompletionStatus(HANDLE, DWORD *, ULONG_PTR *, void **, DWORD);
+IMP HANDLE WINAPI OpenEventW(DWORD, BOOL, LPCWSTR);
+IMP BOOL WINAPI CryptCreateHash(ULONG_PTR, unsigned, ULONG_PTR, DWORD, ULONG_PTR *);
+IMP BOOL WINAPI CryptHashData(ULONG_PTR, const BYTE *, DWORD, DWORD);
+IMP BOOL WINAPI CryptGetHashParam(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD);
+IMP BOOL WINAPI CryptDestroyHash(ULONG_PTR);
+IMP BOOL WINAPI ConvertStringSidToSidW(LPCWSTR, void **);
+IMP BOOL WINAPI ConvertSidToStringSidW(void *, LPWSTR *);
+IMP NTSTATUS WINAPI BCryptOpenAlgorithmProvider(void **, LPCWSTR, LPCWSTR, ULONG);
+IMP NTSTATUS WINAPI BCryptCreateHash(void *, void **, BYTE *, ULONG, const BYTE *, ULONG, ULONG);
+IMP NTSTATUS WINAPI BCryptHashData(void *, const BYTE *, ULONG, ULONG);
+IMP NTSTATUS WINAPI BCryptFinishHash(void *, BYTE *, ULONG, ULONG);
+IMP NTSTATUS WINAPI BCryptDestroyHash(void *);
+IMP NTSTATUS WINAPI BCryptCloseAlgorithmProvider(void *, ULONG);
+IMP long WINAPI CreateStreamOnHGlobal(void *, BOOL, void **);
+IMP long WINAPI StringFromCLSID(const void *, LPWSTR *);
+IMP void WINAPI CoTaskMemFree(void *);
+
 #endif

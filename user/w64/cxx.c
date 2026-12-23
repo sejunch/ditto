@@ -1406,3 +1406,10 @@ static _Noreturn void throw_rt(struct context *c, int kind, const char *what)
     w64_dispatch(&rec, c);
     crt_terminate();
 }
+
+/* __AdjustPointer: a pointer to an object, moved to the base class part
+ * the offsets name (the compiler's code for a catch by base class) */
+WINAPI void *vcr___AdjustPointer(void *object, const struct this_offsets *o)
+{
+    return adjust(o, object);
+}

@@ -255,7 +255,10 @@ struct thread {
     void *arg;
     size_t stack;
     struct teb *teb;
+    struct thread *live_next;   /* the threads OpenThread can find */
 };
+
+static struct thread *live_threads;     /* under g_lock */
 
 struct timer {
     struct wobj o;
@@ -1218,8 +1221,12 @@ static void *thread_main(void *p)
     struct teb *t = w64_new_teb(lo, (uint8_t *)lo + sz);
     if (!t) w64_die("스레드 환경 블록(TEB)에 쓸 메모리가 없습니다", "no memory for a thread's environment block");
     th->teb = t;
-    th->tid = t->client_tid;
     TP(t)->thread = th;
+    pthread_mutex_lock(&g_lock);
+    th->live_next = live_threads;      /* findable before CreateThread returns its id */
+    live_threads = th;
+    __atomic_store_n(&th->tid, t->client_tid, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_lock);
     w64_set_gs(t);
     void w64_altstack(void);
     w64_altstack();
@@ -1312,6 +1319,11 @@ WINAPI _Noreturn void k32_ExitThread(DWORD code)
     pthread_mutex_lock(&g_lock);
     th->code = code;
     th->done = 1;
+    for (struct thread **p = &live_threads; *p; p = &(*p)->live_next)
+        if (*p == th) {
+            *p = th->live_next;
+            break;
+        }
     changed();
     pthread_mutex_unlock(&g_lock);
     struct handle fake = {.kind = H_THREAD, .obj = th};
@@ -1461,6 +1473,10 @@ HANDLE w64_current_thread_handle(void)
         th->tid = t->client_tid;
         th->teb = t;
         TP(t)->thread = th;
+        pthread_mutex_lock(&g_lock);
+        th->live_next = live_threads;
+        live_threads = th;
+        pthread_mutex_unlock(&g_lock);
     }
     __atomic_add_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
     HANDLE h = h_new(H_THREAD, th, -1);
@@ -1547,4 +1563,59 @@ WINAPI DWORD k32_GetProcessIdOfThread(HANDLE h)
     if (h == PSEUDO_THREAD || h_obj(h, H_THREAD)) return getpid();
     set_error(ERROR_INVALID_HANDLE);
     return 0;
+}
+
+/* OpenThread: a new handle to a thread of this process, found by its id */
+WINAPI HANDLE k32_OpenThread(DWORD access, BOOL inherit, DWORD tid)
+{
+    pthread_once(&g_once, g_init);
+    if (tid == (DWORD)w64_teb()->client_tid) return w64_current_thread_handle();
+    pthread_mutex_lock(&g_lock);
+    struct thread *th = live_threads;
+    while (th && (DWORD)th->tid != tid) th = th->live_next;
+    if (th) __atomic_add_fetch(&th->o.refs, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&g_lock);
+    if (!th) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    HANDLE h = h_new(H_THREAD, th, -1);
+    if (!h) {
+        struct handle fake = {.kind = H_THREAD, .obj = th};
+        void h_release_obj(struct handle *e);
+        h_release_obj(&fake);
+    }
+    return h;
+}
+
+WINAPI HANDLE k32_CreateRemoteThread(HANDLE proc, void *sa, SIZE_T stack, DWORD (WINAPI *fn)(void *), void *arg,
+                                     DWORD flags, DWORD *tid)
+{
+    return k32_CreateRemoteThreadEx(proc, sa, stack, fn, arg, flags, NULL, tid);
+}
+
+/* TerminateThread: a thread can't be stopped from outside here; one
+ * ending itself is ExitThread */
+WINAPI BOOL k32_TerminateThread(HANDLE h, DWORD code)
+{
+    if (h == PSEUDO_THREAD) k32_ExitThread(code);
+    struct thread *th = h_obj(h, H_THREAD);
+    if (th && th->teb == w64_teb()) k32_ExitThread(code);
+    set_error(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+WINAPI DWORD k32_SetThreadIdealProcessor(HANDLE h, DWORD cpu)
+{
+    if (cpu > 63) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return (DWORD)-1;
+    }
+    return 0;                   /* the previous one: no preference was set */
+}
+
+WINAPI DWORD k32_SignalObjectAndWait(HANDLE sig, HANDLE wait, DWORD ms, BOOL alertable)
+{
+    if (!k32_SetEvent(sig) && !k32_ReleaseMutex(sig) && !k32_ReleaseSemaphore(sig, 1, NULL)) return WAIT_FAILED;
+    return k32_WaitForSingleObjectEx(wait, ms, alertable);
 }

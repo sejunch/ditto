@@ -27,6 +27,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../tls/crypto.h"
 #include "handle.h"
 #include "w64.h"
 
@@ -1312,5 +1313,30 @@ WINAPI ULONG advapi32_GetTraceEnableFlags(uint64_t logger)
 
 WINAPI BYTE advapi32_GetTraceEnableLevel(uint64_t logger)
 {
+    return 0;
+}
+
+/* ---- app containers ---- */
+
+/* DeriveAppContainerSidFromAppContainerName: S-1-15-2 and seven numbers
+ * from the SHA-256 of the name in lower case, as Windows makes it */
+WINAPI int32_t userenv_DeriveAppContainerSidFromAppContainerName(const WCHAR *name, uint8_t **out)
+{
+    if (!name || !out) return (int32_t)0x80070057;     /* E_INVALIDARG */
+    sha256_ctx c;
+    sha256_init(&c);
+    for (const WCHAR *p = name; *p; p++) {
+        WCHAR ch = *p >= 'A' && *p <= 'Z' ? *p + 32 : *p;
+        uint8_t b[2] = {(uint8_t)ch, (uint8_t)(ch >> 8)};
+        sha256_update(&c, b, 2);
+    }
+    uint8_t d[32];
+    sha256_final(&c, d);
+    DWORD s[7];
+    for (int i = 0; i < 7; i++) memcpy(&s[i], d + 4 * i, 4);
+    static const uint8_t app_package_authority[6] = {0, 0, 0, 0, 0, 15};
+    if (!advapi32_AllocateAndInitializeSid(app_package_authority, 8, 2, s[0], s[1], s[2], s[3], s[4], s[5], s[6],
+                                           out))
+        return (int32_t)0x8007000E;                     /* E_OUTOFMEMORY */
     return 0;
 }

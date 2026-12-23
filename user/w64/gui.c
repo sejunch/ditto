@@ -683,11 +683,48 @@ void gui_damage(HANDLE hwnd, RECT r)
     rect_union(&t->damage, &r);
 }
 
+/* WINRUN_SHOT=dir: with no display server, a top-level window's picture
+ * goes to dir/window<n>.ppm whenever it changes (at most twice a
+ * second), so a run on the build machine can be looked at */
+static void shoot(int i, wnd *t)
+{
+    static const char *dir;
+    static int asked;
+    static uint64_t last[MAX_WINDOWS];
+    if (!asked) {
+        dir = getenv("WINRUN_SHOT");
+        asked = 1;
+    }
+    if (!dir || !*dir || !t->own) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+    if (last[i] && now - last[i] < 500) return;
+    last[i] = now;
+    int cw = t->cw > 0 ? t->cw : 1, ch = t->ch > 0 ? t->ch : 1;
+    char path[512];
+    snprintf(path, sizeof path, "%s/window%d.ppm", dir, i);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%d %d\n255\n", cw, ch);
+    for (int k = 0; k < cw * ch; k++) {
+        uint32_t px = t->own[k];
+        unsigned char rgb[3] = {(unsigned char)(px >> 16), (unsigned char)(px >> 8), (unsigned char)px};
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
 static void flush_damage(void)
 {
     gui_lock();
     for (int i = 0; i < MAX_WINDOWS; i++) {
         wnd *t = &windows[i];
+        if (t->h && !t->dw && t->visible && !rect_empty_r(&t->damage)) {
+            shoot(i, t);
+            t->damage = (RECT){ 0, 0, 0, 0 };
+            continue;
+        }
         if (!t->h || !t->dw || rect_empty_r(&t->damage)) continue;
         RECT d = rect_and_r(t->damage, (RECT){ 0, 0, t->dw->pic.w, t->dw->pic.h });
         if (!rect_empty_r(&d)) dw_damage(t->dw, mkrect(d.left, d.top, d.right - d.left, d.bottom - d.top));
@@ -5021,4 +5058,17 @@ WINAPI int user32_GetMenuItemCount(HANDLE menu)
 {
     set_error(1401);
     return -1;
+}
+
+/* pointer input: only the mouse, which comes as mouse messages */
+WINAPI BOOL user32_GetPointerInfo(uint32_t id, void *info)
+{
+    set_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
+WINAPI BOOL user32_GetPointerPenInfo(uint32_t id, void *info)
+{
+    set_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
 }

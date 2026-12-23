@@ -736,3 +736,16 @@ WINAPI BOOL k32_WriteProcessMemory(HANDLE h, void *addr, const void *buf, SIZE_T
     if (done) *done = n;
     return TRUE;
 }
+
+/* a file mapping's size, for NtQuerySection; 0 when h isn't one */
+int w64_mapping_size(HANDLE h, uint64_t *size)
+{
+    struct mapping *m = h_obj(h, H_MAPPING);
+    if (!m) return 0;
+    *size = m->size;
+    if (!*size && m->fd >= 0) {
+        struct stat st;
+        if (fstat(m->fd, &st) == 0) *size = (uint64_t)st.st_size;
+    }
+    return 1;
+}
