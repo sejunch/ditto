@@ -89,9 +89,9 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 ## 빠르게 해 보기
 
 필요한 것: `clang`, `ld.lld`, `musl-gcc`, `cc`(빌드 도구 `tools/*.c`를 `build/host`에 만듦),
-`qemu-system-x86_64`. 빌드에는 파이썬이 필요 없습니다. 아직 C로 옮기지 않은 몇몇 시험
-(`check-usb`, `check-pe`, `check-tls`, `check-exfat`, `check-ntfs`, 화면을 읽는 시험 등)만
-`python3`를 씁니다.
+`qemu-system-x86_64`. 빌드 도구와 시험 프로그램은 모두 C로 짰습니다
+(`check-tls`와 `check-crypto`는 OpenSSL의 libssl·libcrypto 헤더가 있으면 그것과 맞춰
+보고, 없으면 건너뜁니다).
 시험한 것은 우분투 24.04(clang 18, GCC 13)입니다. 더 새 컴파일러(아치 등)에서는
 새 경고가 빌드를 멈추지 않도록 경고를 오류로 바꾸지 않고(`make WERROR=-Werror`로
 되돌림), 아치의 musl 자리(`/usr/lib/musl/lib`)도 찾아 씁니다.
@@ -139,7 +139,7 @@ make check-boot       # 부팅해서 사람처럼 명령을 쳐 보기
 make check-boot-disk  # BIOS와 자체 부트로더로 부팅해서 같은 시험
 make check-boot-uefi  # 같은 디스크를 UEFI 펌웨어(OVMF)로 부팅해서 같은 시험
 make check-net        # virtio·e1000·e1000e 카드로 DHCP, ping, HTTP 양방향, nc, UDP
-make check-crypto     # 암호 코드를 파이썬 cryptography와 대조, OpenSSL 서버와 TLS 48가지
+make check-crypto     # 암호 코드를 OpenSSL libcrypto와 대조, OpenSSL 서버와 TLS 48가지
 make check-tls        # Ditto 안에서 https 받기, 인증서 거절 4가지, 녹화·재생
 make check-ahci       # SATA 디스크와 CD 드라이브(AHCI): 읽기, 파티션, DittoFS 쓰기, q35 기계
 make check-nvme       # NVMe SSD: 512·4K 블록, 파티션, DittoFS 쓰기, 정상 종료, CPU 4개

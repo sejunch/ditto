@@ -54,7 +54,7 @@ int main(int argc, char **argv)
             n++;
         }
     }
-    /* Sorted by address, then name (as Python's sort of (addr, name) pairs);
+    /* Sorted by address, then name (the order of (addr, name) pairs);
        aliases at the same address keep the first. */
     qsort(syms, n, sizeof *syms, by_addr);
     size_t m = 0;

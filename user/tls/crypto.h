@@ -10,7 +10,7 @@
  *
  * Everything here is plain C with no tables a secret indexes, apart from
  * AES's S-box (see aes.c), and is checked against published test vectors
- * by tools/tlstest.py.
+ * by tools/tlstest.c.
  *
  * SPDX-License-Identifier: MIT
  */

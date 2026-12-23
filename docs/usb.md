@@ -104,7 +104,7 @@ transport(BOT)로 SCSI 명령을 주고받습니다.
   뒤의 한글, 1.5초 누른 키의 되풀이);
 - 마우스의 움직임과 클릭, 태블릿의 위치가 `/dev/input/mice`에 맞게 나오는지;
 - 세 디스크의 `cksum`이 호스트와 같은지, 파티션이 `sdX1`로 보이는지, 메모리에
-  DittoFS를 만들어 쓴 파일을 호스트의 `fsck.dittofs`와 `dfs.py`가 읽는지, 4K
+  DittoFS를 만들어 쓴 파일을 호스트의 `fsck.dittofs`와 `tools/dfs.c`가 읽는지, 4K
   디스크에 `dd`로 블록 안쪽 몇 바이트를 쓰면 호스트에서 그 자리에 있는지;
 - 메모리를 빼면(`device_del`) 사라지고 읽기가 실패하는지, 새로 꽂으면
   (`device_add`) 새 디스크로 잡히는지;

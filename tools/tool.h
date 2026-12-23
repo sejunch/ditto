@@ -67,7 +67,7 @@ static inline bool starts_with(const char *s, const char *prefix)
 bool ends_with(const char *s, const char *suffix);
 
 /* qsort comparator for an array of char * (strcmp order, which is the
-   order of bytes, as Python sorts str of UTF-8 file names). */
+   order of bytes, so UTF-8 file names sort by code point). */
 int cmp_strp(const void *a, const void *b);
 
 /* UTF-8 to UTF-16 units (at most max); the count.  UTF-16 to UTF-8, a

@@ -10,7 +10,7 @@
  * Running tests this way exercises fork, execve, wait4, alarm and signal
  * delivery for every test, before the tests themselves start.
  *
- * With utest.disk=MODE on the kernel command line (tools/disktest.py), it
+ * With utest.disk=MODE on the kernel command line (tools/disktest.c), it
  * mounts the DittoFS on /dev/vda at /mnt first, runs only the disk tests
  * there (dittofs, and files with its directory on the disk), and unmounts
  * at the end.  MODE is passed to the dittofs test; see user/tests/dittofs.c.

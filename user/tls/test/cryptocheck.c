@@ -1,6 +1,6 @@
 /*
- * cryptocheck: runs one primitive per input line, for tools/tlstest.py to
- * compare with Python's cryptography package.  Arguments and results are
+ * cryptocheck: runs one primitive per input line, for tools/tlstest.c to
+ * compare with OpenSSL's libcrypto.  Arguments and results are
  * hex ("-" for empty).
  *
  *   hash ALG DATA                      digest

@@ -60,8 +60,8 @@ struct export {
 static struct export *ex;
 static size_t nex;
 
-/* Python's \w and \s, closely enough: bytes of UTF-8 sequences count as
-   word characters (the sources' non-ASCII text is Hangul). */
+/* Regex word and space characters (\w, \s), closely enough: bytes of
+   UTF-8 sequences count as word characters (the sources' non-ASCII text is Hangul). */
 static bool is_word(unsigned char c)
 {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;

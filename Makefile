@@ -753,14 +753,15 @@ PE_CHECK   := $(PE_DIR)/pecheck.exe
 PE_LIBS    := $(patsubst user/w64/test/%.def,$(PE_DIR)/%.lib,$(wildcard user/w64/test/*.def))
 RG_EXE     ?= $(firstword $(wildcard /opt/*/lib/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/x64-win32/rg.exe))
 # more unmodified Windows programs for check-pe, if the build machine has
-# them (they come with common Node and Python tools; none is shipped here)
+# them (launchers that come with common Node packages and with setuptools,
+# pip and distlib; none is shipped here)
 PE_FIND     = $(firstword $(wildcard $(1)))
 HOST_EXES  ?= \
 	clipboard=$(call PE_FIND,/opt/*/node_modules/clipboardy/fallbacks/windows/clipboard_x86_64.exe /usr/lib/node_modules/clipboardy/fallbacks/windows/clipboard_x86_64.exe) \
 	fastlist=$(call PE_FIND,/opt/*/node_modules/pnpm/dist/vendor/fastlist-*-x64.exe /usr/lib/node_modules/pnpm/dist/vendor/fastlist-*-x64.exe) \
-	cli=$(call PE_FIND,/usr/lib/python3*/site-packages/setuptools/cli-64.exe /usr/lib/python3/dist-packages/setuptools/cli-64.exe /opt/*/platform/*/lib/python3*/site-packages/setuptools/cli-64.exe) \
-	t64=$(call PE_FIND,/usr/lib/python3/dist-packages/pip/_vendor/distlib/t64.exe /root/.local/share/uv/tools/*/lib/python3*/site-packages/distlib/t64.exe /opt/*/platform/*/lib/python3*/site-packages/pip/_vendor/distlib/t64.exe) \
-	w64=$(call PE_FIND,/usr/lib/python3/dist-packages/pip/_vendor/distlib/w64.exe /root/.local/share/uv/tools/*/lib/python3*/site-packages/distlib/w64.exe /opt/*/platform/*/lib/python3*/site-packages/pip/_vendor/distlib/w64.exe)
+	cli=$(call PE_FIND,/usr/lib/*/site-packages/setuptools/cli-64.exe /usr/lib/*/dist-packages/setuptools/cli-64.exe /opt/*/platform/*/lib/*/site-packages/setuptools/cli-64.exe) \
+	t64=$(call PE_FIND,/usr/lib/*/dist-packages/pip/_vendor/distlib/t64.exe /root/.local/share/uv/tools/*/lib/*/site-packages/distlib/t64.exe /opt/*/platform/*/lib/*/site-packages/pip/_vendor/distlib/t64.exe) \
+	w64=$(call PE_FIND,/usr/lib/*/dist-packages/pip/_vendor/distlib/w64.exe /root/.local/share/uv/tools/*/lib/*/site-packages/distlib/w64.exe /opt/*/platform/*/lib/*/site-packages/pip/_vendor/distlib/w64.exe)
 
 $(PE_DIR)/%.lib: user/w64/test/%.def
 	@mkdir -p $(dir $@)

@@ -530,9 +530,9 @@ static size_t code_points(const char *s, uint32_t *out, size_t max)
     return n;
 }
 
-/* A character in upper case, as Python's str.upper() gives it (some
-   become two or three characters). */
-static size_t py_upper(uint32_t c, uint32_t *out)
+/* A character in upper case by Unicode's full case mapping (some become
+   two or three characters, as SpecialCasing.txt says). */
+static size_t full_upper(uint32_t c, uint32_t *out)
 {
     static const struct {
         uint32_t c;
@@ -579,7 +579,7 @@ static char *upper_str(const char *s)
     struct buf b = {0};
     buf_reserve(&b, 0);
     for (size_t i = 0; i < n; i++) {
-        size_t k = py_upper(cp[i], up);
+        size_t k = full_upper(cp[i], up);
         for (size_t j = 0; j < k; j++) put_cp(&b, up[j]);
     }
     return (char *)b.data;
@@ -623,7 +623,7 @@ static char *clean(const uint32_t *cp, size_t n)
     buf_reserve(&b, 0);
     for (size_t i = 0; i < n; i++) {
         uint32_t up[3];
-        size_t k = py_upper(cp[i], up);
+        size_t k = full_upper(cp[i], up);
         for (size_t j = 0; j < k; j++) {
             uint32_t c = up[j];
             if (c == ' ' || c == '.') continue;

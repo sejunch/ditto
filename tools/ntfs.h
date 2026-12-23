@@ -29,8 +29,9 @@ void lznt1_compress(const uint8_t *unit, size_t n, struct buf *out);
 /* The reference decoder: size bytes (zeros past what the chunks hold). */
 uint8_t *lznt1_decompress(const uint8_t *comp, size_t n, size_t size);
 
-/* ---- a Mersenne Twister that draws as Python's random module does, so
-   that a seed gives the volumes it always gave ---- */
+/* ---- a Mersenne Twister (MT19937 seeded by init_by_array, integers in
+   a range drawn by rejection on the fewest bits), so that a seed gives
+   the volumes it always gave ---- */
 
 struct mt {
     uint32_t s[624];

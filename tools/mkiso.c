@@ -520,7 +520,7 @@ static size_t entries(struct node *d, int tree, struct entry **out)
         else if (c->is_dir && c->moved_to) e[i] = (struct entry){c, c->iso, K_CL};
         else e[i] = (struct entry){c, c->iso, c->is_dir ? K_DIR : K_FILE};
     }
-    /* a stable sort by name, as Python's */
+    /* a stable sort by name (equal names keep their order) */
     for (size_t i = 1; i < n; i++)
         for (size_t j = i; j > 0 && by_entry(&e[j - 1], &e[j]) > 0; j--) {
             struct entry t = e[j];

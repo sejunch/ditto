@@ -1,6 +1,6 @@
 /*
  * dittofs: DittoFS on a real disk.  It runs only when the disk test
- * (tools/disktest.py) boots with a DittoFS disk mounted at DITTOFS_DIR;
+ * (tools/disktest.c) boots with a DittoFS disk mounted at DITTOFS_DIR;
  * otherwise every case passes without doing anything.
  *
  * DITTOFS_MODE says which boot this is:

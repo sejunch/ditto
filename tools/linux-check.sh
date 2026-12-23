@@ -1,5 +1,5 @@
 #!/bin/bash
-# linux-check.sh: Ubuntu's own programs, unmodified, run on Ditto (tools/linuxtest.py).
+# linux-check.sh: Ubuntu's own programs, unmodified, run on Ditto (tools/linuxtest.c).
 # SPDX-License-Identifier: MIT
 export LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
 pass=0; fail=0

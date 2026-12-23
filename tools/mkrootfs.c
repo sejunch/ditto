@@ -230,7 +230,7 @@ static void run_checked(char *const argv[])
 
 /* ---- paths ---- */
 
-/* Python's os.path.normpath for an absolute or relative path. */
+/* A path with . and .. and repeated slashes taken out, absolute or relative. */
 static char *normpath(const char *p)
 {
     bool abs = *p == '/';
@@ -308,7 +308,7 @@ static char *realpath_of(const char *p)
 {
     char *r = realpath(p, NULL);
     if (r) return r;
-    /* Python's realpath also answers for paths that do not resolve */
+    /* a path that does not resolve is answered too, made normal */
     return normpath(p);
 }
 
@@ -547,7 +547,7 @@ static void set_field(struct para *p, const char *key, char *val)
 
 /* The fields of one paragraph.  continued: lines that start with a space
    or a tab continue the field before (joined with a space); otherwise they
-   are left out, as the first reading in the Python tool did. */
+   are left out, as the first version of this tool read them. */
 static void parse_fields(struct para *p, bool continued)
 {
     char *copy = xstrdup(p->text), *key = NULL;

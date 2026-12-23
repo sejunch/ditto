@@ -38,7 +38,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | GLQuake (`glquake.exe`) | C, clang, id Software의 GPL 소스에 [ports/quake](../ports/quake/README.md)의 패치 | 1997년 OpenGL 게임. 자유 데이터 LibreQuake의 데모 세 개를 끝까지 재생해 프레임 수가 호스트와 같은지, 창 시스템에서 자기 창에 레벨을 그리는지 (`make check-quake`) |
 | ioquake3 (`ioquake3.exe`)와 OpenArena DLL 셋 | C, clang, ioquake3와 OpenArena의 GPL 소스에 [ports/ioq3](../ports/ioq3/README.md)의 SDL 대체층과 패치 | Quake III Arena 엔진. 봇 셋과의 대전을 녹화해 끝까지 재생, Ditto 안에서 같은 장 수, 창 시스템에서 자기 창에 맵을 그리는지 (`make check-q3`) |
 
-ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node·Python
+ripgrep, clipboard, fastlist, cli, t64는 빌드한 컴퓨터에 깔린 Node 꾸러미와 setuptools·pip
 도구에 딸려 온 것을 찾아서 씁니다. Ditto 저장소에는 들어 있지 않습니다.
 
 ### 윈도우판 Firefox

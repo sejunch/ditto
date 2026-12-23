@@ -28,7 +28,7 @@ LBA의 DMA 명령으로, CD는 ATAPI 패킷의 SCSI READ(10)으로 읽고 2048�
 아직 없는 것: RAID("Intel RST") 모드, SATA의 4K 논리 섹터 디스크, 핫플러그,
 명령 여러 개를 한꺼번에(NCQ). `make check-ahci`가 QEMU의 ICH9
 AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만들기와 쓰기(호스트의
-`fsck.dittofs`와 `dfs.py`로 확인), 다시 부팅해서 읽기, q35 기계와 빈 CD
+`fsck.dittofs`와 `tools/dfs.c`로 확인), 다시 부팅해서 읽기, q35 기계와 빈 CD
 드라이브를 시험합니다. 실제 PC로는 아직 확인하지 못했습니다.
 
 ### NVMe
@@ -49,7 +49,7 @@ AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만�
   그렇지 않으면 다음에 켤 때 SSD가 갑작스러운 정전으로 여기고 복구합니다.
 
 `make check-nvme`가 QEMU의 NVMe 컨트롤러 두 개로 512바이트 디스크(파티션 포함)
-읽기, 4K 디스크에 DittoFS 만들기와 쓰기(호스트의 `fsck.dittofs`, `dfs.py`로
+읽기, 4K 디스크에 DittoFS 만들기와 쓰기(호스트의 `fsck.dittofs`, `tools/dfs.c`로
 확인), `dd`로 블록 경계에 걸친 몇 바이트 쓰기(호스트에서 그 자리와 앞뒤가 맞는지
 확인), 정상 종료 메시지, CPU 네 개에서 동시에 두 파일 쓰기, q35 기계를
 시험합니다. 실제 SSD로는 아직 확인하지 못했습니다.
@@ -62,14 +62,14 @@ AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만�
 | DittoFS | ✓ | ✓ (저널링) | Ditto 자신의 디스크 | `fsck.dittofs` (Ditto 것) |
 | ext2 / ext3 / ext4 | ✓ | ✓ (아래 조건) | 리눅스 | 호스트의 진짜 `mke2fs`, `e2fsck`, `debugfs` |
 | FAT12 / FAT16 / FAT32 (긴 이름) | ✓ | ✓ | USB 메모리, 카메라, 휴대폰 | 호스트의 `mkdosfs`와 Ditto가 명세로 짠 `fatcheck.c` |
-| exFAT | ✓ | ✓ | SD 카드, 큰 USB 메모리 | 명세로 짠 `mkexfat.py`, `exfatcheck.py` |
+| exFAT | ✓ | ✓ | SD 카드, 큰 USB 메모리 | 명세로 짠 `tools/mkexfat.c`, `exfatcheck.c` |
 | ISO 9660 (Rock Ridge, Joliet) | ✓ | — | CD, DVD, 설치 이미지 | 명세로 짠 `mkiso.c` |
-| NTFS | ✓ | — | 윈도우 디스크 | 명세로 짠 `mkntfs.py`, `ntfsls.py` |
+| NTFS | ✓ | — | 윈도우 디스크 | 명세로 짠 `tools/mkntfs.c`, `ntfsls.c` |
 | ramfs, tmpfs, devfs, procfs | ✓ | ✓ | 메모리 위 | — |
 
 **솔직하게 적어 둘 것.** 빌드한 컴퓨터에는 exFAT, NTFS, ISO를 만드는 진짜
 도구(exfatprogs, ntfs-3g, xorriso)도, 그것을 마운트할 리눅스 커널도 없었습니다.
-그래서 이 셋은 Ditto 커널과 따로, 공개된 형식 설명만 보고 새로 짠 파이썬
+그래서 이 셋은 Ditto 커널과 따로, 공개된 형식 설명만 보고 새로 짠 C
 도구로 디스크를 만들고 결과를 맞춰 봤습니다. 커널과 도구가 같은 오해를 했다면
 시험은 그것을 잡지 못합니다. 윈도우나 리눅스가 만든 실제 디스크로는 아직
 확인하지 못했습니다. ext4는 호스트의 진짜 e2fsprogs로 만들고 검사했습니다.
@@ -155,7 +155,7 @@ the features `mke2fs` enables by default), FAT12/16/32 with long names
 (read-only) and NTFS (read-only: compressed, sparse, fragmented and
 attribute-list files, hard links, symlinks, junctions and WSL links; not
 EFS-encrypted files or alternate data streams). ext4 is tested against the
-host's real e2fsprogs. exFAT, ISO 9660 and NTFS are tested against Python
+host's real e2fsprogs. exFAT, ISO 9660 and NTFS are tested against C
 tools written for these tests from the published format descriptions,
 independently of the kernel drivers; no volume made by Windows or by Linux's
 own tools has been tried yet.

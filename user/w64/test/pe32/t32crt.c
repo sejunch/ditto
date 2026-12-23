@@ -1,5 +1,5 @@
 /* t32crt: a 32-bit program on the C runtime's startup functions and winrun's 32-bit memory
- * (tools/petest.py).  It prints "crt <its first argument> <the checks that passed>": m malloc,
+ * (tools/petest.c).  It prints "crt <its first argument> <the checks that passed>": m malloc,
  * realloc and free (cdecl, below 4 GiB, the copy kept), h HeapAlloc, i _initterm calling the
  * program's own functions, c a critical section entered twice and left, s GetSystemInfo, t two
  * threads (_beginthreadex: one returns 42, one ends itself with _endthreadex(7)), q qsort calling

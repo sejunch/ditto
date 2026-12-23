@@ -85,7 +85,7 @@ Caps Lock과 Num Lock을 지원합니다(Num Lock은 처음에 켜져 있음).
   두벌식 오토마타 7개(`test_hangul.c`).
 - `make check-screen`: QEMU 모니터로 실제 키를 누르고 화면을 덤프한 뒤,
   각 칸을 같은 글꼴의 글리프와 비교해 화면을 글자로 다시 읽습니다
-  (`tools/screentest.py`). "echo 한글 입력"을 치면 화면에 그 줄과 결과가
+  (`tools/screentest.c`). "echo 한글 입력"을 치면 화면에 그 줄과 결과가
   나오는지, 조합 중인 글자가 보이는지, 겹받침·겹모음·된소리·Backspace,
   Shift+Space 전환, Ctrl+C, 화살표 편집까지 사람이 보는 그대로 확인합니다.
 

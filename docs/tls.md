@@ -70,7 +70,7 @@ Ditto의 시계가 틀리면 인증서 기한 확인도 틀립니다. 커널이 
 ## 시험
 
 - `make check-crypto` (빌드하는 컴퓨터에서):
-  - 암호 19가지를 파이썬 `cryptography`와 무작위 입력으로 비교 (빈 입력, 블록
+  - 암호 19가지를 OpenSSL의 libcrypto와 무작위 입력으로 비교 (빈 입력, 블록
     경계, 2049비트 RSA, 틀린 서명·변조 거부까지)
   - TLS 클라이언트를 OpenSSL `s_server`와 48가지로: 1.3과 1.2, 암호 방식 9개
     전부, 곡선 3개(HelloRetryRequest 포함), RSA 2048/4096·P-256·P-384 인증서,
@@ -107,7 +107,7 @@ master secret, downgrade protection) client. `fetch` takes `https://` URLs
 are Mozilla's 112 (`certs/README.md`, MPL 2.0). Because `ditto-rr` records
 the randomness and the bytes received, a recorded HTTPS session replays
 bit for bit offline. Tests: `make check-crypto` (19 primitive checks against
-Python's `cryptography`, 48 interop and refusal cases against OpenSSL and
+OpenSSL's libcrypto, 48 interop and refusal cases against OpenSSL and
 fake servers) and `make check-tls` (19 checks inside Ditto). Not yet: TLS
 server, client certificates, resumption/0-RTT, P-521 and Ed25519, OCSP/CRL,
 HTTP/2.

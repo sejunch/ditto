@@ -151,7 +151,7 @@ uint8_t *lznt1_decompress(const uint8_t *comp, size_t n, size_t size)
     return r;
 }
 
-/* ---- Python's Mersenne Twister ---- */
+/* ---- the Mersenne Twister (MT19937, seeded by init_by_array) ---- */
 
 static void mt_init(struct mt *m, uint32_t s)
 {

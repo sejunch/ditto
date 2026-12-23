@@ -325,7 +325,7 @@ int64_t sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const struct ksiginfo 
 /* ---- capabilities ----
  * Ditto has users but no fine-grained privileges: root holds every
  * capability and other users none, which is what programs that ask
- * (ping, systemd tools, python's os module) expect to see. */
+ * (ping, systemd tools, scripting languages' os modules) expect to see. */
 
 #define CAP_V1 0x19980330
 #define CAP_V2 0x20071026

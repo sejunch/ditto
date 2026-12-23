@@ -1,4 +1,4 @@
-/* t32: a small 32-bit Windows program for winrun (tools/petest.py): imports, one of them a
+/* t32: a small 32-bit Windows program for winrun (tools/petest.c): imports, one of them a
  * function winrun lacks, and a table of addresses for base relocations.  Run, it prints
  * "bcdef" and ends with status 0: c, a value round trip through SetLastError and GetLastError;
  * d, the same through a function found with LoadLibraryA and GetProcAddress; e, memory from

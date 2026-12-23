@@ -184,7 +184,7 @@ static bool rel_in(const struct rel *r, const struct sec *s)
     return false;
 }
 
-/* up to 3 relocations of a that b lacks, as a Python list */
+/* up to 3 relocations of a that b lacks, as a list [..., ...] */
 static char *rels_only(const struct sec *a, const struct sec *b)
 {
     struct buf o = {0};
