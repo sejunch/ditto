@@ -372,7 +372,9 @@ static bool build_pe32(const char *tmp, const char *root)
          sh_ok("llvm-dlltool -m i386 -k -d '%s/cxx.def' -l '%s/cxx.lib'", d32, b32) &&
          sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fexceptions -fcxx-exceptions "
                "-c '%s/t32cxx.cpp' -o '%s/t32cxx.o'", d32, b32) &&
-         sh_ok("%s '/out:%s/t32cxx.exe' '%s/t32cxx.o' '%s/k32.lib' '%s/cxx.lib'", link, root, b32, b32, b32);
+         sh_ok("%s '/out:%s/t32cxx.exe' '%s/t32cxx.o' '%s/k32.lib' '%s/cxx.lib'", link, root, b32, b32, b32) &&
+         sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32tp.c' -o '%s/t32tp.o'", d32, b32) &&
+         sh_ok("%s '/out:%s/t32tp.exe' '%s/t32tp.o' '%s/k32.lib'", link, root, b32, b32);
     /* the UCRT: through the api-ms-win-crt-* DLLs and vcruntime140, a def file each */
     static const char *const ucrt[] = {"runtime", "stdio", "heap", "convert", "string", "environment", "vcruntime140"};
     char libs[1024] = "";
@@ -492,8 +494,10 @@ static void check_pe32(void)
          "32-bit C++ exceptions: catch by type and by base, copies, destructors while unwinding, rethrow"},
         {"WINRUN_PE32_MOVE=1 winrun /mnt/t32cxx.exe", "t32cxx: 12 passed, 0 failed",
          "32-bit C++ exceptions in a program loaded away from its base"},
+        {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",
+         "32-bit callbacks: APCs between threads, timer and ReadFileEx routines, thread pool work, timers, waits"},
     };
-    for (size_t i = 0; i < 3; i++) {
+    for (size_t i = 0; i < sizeof runs3 / sizeof *runs3; i++) {
         out = run(runs3[i].cmd, 300, &st);
         char *l = last_line(out);
         if (st == 0 && !strcmp(l, runs3[i].last)) {

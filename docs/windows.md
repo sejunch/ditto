@@ -57,7 +57,7 @@ Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함�
 | pnpm의 `fastlist-x64.exe` | C++, MSVC | toolhelp API로 프로세스 목록, 자기 자신 포함 |
 | setuptools의 `cli-64.exe` | C, MSVC | 옆의 `-script.py`를 `#!` 줄의 해석기로 실행하고 종료 상태 전달 |
 | distlib의 `t64.exe` | C, MSVC | 자기 뒤에 붙은 `#!` 명령 실행 |
-| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 87가지 |
+| `pecheck.exe` (Ditto 것) | C, clang | 파일, 메모리, 스레드, 동기화, TLS, APC, 스레드 풀, 구조적 예외, 프로세스, 파이프, 해시, 완료 포트, ntdll의 내보내기 표 등 99가지 |
 | `xproccheck.exe` (Ditto 것) | C, clang | 자기 자신을 자식으로 띄워 상속, 이름 있는 객체, 프로세스 사이의 `DuplicateHandle`, 다른 프로세스의 이름 있는 파이프 34가지 |
 | `cxxcheck.exe` (Ditto 것) | C++, clang | C++ 예외와 RTTI 39가지, terminate 처리기, 잡히지 않은 예외 보고 |
 | `cxxcheck4.exe` | 위를 FH4 형식으로 바꾼 것 | 같은 39가지를 Visual C++ 2019 이후의 압축 예외 표로 |
@@ -87,6 +87,10 @@ winrun에서 브라우저 창을 열고, 처음 실행할 때 나오는 환영·
 - **그 밖에**: OLE 끌어놓기·클립보드·메모리 스트림, CryptoAPI와 CNG의
   MD5·SHA-1·SHA-2·HMAC, 완료 포트(IOCP), 스레드 풀, 이름 있는 이벤트·뮤텍스,
   보안 식별자(SID)·ACL·토큰, 알려진 폴더, `OpenThread` 등.
+- **APC**: 스레드마다 APC 큐가 있어서 `QueueUserAPC`가 다른 스레드에도 넣습니다.
+  경보 가능한 대기(`SleepEx`, `WaitForSingleObjectEx` 등)는 APC가 들어오면 바로 깨어나
+  `WAIT_IO_COMPLETION`을 돌려주고, 멈춘 채 만든 스레드는 시작 함수보다 먼저 APC를
+  돌립니다. 대기 타이머의 완료 루틴은 타이머를 건 스레드의 APC로 돕니다.
 
 창 시스템 없이 돌릴 때 `WINRUN_SHOT=폴더`를 주면 최상위 창의 그림이
 `폴더/window<번호>.ppm`으로 저장되어 무엇이 그려졌는지 볼 수 있습니다.
@@ -525,6 +529,15 @@ catch 다음으로는 함수 자신의 esp로 건너갑니다. 처리기가 돌�
 64비트처럼 `처리되지 않은 예외 0x... 위치 프로그램.exe+0x...`를 알리고 끝납니다.
 `make check-pe`가 `t32seh.c`(13가지)와 `t32cxx.cpp`(12가지)로 시험합니다.
 
+**콜백**: 스레드 풀(`QueueUserWorkItem`, `TrySubmitThreadpoolCallback`,
+`CreateThreadpoolWork`·`Timer`·`Wait`), `RegisterWaitForSingleObject`, 타이머 큐 타이머의
+콜백은 winrun의 64비트 작업 스레드가 32비트로 들어가 부릅니다. 작업 스레드마다 32비트
+스택과 스레드 블록을 하나 만들어 두고, 함수를 인자 넷까지로 부르고 `ExitThread`로
+돌아오는 작은 32비트 발판에서 시작합니다. 프로그램이 받는 `PTP_WORK` 같은 값은 4GiB
+아래의 칸으로, winrun 객체가 풀릴 때 함께 풀립니다. `QueueUserAPC`, 대기 타이머의 완료
+루틴, `ReadFileEx`·`WriteFileEx`의 완료 루틴도 32비트로 부릅니다. `t32tp.c`(12가지)가
+시험합니다.
+
 **UCRT**: Visual C++ 2015 이후로 빌드한 프로그램은 C 런타임을 api-ms-win-crt-\* DLL과
 vcruntime140.dll에서 가져옵니다. 프로그램에 링크된 시작 코드가 부르는 것
 (`_configure_narrow_argv`, `__p___argc`·`__p___argv`, `_get_initial_narrow_environment`,
@@ -540,8 +553,8 @@ vcruntime140.dll에서 가져옵니다. 프로그램에 링크된 시작 코드�
 시험합니다.
 
 아직 없는 것: 실수를 돌려주는 C 런타임 함수(`strtod`, `sqrt` 같은 것은 32비트에서 x87의
-st(0)로 돌려줘야 함), 완료 포트와 스레드 풀·타이머 큐 콜백, 대기 타이머의 APC 루틴,
-`WSAIoctl`과 겹친 소켓 입출력.
+st(0)로 돌려줘야 함), 32비트 완료 포트(겹친 입출력의 `OVERLAPPED`가 호출 동안만
+옮겨짐), `WSAIoctl`과 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
 

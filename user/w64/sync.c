@@ -269,7 +269,16 @@ struct timer {
     int manual, signaled;
     uint64_t due;           /* CLOCK_MONOTONIC ns; 0 when not set */
     uint64_t period;        /* ns */
+    /* a completion routine, queued to the thread that set the timer */
+    void *apc_fn, *apc_arg;
+    struct teb *apc_teb;
+    uint64_t apc_due;       /* 0: none to come */
+    int apc_linked;
+    struct timer *apc_next; /* apc_timers */
 };
+static void apc_timer_unlink(struct timer *t);
+static int apc_waiting(struct teb *self, uint64_t *next);
+static struct timer *apc_timers;          /* the timers with a completion routine (below) */
 
 static void plain_destroy(struct wobj *o)
 {
@@ -800,10 +809,24 @@ WINAPI BOOL k32_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
     return TRUE;
 }
 
+static void timer_destroy(struct wobj *o)
+{
+    struct timer *t = (struct timer *)o;
+    pthread_mutex_lock(&g_lock);
+    if (t->apc_linked) apc_timer_unlink(t);
+    pthread_mutex_unlock(&g_lock);
+    free(t);
+}
+
 WINAPI HANDLE k32_CreateWaitableTimerExW(void *sa, const WCHAR *name, DWORD flags, DWORD access)
 {
     struct timer *t = calloc(1, sizeof *t);
+    if (!t) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     t->manual = flags & 1;
+    t->o.destroy = timer_destroy;
     set_error(0);
     return new_obj(H_TIMER, &t->o);
 }
@@ -820,6 +843,7 @@ WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void
         set_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    pthread_once(&g_once, g_init);
     uint64_t when;
     if (*due < 0) {
         when = now_ns() + (uint64_t)(-*due) * 100;
@@ -834,6 +858,19 @@ WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void
     t->due = when ? when : 1;
     t->period = period > 0 ? (uint64_t)period * 1000000 : 0;
     t->signaled = 0;
+    if (fn) {
+        t->apc_fn = fn;
+        t->apc_arg = arg;
+        t->apc_teb = w64_teb();
+        t->apc_due = t->due;
+        if (!t->apc_linked) {
+            t->apc_next = apc_timers;
+            apc_timers = t;
+            t->apc_linked = 1;
+        }
+    } else if (t->apc_linked) {
+        apc_timer_unlink(t);
+    }
     changed();
     pthread_mutex_unlock(&g_lock);
     return TRUE;
@@ -851,6 +888,7 @@ WINAPI BOOL k32_CancelWaitableTimer(HANDLE h)
     if (!t) return FALSE;
     pthread_mutex_lock(&g_lock);
     t->due = 0;
+    if (t->apc_linked) apc_timer_unlink(t);
     pthread_mutex_unlock(&g_lock);
     return TRUE;
 }
@@ -1026,6 +1064,11 @@ static DWORD wait_many(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alert
          * and an APC may have been queued */
         uint64_t poll = now + (alertable ? 20000000ULL : 200000000ULL);
         if (!until || poll < until) until = poll;
+        if (alertable) {
+            uint64_t next;
+            if (apc_waiting(w64_teb(), &next)) continue;        /* queued since it looked */
+            if (next && next < until) until = next;
+        }
         struct timespec ts = {until / 1000000000ULL, until % 1000000000ULL};
         pthread_cond_timedwait(&g_cond, &g_lock, &ts);
     }
@@ -1056,61 +1099,156 @@ WINAPI DWORD k32_WaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, BOOL all, D
     return wait_many(n, hs, all, ms, alertable);
 }
 
-/* ---- APCs (completion routines of ReadFileEx and WriteFileEx) ---- */
+/* ---- APCs ----
+ * Each thread's queue (in its TEB, under g_lock) holds the completion
+ * routines of ReadFileEx and WriteFileEx, the functions QueueUserAPC
+ * gives it, and a waitable timer's routine once that timer has gone off.
+ * They run when the thread waits alertably; a wait going on is woken
+ * (g_cond) when one is queued. */
 
 typedef void (WINAPI *completion_fn)(DWORD err, DWORD n, void *ov);
 typedef void (WINAPI *papcfunc)(ULONG_PTR);
+typedef void (WINAPI *timer_apc_fn)(void *arg, DWORD low, DWORD high);
 
 struct apc {
     completion_fn io;
     papcfunc user;
-    DWORD err, n;
+    timer_apc_fn timer;
+    DWORD err, n;           /* timer: the time it went off, low and high */
     void *ov;
     ULONG_PTR arg;
     struct apc *next;
 };
 
+static void apc_append(struct teb *t, struct apc *a)       /* g_lock held */
+{
+    struct apc **pp = &TP(t)->apcs;
+    while (*pp) pp = &(*pp)->next;
+    *pp = a;
+    changed();
+}
+
+/* The timers with a completion routine, under g_lock: the routine is
+ * queued to the thread that set the timer when it looks for its APCs
+ * after the time has come. */
+static void apc_timer_unlink(struct timer *t)               /* g_lock held */
+{
+    for (struct timer **pp = &apc_timers; *pp; pp = &(*pp)->apc_next)
+        if (*pp == t) {
+            *pp = t->apc_next;
+            break;
+        }
+    t->apc_due = 0;
+    t->apc_linked = 0;
+}
+
+/* g_lock held: queue the routines of self's timers that have gone off;
+ * the time the next one goes off comes back (0: none) */
+static uint64_t apc_timers_due(struct teb *self)
+{
+    uint64_t now = now_ns(), next = 0;
+    for (struct timer *t = apc_timers, *n; t; t = n) {
+        n = t->apc_next;
+        if (t->apc_teb != self || !t->apc_due) continue;
+        if (t->apc_due <= now) {
+            struct apc *a = calloc(1, sizeof *a);
+            if (a) {
+                struct timespec rt;
+                clock_gettime(CLOCK_REALTIME, &rt);
+                uint64_t ft = (uint64_t)unix_to_filetime(rt.tv_sec, rt.tv_nsec);
+                a->timer = t->apc_fn;
+                a->ov = t->apc_arg;
+                a->err = (DWORD)ft;
+                a->n = (DWORD)(ft >> 32);
+                apc_append(self, a);
+            }
+            if (t->period) t->apc_due = now + t->period;
+            else {
+                apc_timer_unlink(t);
+                continue;
+            }
+        }
+        if (!next || t->apc_due < next) next = t->apc_due;
+    }
+    return next;
+}
+
+static int apc_waiting(struct teb *self, uint64_t *next)    /* g_lock held */
+{
+    uint64_t n = apc_timers_due(self);
+    if (next) *next = n;
+    return TP(self)->apcs != NULL;
+}
+
 void w64_queue_apc_io(completion_fn fn, DWORD err, DWORD n, void *ov)
 {
     if (!fn) return;
-    struct apc *a = calloc(1, sizeof *a), **pp = &TP(w64_teb())->apcs;
+    struct apc *a = calloc(1, sizeof *a);
+    if (!a) return;
     a->io = fn;
     a->err = err;
     a->n = n;
     a->ov = ov;
-    while (*pp) pp = &(*pp)->next;
-    *pp = a;
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    apc_append(w64_teb(), a);
+    pthread_mutex_unlock(&g_lock);
 }
 
 int w64_run_apcs(void)
 {
-    struct teb_private *p = TP(w64_teb());
+    struct teb *self = w64_teb();
+    struct teb_private *p = TP(self);
     int ran = 0;
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    apc_timers_due(self);
     while (p->apcs) {
         struct apc *a = p->apcs;
         p->apcs = a->next;
+        pthread_mutex_unlock(&g_lock);
         if (a->io) a->io(a->err, a->n, a->ov);
+        else if (a->timer) a->timer(a->ov, a->err, a->n);
         else a->user(a->arg);
         free(a);
         ran = 1;
+        pthread_mutex_lock(&g_lock);
     }
+    pthread_mutex_unlock(&g_lock);
     return ran;
 }
 
+/* To this thread or another of the process's; a thread made suspended
+ * runs its APCs before its start routine, as on Windows. */
 WINAPI DWORD k32_QueueUserAPC(papcfunc fn, HANDLE thread, ULONG_PTR arg)
 {
-    if (thread != PSEUDO_THREAD) {
-        struct thread *t = h_obj(thread, H_THREAD);
-        if (!t || t->tid != syscall(SYS_gettid)) {
-            set_error(ERROR_NOT_SUPPORTED);
-            return 0;
-        }
+    struct thread *th = NULL;
+    if (thread != PSEUDO_THREAD && !(th = h_obj(thread, H_THREAD))) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
     }
-    struct apc *a = calloc(1, sizeof *a), **pp = &TP(w64_teb())->apcs;
+    if (!fn) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    struct apc *a = calloc(1, sizeof *a);
+    if (!a) {
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     a->user = fn;
     a->arg = arg;
-    while (*pp) pp = &(*pp)->next;
-    *pp = a;
+    pthread_once(&g_once, g_init);
+    pthread_mutex_lock(&g_lock);
+    struct teb *t = th ? th->teb : w64_teb();
+    if (!t || (th && th->done)) {
+        pthread_mutex_unlock(&g_lock);
+        free(a);
+        set_error(31);                  /* ERROR_GEN_FAILURE: the thread has ended */
+        return 0;
+    }
+    apc_append(t, a);
+    pthread_mutex_unlock(&g_lock);
     return 1;
 }
 
@@ -1132,10 +1270,27 @@ WINAPI void k32_Sleep(DWORD ms)
 
 WINAPI DWORD k32_SleepEx(DWORD ms, BOOL alertable)
 {
-    if (alertable && w64_run_apcs()) return WAIT_IO_COMPLETION;
-    k32_Sleep(ms);
-    if (alertable && w64_run_apcs()) return WAIT_IO_COMPLETION;
-    return 0;
+    if (!alertable) {
+        k32_Sleep(ms);
+        return 0;
+    }
+    pthread_once(&g_once, g_init);
+    uint64_t deadline = ms == INFINITE ? 0 : now_ns() + (uint64_t)ms * 1000000ULL;
+    if (!ms) sched_yield();
+    for (;;) {
+        if (w64_run_apcs()) return WAIT_IO_COMPLETION;
+        uint64_t now = now_ns();
+        if (deadline && now >= deadline) return 0;
+        pthread_mutex_lock(&g_lock);
+        uint64_t next, until = deadline, poll = now + 200000000ULL;
+        if (!apc_waiting(w64_teb(), &next)) {
+            if (next && (!until || next < until)) until = next;
+            if (!until || poll < until) until = poll;
+            struct timespec ts = {until / 1000000000ULL, until % 1000000000ULL};
+            pthread_cond_timedwait(&g_cond, &g_lock, &ts);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
 }
 
 WINAPI BOOL k32_SwitchToThread(void)
@@ -1513,6 +1668,7 @@ static void *thread_main(void *p)
     while (th->suspended) pthread_cond_wait(&g_cond, &g_lock);
     pthread_mutex_unlock(&g_lock);
     w64_thread_attach(t);
+    if (TP(t)->apcs) w64_run_apcs();    /* queued before it started */
     DWORD code = th->fn(th->arg);
     WINAPI void k32_ExitThread(DWORD);
     k32_ExitThread(code);

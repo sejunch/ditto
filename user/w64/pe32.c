@@ -612,6 +612,39 @@ static uint32_t W a32_SetSecurityDescriptorGroup(uint64_t sd, uint64_t sid, uint
 static uint32_t W a32_SetSecurityDescriptorDacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def);
 static uint32_t W a32_SetSecurityDescriptorSacl(uint64_t sd, uint64_t present, uint64_t acl, uint64_t def);
 
+/* the thread pool, timer queues and APCs (run32_here) */
+static uint32_t W k32_TrySubmitThreadpoolCallback32(uint64_t fn, uint64_t ctx, uint64_t env);
+static uint32_t W k32_QueueUserWorkItem32(uint64_t fn, uint64_t ctx, uint64_t flags);
+static uint32_t W k32_CreateThreadpoolWork32(uint64_t fn, uint64_t ctx, uint64_t env);
+static uint32_t W k32_SubmitThreadpoolWork32(uint64_t w);
+static uint32_t W k32_WaitForThreadpoolWorkCallbacks32(uint64_t w, uint64_t cancel);
+static uint32_t W k32_CloseThreadpoolWork32(uint64_t w);
+static uint32_t W k32_CreateThreadpoolTimer32(uint64_t fn, uint64_t ctx, uint64_t env);
+static uint32_t W k32_SetThreadpoolTimer32(uint64_t t, uint64_t due, uint64_t period, uint64_t window);
+static uint32_t W k32_SetThreadpoolTimerEx32(uint64_t t, uint64_t due, uint64_t period, uint64_t window);
+static uint32_t W k32_IsThreadpoolTimerSet32(uint64_t t);
+static uint32_t W k32_WaitForThreadpoolTimerCallbacks32(uint64_t t, uint64_t cancel);
+static uint32_t W k32_CloseThreadpoolTimer32(uint64_t t);
+static uint32_t W k32_CreateThreadpoolWait32(uint64_t fn, uint64_t ctx, uint64_t env);
+static uint32_t W k32_SetThreadpoolWait32(uint64_t w, uint64_t h, uint64_t timeout);
+static uint32_t W k32_SetThreadpoolWaitEx32(uint64_t w, uint64_t h, uint64_t timeout, uint64_t reserved);
+static uint32_t W k32_WaitForThreadpoolWaitCallbacks32(uint64_t w, uint64_t cancel);
+static uint32_t W k32_CloseThreadpoolWait32(uint64_t w);
+static uint32_t W k32_RegisterWaitForSingleObject32(uint64_t out, uint64_t h, uint64_t fn, uint64_t ctx, uint64_t ms, uint64_t flags);
+static uint32_t W k32_UnregisterWaitEx32(uint64_t w, uint64_t done);
+static uint32_t W k32_UnregisterWait32(uint64_t w);
+static uint32_t W k32_CreateTimerQueueTimer32(uint64_t out, uint64_t queue, uint64_t fn, uint64_t ctx, uint64_t due, uint64_t period, uint64_t flags);
+static uint32_t W k32_ChangeTimerQueueTimer32(uint64_t queue, uint64_t t, uint64_t due, uint64_t period);
+static uint32_t W k32_DeleteTimerQueueTimer32(uint64_t queue, uint64_t t, uint64_t done);
+static uint32_t W k32_SetEventWhenCallbackReturns32(uint64_t in, uint64_t h);
+static uint32_t W k32_ReleaseSemaphoreWhenCallbackReturns32(uint64_t in, uint64_t h, uint64_t n);
+static uint32_t W k32_ReleaseMutexWhenCallbackReturns32(uint64_t in, uint64_t h);
+static uint32_t W k32_LeaveCriticalSectionWhenCallbackReturns32(uint64_t in, uint64_t cs);
+static uint32_t W k32_CallbackMayRunLong32(uint64_t in);
+static uint32_t W k32_QueueUserAPC32(uint64_t fn, uint64_t thread, uint64_t arg);
+static uint32_t W k32_ReadFileEx32(uint64_t h, uint64_t buf, uint64_t n, uint64_t ov, uint64_t fn);
+static uint32_t W k32_WriteFileEx32(uint64_t h, uint64_t buf, uint64_t n, uint64_t ov, uint64_t fn);
+
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
@@ -1390,6 +1423,45 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "WaitForSingleObjectEx", "huu", NULL },
     { "WaitForMultipleObjectsEx", "upuuu", (void *)k32_WaitForMultipleObjectsEx32 },
     { "SleepEx", "uu", NULL },
+    { "TrySubmitThreadpoolCallback", "uuu", (void *)k32_TrySubmitThreadpoolCallback32 },
+    { "QueueUserWorkItem", "uuu", (void *)k32_QueueUserWorkItem32 },
+    { "CreateThreadpoolWork", "uuu", (void *)k32_CreateThreadpoolWork32 },
+    { "SubmitThreadpoolWork", "u", (void *)k32_SubmitThreadpoolWork32 },
+    { "WaitForThreadpoolWorkCallbacks", "uu", (void *)k32_WaitForThreadpoolWorkCallbacks32 },
+    { "CloseThreadpoolWork", "u", (void *)k32_CloseThreadpoolWork32 },
+    { "CreateThreadpoolTimer", "uuu", (void *)k32_CreateThreadpoolTimer32 },
+    { "SetThreadpoolTimer", "uuuu", (void *)k32_SetThreadpoolTimer32 },
+    { "SetThreadpoolTimerEx", "uuuu", (void *)k32_SetThreadpoolTimerEx32 },
+    { "IsThreadpoolTimerSet", "u", (void *)k32_IsThreadpoolTimerSet32 },
+    { "WaitForThreadpoolTimerCallbacks", "uu", (void *)k32_WaitForThreadpoolTimerCallbacks32 },
+    { "CloseThreadpoolTimer", "u", (void *)k32_CloseThreadpoolTimer32 },
+    { "CreateThreadpoolWait", "uuu", (void *)k32_CreateThreadpoolWait32 },
+    { "SetThreadpoolWait", "uuu", (void *)k32_SetThreadpoolWait32 },
+    { "SetThreadpoolWaitEx", "uuuu", (void *)k32_SetThreadpoolWaitEx32 },
+    { "WaitForThreadpoolWaitCallbacks", "uu", (void *)k32_WaitForThreadpoolWaitCallbacks32 },
+    { "CloseThreadpoolWait", "u", (void *)k32_CloseThreadpoolWait32 },
+    { "RegisterWaitForSingleObject", "uuuuuu", (void *)k32_RegisterWaitForSingleObject32 },
+    { "UnregisterWaitEx", "uu", (void *)k32_UnregisterWaitEx32 },
+    { "UnregisterWait", "u", (void *)k32_UnregisterWait32 },
+    { "CreateTimerQueueTimer", "uuuuuuu", (void *)k32_CreateTimerQueueTimer32 },
+    { "ChangeTimerQueueTimer", "uuuu", (void *)k32_ChangeTimerQueueTimer32 },
+    { "DeleteTimerQueueTimer", "uuu", (void *)k32_DeleteTimerQueueTimer32 },
+    { "SetEventWhenCallbackReturns", "uu", (void *)k32_SetEventWhenCallbackReturns32 },
+    { "ReleaseSemaphoreWhenCallbackReturns", "uuu", (void *)k32_ReleaseSemaphoreWhenCallbackReturns32 },
+    { "ReleaseMutexWhenCallbackReturns", "uu", (void *)k32_ReleaseMutexWhenCallbackReturns32 },
+    { "LeaveCriticalSectionWhenCallbackReturns", "uu", (void *)k32_LeaveCriticalSectionWhenCallbackReturns32 },
+    { "CallbackMayRunLong", "u", (void *)k32_CallbackMayRunLong32 },
+    { "QueueUserAPC", "uuu", (void *)k32_QueueUserAPC32 },
+    { "ReadFileEx", "uuuuu", (void *)k32_ReadFileEx32 },
+    { "WriteFileEx", "uuuuu", (void *)k32_WriteFileEx32 },
+    { "CreateTimerQueue", "", NULL },
+    { "DeleteTimerQueue", "h", NULL },
+    { "DeleteTimerQueueEx", "hh", NULL },
+    { "CreateThreadpool", "p", NULL },
+    { "CloseThreadpool", "p", NULL },
+    { "SetThreadpoolThreadMaximum", "pu", NULL },
+    { "SetThreadpoolThreadMinimum", "pu", NULL },
+    { "DisassociateCurrentThreadFromCallback", "p", NULL },
     { "SwitchToThread", "", NULL },
     { "InitializeSRWLock", "p", (void *)k32_InitializeSRWLock32 },
     { "AcquireSRWLockExclusive", "p", (void *)k32_AcquireSRWLockExclusive32 },
@@ -2919,6 +2991,7 @@ static uint8_t *sehnat;         /* the 32-bit helpers */
 #define SN_CXXFH 0x100          /* __CxxFrameHandler3 (cxxfh_thunk) */
 #define SN_THIS0 0x120          /* call [esp+4] with ecx = [esp+8] */
 #define SN_THIS1 0x130          /* the same with one argument, [esp+12] */
+#define SN_TPCALL 0x180         /* a thread pool callback: [esp+4] the block (run32_here) */
 
 uint16_t pe32_sel32;            /* for the signal handler's entry */
 uint8_t pe32_fsgsbase;
@@ -3666,6 +3739,15 @@ static void build_seh32(uint32_t stub)
     };
     memcpy(sehnat + SN_THIS0, t0, sizeof t0);
     memcpy(sehnat + SN_THIS1, t1, sizeof t1);
+    static const uint8_t tp[] = {
+        0x53, 0x56, 0x8b, 0x5c, 0x24, 0x0c,                 /* push ebx; push esi; mov ebx,[esp+12] */
+        0x89, 0xe6,                                         /* mov esi,esp */
+        0xff, 0x73, 0x10, 0xff, 0x73, 0x0c,                 /* push [ebx+16]; push [ebx+12] */
+        0xff, 0x73, 0x08, 0xff, 0x73, 0x04,                 /* push [ebx+8]; push [ebx+4] */
+        0xff, 0x13,                                         /* call [ebx] */
+        0x89, 0xf4, 0x5e, 0x5b, 0xc2, 0x04, 0x00,           /* mov esp,esi; pop esi; pop ebx; ret 4 */
+    };
+    memcpy(sehnat + SN_TPCALL, tp, sizeof tp);
 }
 
 static void seh32_signals(void)
@@ -3839,6 +3921,8 @@ struct thread32 {
     jmp_buf back;           /* ExitThread from 32-bit code: back to thread32_main */
 };
 static __thread struct thread32 *cur_thread32;
+static __thread uint8_t *pool_stk, *pool_tb;    /* this thread's stack for callbacks from outside 32-bit code */
+static __thread void *pool_mem;
 
 /* A thread of winrun's (its handle, its 64-bit TEB) that runs the
  * program's start routine in 32-bit mode on a stack of its own. */
@@ -3862,6 +3946,11 @@ static WINAPI DWORD thread32_main(void *p)
     DWORD code = t->code;
     munmap(stk, stack_reserve);
     h32_free(tbmem);
+    if (pool_tb) {                      /* it ran an APC before its start routine */
+        munmap(pool_stk, stack_reserve);
+        h32_free(pool_mem);
+        pool_tb = NULL;
+    }
     free(t);
     return code;
 }
@@ -3900,6 +3989,416 @@ static uint32_t W crt_beginthread(uint64_t start, uint64_t stack, uint64_t arg)
 {
     uint32_t h = k32_CreateThread32(0, stack, start, arg, 0, 0);
     return h ? h : 0xffffffffu;
+}
+
+/* ---- the thread pool, timer queues and APCs for 32-bit programs ----
+ * winrun's own pool (threadpool.c) runs the callbacks on its 64-bit
+ * worker threads: each worker that runs one of a 32-bit program's gets a
+ * 32-bit stack and thread block of its own (kept for its next callbacks),
+ * and enters 32-bit mode at a trampoline that calls the function with up
+ * to four arguments and returns to ExitThread, which comes back here.
+ * The program's PTP_WORK, PTP_TIMER, PTP_WAIT and wait or timer HANDLE
+ * is a cell below 4 GiB holding winrun's object, freed with it. */
+
+WINAPI BOOL k32_TrySubmitThreadpoolCallback(void *fn, void *ctx, void *env);
+WINAPI BOOL k32_QueueUserWorkItem(void *fn, void *ctx, ULONG flags);
+WINAPI void *k32_CreateThreadpoolWork(void *fn, void *ctx, void *env);
+WINAPI void k32_SubmitThreadpoolWork(void *w);
+WINAPI void k32_WaitForThreadpoolWorkCallbacks(void *w, BOOL cancel);
+WINAPI void k32_CloseThreadpoolWork(void *w);
+WINAPI void *k32_CreateThreadpoolTimer(void *fn, void *ctx, void *env);
+WINAPI void k32_SetThreadpoolTimer(void *t, const int64_t *due, DWORD period, DWORD window);
+WINAPI BOOL k32_SetThreadpoolTimerEx(void *t, const int64_t *due, DWORD period, DWORD window);
+WINAPI BOOL k32_IsThreadpoolTimerSet(void *t);
+WINAPI void k32_WaitForThreadpoolTimerCallbacks(void *t, BOOL cancel);
+WINAPI void k32_CloseThreadpoolTimer(void *t);
+WINAPI void *k32_CreateThreadpoolWait(void *fn, void *ctx, void *env);
+WINAPI void k32_SetThreadpoolWait(void *w, HANDLE h, const int64_t *timeout);
+WINAPI BOOL k32_SetThreadpoolWaitEx(void *w, HANDLE h, const int64_t *timeout, void *reserved);
+WINAPI void k32_WaitForThreadpoolWaitCallbacks(void *w, BOOL cancel);
+WINAPI void k32_CloseThreadpoolWait(void *w);
+WINAPI BOOL k32_RegisterWaitForSingleObject(void **out, HANDLE h, void *fn, void *ctx, ULONG ms, ULONG flags);
+WINAPI BOOL k32_UnregisterWaitEx(void *o, HANDLE done);
+WINAPI BOOL k32_CreateTimerQueueTimer(void **out, HANDLE queue, void *fn, void *ctx, DWORD due, DWORD period,
+                                      ULONG flags);
+WINAPI BOOL k32_ChangeTimerQueueTimer(HANDLE queue, void *t, ULONG due, ULONG period);
+WINAPI BOOL k32_DeleteTimerQueueTimer(HANDLE queue, void *t, HANDLE done);
+WINAPI void k32_SetEventWhenCallbackReturns(void *in, HANDLE ev);
+WINAPI void k32_ReleaseSemaphoreWhenCallbackReturns(void *in, HANDLE s, DWORD n);
+WINAPI void k32_ReleaseMutexWhenCallbackReturns(void *in, HANDLE m);
+WINAPI void k32_LeaveCriticalSectionWhenCallbackReturns(void *in, void *cs);
+WINAPI DWORD k32_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE thread, ULONG_PTR arg);
+WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void *fn, void *arg, BOOL resume);
+void w64_tp_on_free(void *o, void (*fn)(void *ctx));
+
+/* Runs 32-bit fn with n (at most 4) arguments on this thread and returns
+ * its eax.  inst: a callback's instance, whose cell below 4 GiB replaces
+ * args[0]. */
+static uint32_t run32_here(uint32_t fn, const uint32_t *args, int n, void *inst)
+{
+    if (cur_vars && !inst) return call32(fn, args, n);    /* during one of the program's calls */
+    if (!pool_tb) {
+        pool_stk = map_low(0x50000000, stack_reserve);
+        pool_tb = pool_stk ? thread_block(pool_stk, stack_reserve, &pool_mem) : NULL;
+        if (!pool_tb) w64_die("32비트 콜백에 쓸 메모리가 없습니다", "no memory for a 32-bit callback");
+    }
+    uint32_t *blk = (uint32_t *)(pool_stk + stack_reserve - 64);    /* fn, a0..a3, the instance */
+    blk[0] = fn;
+    for (int i = 0; i < 4; i++) blk[1 + i] = i < n ? args[i] : 0;
+    if (inst) {
+        memcpy(blk + 5, &inst, 8);
+        blk[1] = p32a(blk + 5);
+    }
+    uint32_t *top = blk - 4;
+    top[0] = p32a(low + LOW_TEXIT);
+    top[1] = p32a(blk);
+    *(uint32_t *)pool_tb = 0xffffffffu;                 /* an empty SEH chain */
+    uint8_t *vars = pool_tb + TB_VARS;
+    *(uint32_t *)(vars + V_START) = p32a(sehnat + SN_TPCALL);
+    *(uint64_t *)(vars + V_STACK32) = (uint64_t)(uintptr_t)top;
+    *(uint32_t *)(vars + V_CUR) = p32a(top);
+    struct thread32 t = { 0 };
+    struct thread32 *volatile tp = &t;
+    struct thread32 *outer = cur_thread32;
+    uint8_t *outer_vars = cur_vars;
+    int outer_ncb = ncb;
+    cur_thread32 = &t;
+    if (!setjmp(t.back)) enter32(vars);
+    /* back from ExitThread (the trampoline's return, or the callback's own call) */
+    cur_thread32 = outer;
+    cur_vars = outer_vars;
+    ncb = outer_ncb;
+    return tp->code;
+}
+
+struct tp32 {
+    uint64_t obj;           /* winrun's object */
+    uint32_t fn, ctx;       /* the program's callback and its context */
+};
+
+static struct tp32 *tp32_new(uint64_t fn, uint64_t ctx)
+{
+    struct tp32 *c = h32_alloc(sizeof *c, 1);
+    if (!c) {
+        set_error(8);
+        return NULL;
+    }
+    c->fn = (uint32_t)fn;
+    c->ctx = (uint32_t)ctx;
+    return c;
+}
+
+static void tp32_free(void *c) { h32_free(c); }
+
+static void *tp32_obj(uint64_t c) { return (uint32_t)c ? (void *)(uintptr_t)((struct tp32 *)(uintptr_t)(uint32_t)c)->obj : NULL; }
+
+/* the callbacks winrun's pool calls (instance, context = the cell, object) */
+static WINAPI void tp32_simple(void *in, void *ctx)
+{
+    struct tp32 *c = ctx;
+    uint32_t a[2] = { 0, c->ctx };
+    run32_here(c->fn, a, 2, in);
+    h32_free(c);
+}
+
+static WINAPI void tp32_object(void *in, void *ctx, void *obj)
+{
+    struct tp32 *c = ctx;
+    uint32_t a[3] = { 0, c->ctx, p32a(c) };
+    (void)obj;
+    run32_here(c->fn, a, 3, in);
+}
+
+static WINAPI void tp32_wait(void *in, void *ctx, void *obj, ULONG result)
+{
+    struct tp32 *c = ctx;
+    uint32_t a[4] = { 0, c->ctx, p32a(c), (uint32_t)result };
+    (void)obj;
+    run32_here(c->fn, a, 4, in);
+}
+
+static WINAPI DWORD tp32_legacy_work(void *ctx)
+{
+    struct tp32 *c = ctx;
+    uint32_t a[1] = { c->ctx };
+    uint32_t r = run32_here(c->fn, a, 1, NULL);
+    h32_free(c);
+    return r;
+}
+
+static WINAPI void tp32_legacy_wait(void *ctx, BYTE timed_out)
+{
+    struct tp32 *c = ctx;
+    uint32_t a[2] = { c->ctx, timed_out };
+    run32_here(c->fn, a, 2, NULL);
+}
+
+static uint32_t W k32_TrySubmitThreadpoolCallback32(uint64_t fn, uint64_t ctx, uint64_t env)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    (void)env;
+    if (!c) return 0;
+    if (k32_TrySubmitThreadpoolCallback((void *)tp32_simple, c, NULL)) return 1;
+    h32_free(c);
+    return 0;
+}
+
+static uint32_t W k32_QueueUserWorkItem32(uint64_t fn, uint64_t ctx, uint64_t flags)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    if (!c) return 0;
+    if (k32_QueueUserWorkItem((void *)tp32_legacy_work, c, (ULONG)flags)) return 1;
+    h32_free(c);
+    return 0;
+}
+
+/* a work, timer or wait object: its cell is the program's handle */
+static uint32_t tp32_made(struct tp32 *c, void *obj)
+{
+    if (!obj) {
+        h32_free(c);
+        return 0;
+    }
+    c->obj = (uint64_t)(uintptr_t)obj;
+    w64_tp_on_free(obj, tp32_free);
+    return p32a(c);
+}
+
+static uint32_t W k32_CreateThreadpoolWork32(uint64_t fn, uint64_t ctx, uint64_t env)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    (void)env;
+    return c ? tp32_made(c, k32_CreateThreadpoolWork((void *)tp32_object, c, NULL)) : 0;
+}
+
+static uint32_t W k32_SubmitThreadpoolWork32(uint64_t w) { k32_SubmitThreadpoolWork(tp32_obj(w)); return 0; }
+static uint32_t W k32_WaitForThreadpoolWorkCallbacks32(uint64_t w, uint64_t cancel)
+{
+    k32_WaitForThreadpoolWorkCallbacks(tp32_obj(w), (BOOL)(uint32_t)cancel);
+    return 0;
+}
+static uint32_t W k32_CloseThreadpoolWork32(uint64_t w) { k32_CloseThreadpoolWork(tp32_obj(w)); return 0; }
+
+static uint32_t W k32_CreateThreadpoolTimer32(uint64_t fn, uint64_t ctx, uint64_t env)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    (void)env;
+    return c ? tp32_made(c, k32_CreateThreadpoolTimer((void *)tp32_object, c, NULL)) : 0;
+}
+
+static uint32_t W k32_SetThreadpoolTimer32(uint64_t t, uint64_t due, uint64_t period, uint64_t window)
+{
+    k32_SetThreadpoolTimer(tp32_obj(t), (const int64_t *)(uintptr_t)(uint32_t)due, (DWORD)period, (DWORD)window);
+    return 0;
+}
+
+static uint32_t W k32_SetThreadpoolTimerEx32(uint64_t t, uint64_t due, uint64_t period, uint64_t window)
+{
+    return k32_SetThreadpoolTimerEx(tp32_obj(t), (const int64_t *)(uintptr_t)(uint32_t)due, (DWORD)period,
+                                    (DWORD)window);
+}
+
+static uint32_t W k32_IsThreadpoolTimerSet32(uint64_t t) { return k32_IsThreadpoolTimerSet(tp32_obj(t)); }
+static uint32_t W k32_WaitForThreadpoolTimerCallbacks32(uint64_t t, uint64_t cancel)
+{
+    k32_WaitForThreadpoolTimerCallbacks(tp32_obj(t), (BOOL)(uint32_t)cancel);
+    return 0;
+}
+static uint32_t W k32_CloseThreadpoolTimer32(uint64_t t) { k32_CloseThreadpoolTimer(tp32_obj(t)); return 0; }
+
+static uint32_t W k32_CreateThreadpoolWait32(uint64_t fn, uint64_t ctx, uint64_t env)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    (void)env;
+    return c ? tp32_made(c, k32_CreateThreadpoolWait((void *)tp32_wait, c, NULL)) : 0;
+}
+
+static uint32_t W k32_SetThreadpoolWait32(uint64_t w, uint64_t h, uint64_t timeout)
+{
+    k32_SetThreadpoolWait(tp32_obj(w), (uint32_t)h ? h32(h) : NULL, (const int64_t *)(uintptr_t)(uint32_t)timeout);
+    return 0;
+}
+
+static uint32_t W k32_SetThreadpoolWaitEx32(uint64_t w, uint64_t h, uint64_t timeout, uint64_t reserved)
+{
+    (void)reserved;
+    return k32_SetThreadpoolWaitEx(tp32_obj(w), (uint32_t)h ? h32(h) : NULL,
+                                   (const int64_t *)(uintptr_t)(uint32_t)timeout, NULL);
+}
+
+static uint32_t W k32_WaitForThreadpoolWaitCallbacks32(uint64_t w, uint64_t cancel)
+{
+    k32_WaitForThreadpoolWaitCallbacks(tp32_obj(w), (BOOL)(uint32_t)cancel);
+    return 0;
+}
+static uint32_t W k32_CloseThreadpoolWait32(uint64_t w) { k32_CloseThreadpoolWait(tp32_obj(w)); return 0; }
+
+static uint32_t W k32_RegisterWaitForSingleObject32(uint64_t out, uint64_t h, uint64_t fn, uint64_t ctx, uint64_t ms,
+                                                    uint64_t flags)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    void *obj = NULL;
+    if (!c) return 0;
+    if (!k32_RegisterWaitForSingleObject(&obj, h32(h), (void *)tp32_legacy_wait, c, (ULONG)ms, (ULONG)flags)) {
+        h32_free(c);
+        return 0;
+    }
+    *u32(out) = tp32_made(c, obj);
+    return 1;
+}
+
+static uint32_t W k32_UnregisterWaitEx32(uint64_t w, uint64_t done)
+{
+    return k32_UnregisterWaitEx(tp32_obj(w), (uint32_t)done ? h32(done) : NULL);
+}
+static uint32_t W k32_UnregisterWait32(uint64_t w) { return k32_UnregisterWaitEx(tp32_obj(w), NULL); }
+
+static uint32_t W k32_CreateTimerQueueTimer32(uint64_t out, uint64_t queue, uint64_t fn, uint64_t ctx, uint64_t due,
+                                              uint64_t period, uint64_t flags)
+{
+    struct tp32 *c = tp32_new(fn, ctx);
+    void *obj = NULL;
+    if (!c) return 0;
+    if (!k32_CreateTimerQueueTimer(&obj, h32(queue), (void *)tp32_legacy_wait, c, (DWORD)due, (DWORD)period,
+                                   (ULONG)flags)) {
+        h32_free(c);
+        return 0;
+    }
+    *u32(out) = tp32_made(c, obj);
+    return 1;
+}
+
+static uint32_t W k32_ChangeTimerQueueTimer32(uint64_t queue, uint64_t t, uint64_t due, uint64_t period)
+{
+    return k32_ChangeTimerQueueTimer(h32(queue), tp32_obj(t), (ULONG)due, (ULONG)period);
+}
+
+static uint32_t W k32_DeleteTimerQueueTimer32(uint64_t queue, uint64_t t, uint64_t done)
+{
+    return k32_DeleteTimerQueueTimer(h32(queue), tp32_obj(t), (uint32_t)done ? h32(done) : NULL);
+}
+
+/* a callback's instance: its cell holds winrun's (run32_here) */
+static void *inst32(uint64_t in) { return (uint32_t)in ? *(void **)(uintptr_t)(uint32_t)in : NULL; }
+
+static uint32_t W k32_SetEventWhenCallbackReturns32(uint64_t in, uint64_t h)
+{
+    if (inst32(in)) k32_SetEventWhenCallbackReturns(inst32(in), h32(h));
+    return 0;
+}
+
+static uint32_t W k32_ReleaseSemaphoreWhenCallbackReturns32(uint64_t in, uint64_t h, uint64_t n)
+{
+    if (inst32(in)) k32_ReleaseSemaphoreWhenCallbackReturns(inst32(in), h32(h), (DWORD)n);
+    return 0;
+}
+
+static uint32_t W k32_ReleaseMutexWhenCallbackReturns32(uint64_t in, uint64_t h)
+{
+    if (inst32(in)) k32_ReleaseMutexWhenCallbackReturns(inst32(in), h32(h));
+    return 0;
+}
+
+static uint32_t W k32_LeaveCriticalSectionWhenCallbackReturns32(uint64_t in, uint64_t cs)
+{
+    if (inst32(in)) k32_LeaveCriticalSectionWhenCallbackReturns(inst32(in), (void *)(uintptr_t)(uint32_t)cs);
+    return 0;
+}
+
+static uint32_t W k32_CallbackMayRunLong32(uint64_t in) { (void)in; return 1; }
+
+/* An APC's function and argument, both 32-bit, go in its one 64-bit
+ * argument.  It runs during an alertable wait the thread makes from
+ * 32-bit code (call32), or before a suspended thread's start routine. */
+static WINAPI void apc32(ULONG_PTR v)
+{
+    uint32_t a[1] = { (uint32_t)v };
+    run32_here((uint32_t)(v >> 32), a, 1, NULL);
+}
+
+static uint32_t W k32_QueueUserAPC32(uint64_t fn, uint64_t thread, uint64_t arg)
+{
+    if (!(uint32_t)fn) {
+        set_error(87);
+        return 0;
+    }
+    return k32_QueueUserAPC(apc32, h32(thread), (ULONG_PTR)(uint32_t)fn << 32 | (uint32_t)arg);
+}
+
+/* a waitable timer's completion routine (arg, time low, time high) */
+static WINAPI void timer_apc32(void *v, DWORD low, DWORD high)
+{
+    uint64_t x = (uint64_t)(uintptr_t)v;
+    uint32_t a[3] = { (uint32_t)x, low, high };
+    run32_here((uint32_t)(x >> 32), a, 3, NULL);
+}
+
+static uint32_t W k32_SetWaitableTimer32(uint64_t h, uint64_t due, uint64_t period, uint64_t fn, uint64_t arg,
+                                         uint64_t resume)
+{
+    return k32_SetWaitableTimer(h32(h), (const int64_t *)(uintptr_t)(uint32_t)due, (LONG)(int32_t)period,
+                                (uint32_t)fn ? (void *)timer_apc32 : NULL,
+                                (void *)(uintptr_t)((uint64_t)(uint32_t)fn << 32 | (uint32_t)arg),
+                                (BOOL)(uint32_t)resume);
+}
+
+/* ReadFileEx and WriteFileEx: the transfer happens at once, then the
+ * completion routine (error, count, the program's OVERLAPPED) is queued */
+typedef void (WINAPI *completion64)(DWORD err, DWORD n, void *ov);
+void w64_queue_apc_io(completion64 fn, DWORD err, DWORD n, void *ov);
+WINAPI BOOL k32_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *ov);
+WINAPI BOOL k32_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, void *ov);
+
+struct io32 {
+    uint32_t fn, ov;
+};
+
+static WINAPI void io_done32(DWORD err, DWORD n, void *p)
+{
+    struct io32 c = *(struct io32 *)p;
+    free(p);
+    uint32_t a[3] = { err, n, c.ov };
+    run32_here(c.fn, a, 3, NULL);
+}
+
+static uint32_t io_ex32(uint64_t h, uint64_t buf, uint64_t n, uint64_t ov, uint64_t fn, int write)
+{
+    uint32_t *o = u32(ov);
+    if (!o || !(uint32_t)fn) {
+        set_error(87);
+        return 0;
+    }
+    struct { uint64_t internal, internal_high; uint32_t offset, offset_high; uint64_t event; } ov64 =
+        { 0, 0, o[2], o[3], 0 };
+    struct io32 *c = malloc(sizeof *c);
+    if (!c) {
+        set_error(8);
+        return 0;
+    }
+    DWORD got = 0;
+    void *b = (void *)(uintptr_t)(uint32_t)buf;
+    BOOL ok = write ? k32_WriteFile(h32(h), b, (DWORD)n, &got, &ov64) : k32_ReadFile(h32(h), b, (DWORD)n, &got, &ov64);
+    DWORD err = ok ? 0 : w64_teb()->last_error;
+    if (!ok && (write || (err != 109 /* ERROR_BROKEN_PIPE */ && err != 38 /* ERROR_HANDLE_EOF */))) {
+        free(c);
+        return 0;
+    }
+    o[0] = err == 38 ? 0xC0000011u : err ? 0xC000014Bu : 0;     /* STATUS_END_OF_FILE, STATUS_PIPE_BROKEN */
+    o[1] = got;
+    *c = (struct io32){ (uint32_t)fn, (uint32_t)ov };
+    w64_queue_apc_io(io_done32, err, got, c);
+    set_error(0);
+    return 1;
+}
+
+static uint32_t W k32_ReadFileEx32(uint64_t h, uint64_t buf, uint64_t n, uint64_t ov, uint64_t fn)
+{
+    return io_ex32(h, buf, n, ov, fn, 0);
+}
+
+static uint32_t W k32_WriteFileEx32(uint64_t h, uint64_t buf, uint64_t n, uint64_t ov, uint64_t fn)
+{
+    return io_ex32(h, buf, n, ov, fn, 1);
 }
 
 WINAPI DWORD k32_WaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms);
@@ -7409,19 +7908,6 @@ static uint32_t W u32_MsgWaitForMultipleObjectsEx(uint64_t n, uint64_t hs, uint6
     if (c > 64) { set_error(87); return 0xffffffffu; }
     for (uint32_t i = 0; i < c; i++) h[i] = h32(p32(hs)[i]);
     return user32_MsgWaitForMultipleObjectsEx(c, h, (DWORD)ms, (DWORD)mask, (DWORD)flags);
-}
-
-/* A waitable timer's completion routine would be a 32-bit function called
- * as an APC: not yet.  Without one the timer works as it is. */
-static uint32_t W k32_SetWaitableTimer32(uint64_t h, uint64_t due, uint64_t period, uint64_t fn, uint64_t arg,
-                                         uint64_t resume)
-{
-    if ((uint32_t)fn) {
-        set_error(120);                                 /* ERROR_CALL_NOT_IMPLEMENTED */
-        return 0;
-    }
-    return k32_SetWaitableTimer(h32(h), (const int64_t *)(uintptr_t)(uint32_t)due, (LONG)(int32_t)period, NULL, NULL,
-                                (BOOL)(uint32_t)resume);
 }
 
 /* ---- Toolhelp in 32-bit layouts ----

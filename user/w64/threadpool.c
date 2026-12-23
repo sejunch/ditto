@@ -95,6 +95,7 @@ struct tp_object {
     /* timers */
     uint64_t due, period_ns;    /* due 0: not set */
     struct tp_object *tnext;    /* the timer list */
+    void (*dtor)(void *ctx);    /* called as it is freed (w64_tp_on_free) */
 };
 
 static pthread_mutex_t tp_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -112,7 +113,9 @@ typedef void(WINAPI *legacy_wait_cb)(void *, BYTE);
 
 static void obj_unref(struct tp_object *o)          /* tp_lock held */
 {
-    if (!--o->refs) free(o);
+    if (--o->refs) return;
+    if (o->dtor) o->dtor(o->ctx);
+    free(o);
 }
 
 static void after(struct instance *in)
@@ -261,6 +264,13 @@ static struct tp_object *new_object(enum job_kind kind, void *fn, void *ctx)
     o->ctx = ctx;
     o->refs = 1;
     return o;
+}
+
+/* for winrun's 32-bit programs: fn gets the context when the object is
+ * freed, when no callback can run any more */
+void w64_tp_on_free(struct tp_object *o, void (*fn)(void *ctx))
+{
+    if (o) o->dtor = fn;
 }
 
 WINAPI struct tp_object *k32_CreateThreadpoolWork(work_cb fn, void *ctx, void *env)
