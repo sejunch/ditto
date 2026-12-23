@@ -485,6 +485,71 @@ static uint32_t W crt_local_unwind2(uint64_t frame, uint64_t level);
 static uint32_t W crt_local_unwind4(uint64_t cookie, uint64_t frame, uint64_t level);
 static uint32_t W crt_XcptFilter(uint64_t code, uint64_t ep);
 static uint32_t W crt_CxxThrowException32(uint64_t obj, uint64_t ti);
+static uint32_t W u32_acrt_iob_func(uint64_t i);
+static uint32_t W u32_iob_func(void);
+static uint32_t W u32_fopen(uint64_t path, uint64_t mode);
+static uint32_t W u32_wfopen(uint64_t path, uint64_t mode);
+static uint32_t W u32_fclose(uint64_t f);
+static uint32_t W u32_fflush(uint64_t f);
+static uint32_t W u32_fwrite(uint64_t p, uint64_t s, uint64_t n, uint64_t f);
+static uint32_t W u32_fread(uint64_t p, uint64_t s, uint64_t n, uint64_t f);
+static uint32_t W u32_fputs(uint64_t s, uint64_t f);
+static uint32_t W u32_fgets(uint64_t buf, uint64_t n, uint64_t f);
+static uint32_t W u32_fputc(uint64_t ch, uint64_t f);
+static uint32_t W u32_fgetc(uint64_t f);
+static uint32_t W u32_feof(uint64_t f);
+static uint32_t W u32_ferror(uint64_t f);
+static uint32_t W u32_fseek(uint64_t f, uint64_t off, uint64_t wh);
+static uint32_t W u32_ftell(uint64_t f);
+static uint32_t W u32_common_vfprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_common_vfwprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_common_vsprintf(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_common_vsprintf_s(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_common_vsnprintf_s(uint64_t opts, uint64_t buf, uint64_t n, uint64_t count, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_common_vswprintf_s(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_common_vswprintf(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va);
+static uint32_t W u32_printf(uint64_t args);
+static uint32_t W u32_wprintf(uint64_t args);
+static uint32_t W u32_fprintf(uint64_t args);
+static uint32_t W u32_fwprintf(uint64_t args);
+static uint32_t W u32_sprintf(uint64_t args);
+static uint32_t W u32_snprintf_ms(uint64_t args);
+static uint32_t W u32_snprintf(uint64_t args);
+static uint32_t W u32_swprintf(uint64_t args);
+static uint32_t W u32_vfprintf(uint64_t f, uint64_t fmt, uint64_t va);
+static uint32_t W u32_vprintf(uint64_t fmt, uint64_t va);
+static uint32_t W u32_vsprintf(uint64_t buf, uint64_t fmt, uint64_t va);
+static uint32_t W u32_vsnprintf_ms(uint64_t buf, uint64_t n, uint64_t fmt, uint64_t va);
+static uint32_t W u32_vsnprintf(uint64_t buf, uint64_t n, uint64_t fmt, uint64_t va);
+static uint32_t W u32_vsnwprintf(uint64_t buf, uint64_t n, uint64_t fmt, uint64_t va);
+static uint32_t W u32_configure_argv(uint64_t mode);
+static uint32_t W u32_p_argc(void);
+static uint32_t W u32_p_argv(void);
+static uint32_t W u32_p_wargv(void);
+static uint32_t W u32_p_environ(void);
+static uint32_t W u32_p_wenviron(void);
+static uint32_t W u32_initial_env(void);
+static uint32_t W u32_initial_wenv(void);
+static uint32_t W u32_getenv(uint64_t name);
+static uint32_t W u32_wgetenv(uint64_t name);
+static uint32_t W u32_initialize_onexit_table(uint64_t t);
+static uint32_t W u32_register_onexit_function(uint64_t t, uint64_t fn);
+static uint32_t W u32_execute_onexit_table(uint64_t t);
+static uint32_t W u32_atexit(uint64_t fn);
+static uint32_t W u32_onexit(uint64_t fn);
+static uint32_t W u32_cexit(void);
+static uint32_t W u32_exit(uint64_t code);
+static uint32_t W u32_errno(void);
+static uint32_t W u32_controlfp_s(uint64_t cur, uint64_t v, uint64_t mask);
+static uint32_t W u32_seh_filter_exe(uint64_t code, uint64_t ep);
+static uint32_t W u32_zero(void);
+static uint32_t W u32_invalid_parameter_noreturn(void);
+static uint32_t W u32_purecall(void);
+static uint32_t W u32_std_terminate(void);
+static uint32_t W u32_std_exception_copy(uint64_t src, uint64_t dst);
+static uint32_t W u32_std_exception_destroy(uint64_t p);
+static uint32_t W u32_current_exception(void);
+static uint32_t W u32_current_exception_context(void);
 static uint32_t W k32_VirtualAllocEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type, uint64_t prot);
 static uint32_t W k32_VirtualFreeEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type);
 static uint32_t W k32_VirtualProtectEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t prot, uint64_t old);
@@ -550,6 +615,114 @@ static uint32_t W a32_SetSecurityDescriptorSacl(uint64_t sd, uint64_t present, u
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
+    /* the UCRT and vcruntime140 for 32-bit programs (see u32_common_vfprintf);
+     * first here, so they are found before the plain entries below */
+    { "__acrt_iob_func", "u", (void *)u32_acrt_iob_func },
+    { "__iob_func", "", (void *)u32_iob_func },
+    { "__p__iob", "", (void *)u32_iob_func },
+    { "fopen", "pp", (void *)u32_fopen },
+    { "_wfopen", "pp", (void *)u32_wfopen },
+    { "fclose", "p", (void *)u32_fclose },
+    { "fflush", "p", (void *)u32_fflush },
+    { "fwrite", "puup", (void *)u32_fwrite },
+    { "fread", "puup", (void *)u32_fread },
+    { "fputs", "pp", (void *)u32_fputs },
+    { "fgets", "pip", (void *)u32_fgets },
+    { "fputc", "ip", (void *)u32_fputc },
+    { "putc", "ip", (void *)u32_fputc },
+    { "fgetc", "p", (void *)u32_fgetc },
+    { "getc", "p", (void *)u32_fgetc },
+    { "feof", "p", (void *)u32_feof },
+    { "ferror", "p", (void *)u32_ferror },
+    { "fseek", "pip", (void *)u32_fseek },
+    { "ftell", "p", (void *)u32_ftell },
+    { "__stdio_common_vfprintf", "qpppp", (void *)u32_common_vfprintf },
+    { "__stdio_common_vfprintf_s", "qpppp", (void *)u32_common_vfprintf },
+    { "__stdio_common_vfprintf_p", "qpppp", (void *)u32_common_vfprintf },
+    { "__stdio_common_vfwprintf", "qpppp", (void *)u32_common_vfwprintf },
+    { "__stdio_common_vfwprintf_s", "qpppp", (void *)u32_common_vfwprintf },
+    { "__stdio_common_vsprintf", "qpuppp", (void *)u32_common_vsprintf },
+    { "__stdio_common_vsprintf_p", "qpuppp", (void *)u32_common_vsprintf },
+    { "__stdio_common_vsprintf_s", "qpuppp", (void *)u32_common_vsprintf_s },
+    { "__stdio_common_vsnprintf_s", "qpuuppp", (void *)u32_common_vsnprintf_s },
+    { "__stdio_common_vswprintf", "qpuppp", (void *)u32_common_vswprintf },
+    { "__stdio_common_vswprintf_s", "qpuppp", (void *)u32_common_vswprintf_s },
+    { "printf", "V", (void *)u32_printf },
+    { "wprintf", "V", (void *)u32_wprintf },
+    { "fprintf", "V", (void *)u32_fprintf },
+    { "fwprintf", "V", (void *)u32_fwprintf },
+    { "sprintf", "V", (void *)u32_sprintf },
+    { "_snprintf", "V", (void *)u32_snprintf_ms },
+    { "snprintf", "V", (void *)u32_snprintf },
+    { "swprintf", "V", (void *)u32_swprintf },
+    { "_snwprintf", "V", (void *)u32_swprintf },
+    { "vfprintf", "ppp", (void *)u32_vfprintf },
+    { "vprintf", "pp", (void *)u32_vprintf },
+    { "vsprintf", "ppp", (void *)u32_vsprintf },
+    { "_vsnprintf", "pupp", (void *)u32_vsnprintf_ms },
+    { "vsnprintf", "pupp", (void *)u32_vsnprintf },
+    { "_vsnwprintf", "pupp", (void *)u32_vsnwprintf },
+    { "_configure_narrow_argv", "u", (void *)u32_configure_argv },
+    { "_configure_wide_argv", "u", (void *)u32_configure_argv },
+    { "_initialize_narrow_environment", "", (void *)u32_zero },
+    { "_initialize_wide_environment", "", (void *)u32_zero },
+    { "__p___argc", "", (void *)u32_p_argc },
+    { "__p___argv", "", (void *)u32_p_argv },
+    { "__p___wargv", "", (void *)u32_p_wargv },
+    { "__p__environ", "", (void *)u32_p_environ },
+    { "__p__wenviron", "", (void *)u32_p_wenviron },
+    { "_get_initial_narrow_environment", "", (void *)u32_initial_env },
+    { "_get_initial_wide_environment", "", (void *)u32_initial_wenv },
+    { "_set_app_type", "u", (void *)u32_zero },
+    { "_set_fmode", "i", (void *)u32_zero },
+    { "_configthreadlocale", "i", (void *)u32_zero },
+    { "_set_new_mode", "i", (void *)u32_zero },
+    { "_query_new_mode", "", (void *)u32_zero },
+    { "_initialize_onexit_table", "p", (void *)u32_initialize_onexit_table },
+    { "_register_onexit_function", "pp", (void *)u32_register_onexit_function },
+    { "_execute_onexit_table", "p", (void *)u32_execute_onexit_table },
+    { "_crt_atexit", "p", (void *)u32_atexit },
+    { "atexit", "p", (void *)u32_atexit },
+    { "_onexit", "p", (void *)u32_onexit },
+    { "_crt_at_quick_exit", "p", (void *)u32_zero },
+    { "_register_thread_local_exe_atexit_callback", "p", (void *)u32_zero },
+    { "_cexit", "", (void *)u32_cexit },
+    { "_c_exit", "", (void *)u32_zero },
+    { "exit", "i", (void *)u32_exit },
+    { "_errno", "", (void *)u32_errno },
+    { "_controlfp_s", "puu", (void *)u32_controlfp_s },
+    { "_seh_filter_exe", "up", (void *)u32_seh_filter_exe },
+    { "_seh_filter_dll", "up", (void *)u32_seh_filter_exe },
+    { "_invalid_parameter_noinfo", "", (void *)u32_zero },
+    { "_invalid_parameter_noinfo_noreturn", "", (void *)u32_invalid_parameter_noreturn },
+    { "_purecall", "", (void *)u32_purecall },
+    { "__std_terminate", "", (void *)u32_std_terminate },
+    { "terminate", "", (void *)u32_std_terminate },
+    { "?terminate@@YAXXZ", "", (void *)u32_std_terminate },
+    { "__std_type_info_destroy_list", "p", (void *)u32_zero },
+    { "__std_exception_copy", "pp", (void *)u32_std_exception_copy },
+    { "__std_exception_destroy", "p", (void *)u32_std_exception_destroy },
+    { "__current_exception", "", (void *)u32_current_exception },
+    { "__current_exception_context", "", (void *)u32_current_exception_context },
+    { "getenv", "p", (void *)u32_getenv },
+    { "_wgetenv", "p", (void *)u32_wgetenv },
+    { "remove", "p", NULL },
+    { "_unlink", "p", NULL },
+    { "rename", "pp", NULL },
+    { "strtol", "poi", NULL },
+    { "strtoul", "poi", NULL },
+    { "wcstol", "poi", NULL },
+    { "wcstoul", "poi", NULL },
+    { "_strtoi64", "poi", NULL },
+    { "_strtoui64", "poi", NULL },
+    { "strncat", "ppu", NULL },
+    { "_strdup", "p", (void *)crt_strdup },
+    { "isalpha", "i", NULL }, { "isdigit", "i", NULL }, { "isspace", "i", NULL }, { "isalnum", "i", NULL },
+    { "isupper", "i", NULL }, { "islower", "i", NULL }, { "isxdigit", "i", NULL }, { "iswspace", "u", NULL },
+    { "iswalpha", "u", NULL }, { "iswdigit", "u", NULL },
+    { "_wcsdup", "p", (void *)crt_wcsdup },
+    { "_strnicmp", "ppu", NULL }, { "_wcsnicmp", "ppu", NULL }, { "wcsncat", "ppu", NULL },
+    { "abs", "i", NULL }, { "labs", "i", NULL },
     { "IsOS", "u", (void *)sw32_IsOS },
     { "RegOpenKeyExW", "hpuuo", NULL },
     { "RegOpenKeyExA", "hpuuo", NULL },
@@ -4395,6 +4568,569 @@ static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, 
 }
 
 static uint32_t W stop_here(void) { return 0; }        /* never called: no signature, so the call stops first */
+
+static void *u32p(uint64_t a) { return (void *)(uintptr_t)(uint32_t)a; }
+
+struct crt_file;
+
+/* ---- the C runtime of 32-bit programs: the UCRT and vcruntime140 ----
+ * A Visual C++ 2015 and later program imports the C runtime from the
+ * api-ms-win-crt-* DLLs (ucrtbase) and vcruntime140.dll.  Its startup
+ * code (linked into the program) calls _configure_narrow_argv,
+ * __p___argc and the like, and _initialize_onexit_table and
+ * _register_onexit_function for its atexit list; printf and its kin all
+ * go through __stdio_common_vfprintf and friends, with the arguments as
+ * a 32-bit va_list.  Those are here: the arguments are widened to what
+ * winrun's 64-bit formatter reads (each one 8 bytes; a double stays a
+ * double, an int is sign- or zero-extended by its conversion), and FILE
+ * pointers are 32-bit stand-ins for winrun's own FILEs.  Functions that
+ * take and return plain values and pointers go to winrun's 64-bit ones
+ * by their signatures. */
+
+WINAPI int crt___stdio_common_vfprintf(uint64_t opts, struct crt_file *f, const char *fmt, void *locale, char *ap);
+WINAPI int crt___stdio_common_vfwprintf(uint64_t opts, struct crt_file *f, const WCHAR *fmt, void *locale, char *ap);
+WINAPI int crt___stdio_common_vsprintf(uint64_t opts, char *buf, size_t n, const char *fmt, void *locale, char *ap);
+WINAPI int crt___stdio_common_vsprintf_s(uint64_t opts, char *buf, size_t n, const char *fmt, void *locale, char *ap);
+WINAPI int crt___stdio_common_vsnprintf_s(uint64_t opts, char *buf, size_t n, size_t count, const char *fmt,
+                                          void *locale, char *ap);
+WINAPI int crt___stdio_common_vswprintf(uint64_t opts, WCHAR *buf, size_t n, const WCHAR *fmt, void *locale, char *ap);
+WINAPI int crt___stdio_common_vswprintf_s(uint64_t opts, WCHAR *buf, size_t n, const WCHAR *fmt, void *locale,
+                                          char *ap);
+WINAPI int crt_vfprintf(struct crt_file *f, const char *fmt, char *ap);
+WINAPI int crt_vfwprintf(struct crt_file *f, const WCHAR *fmt, char *ap);
+WINAPI int crt_vsprintf(char *buf, const char *fmt, char *ap);
+WINAPI int crt__vsnprintf(char *buf, size_t n, const char *fmt, char *ap);
+WINAPI int crt_vsnprintf(char *buf, size_t n, const char *fmt, char *ap);
+WINAPI int crt__vsnwprintf(WCHAR *buf, size_t n, const WCHAR *fmt, char *ap);
+WINAPI int crt_vswprintf(WCHAR *buf, const WCHAR *fmt, char *ap);
+WINAPI struct crt_file *crt_fopen(const char *path, const char *mode);
+WINAPI struct crt_file *crt__wfopen(const WCHAR *path, const WCHAR *mode);
+WINAPI int crt_fclose(struct crt_file *f);
+WINAPI int crt_fflush(struct crt_file *f);
+WINAPI size_t crt_fwrite(const void *p, size_t size, size_t n, struct crt_file *f);
+WINAPI size_t crt_fread(void *p, size_t size, size_t n, struct crt_file *f);
+WINAPI int crt_fputs(const char *s, struct crt_file *f);
+WINAPI char *crt_fgets(char *buf, int n, struct crt_file *f);
+WINAPI int crt_fputc(int c, struct crt_file *f);
+WINAPI int crt_fgetc(struct crt_file *f);
+WINAPI int crt_feof(struct crt_file *f);
+WINAPI int crt_ferror(struct crt_file *f);
+WINAPI int crt_fseek(struct crt_file *f, long off, int whence);
+WINAPI long crt_ftell(struct crt_file *f);
+WINAPI int *crt__errno(void);
+struct crt_file *crt_stdstream(int i);
+
+/* ---- FILE ---- */
+
+#define NF32 64
+static uint8_t *iob32;                  /* NF32 stand-ins of 32 bytes: msvcrt's _iob, stdin first */
+static struct crt_file *files64[NF32];
+static pthread_mutex_t files32_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void files32_init(void)
+{
+    if (iob32) return;
+    iob32 = h32_alloc(NF32 * 32, 1);
+    for (int i = 0; i < 3; i++) files64[i] = crt_stdstream(i);
+}
+
+static struct crt_file *file64(uint64_t f)
+{
+    pthread_mutex_lock(&files32_lock);
+    files32_init();
+    struct crt_file *r = NULL;
+    uint32_t a = (uint32_t)f, base = p32a(iob32);
+    if (iob32 && a >= base && a < base + NF32 * 32 && !((a - base) % 32)) r = files64[(a - base) / 32];
+    pthread_mutex_unlock(&files32_lock);
+    return r;
+}
+
+static uint32_t file32(struct crt_file *f)
+{
+    if (!f) return 0;
+    pthread_mutex_lock(&files32_lock);
+    files32_init();
+    uint32_t r = 0;
+    for (int i = 3; i < NF32 && !r; i++) {
+        if (!files64[i]) {
+            files64[i] = f;
+            r = p32a(iob32 + 32 * i);
+        }
+    }
+    pthread_mutex_unlock(&files32_lock);
+    if (!r) crt_fclose(f);
+    return r;
+}
+
+static uint32_t W u32_acrt_iob_func(uint64_t i)
+{
+    pthread_mutex_lock(&files32_lock);
+    files32_init();
+    pthread_mutex_unlock(&files32_lock);
+    return i < 3 ? p32a(iob32 + 32 * i) : 0;
+}
+
+static uint32_t W u32_iob_func(void) { return u32_acrt_iob_func(0); }
+static uint32_t W u32_fopen(uint64_t path, uint64_t mode) { return file32(crt_fopen(u32p(path), u32p(mode))); }
+static uint32_t W u32_wfopen(uint64_t path, uint64_t mode)
+{
+    return file32(crt__wfopen((const WCHAR *)u32p(path), (const WCHAR *)u32p(mode)));
+}
+
+static uint32_t W u32_fclose(uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    if (!c) return (uint32_t)-1;
+    pthread_mutex_lock(&files32_lock);
+    files64[((uint32_t)f - p32a(iob32)) / 32] = NULL;
+    pthread_mutex_unlock(&files32_lock);
+    return (uint32_t)crt_fclose(c);
+}
+
+static uint32_t W u32_fflush(uint64_t f) { return (uint32_t)crt_fflush((uint32_t)f ? file64(f) : NULL); }
+static uint32_t W u32_fwrite(uint64_t p, uint64_t s, uint64_t n, uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    return c ? (uint32_t)crt_fwrite(u32p(p), (uint32_t)s, (uint32_t)n, c) : 0;
+}
+static uint32_t W u32_fread(uint64_t p, uint64_t s, uint64_t n, uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    return c ? (uint32_t)crt_fread(u32p(p), (uint32_t)s, (uint32_t)n, c) : 0;
+}
+static uint32_t W u32_fputs(uint64_t s, uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    return c ? (uint32_t)crt_fputs(u32p(s), c) : (uint32_t)-1;
+}
+static uint32_t W u32_fgets(uint64_t buf, uint64_t n, uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    return c && crt_fgets(u32p(buf), (int)n, c) ? (uint32_t)buf : 0;
+}
+static uint32_t W u32_fputc(uint64_t ch, uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    return c ? (uint32_t)crt_fputc((int)ch, c) : (uint32_t)-1;
+}
+static uint32_t W u32_fgetc(uint64_t f)
+{
+    struct crt_file *c = file64(f);
+    return c ? (uint32_t)crt_fgetc(c) : (uint32_t)-1;
+}
+static uint32_t W u32_feof(uint64_t f) { struct crt_file *c = file64(f); return c ? (uint32_t)crt_feof(c) : 1; }
+static uint32_t W u32_ferror(uint64_t f) { struct crt_file *c = file64(f); return c ? (uint32_t)crt_ferror(c) : 1; }
+static uint32_t W u32_fseek(uint64_t f, uint64_t off, uint64_t wh)
+{
+    struct crt_file *c = file64(f);
+    return c ? (uint32_t)crt_fseek(c, (long)(int32_t)off, (int)wh) : (uint32_t)-1;
+}
+static uint32_t W u32_ftell(uint64_t f) { struct crt_file *c = file64(f); return c ? (uint32_t)crt_ftell(c) : (uint32_t)-1; }
+
+/* ---- printf: the 32-bit arguments, widened ---- */
+
+/* The arguments `fmt` reads from the 32-bit va_list ap, as winrun's
+ * formatter reads them (8 bytes each). */
+static void widen32(const void *fmt, int wide, const uint32_t *ap, uint64_t *out, int max)
+{
+    int n = 0;
+#define FC(i) (wide ? ((const WCHAR *)fmt)[i] : (WCHAR)((const unsigned char *)fmt)[i])
+    for (int i = 0; fmt && FC(i) && n < max; i++) {
+        if (FC(i) != '%') continue;
+        i++;
+        if (FC(i) == '%') continue;
+        while (FC(i) && strchr("-+ #0'", (char)FC(i)) && FC(i) < 128) i++;      /* flags */
+        if (FC(i) == '*') {
+            out[n++] = (uint64_t)(int64_t)(int32_t)*ap++;
+            i++;
+        } else
+            while (FC(i) >= '0' && FC(i) <= '9') i++;
+        if (FC(i) == '.') {
+            i++;
+            if (FC(i) == '*') {
+                out[n++] = (uint64_t)(int64_t)(int32_t)*ap++;
+                i++;
+            } else
+                while (FC(i) >= '0' && FC(i) <= '9') i++;
+        }
+        int big = 0;                    /* an 8-byte integer: ll, I64, j */
+        for (;; i++) {
+            WCHAR c = FC(i);
+            if (c == 'l' && FC(i + 1) == 'l') big = 1, i++;
+            else if (c == 'I' && FC(i + 1) == '6' && FC(i + 2) == '4') big = 1, i += 2;
+            else if (c == 'I' && FC(i + 1) == '3' && FC(i + 2) == '2') i += 2;
+            else if (c == 'j') big = 1;
+            else if (c == 'h' || c == 'l' || c == 'L' || c == 'w' || c == 'z' || c == 't' || c == 'I' || c == 'N' ||
+                     c == 'F')
+                ;
+            else break;
+        }
+        WCHAR c = FC(i);
+        if (!c) break;
+        if (c == 'f' || c == 'F' || c == 'e' || c == 'E' || c == 'g' || c == 'G' || c == 'a' || c == 'A') {
+            memcpy(&out[n++], ap, 8);   /* a double: two slots */
+            ap += 2;
+        } else if (big) {
+            out[n++] = ap[0] | (uint64_t)ap[1] << 32;
+            ap += 2;
+        } else if (c == 'd' || c == 'i') {
+            out[n++] = (uint64_t)(int64_t)(int32_t)*ap++;
+        } else {
+            out[n++] = *ap++;           /* unsigned, a character, a pointer (%s, %p, %n) */
+        }
+    }
+#undef FC
+    while (n < max) out[n++] = 0;
+}
+
+#define WIDEN(fmt, wide, va) uint64_t wa[64]; widen32(u32p(fmt), wide, (const uint32_t *)u32p(va), wa, 64)
+
+static uint32_t W u32_common_vfprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va)
+{
+    struct crt_file *c = file64(f);
+    if (!c) return (uint32_t)-1;
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt___stdio_common_vfprintf(opts, c, u32p(fmt), NULL, (char *)wa);
+}
+static uint32_t W u32_common_vfwprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va)
+{
+    struct crt_file *c = file64(f);
+    if (!c) return (uint32_t)-1;
+    WIDEN(fmt, 1, va);
+    return (uint32_t)crt___stdio_common_vfwprintf(opts, c, (const WCHAR *)u32p(fmt), NULL, (char *)wa);
+}
+static uint32_t W u32_common_vsprintf(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    size_t cap = (uint32_t)n == 0xffffffffu ? (size_t)-1 : (uint32_t)n;
+    return (uint32_t)crt___stdio_common_vsprintf(opts, u32p(buf), cap, u32p(fmt), NULL, (char *)wa);
+}
+static uint32_t W u32_common_vsprintf_s(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc,
+                                        uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt___stdio_common_vsprintf_s(opts, u32p(buf), (uint32_t)n, u32p(fmt), NULL, (char *)wa);
+}
+static uint32_t W u32_common_vsnprintf_s(uint64_t opts, uint64_t buf, uint64_t n, uint64_t count, uint64_t fmt,
+                                         uint64_t loc, uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    size_t cnt = (uint32_t)count == 0xffffffffu ? (size_t)-1 : (uint32_t)count;
+    return (uint32_t)crt___stdio_common_vsnprintf_s(opts, u32p(buf), (uint32_t)n, cnt, u32p(fmt), NULL, (char *)wa);
+}
+static uint32_t W u32_common_vswprintf(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va)
+{
+    WIDEN(fmt, 1, va);
+    size_t cap = (uint32_t)n == 0xffffffffu ? (size_t)-1 : (uint32_t)n;
+    return (uint32_t)crt___stdio_common_vswprintf(opts, (WCHAR *)u32p(buf), cap, (const WCHAR *)u32p(fmt), NULL,
+                                                  (char *)wa);
+}
+static uint32_t W u32_common_vswprintf_s(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc,
+                                         uint64_t va)
+{
+    WIDEN(fmt, 1, va);
+    return (uint32_t)crt___stdio_common_vswprintf_s(opts, (WCHAR *)u32p(buf), (uint32_t)n, (const WCHAR *)u32p(fmt),
+                                                    NULL, (char *)wa);
+}
+
+/* msvcrt's: printf(fmt, ...) and the v forms (cdecl varargs: the argument list itself) */
+static uint32_t W u32_printf(uint64_t args)
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    WIDEN(a[0], 0, args + 4);
+    return (uint32_t)crt_vfprintf(crt_stdstream(1), u32p(a[0]), (char *)wa);
+}
+static uint32_t W u32_wprintf(uint64_t args)
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    WIDEN(a[0], 1, args + 4);
+    return (uint32_t)crt_vfwprintf(crt_stdstream(1), (const WCHAR *)u32p(a[0]), (char *)wa);
+}
+static uint32_t W u32_fprintf(uint64_t args)
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    struct crt_file *c = file64(a[0]);
+    if (!c) return (uint32_t)-1;
+    WIDEN(a[1], 0, args + 8);
+    return (uint32_t)crt_vfprintf(c, u32p(a[1]), (char *)wa);
+}
+static uint32_t W u32_fwprintf(uint64_t args)
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    struct crt_file *c = file64(a[0]);
+    if (!c) return (uint32_t)-1;
+    WIDEN(a[1], 1, args + 8);
+    return (uint32_t)crt_vfwprintf(c, (const WCHAR *)u32p(a[1]), (char *)wa);
+}
+static uint32_t W u32_sprintf(uint64_t args)
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    WIDEN(a[1], 0, args + 8);
+    return (uint32_t)crt_vsprintf(u32p(a[0]), u32p(a[1]), (char *)wa);
+}
+static uint32_t W u32_snprintf_ms(uint64_t args)       /* _snprintf: no NUL when it fills the buffer */
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    WIDEN(a[2], 0, args + 12);
+    return (uint32_t)crt__vsnprintf(u32p(a[0]), a[1], u32p(a[2]), (char *)wa);
+}
+static uint32_t W u32_snprintf(uint64_t args)
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    WIDEN(a[2], 0, args + 12);
+    return (uint32_t)crt_vsnprintf(u32p(a[0]), a[1], u32p(a[2]), (char *)wa);
+}
+static uint32_t W u32_swprintf(uint64_t args)          /* swprintf(buf, n, fmt, ...), as in msvcrt since 2005 */
+{
+    const uint32_t *a = (const uint32_t *)u32p(args);
+    WIDEN(a[2], 1, args + 12);
+    return (uint32_t)crt__vsnwprintf((WCHAR *)u32p(a[0]), a[1], (const WCHAR *)u32p(a[2]), (char *)wa);
+}
+static uint32_t W u32_vfprintf(uint64_t f, uint64_t fmt, uint64_t va)
+{
+    struct crt_file *c = file64(f);
+    if (!c) return (uint32_t)-1;
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt_vfprintf(c, u32p(fmt), (char *)wa);
+}
+static uint32_t W u32_vprintf(uint64_t fmt, uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt_vfprintf(crt_stdstream(1), u32p(fmt), (char *)wa);
+}
+static uint32_t W u32_vsprintf(uint64_t buf, uint64_t fmt, uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt_vsprintf(u32p(buf), u32p(fmt), (char *)wa);
+}
+static uint32_t W u32_vsnprintf_ms(uint64_t buf, uint64_t n, uint64_t fmt, uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt__vsnprintf(u32p(buf), (uint32_t)n, u32p(fmt), (char *)wa);
+}
+static uint32_t W u32_vsnprintf(uint64_t buf, uint64_t n, uint64_t fmt, uint64_t va)
+{
+    WIDEN(fmt, 0, va);
+    return (uint32_t)crt_vsnprintf(u32p(buf), (uint32_t)n, u32p(fmt), (char *)wa);
+}
+static uint32_t W u32_vsnwprintf(uint64_t buf, uint64_t n, uint64_t fmt, uint64_t va)
+{
+    WIDEN(fmt, 1, va);
+    return (uint32_t)crt__vsnwprintf((WCHAR *)u32p(buf), (uint32_t)n, (const WCHAR *)u32p(fmt), (char *)wa);
+}
+
+/* ---- the start and the end ---- */
+
+static uint32_t *argc32, *argv32, *wargv32, *env32, *wenv32;   /* cells: a value, or a 32-bit array */
+
+static void args32_init(void)
+{
+    if (argc32) return;
+    extern char **environ;
+    int ne = 0;
+    while (environ[ne]) ne++;
+    uint32_t *cells = h32_alloc(32, 1);
+    if (!cells) return;
+    cells[0] = (uint32_t)g_argc;
+    cells[1] = p32a(strings32(g_argv, g_argc, 0));
+    cells[2] = p32a(strings32(g_argv, g_argc, 1));
+    cells[3] = p32a(strings32(environ, ne, 0));
+    cells[4] = p32a(strings32(environ, ne, 1));
+    argv32 = &cells[1], wargv32 = &cells[2], env32 = &cells[3], wenv32 = &cells[4];
+    argc32 = &cells[0];
+}
+
+static pthread_mutex_t args32_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *arg_cell(int which)
+{
+    pthread_mutex_lock(&args32_lock);
+    args32_init();
+    pthread_mutex_unlock(&args32_lock);
+    uint32_t *c[] = { argc32, argv32, wargv32, env32, wenv32 };
+    return c[which];
+}
+
+static uint32_t W u32_configure_argv(uint64_t mode) { return arg_cell(0) ? 0 : 12; }   /* ENOMEM */
+static uint32_t W u32_p_argc(void) { return p32a(arg_cell(0)); }
+static uint32_t W u32_p_argv(void) { return p32a(arg_cell(1)); }
+static uint32_t W u32_p_wargv(void) { return p32a(arg_cell(2)); }
+static uint32_t W u32_p_environ(void) { return p32a(arg_cell(3)); }
+static uint32_t W u32_p_wenviron(void) { return p32a(arg_cell(4)); }
+static uint32_t W u32_initial_env(void) { return *arg_cell(3); }
+static uint32_t W u32_initial_wenv(void) { return *arg_cell(4); }
+
+/* getenv: in the environment the program started with (the C runtime's own copy) */
+static uint32_t W u32_getenv(uint64_t name)
+{
+    const char *n = u32p(name);
+    size_t len = n ? strlen(n) : 0;
+    const uint32_t *env = (const uint32_t *)u32p(*arg_cell(3));
+    for (int i = 0; len && env && env[i]; i++) {
+        const char *e = u32p(env[i]);
+        if (!strncasecmp(e, n, len) && e[len] == '=') return env[i] + (uint32_t)len + 1;
+    }
+    return 0;
+}
+
+static uint32_t W u32_wgetenv(uint64_t name)
+{
+    const WCHAR *n = (const WCHAR *)u32p(name);
+    size_t len = n ? wlen(n) : 0;
+    const uint32_t *env = (const uint32_t *)u32p(*arg_cell(4));
+    for (int i = 0; len && env && env[i]; i++) {
+        const WCHAR *e = (const WCHAR *)u32p(env[i]);
+        size_t k = 0;
+        while (k < len && e[k] && wupper(e[k]) == wupper(n[k])) k++;
+        if (k == len && e[len] == '=') return env[i] + 2 * ((uint32_t)len + 1);
+    }
+    return 0;
+}
+
+
+/* atexit and the onexit tables ({first, last, end}: 32-bit pointers) */
+static uint32_t atexit32[3];
+static pthread_mutex_t atexit32_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t W u32_initialize_onexit_table(uint64_t t)
+{
+    if (!(uint32_t)t) return (uint32_t)-1;
+    memset(u32p(t), 0, 12);
+    return 0;
+}
+
+static uint32_t onexit_add(uint32_t *t, uint32_t fn)
+{
+    uint32_t n = t[0] ? (t[1] - t[0]) / 4 : 0, cap = t[0] ? (t[2] - t[0]) / 4 : 0;
+    if (n == cap) {
+        uint32_t ncap = cap ? cap * 2 : 32;
+        uint32_t *a = h32_alloc(ncap * 4, 1);
+        if (!a) return (uint32_t)-1;
+        if (n) memcpy(a, u32p(t[0]), n * 4);
+        t[0] = p32a(a);
+        t[2] = t[0] + ncap * 4;
+    }
+    *(uint32_t *)u32p(t[0] + n * 4) = fn;
+    t[1] = t[0] + (n + 1) * 4;
+    return 0;
+}
+
+static uint32_t W u32_register_onexit_function(uint64_t t, uint64_t fn)
+{
+    pthread_mutex_lock(&atexit32_lock);
+    uint32_t r = (uint32_t)t ? onexit_add((uint32_t *)u32p(t), (uint32_t)fn) : (uint32_t)-1;
+    pthread_mutex_unlock(&atexit32_lock);
+    return r;
+}
+
+/* the functions, last registered first; the table is empty after */
+static void onexit_run(uint32_t *t)
+{
+    for (;;) {
+        pthread_mutex_lock(&atexit32_lock);
+        uint32_t fn = 0;
+        if (t[0] && t[1] > t[0]) {
+            t[1] -= 4;
+            fn = *(uint32_t *)u32p(t[1]);
+        }
+        pthread_mutex_unlock(&atexit32_lock);
+        if (!fn) break;
+        call32(fn, NULL, 0);
+    }
+}
+
+static uint32_t W u32_execute_onexit_table(uint64_t t)
+{
+    if ((uint32_t)t) onexit_run((uint32_t *)u32p(t));
+    return 0;
+}
+
+static uint32_t W u32_atexit(uint64_t fn)
+{
+    pthread_mutex_lock(&atexit32_lock);
+    uint32_t r = onexit_add(atexit32, (uint32_t)fn);
+    pthread_mutex_unlock(&atexit32_lock);
+    return r;
+}
+
+static uint32_t W u32_onexit(uint64_t fn) { return u32_atexit(fn) ? 0 : (uint32_t)fn; }
+
+static uint32_t W u32_cexit(void)
+{
+    onexit_run(atexit32);
+    crt_fflush(NULL);
+    return 0;
+}
+
+static uint32_t W u32_exit(uint64_t code)
+{
+    u32_cexit();
+    k32_ExitProcess((UINT)code);
+}
+
+static uint32_t W u32_errno(void)
+{
+    static __thread uint32_t *cell;
+    if (!cell) cell = h32_alloc(16, 1);
+    if (!cell) return 0;
+    *cell = (uint32_t)*crt__errno();
+    return p32a(cell);
+}
+
+static uint32_t W u32_controlfp_s(uint64_t cur, uint64_t v, uint64_t mask)
+{
+    if ((uint32_t)cur) *(uint32_t *)u32p(cur) = 0x0009001f;
+    return 0;
+}
+
+static uint32_t W u32_seh_filter_exe(uint64_t code, uint64_t ep) { return 0; }    /* EXCEPTION_CONTINUE_SEARCH */
+static uint32_t W u32_zero(void) { return 0; }
+
+static uint32_t W u32_invalid_parameter_noreturn(void)
+{
+    fprintf(stderr, "winrun: 32비트 프로그램이 C 런타임 함수에 잘못된 인자를 주었습니다\n");
+    k32_ExitProcess(0xC0000417);       /* STATUS_INVALID_CRUNTIME_PARAMETER */
+}
+
+static uint32_t W u32_purecall(void) { cxx_terminate32("순수 가상 함수를 불렀습니다 (_purecall)"); }
+static uint32_t W u32_std_terminate(void) { cxx_terminate32("std::terminate"); }
+
+/* vcruntime140's std::exception helpers: {what, own} */
+static uint32_t W u32_std_exception_copy(uint64_t src, uint64_t dst)
+{
+    const uint32_t *s = (const uint32_t *)u32p(src);
+    uint32_t *d = (uint32_t *)u32p(dst);
+    if (!d) return 0;
+    d[0] = d[1] = 0;
+    if (!s || !s[0]) return 0;
+    if (s[1]) {
+        size_t n = strlen(u32p(s[0])) + 1;
+        char *c = h32_alloc(n, 0);
+        if (!c) return 0;
+        memcpy(c, u32p(s[0]), n);
+        d[0] = p32a(c);
+        d[1] = 1;
+    } else d[0] = s[0];
+    return 0;
+}
+
+static uint32_t W u32_std_exception_destroy(uint64_t p)
+{
+    uint32_t *d = (uint32_t *)u32p(p);
+    if (!d) return 0;
+    if (d[1] && d[0]) h32_free(u32p(d[0]));
+    d[0] = d[1] = 0;
+    return 0;
+}
+
+/* __current_exception, __current_exception_context: cells the C++ runtime keeps */
+static uint32_t W u32_current_exception(void)
+{
+    static __thread uint32_t *cells;
+    if (!cells) cells = h32_alloc(16, 1);
+    return p32a(cells);
+}
+
+static uint32_t W u32_current_exception_context(void) { return u32_current_exception() + 4; }
 
 /* ---- resources: the program's own (the resource tree is the same in PE32) ---- */
 

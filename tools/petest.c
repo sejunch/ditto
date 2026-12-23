@@ -373,6 +373,17 @@ static bool build_pe32(const char *tmp, const char *root)
          sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fexceptions -fcxx-exceptions "
                "-c '%s/t32cxx.cpp' -o '%s/t32cxx.o'", d32, b32) &&
          sh_ok("%s '/out:%s/t32cxx.exe' '%s/t32cxx.o' '%s/k32.lib' '%s/cxx.lib'", link, root, b32, b32, b32);
+    /* the UCRT: through the api-ms-win-crt-* DLLs and vcruntime140, a def file each */
+    static const char *const ucrt[] = {"runtime", "stdio", "heap", "convert", "string", "environment", "vcruntime140"};
+    char libs[1024] = "";
+    for (size_t i = 0; ok && i < sizeof ucrt / sizeof *ucrt; i++) {
+        ok = sh_ok("llvm-dlltool -m i386 -d '%s/ucrt/%s.def' -l '%s/u_%s.lib'", d32, ucrt[i], b32, ucrt[i]);
+        size_t l = strlen(libs);
+        snprintf(libs + l, sizeof libs - l, " '%s/u_%s.lib'", b32, ucrt[i]);
+    }
+    ok = ok && sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32ucrt.c' -o '%s/t32ucrt.o'", d32, b32) &&
+         sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32ucrt.exe' "
+               "'%s/t32ucrt.o'%s", root, b32, libs);
     free(d32), free(b32);
     return ok;
 }
@@ -489,6 +500,18 @@ static void check_pe32(void)
             ok(runs3[i].ok);
         } else {
             char *m = xasprintf("%s (status %d)", runs3[i].cmd, st);
+            fail(m, out);
+            free(m);
+        }
+        free(out), free(l);
+    }
+    out = run("cd /tmp && T32UCRT=값 winrun /mnt/t32ucrt.exe 하나; cd /", 300, &st);
+    {
+        char *l = last_line(out);
+        if (st == 0 && has(out, "t32ucrt: 18 passed, 0 failed") && !strcmp(l, "t32ucrt: atexit ran"))
+            ok("32-bit UCRT: startup, onexit tables, printf through __stdio_common_*, files, strtol, errno, atexit");
+        else {
+            char *m = xasprintf("winrun t32ucrt.exe (status %d)", st);
             fail(m, out);
             free(m);
         }

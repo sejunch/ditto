@@ -1,0 +1,14 @@
+LIBRARY api-ms-win-crt-runtime-l1-1-0.dll
+EXPORTS
+_set_app_type
+_configure_narrow_argv
+_initialize_narrow_environment
+__p___argc
+__p___argv
+_get_initial_narrow_environment
+_initialize_onexit_table
+_register_onexit_function
+_execute_onexit_table
+_crt_atexit
+exit
+_errno

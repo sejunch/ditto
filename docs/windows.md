@@ -525,9 +525,23 @@ catch 다음으로는 함수 자신의 esp로 건너갑니다. 처리기가 돌�
 64비트처럼 `처리되지 않은 예외 0x... 위치 프로그램.exe+0x...`를 알리고 끝납니다.
 `make check-pe`가 `t32seh.c`(13가지)와 `t32cxx.cpp`(12가지)로 시험합니다.
 
-아직 없는 것: 32비트 UCRT DLL(api-ms-win-crt-*)의 함수, 완료 포트와 스레드 풀·타이머 큐
-콜백, 대기 타이머의 APC 루틴, `WSAIoctl`과
-겹친 소켓 입출력.
+**UCRT**: Visual C++ 2015 이후로 빌드한 프로그램은 C 런타임을 api-ms-win-crt-\* DLL과
+vcruntime140.dll에서 가져옵니다. 프로그램에 링크된 시작 코드가 부르는 것
+(`_configure_narrow_argv`, `__p___argc`·`__p___argv`, `_get_initial_narrow_environment`,
+`_initialize_onexit_table`·`_register_onexit_function`·`_execute_onexit_table`,
+`_crt_atexit`, `exit`, `_seh_filter_exe` 등)과 vcruntime140의 `__std_exception_copy`,
+`__current_exception` 등을 32비트로 짰습니다. printf 계열은 모두
+`__stdio_common_vfprintf`·`__stdio_common_vsprintf`·`__stdio_common_vswprintf` 등을
+지나는데, 32비트 `va_list`의 인자를 형식 문자열대로 winrun의 64비트 형식기가 읽는
+꼴(인자마다 8바이트, double은 그대로, 정수는 변환에 맞게 부호 확장)로 넓혀서
+넘깁니다. msvcrt의 `printf`, `sprintf`, `_snprintf`, `swprintf`, `vfprintf` 등도 같은
+길입니다. `FILE`은 winrun의 FILE에 짝지은 32비트 자리(`__acrt_iob_func`, msvcrt의
+`_iob`)이고 `fopen`, `fwrite`, `fgets`, `fclose` 등이 그것을 받습니다. `t32ucrt.c`(18가지)가
+시험합니다.
+
+아직 없는 것: 실수를 돌려주는 C 런타임 함수(`strtod`, `sqrt` 같은 것은 32비트에서 x87의
+st(0)로 돌려줘야 함), 완료 포트와 스레드 풀·타이머 큐 콜백, 대기 타이머의 APC 루틴,
+`WSAIoctl`과 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
 
