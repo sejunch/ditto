@@ -7,8 +7,10 @@
  * a Wayland program opens becomes a dwin window, and the window's mouse
  * events, resizes and close requests go back to the program as Wayland
  * events.  Programs draw into wl_shm buffers; on each commit dwl copies
- * the damaged part into the dwin window's picture and tells dwin, then
- * releases the buffer, and answers frame callbacks at most 60 times a
+ * the damaged part into the surface's own picture, releases the buffer,
+ * puts that part together again in the dwin window (each row from the
+ * topmost surface its opaque region covers, what is above blended over
+ * it) and tells dwin, and answers frame callbacks at most 60 times a
  * second.  Kept out of dwin itself, so a Wayland program that confuses
  * it cannot take the desktop down.
  *
@@ -43,7 +45,9 @@
  */
 #include "dwin.h"
 #include "xwm.h"
+#include "stats.h"
 
+#include <emmintrin.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -96,6 +100,17 @@ struct buffer {
     uint32_t format;
 };
 
+/* A region: whether anything was added (input regions: all or nothing),
+ * and for opaque regions the rects added, while they are few and none was
+ * subtracted (else it is not trusted, and nothing counts as opaque). */
+#define MAX_OPAQUE 8
+struct box { int x0, y0, x1, y1; };
+struct region {
+    bool empty, complex;
+    int n;
+    struct box b[MAX_OPAQUE];
+};
+
 struct client;
 
 struct surface {
@@ -127,10 +142,15 @@ struct surface {
     bool fitted;                    /* asked once to fit the screen */
     uint32_t xwin;                  /* the X window it shows (Xwayland), 0 for none */
     uint32_t xcolor;                /* DWL_DEBUG: the colour last reported at its middle */
+    /* the opaque region: set, then in force from the next commit */
+    struct box opaque[MAX_OPAQUE], opaque_next[MAX_OPAQUE];
+    int nopaque, nopaque_next;
+    bool opaque_set;
+    bool xrgb;                      /* its picture came as XRGB8888: all opaque */
+    bool shown;                     /* drawn into its root's window, at shown_x, shown_y */
+    int shown_x, shown_y;
 };
 
-/* A region: only whether anything was added (input regions: all or nothing). */
-struct region { bool empty; };
 
 /* A positioner: the parts a menu needs. */
 struct positioner { int w, h, ax, ay, aw, ah, ox, oy; uint32_t anchor; };
@@ -200,8 +220,41 @@ static void load_keymap(void)
     keymap_len = len;
 }
 
+/* DWL_STATS=file: what SIGUSR1 reports (and then starts over): each
+ * commit's time in dwl, the pixels it damaged, and how long frame
+ * callbacks waited (tools/ffbench.c); each surface's first buffer too. */
+static FILE *stats_f;
+static bool verify;                 /* DWL_VERIFY: see verify_window() */
+static uint64_t n_wrong;
+static struct series sr_commit, sr_commit_kid, sr_commit_px, sr_frame_wait;
+static uint64_t n_motion, n_shape, n_set_cursor, n_cursor_commit, n_requests, n_reads, n_wakeups, n_by_req[32 * 32];
+static volatile sig_atomic_t report_asked;
+
+static void on_usr1(int sig) { (void)sig; report_asked = 1; }
+
+static void stats_dump(void)
+{
+    series_report(stats_f, "dwl", "commit_us", &sr_commit);
+    series_report(stats_f, "dwl", "commit_kid_us", &sr_commit_kid);
+    series_report(stats_f, "dwl", "commit_px", &sr_commit_px);
+    series_report(stats_f, "dwl", "frame_wait_us", &sr_frame_wait);
+    fprintf(stats_f, "dwl-report events motion=%llu set_shape=%llu set_cursor=%llu cursor_commits=%llu\n",
+            (unsigned long long)n_motion, (unsigned long long)n_shape, (unsigned long long)n_set_cursor,
+            (unsigned long long)n_cursor_commit);
+    if (verify) fprintf(stats_f, "dwl-report events wrong_px=%llu\n", (unsigned long long)n_wrong);
+    n_wrong = 0;
+    fprintf(stats_f, "dwl-report events wakeups=%llu reads=%llu requests=%llu\n", (unsigned long long)n_wakeups,
+            (unsigned long long)n_reads, (unsigned long long)n_requests);
+    for (int k = 0; k < 32 * 32; k++)
+        if (n_by_req[k] * 20 >= n_requests && n_by_req[k]) fprintf(stats_f, "dwl-report events type%d.op%d=%llu\n", k / 32, k % 32, (unsigned long long)n_by_req[k]);
+    memset(n_by_req, 0, sizeof n_by_req);
+    n_requests = n_reads = n_wakeups = 0;
+    n_motion = n_shape = n_set_cursor = n_cursor_commit = 0;
+    fflush(stats_f);
+}
+
 /* frame callbacks waiting for the next tick: client and callback id */
-static struct { struct client *c; uint32_t id; } frames[256];
+static struct { struct client *c; uint32_t id; uint64_t t; } frames[256];
 static int nframes;
 static uint64_t next_tick;
 
@@ -320,6 +373,7 @@ static void pool_put(struct pool *p)
 }
 
 static void present(struct surface *root, int x0, int y0, int x1, int y1);
+static void origin(struct surface *k, int *x, int *y);
 
 static struct surface *find_surface(struct client *c, uint32_t id);
 
@@ -510,6 +564,8 @@ static void ask_size(struct surface *s, int w, int h)
 /* Copy the damaged part of the buffer into the surface's own picture. */
 static void store(struct surface *s, struct buffer *b, int x0, int y0, int x1, int y1)
 {
+    if (s->img && s->xrgb != (b->format == 1)) { x0 = 0; y0 = 0; x1 = b->w; y1 = b->h; }
+    s->xrgb = b->format == 1;
     if (s->iw != b->w || s->ih != b->h || !s->img) {
         uint32_t *n = malloc((size_t)b->w * (size_t)b->h * 4);
         if (!n) return;
@@ -534,36 +590,119 @@ static void store(struct surface *s, struct buffer *b, int x0, int y0, int x1, i
     }
 }
 
-/* Draw a subsurface or popup (and its own) over the window, src-over. */
-static void draw_kid(surface *pic, struct surface *k, int ox, int oy)
+/* src over dst for one premultiplied ARGB pixel */
+static inline uint32_t over(uint32_t sp, uint32_t dp)
 {
-    if (!k->img) return;
-    int bx = ox + k->sx, by = oy + k->sy;
-    for (int y = 0; y < k->ih; y++) {
-        int py = by + y;
-        if (py < 0 || py >= pic->h) continue;
-        const uint32_t *src = k->img + (size_t)y * (size_t)k->iw;
-        uint32_t *dst = pic->px + (size_t)py * (size_t)pic->stride;
-        for (int x = 0; x < k->iw; x++) {
-            int px = bx + x;
-            if (px < 0 || px >= pic->w) continue;
-            uint32_t sp = src[x], a = sp >> 24;
-            if (a == 0xFF) dst[px] = sp;
-            else if (a) {
-                uint32_t dp = dst[px], na = 255 - a;
-                uint32_t r = ((sp >> 16 & 255) * 255 + (dp >> 16 & 255) * na) / 255;
-                uint32_t g = ((sp >> 8 & 255) * 255 + (dp >> 8 & 255) * na) / 255;
-                uint32_t bl = ((sp & 255) * 255 + (dp & 255) * na) / 255;
-                dst[px] = 0xFF000000u | (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (bl > 255 ? 255 : bl);
-            }
-        }
-    }
-    for (int i = 0; i < k->nkids; i++) draw_kid(pic, k->kids[i], bx, by);
+    uint32_t a = sp >> 24, na = 255 - a;
+    if (a == 0xFF) return sp;
+    if (!a) return dp;
+    uint32_t r = ((sp >> 16 & 255) * 255 + (dp >> 16 & 255) * na) / 255;
+    uint32_t g = ((sp >> 8 & 255) * 255 + (dp >> 8 & 255) * na) / 255;
+    uint32_t bl = ((sp & 255) * 255 + (dp & 255) * na) / 255;
+    return 0xFF000000u | (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (bl > 255 ? 255 : bl);
 }
 
-/* Put a toplevel's picture, with its subsurfaces and popups, on the screen:
- * the part x0..x1, y0..y1 when it has none (the fast way for a game),
- * all of it when it has. */
+/* A row src over dst, four pixels at a time where they are all opaque or
+ * all clear (most of a page or a menu), one by one where they are not. */
+static void blend_row(uint32_t *d, const uint32_t *s, int n)
+{
+    int i = 0;
+    const __m128i ff = _mm_set1_epi32(255), zero = _mm_setzero_si128();
+    for (; i + 4 <= n; i += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+        __m128i a = _mm_srli_epi32(v, 24);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, ff)) == 0xFFFF) {
+            _mm_storeu_si128((__m128i *)(d + i), v);
+            continue;
+        }
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(a, zero)) == 0xFFFF) continue;
+        for (int k = i; k < i + 4; k++) d[k] = over(s[k], d[k]);
+    }
+    for (; i < n; i++) d[i] = over(s[i], d[i]);
+}
+
+/* What a toplevel's window shows, bottom to top: the toplevel, then its
+ * subsurfaces and popups (each followed by its own), with where each one's
+ * (0, 0) is in the toplevel. */
+#define MAX_LAYERS 64
+struct layer { struct surface *s; int ox, oy; };
+
+static void flatten(struct surface *s, int ox, int oy, struct layer *l, int *n)
+{
+    for (int i = 0; i < s->nkids && *n < MAX_LAYERS; i++) {
+        struct surface *k = s->kids[i];
+        if (!k->img) continue;
+        int kx = ox + k->sx, ky = oy + k->sy;
+        l[(*n)++] = (struct layer){ k, kx, ky };
+        flatten(k, kx, ky, l, n);
+    }
+}
+
+/* Whether row y of s is opaque from x0 to x1 (its own coordinates). */
+static bool opaque_run(const struct surface *s, int y, int x0, int x1)
+{
+    if (s->xrgb) return true;
+    for (int i = 0; i < s->nopaque; i++) {
+        const struct box *b = &s->opaque[i];
+        if (y >= b->y0 && y < b->y1 && x0 >= b->x0 && x1 <= b->x1) return true;
+    }
+    return false;
+}
+
+/* Compose x0..x1, y0..y1 of the layers (toplevel coordinates) into the
+ * picture `px` (rows of `stride` pixels, its (0, 0) at gx, gy). */
+static void compose_rows(const struct layer *l, int n, uint32_t *px, int stride, int gx, int gy, int x0, int y0, int x1,
+                         int y1)
+{
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row = px + (size_t)(y - gy) * (size_t)stride - gx;      /* indexed by toplevel x */
+        int base = 0;
+        for (int i = n - 1; i > 0 && !base; i--) {
+            const struct surface *k = l[i].s;
+            int ky = y - l[i].oy, kx0 = x0 - l[i].ox, kx1 = x1 - l[i].ox;
+            if (ky >= 0 && ky < k->ih && kx0 >= 0 && kx1 <= k->iw && opaque_run(k, ky, kx0, kx1)) base = i;
+        }
+        for (int i = base; i < n; i++) {
+            const struct surface *k = l[i].s;
+            int ky = y - l[i].oy;
+            if (ky < 0 || ky >= k->ih) continue;
+            int a = x0 > l[i].ox ? x0 : l[i].ox, b = x1 < l[i].ox + k->iw ? x1 : l[i].ox + k->iw;
+            if (b <= a) continue;
+            const uint32_t *src = k->img + (size_t)ky * (size_t)k->iw + (a - l[i].ox);
+            if (i == base) memcpy(row + a, src, (size_t)(b - a) * 4);
+            else blend_row(row + a, src, b - a);
+        }
+    }
+}
+
+/* DWL_VERIFY=1 (with DWL_STATS): after each update, the whole window put
+ * together again from nothing; the pixels where the window differs count
+ * as wrong (an update that missed something) and the window is mended. */
+static void verify_window(struct surface *s, const struct layer *l, int n, int gx, int gy)
+{
+    surface *pic = &s->win->pic;
+    size_t len = (size_t)pic->w * (size_t)pic->h;
+    uint32_t *full = malloc(len * 4);
+    if (!full) return;
+    compose_rows(l, n, full, pic->w, gx, gy, gx, gy, gx + pic->w, gy + pic->h);
+    uint64_t wrong = 0;
+    for (int y = 0; y < pic->h; y++)
+        for (int x = 0; x < pic->w; x++)
+            if ((full[(size_t)y * pic->w + x] ^ pic->px[(size_t)y * pic->stride + x]) & 0xFFFFFF) wrong++;
+    if (wrong) {
+        n_wrong += wrong;
+        for (int y = 0; y < pic->h; y++)
+            memcpy(pic->px + (size_t)y * pic->stride, full + (size_t)y * pic->w, (size_t)pic->w * 4);
+        dw_damage(s->win, surface_rect(pic));
+    }
+    free(full);
+}
+
+/* Put x0..x1, y0..y1 of a toplevel (its own coordinates) on the screen:
+ * each row from the topmost surface that is opaque all along it, and what
+ * is above that blended over it.  Firefox's page is an opaque subsurface
+ * over all of its window, so a frame of it is one copy, not a copy of the
+ * toplevel and the page blended over that pixel by pixel. */
 static void present(struct surface *s, int x0, int y0, int x1, int y1)
 {
     struct client *c = s->c;
@@ -588,7 +727,7 @@ static void present(struct surface *s, int x0, int y0, int x1, int y1)
         dw_destroy(s->win);
         s->win = NULL;
     }
-    bool all = s->nkids > 0;
+    bool all = gx != s->win_gx || gy != s->win_gy;
     if (!s->win) {
         const char *name = s->title[0] ? s->title : s->xwin ? "X" : "Wayland";
         struct xwm_info xi;
@@ -621,20 +760,28 @@ static void present(struct surface *s, int x0, int y0, int x1, int y1)
     }
     s->win_gx = gx;
     s->win_gy = gy;
-    surface *pic = &s->win->pic;
-    /* from the surface's coordinates to the window's */
-    if (all) { x0 = 0; y0 = 0; x1 = ww; y1 = wh; }
-    else { x0 -= gx; x1 -= gx; y0 -= gy; y1 -= gy; }
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > ww) x1 = ww;
-    if (y1 > wh) y1 = wh;
+    struct layer l[MAX_LAYERS];
+    int n = 0;
+    l[n++] = (struct layer){ s, 0, 0 };
+    flatten(s, 0, 0, l, &n);
+    /* a subsurface that moved, or is new, leaves and takes a place of its own */
+    for (int i = 1; i < n; i++)
+        if (!l[i].s->shown || l[i].s->shown_x != l[i].ox || l[i].s->shown_y != l[i].oy) all = true;
+    if (all) { x0 = gx; y0 = gy; x1 = gx + ww; y1 = gy + wh; }
+    if (x0 < gx) x0 = gx;
+    if (y0 < gy) y0 = gy;
+    if (x1 > gx + ww) x1 = gx + ww;
+    if (y1 > gy + wh) y1 = gy + wh;
+    for (int i = 0; i < n; i++) {
+        l[i].s->shown = true;
+        l[i].s->shown_x = l[i].ox;
+        l[i].s->shown_y = l[i].oy;
+    }
     if (x1 <= x0 || y1 <= y0) return;
-    for (int y = y0; y < y1; y++)
-        memcpy(pic->px + (size_t)y * (size_t)pic->stride + x0,
-               s->img + (size_t)(y + gy) * (size_t)s->iw + gx + x0, (size_t)(x1 - x0) * 4);
-    for (int i = 0; i < s->nkids; i++) draw_kid(pic, s->kids[i], -gx, -gy);
-    dw_damage(s->win, mkrect(x0, y0, x1 - x0, y1 - y0));
+    surface *pic = &s->win->pic;
+    compose_rows(l, n, pic->px, pic->stride, gx, gy, x0, y0, x1, y1);
+    dw_damage(s->win, mkrect(x0 - gx, y0 - gy, x1 - x0, y1 - y0));
+    if (verify) verify_window(s, l, n, gx, gy);
     if (debug && s->xwin) {
         /* for the tests: what the middle of an X window shows */
         uint32_t mid = pic->px[(size_t)(pic->h / 2) * (size_t)pic->stride + (size_t)(pic->w / 2)] & 0xFFFFFF;
@@ -645,11 +792,35 @@ static void present(struct surface *s, int x0, int y0, int x1, int y1)
     }
 }
 
+static void commit_now(struct surface *s);
+
 static void commit(struct surface *s)
 {
+    if (!stats_f) { commit_now(s); return; }
+    uint64_t t0 = stats_now_ns();
+    bool kid = s->parent != NULL, had = s->attached && s->pending;
+    int px = s->dx1 > s->dx0 ? (s->dx1 - s->dx0) * (s->dy1 - s->dy0) : 0;
+    if (!s->toplevel && !s->parent && !s->popup && s->attached) n_cursor_commit++;
+    if (had && !s->img) {
+        struct buffer *b = s->pending;
+        fprintf(stats_f, "dwl-surface %u %s format=%u %dx%d stride=%d damage=%d,%d %dx%d at %d,%d\n", s->id,
+                s->toplevel ? "toplevel" : s->popup ? "popup" : s->parent ? "subsurface" : "none", b->format, b->w, b->h,
+                b->stride, s->dx0, s->dy0, s->dx1 - s->dx0, s->dy1 - s->dy0, s->sx, s->sy);
+        fflush(stats_f);
+    }
+    commit_now(s);
+    if (!had) return;
+    uint64_t us = (stats_now_ns() - t0) / 1000;
+    series_add(kid ? &sr_commit_kid : &sr_commit, us);
+    series_add(&sr_commit_px, (uint64_t)px);
+}
+
+static void commit_now(struct surface *s)
+{
     struct client *c = s->c;
+    uint64_t queued = stats_f ? stats_now_ns() : 0;
     for (int i = 0; i < s->nframes && nframes < (int)(sizeof frames / sizeof frames[0]); i++)
-        frames[nframes++] = (typeof(frames[0])){ c, s->frames[i] };
+        frames[nframes++] = (typeof(frames[0])){ c, s->frames[i], queued };
     s->nframes = 0;
 
     if ((s->toplevel || s->popup) && !s->configured) {
@@ -657,18 +828,26 @@ static void commit(struct surface *s)
         s->configured = true;
         if (s->toplevel) send_configure(s, 0, 0, true);
     }
+    if (s->opaque_set) {
+        memcpy(s->opaque, s->opaque_next, sizeof s->opaque);
+        s->nopaque = s->nopaque_next;
+        s->opaque_set = false;
+    }
     if (!s->attached) {
         s->dx1 = s->dx0;
+        /* its subsurfaces' new places (set_position) apply now */
+        if (s->toplevel && s->nkids) present(s, 0, 0, 0, 0);
         return;
     }
     s->attached = false;
     struct buffer *b = s->pending;
     int x0 = s->dx0, y0 = s->dy0, x1 = s->dx1, y1 = s->dy1;
     s->dx1 = s->dx0;
+    bool whole = false;
     if (b) {
         bool fresh = !s->img || s->iw != b->w || s->ih != b->h;
         store(s, b, x0, y0, x1, y1);
-        if (fresh) { x0 = 0; y0 = 0; x1 = b->w; y1 = b->h; }
+        if (fresh) { x0 = 0; y0 = 0; x1 = b->w; y1 = b->h; whole = true; }
         struct msg m;
         msg_start(&m, b->id, 0);            /* wl_buffer.release: copied */
         msg_send(c, &m);
@@ -676,10 +855,16 @@ static void commit(struct surface *s)
         free(s->img);
         s->img = NULL;
         s->iw = s->ih = 0;
+        s->shown = false;
+        whole = true;
     }
     struct surface *r = root_of(s);
-    if (r == s) present(s, x0, y0, x1, y1);
-    else present(r, 0, 0, r->iw, r->ih);
+    if (r == s) { present(s, x0, y0, x1, y1); return; }
+    /* a subsurface or popup: only what it damaged, unless it came, went or grew */
+    if (whole) { present(r, 0, 0, r->iw, r->ih); return; }
+    int ox, oy;
+    origin(s, &ox, &oy);
+    present(r, x0 + ox, y0 + oy, x1 + ox, y1 + oy);
 }
 
 /* ---- the clipboard ---- */
@@ -981,9 +1166,16 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
     case T_REGION:
         if (op == 0) destroy_obj(c, id);
         else if (op == 1) {                 /* add */
-            a_i(a); a_i(a);
+            int rx = a_i(a), ry = a_i(a);
             int w = a_i(a), h = a_i(a);
-            if (w > 0 && h > 0) ((struct region *)o->p)->empty = false;
+            struct region *rg = o->p;
+            if (w > 0 && h > 0) {
+                rg->empty = false;
+                if (rg->n < MAX_OPAQUE) rg->b[rg->n++] = (struct box){ rx, ry, rx + w, ry + h };
+                else rg->complex = true;
+            }
+        } else if (op == 2) {               /* subtract */
+            ((struct region *)o->p)->complex = true;
         }
         return;
     case T_SURFACE: {
@@ -1008,6 +1200,17 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
             uint32_t cb = a_u(a);
             if (a->bad || !new_obj(c, cb, T_CALLBACK, 1, NULL)) break;
             if (s->nframes < 16) s->frames[s->nframes++] = cb;
+            break;
+        }
+        case 4: {                           /* set_opaque_region */
+            struct obj *ro = get(c, a_u(a), T_REGION);
+            struct region *rg = ro ? ro->p : NULL;
+            /* copied now (the region may change or go), in force at commit */
+            s->nopaque_next = rg && !rg->complex ? rg->n : 0;
+            if (s->nopaque_next) memcpy(s->opaque_next, rg->b, sizeof rg->b);
+            s->opaque_set = true;
+            if (stats_f)
+                fprintf(stats_f, "dwl-opaque %u rects=%d%s\n", s->id, rg ? rg->n : 0, rg && rg->complex ? " (not used)" : "");
             break;
         }
         case 5: {                           /* set_input_region */
@@ -1092,6 +1295,7 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
         }
         return;
     case T_POINTER: case T_KEYBOARD:
+        if (o->type == T_POINTER && op == 0) n_set_cursor++;
         if ((o->type == T_POINTER && op == 1) || (o->type == T_KEYBOARD && op == 0)) destroy_obj(c, id);
         return;                             /* set_cursor: Ditto's pointer stays */
     case T_WM_BASE:
@@ -1172,6 +1376,7 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
     case T_CSD:
         if (op == 0) destroy_obj(c, id);
         else if (op == 1) {                 /* set_shape(serial, shape) */
+            n_shape++;
             a_u(a);
             uint32_t shape = a_u(a);
             struct surface *f = find_surface(c, c->pointer_focus);
@@ -1261,12 +1466,10 @@ static void request(struct client *c, uint32_t id, uint16_t op, struct args *a)
         return;
     case T_DECO:
         if (op == 0) destroy_obj(c, id);
-        else if (op == 1) {                 /* request_mode: it stays server-side */
-            a_u(a);
-            msg_start(&m, id, 0);
-            put_u(&m, 2);
-            msg_send(c, &m);
-        }
+        /* request_mode: it stays server-side, as the mode event sent at
+         * create said.  No answer: GTK asks again on every mode event, and
+         * answering each request kept Firefox and dwl trading the two some
+         * two thousand times a second, a CPU's worth of work for nothing. */
         return;
     case T_XDG_SURFACE: {
         struct surface *s = o->p;
@@ -1365,6 +1568,7 @@ static void read_client(struct client *c)
     struct iovec iov = { c->in + c->inlen, sizeof c->in - c->inlen };
     struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof u.b };
     ssize_t n = recvmsg(c->fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    n_reads++;
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
     if (n <= 0) { c->dead = true; return; }
     for (struct cmsghdr *h = CMSG_FIRSTHDR(&mh); h; h = CMSG_NXTHDR(&mh, h)) {
@@ -1393,6 +1597,11 @@ static void read_client(struct client *c)
         } else if (!hdr[0] || hdr[0] >= MAX_OBJS || c->obj[hdr[0]].type == T_NONE) {
             /* a request to an object already destroyed on our side: ignore */
         } else {
+            if (stats_f) {
+                n_requests++;
+                uint32_t k = (uint32_t)c->obj[hdr[0]].type * 32 + (hdr[1] & 31);
+                if (k < sizeof n_by_req / sizeof n_by_req[0]) n_by_req[k]++;
+            }
             request(c, hdr[0], (uint16_t)(hdr[1] & 0xFFFF), &a);
             if (a.bad) post_error(c, hdr[0], 1, "bad arguments");
         }
@@ -1522,6 +1731,7 @@ static void mouse_event(struct surface *root, const struct dw_ev_mouse *e)
     }
     uint32_t t = now_ms();
     if (e->kind == DW_MOUSE_MOVE) {
+        n_motion++;
         uint32_t v[3] = { t, fx, fy };
         pointer_send(c, 2, v, 3);
     } else if (e->kind == DW_MOUSE_DOWN || e->kind == DW_MOUSE_UP) {
@@ -1847,6 +2057,11 @@ int main(int argc, char **argv)
     }
     dw_screen_size(&screen_w, &screen_h);
     load_keymap();
+    if (getenv("DWL_STATS")) {
+        stats_f = fopen(getenv("DWL_STATS"), "a");
+        if (stats_f) signal(SIGUSR1, on_usr1);
+        verify = stats_f && getenv("DWL_VERIFY");
+    }
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     if (strlen(path) >= sizeof a.sun_path) {
         fprintf(stderr, "dwl: 소켓 경로가 너무 깁니다\n");
@@ -1884,6 +2099,7 @@ int main(int argc, char **argv)
             timeout = (int)((next_tick - now + 999999) / 1000000);
         }
         if (poll(p, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
+        n_wakeups++;
         if (p[0].revents & POLLIN) accept_client();
         if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             dw_event ev;
@@ -1902,11 +2118,13 @@ int main(int argc, char **argv)
             int st;
             if (waitpid(x_pid, &st, WNOHANG) == x_pid) { x_pid = -1; x_stopped(); }
         }
+        if (report_asked) { report_asked = 0; stats_dump(); }
         now = now_ns();
         if (nframes && now >= next_tick) {
             uint32_t t = now_ms();
             for (int i = 0; i < nframes; i++) {
                 struct msg m;
+                if (stats_f) series_add(&sr_frame_wait, (now - frames[i].t) / 1000);
                 msg_start(&m, frames[i].id, 0);    /* wl_callback.done */
                 put_u(&m, t);
                 msg_send(frames[i].c, &m);
