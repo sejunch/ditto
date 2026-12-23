@@ -87,6 +87,7 @@ CreateFileMappingW
 MapViewOfFile
 UnmapViewOfFile
 lstrlenW
+lstrcatW
 CompareStringOrdinal
 LocalFree
 GetACP

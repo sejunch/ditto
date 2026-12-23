@@ -259,6 +259,9 @@ WINAPI LONG shell32_SHGetKnownFolderItem(const struct guid *id, DWORD flags, HAN
     return (LONG)0x80004001;
 }
 
+/* The user is an administrator, already elevated (security.c) */
+WINAPI BOOL shell32_IsUserAnAdmin(void) { return TRUE; }
+
 /* the shell's folder objects (IShellFolder): not there yet */
 WINAPI LONG shell32_SHGetDesktopFolder(void **out)
 {

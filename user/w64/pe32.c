@@ -24,6 +24,7 @@
 #include "pe.h"
 #include "w64.h"
 #include "gui.h"
+#include "shlink.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -507,6 +508,16 @@ static uint32_t W ws32_gethostbyname(uint64_t name);
 static uint32_t W ws32_gethostbyaddr(uint64_t addr, uint64_t len, uint64_t type);
 static uint32_t W ws32_getaddrinfo(uint64_t node, uint64_t service, uint64_t hints, uint64_t res);
 static uint32_t W ws32_freeaddrinfo(uint64_t ai);
+static uint32_t W k32_InitializeSListHead32(uint64_t h);
+static uint32_t W k32_InterlockedPushEntrySList32(uint64_t h, uint64_t e);
+static uint32_t W k32_InterlockedPopEntrySList32(uint64_t h);
+static uint32_t W k32_InterlockedFlushSList32(uint64_t h);
+static uint32_t W k32_QueryDepthSList32(uint64_t h);
+static uint32_t W sw32_SHStrDupW(uint64_t s, uint64_t out);
+static uint32_t link32_create(uint64_t iid, uint64_t out);
+static uint32_t W g32_CreateBitmapIndirect(uint64_t bm);
+static uint32_t W g32_ExtCreatePen(uint64_t style, uint64_t width, uint64_t lb, uint64_t n, uint64_t dashes);
+static uint32_t W g32_EnumFontFamiliesExW(uint64_t dc, uint64_t lf, uint64_t fn, uint64_t lp, uint64_t flags);
 static uint32_t W a32_InitializeSecurityDescriptor(uint64_t sd, uint64_t rev);
 static uint32_t W a32_IsValidSecurityDescriptor(uint64_t sd);
 static uint32_t W a32_GetSecurityDescriptorLength(uint64_t sd);
@@ -1852,6 +1863,182 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "getaddrinfo", "pppp", (void *)ws32_getaddrinfo },
     { "freeaddrinfo", "p", (void *)ws32_freeaddrinfo },
     { "getnameinfo", "pipupui", NULL },
+    /* the static Visual C++ runtime's startup and its fallbacks */
+    { "InitializeSListHead", "p", (void *)k32_InitializeSListHead32 },
+    { "InterlockedPushEntrySList", "pp", (void *)k32_InterlockedPushEntrySList32 },
+    { "InterlockedPopEntrySList", "p", (void *)k32_InterlockedPopEntrySList32 },
+    { "InterlockedFlushSList", "p", (void *)k32_InterlockedFlushSList32 },
+    { "QueryDepthSList", "p", (void *)k32_QueryDepthSList32 },
+    { "RtlInitializeSListHead", "p", (void *)k32_InitializeSListHead32 },
+    { "RtlInterlockedPushEntrySList", "pp", (void *)k32_InterlockedPushEntrySList32 },
+    { "RtlInterlockedPopEntrySList", "p", (void *)k32_InterlockedPopEntrySList32 },
+    { "RtlInterlockedFlushSList", "p", (void *)k32_InterlockedFlushSList32 },
+    { "RtlQueryDepthSList", "p", (void *)k32_QueryDepthSList32 },
+    { "GetCurrentPackageId", "pp", NULL },
+    { "GetCurrentPackageFullName", "pp", NULL },
+    { "GetCurrentPackageFamilyName", "pp", NULL },
+    { "GetCurrentPackagePath", "pp", NULL },
+    { "AppPolicyGetProcessTerminationMethod", "hp", NULL },
+    { "AppPolicyGetThreadInitializationType", "hp", NULL },
+    { "GetUserPreferredUILanguages", "uppp", NULL },
+    { "GetSystemPreferredUILanguages", "uppp", NULL },
+    { "GetThreadPreferredUILanguages", "uppp", NULL },
+    { "GetProcessPreferredUILanguages", "uppp", NULL },
+    { "SetThreadPreferredUILanguages", "upp", NULL },
+    { "SetProcessPreferredUILanguages", "upp", NULL },
+    { "ResolveLocaleName", "ppi", NULL },
+    { "GetUserDefaultGeoName", "pi", NULL },
+    { "RtlGetLastWin32Error", "", NULL },
+    { "RtlSetLastWin32Error", "u", NULL },
+    { "RtlNtStatusToDosError", "u", NULL },
+    { "NtClose", "h", NULL },
+    { "RtlCompareMemory", "ppu", NULL },
+    { "NtGetCurrentProcessorNumber", "", NULL },
+    { "GetLocaleInfoA", "uupi", NULL },
+    { "SHStrDupW", "pp", (void *)sw32_SHStrDupW },
+    { "SHCreateItemFromParsingName", "pppp", (void *)sh32_NoPropertyStore },
+    /* gdi32 */
+    { "AbortDoc", "h", NULL },
+    { "AbortPath", "h", NULL },
+    { "AddFontResourceExW", "pup", NULL },
+    { "AlphaBlend", "hiiiihiiiiu", NULL },         /* BLENDFUNCTION by value: 4 bytes either way */
+    { "BeginPath", "h", NULL },
+    { "ChoosePixelFormat", "hp", NULL },
+    { "CloseFigure", "h", NULL },
+    { "CreateBitmap", "iiuup", NULL },
+    { "CreateBitmapIndirect", "p", (void *)g32_CreateBitmapIndirect },
+    { "CreateDCA", "pppp", NULL },
+    { "CreateDCW", "pppp", NULL },
+    { "CreateICA", "pppp", NULL },
+    { "CreateICW", "pppp", NULL },
+    { "CreateDIBSection", "hpuohu", NULL },        /* its pixels are below 4 GiB for a 32-bit program */
+    { "CreateDiscardableBitmap", "hii", NULL },
+    { "CreateFontA", "iiiiiuuuuuuuup", NULL },
+    { "CreateFontIndirectA", "p", NULL },
+    { "CreateHatchBrush", "iu", NULL },
+    { "CreatePalette", "p", NULL },
+    { "CreatePatternBrush", "h", NULL },
+    { "CreatePenIndirect", "p", NULL },
+    { "CreateRectRgnIndirect", "p", NULL },
+    { "DescribePixelFormat", "hiup", NULL },
+    { "Ellipse", "hiiii", NULL },
+    { "EndDoc", "h", NULL },
+    { "EndPage", "h", NULL },
+    { "EndPath", "h", NULL },
+    { "EnumFontFamiliesExW", "hppiu", (void *)g32_EnumFontFamiliesExW },
+    { "Escape", "hiipp", NULL },
+    { "ExcludeClipRect", "hiiii", NULL },
+    { "ExtCreatePen", "uupup", (void *)g32_ExtCreatePen },
+    { "ExtCreateRegion", "pup", NULL },
+    { "ExtEscape", "hiipip", NULL },
+    { "ExtSelectClipRgn", "hhi", NULL },
+    { "ExtTextOutA", "hiiuppup", NULL },
+    { "FillPath", "h", NULL },
+    { "FillRgn", "hhh", NULL },
+    { "GdiFlush", "", NULL },
+    { "GdiSetBatchLimit", "u", NULL },
+    { "GetBitmapBits", "hip", NULL },
+    { "GetBitmapDimensionEx", "hp", NULL },
+    { "GetBkColor", "h", NULL },
+    { "GetBkMode", "h", NULL },
+    { "GetCharWidth32A", "huup", NULL },
+    { "GetCharWidth32W", "huup", NULL },
+    { "GetCharWidthW", "huup", NULL },
+    { "GetClipBox", "hp", NULL },
+    { "GetClipRgn", "hh", NULL },
+    { "GetCurrentObject", "hu", NULL },
+    { "GetCurrentPositionEx", "hp", NULL },
+    { "GetDCBrushColor", "h", NULL },
+    { "GetDCOrgEx", "hp", NULL },
+    { "GetDCPenColor", "h", NULL },
+    { "GetFontData", "huupu", NULL },
+    { "GetFontUnicodeRanges", "hp", NULL },
+    { "GetGlyphIndicesW", "hpipu", NULL },
+    { "GetGlyphOutlineW", "huupupp", NULL },
+    { "GetGraphicsMode", "h", NULL },
+    { "GetICMProfileW", "hpp", NULL },
+    { "GetMapMode", "h", NULL },
+    { "GetObjectType", "h", NULL },
+    { "GetOutlineTextMetricsW", "hup", NULL },     /* none: nothing is written */
+    { "GetPixel", "hii", NULL },
+    { "GetPixelFormat", "h", NULL },
+    { "GetPolyFillMode", "h", NULL },
+    { "GetROP2", "h", NULL },
+    { "GetRandomRgn", "hhi", NULL },
+    { "GetRegionData", "hup", NULL },
+    { "GetRgnBox", "hp", NULL },
+    { "GetStretchBltMode", "h", NULL },
+    { "GetTextAlign", "h", NULL },
+    { "GetTextCharacterExtra", "h", NULL },
+    { "GetTextColor", "h", NULL },
+    { "GetTextExtentExPointW", "hpiippp", NULL },
+    { "GetTextExtentPoint32A", "hpip", NULL },
+    { "GetTextExtentPointA", "hpip", NULL },
+    { "GetTextFaceW", "hip", NULL },
+    { "GetTextMetricsA", "hp", NULL },
+    { "GetViewportOrgEx", "hp", NULL },
+    { "GetWindowOrgEx", "hp", NULL },
+    { "GetWorldTransform", "hp", NULL },
+    { "IntersectClipRect", "hiiii", NULL },
+    { "LineTo", "hii", NULL },
+    { "ModifyWorldTransform", "hpu", NULL },
+    { "MoveToEx", "hiip", NULL },
+    { "OffsetRgn", "hii", NULL },
+    { "OffsetViewportOrgEx", "hiip", NULL },
+    { "PatBlt", "hiiiiu", NULL },
+    { "PolyBezierTo", "hpu", NULL },
+    { "PolyDraw", "hppi", NULL },
+    { "PolyPolygon", "hppi", NULL },
+    { "Polygon", "hpi", NULL },
+    { "Polyline", "hpi", NULL },
+    { "PolylineTo", "hpu", NULL },
+    { "PtInRegion", "hii", NULL },
+    { "RealizePalette", "h", NULL },
+    { "RestoreDC", "hi", NULL },
+    { "RoundRect", "hiiiiii", NULL },
+    { "SaveDC", "h", NULL },
+    { "SelectClipPath", "hi", NULL },
+    { "SelectClipRgn", "hh", NULL },
+    { "SelectPalette", "hhu", NULL },
+    { "SetArcDirection", "hi", NULL },
+    { "SetBitmapBits", "hup", NULL },
+    { "SetBrushOrgEx", "hiip", NULL },
+    { "SetDCBrushColor", "hu", NULL },
+    { "SetDCPenColor", "hu", NULL },
+    { "SetGraphicsMode", "hi", NULL },
+    { "SetICMMode", "hi", NULL },
+    { "SetMapMode", "hi", NULL },
+    { "SetPixel", "hiiu", NULL },
+    { "SetPixelFormat", "hip", NULL },
+    { "SetPixelV", "hiiu", NULL },
+    { "SetPolyFillMode", "hi", NULL },
+    { "SetROP2", "hi", NULL },
+    { "SetRectRgn", "hiiii", NULL },
+    { "SetTextAlign", "hu", NULL },
+    { "SetTextCharacterExtra", "hi", NULL },
+    { "SetViewportOrgEx", "hiip", NULL },
+    { "SetWindowOrgEx", "hiip", NULL },
+    { "SetWorldTransform", "hp", NULL },
+    { "StartDocA", "hp", NULL },                   /* no printers: refused without reading */
+    { "StartDocW", "hp", NULL },
+    { "StartPage", "h", NULL },
+    { "StrokeAndFillPath", "h", NULL },
+    { "StrokePath", "h", NULL },
+    { "SwapBuffers", "h", NULL },
+    { "TextOutA", "hiipi", NULL },
+    { "TransparentBlt", "hiiiihiiiiu", NULL },
+    { "WidenPath", "h", NULL },
+    /* and a few more of kernel32, user32 and shell32 */
+    { "GetSystemDefaultLangID", "", NULL },
+    { "GetShortPathNameA", "ppu", NULL },
+    { "GetLongPathNameA", "ppu", NULL },
+    { "CreateDirectoryExW", "pps", NULL },
+    { "CharUpperA", "p", NULL },
+    { "CharLowerA", "p", NULL },
+    { "IsCharAlphaW", "u", NULL },
+    { "IsCharAlphaNumericW", "u", NULL },
+    { "IsUserAnAdmin", "", NULL },
+    { "SHAutoComplete", "hu", NULL },
 };
 
 #define MAX_IMPORTS 2048
@@ -2492,6 +2679,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     const struct pe_dirent *dimp = o->number_of_rva_and_sizes > 1 ? &o->dir[1] : &nodir;
     image32 = (uint32_t)(uintptr_t)img;
     exe_path = path;
+    w64_low_dibs = 1;                                   /* the program sees DIB sections' pixels */
     if (o->number_of_rva_and_sizes > 2 && in_image(size, o->dir[2].rva, o->dir[2].size)) {
         res_rva = o->dir[2].rva;
         res_size = o->dir[2].size;
@@ -3992,10 +4180,14 @@ static uint32_t W ole_CoTaskMemRealloc(uint64_t p, uint64_t n)
     return (uint32_t)(uintptr_t)h32_realloc((void *)(uintptr_t)(uint32_t)p, (uint32_t)n ? (uint32_t)n : 1);
 }
 
+/* the shell's ShellLink is the one class there is (link32_create, below) */
 static uint32_t W ole_CoCreateInstance(uint64_t clsid, uint64_t outer, uint64_t ctx, uint64_t iid, uint64_t out)
 {
     if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
-    return 0x80040154u;                                 /* REGDB_E_CLASSNOTREG: no COM classes yet */
+    if ((uint32_t)clsid && (uint32_t)iid && (uint32_t)out && !(uint32_t)outer &&
+        !memcmp((const void *)(uintptr_t)(uint32_t)clsid, shlink_clsid, 16))
+        return link32_create(iid, out);
+    return 0x80040154u;                                 /* REGDB_E_CLASSNOTREG */
 }
 
 /* No shell icons or type names yet: an empty answer, as for a file the shell knows nothing of */
@@ -6633,4 +6825,370 @@ static uint32_t W ws32_getaddrinfo(uint64_t node, uint64_t service, uint64_t hin
     }
     ws2_freeaddrinfo(got);
     return 0;
+}
+
+/* ---- interlocked singly linked lists, 32-bit form ----
+ * SLIST_HEADER is 8 bytes here: the first entry (4 bytes), the depth and
+ * a sequence number (2 each), changed together with one 8-byte compare
+ * and exchange; an entry starts with its Next pointer (4 bytes).  The
+ * static C runtime of Visual C++ starts one at startup. */
+static uint32_t W k32_InitializeSListHead32(uint64_t h)
+{
+    __atomic_store_n((uint64_t *)(uintptr_t)(uint32_t)h, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static uint64_t slist_make(uint32_t first, uint64_t old, int ddepth)
+{
+    uint64_t depth = ((old >> 32) + (uint64_t)(int64_t)ddepth) & 0xffff, seq = ((old >> 48) + 1) & 0xffff;
+    return first | depth << 32 | seq << 48;
+}
+
+static uint32_t W k32_InterlockedPushEntrySList32(uint64_t h, uint64_t e)
+{
+    uint64_t *hp = (uint64_t *)(uintptr_t)(uint32_t)h, old = __atomic_load_n(hp, __ATOMIC_ACQUIRE);
+    do *p32(e) = (uint32_t)old;
+    while (!__atomic_compare_exchange_n(hp, &old, slist_make((uint32_t)e, old, 1), 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE));
+    return (uint32_t)old;
+}
+
+static uint32_t W k32_InterlockedPopEntrySList32(uint64_t h)
+{
+    uint64_t *hp = (uint64_t *)(uintptr_t)(uint32_t)h, old = __atomic_load_n(hp, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t first = (uint32_t)old;
+        if (!first) return 0;
+        uint32_t next = *(volatile uint32_t *)(uintptr_t)first;
+        if (__atomic_compare_exchange_n(hp, &old, slist_make(next, old, -1), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return first;
+    }
+}
+
+static uint32_t W k32_InterlockedFlushSList32(uint64_t h)
+{
+    uint64_t *hp = (uint64_t *)(uintptr_t)(uint32_t)h, old = __atomic_load_n(hp, __ATOMIC_ACQUIRE);
+    while (!__atomic_compare_exchange_n(hp, &old, (((old >> 48) + 1) & 0xffff) << 48, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+        ;
+    return (uint32_t)old;
+}
+
+static uint32_t W k32_QueryDepthSList32(uint64_t h)
+{
+    return (uint32_t)(__atomic_load_n((uint64_t *)(uintptr_t)(uint32_t)h, __ATOMIC_ACQUIRE) >> 32) & 0xffff;
+}
+
+/* SHStrDupW: the copy in CoTaskMemAlloc's memory (below 4 GiB here) */
+static uint32_t W sw32_SHStrDupW(uint64_t s, uint64_t out)
+{
+    if (!(uint32_t)s || !(uint32_t)out) return 0x80070057u;
+    *p32(out) = sw32_StrDupW(s);
+    return *p32(out) ? 0 : 0x8007000eu;
+}
+
+/* ---- gdi32 structures with pointers ---- */
+
+WINAPI HANDLE gdi32_CreateBitmapIndirect(const void *bm);
+WINAPI HANDLE gdi32_ExtCreatePen(DWORD style, DWORD width, const void *lb, DWORD n, const DWORD *dashes);
+typedef int(WINAPI *font_enum_fn)(const void *lf, const void *tm, DWORD type, LPARAM lp);
+WINAPI int gdi32_EnumFontFamiliesExW(HANDLE dc, void *lf, font_enum_fn fn, LPARAM lp, DWORD flags);
+
+/* BITMAP here: bmType, bmWidth, bmHeight, bmWidthBytes, bmPlanes and
+ * bmBitsPixel (two WORDs), bmBits (24 bytes) */
+static uint32_t W g32_CreateBitmapIndirect(uint64_t bm)
+{
+    const uint32_t *in = p32(bm);
+    if (!in) {
+        set_error(87);
+        return 0;
+    }
+    struct { LONG type, w, h, wbytes; WORD planes, bpp; uint32_t pad; void *bits; } b = {
+        (LONG)in[0], (LONG)in[1], (LONG)in[2], (LONG)in[3], (WORD)in[4], (WORD)(in[4] >> 16), 0,
+        (void *)(uintptr_t)in[5] };
+    return (uint32_t)(uintptr_t)gdi32_CreateBitmapIndirect(&b);
+}
+
+/* LOGBRUSH here: lbStyle, lbColor, lbHatch (a ULONG_PTR; 12 bytes) */
+static uint32_t W g32_ExtCreatePen(uint64_t style, uint64_t width, uint64_t lb, uint64_t n, uint64_t dashes)
+{
+    const uint32_t *in = p32(lb);
+    if (!in) {
+        set_error(87);
+        return 0;
+    }
+    struct { UINT style; DWORD color; uint64_t hatch; } b = { in[0], in[1], in[2] };
+    return (uint32_t)(uintptr_t)gdi32_ExtCreatePen((DWORD)style, (DWORD)width, &b, (DWORD)n,
+                                                   (const DWORD *)p32(dashes));
+}
+
+/* The fonts, to the program's 32-bit function: an ENUMLOGFONTEXW (348
+ * bytes, its LOGFONTW first) and a NEWTEXTMETRICEXW (100, its TEXTMETRICW
+ * first) below 4 GiB.  The LOGFONT asked for has no pointers. */
+struct fontenum32 { uint32_t fn, lp; uint8_t *lf, *tm; };
+
+static WINAPI int font_enum32(const void *lf, const void *tm, DWORD type, LPARAM lp)
+{
+    struct fontenum32 *e = (struct fontenum32 *)lp;
+    memset(e->lf, 0, 348);
+    memset(e->tm, 0, 100);
+    memcpy(e->lf, lf, 92);                              /* LOGFONTW */
+    memcpy(e->tm, tm, 60);                              /* TEXTMETRICW */
+    uint32_t args[4] = { (uint32_t)(uintptr_t)e->lf, (uint32_t)(uintptr_t)e->tm, type, e->lp };
+    return (int)call32(e->fn, args, 4);
+}
+
+static uint32_t W g32_EnumFontFamiliesExW(uint64_t dc, uint64_t lf, uint64_t fn, uint64_t lp, uint64_t flags)
+{
+    uint8_t *mem = h32_alloc(448, 1);
+    if (!mem) {
+        set_error(8);
+        return 0;
+    }
+    struct fontenum32 e = { (uint32_t)fn, (uint32_t)lp, mem, mem + 348 };
+    int r = gdi32_EnumFontFamiliesExW(h32(dc), p32(lf), font_enum32, (LPARAM)&e, (DWORD)flags);
+    h32_free(mem);
+    return (uint32_t)r;
+}
+
+/* ---- ShellLink for 32-bit programs (the shortcut itself is shlink.c's) ----
+ * The object is below 4 GiB: three vtable pointers (IShellLinkW,
+ * IPersistFile, IShellLinkA), the count of references, and the struct
+ * shlink.  Each method is a 32-bit stub into the functions below, made
+ * like an import's. */
+struct link32 {
+    uint32_t vt_w, vt_file, vt_a;
+    int32_t refs;
+    struct shlink *s;
+};
+
+#define L32_W(t) ((struct link32 *)(uintptr_t)(uint32_t)(t))
+#define L32_FILE(t) ((struct link32 *)(uintptr_t)((uint32_t)(t) - 4))
+#define L32_A(t) ((struct link32 *)(uintptr_t)((uint32_t)(t) - 8))
+
+static uint32_t stub_for(const char *name, const char *sig, void *fn)
+{
+    pthread_mutex_lock(&imports_lock);
+    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+        pthread_mutex_unlock(&imports_lock);
+        return 0;
+    }
+    imports[nimports] = (struct import32){ "shell32.dll", name, fn, sig, 0 };
+    uint32_t at = stub(nimports);
+    __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&imports_lock);
+    return at;
+}
+
+static uint32_t l32_query(struct link32 *o, uint64_t iid, uint64_t out)
+{
+    const uint8_t *id = (const uint8_t *)p32(iid);
+    if (!(uint32_t)out) return 0x80004003u;
+    uint32_t base = (uint32_t)(uintptr_t)o, r;
+    if (!memcmp(id, shlink_iid_unknown, 16) || !memcmp(id, shlink_iid_w, 16)) r = base;
+    else if (!memcmp(id, shlink_iid_file, 16) || !memcmp(id, shlink_iid_persist, 16)) r = base + 4;
+    else if (!memcmp(id, shlink_iid_a, 16)) r = base + 8;
+    else {
+        *p32(out) = 0;
+        return 0x80004002u;                             /* E_NOINTERFACE */
+    }
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST);
+    *p32(out) = r;
+    return 0;
+}
+
+static uint32_t l32_addref(struct link32 *o) { return (uint32_t)__atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST); }
+
+static uint32_t l32_release(struct link32 *o)
+{
+    int32_t r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_SEQ_CST);
+    if (!r) {
+        free(o->s);
+        h32_free(o);
+    }
+    return (uint32_t)r;
+}
+
+static uint32_t W l32w_qi(uint64_t t, uint64_t iid, uint64_t out) { return l32_query(L32_W(t), iid, out); }
+static uint32_t W l32w_addref(uint64_t t) { return l32_addref(L32_W(t)); }
+static uint32_t W l32w_release(uint64_t t) { return l32_release(L32_W(t)); }
+static uint32_t W l32f_qi(uint64_t t, uint64_t iid, uint64_t out) { return l32_query(L32_FILE(t), iid, out); }
+static uint32_t W l32f_addref(uint64_t t) { return l32_addref(L32_FILE(t)); }
+static uint32_t W l32f_release(uint64_t t) { return l32_release(L32_FILE(t)); }
+static uint32_t W l32a_qi(uint64_t t, uint64_t iid, uint64_t out) { return l32_query(L32_A(t), iid, out); }
+static uint32_t W l32a_addref(uint64_t t) { return l32_addref(L32_A(t)); }
+static uint32_t W l32a_release(uint64_t t) { return l32_release(L32_A(t)); }
+
+static uint32_t W l32_notimpl(uint64_t t, uint64_t out)
+{
+    if ((uint32_t)out) *p32(out) = 0;
+    return 0x80004001u;
+}
+
+static uint32_t W l32w_getpath(uint64_t t, uint64_t buf, uint64_t cap, uint64_t fd, uint64_t flags)
+{
+    struct shlink *s = L32_W(t)->s;
+    shlink_get(s, SHLINK_PATH, (WCHAR *)p32(buf), (int)cap);
+    if ((uint32_t)fd) shlink_find_data(s, p32(fd));
+    return s->text[SHLINK_PATH][0] ? 0 : 1;
+}
+
+static uint32_t W l32a_getpath(uint64_t t, uint64_t buf, uint64_t cap, uint64_t fd, uint64_t flags)
+{
+    struct shlink *s = L32_A(t)->s;
+    shlink_get_a(s, SHLINK_PATH, (char *)p32(buf), (int)cap);
+    if ((uint32_t)fd) memset(p32(fd), 0, 320);
+    return s->text[SHLINK_PATH][0] ? 0 : 1;
+}
+
+/* the string fields: get(this, buf, cap) and set(this, text) for each, W and A */
+#define L32_FIELD(name, field)                                                                               \
+    static uint32_t W l32w_get##name(uint64_t t, uint64_t buf, uint64_t cap)                              \
+    {                                                                                                        \
+        shlink_get(L32_W(t)->s, field, (WCHAR *)p32(buf), (int)cap);                                        \
+        return 0;                                                                                            \
+    }                                                                                                        \
+    static uint32_t W l32w_set##name(uint64_t t, uint64_t v)                                                \
+    {                                                                                                        \
+        shlink_set(L32_W(t)->s, field, (const WCHAR *)p32(v));                                              \
+        return 0;                                                                                            \
+    }                                                                                                        \
+    static uint32_t W l32a_get##name(uint64_t t, uint64_t buf, uint64_t cap)                              \
+    {                                                                                                        \
+        shlink_get_a(L32_A(t)->s, field, (char *)p32(buf), (int)cap);                                       \
+        return 0;                                                                                            \
+    }                                                                                                        \
+    static uint32_t W l32a_set##name(uint64_t t, uint64_t v)                                                \
+    {                                                                                                        \
+        shlink_set_a(L32_A(t)->s, field, (const char *)p32(v));                                             \
+        return 0;                                                                                            \
+    }
+L32_FIELD(desc, SHLINK_DESC)
+L32_FIELD(dir, SHLINK_DIR)
+L32_FIELD(args, SHLINK_ARGS)
+
+static uint32_t W l32w_setpath(uint64_t t, uint64_t v) { shlink_set(L32_W(t)->s, SHLINK_PATH, (const WCHAR *)p32(v)); return 0; }
+static uint32_t W l32a_setpath(uint64_t t, uint64_t v) { shlink_set_a(L32_A(t)->s, SHLINK_PATH, (const char *)p32(v)); return 0; }
+static uint32_t W l32w_setrel(uint64_t t, uint64_t v, uint64_t r) { shlink_set(L32_W(t)->s, SHLINK_RELPATH, (const WCHAR *)p32(v)); return 0; }
+static uint32_t W l32a_setrel(uint64_t t, uint64_t v, uint64_t r) { shlink_set_a(L32_A(t)->s, SHLINK_RELPATH, (const char *)p32(v)); return 0; }
+
+/* hot key, show command and icon index: the same in W and A, so by the object */
+static uint32_t l32_gethotkey(struct link32 *o, uint64_t k) { if ((uint32_t)k) *(WORD *)p32(k) = o->s->hotkey; return 0; }
+static uint32_t l32_getshow(struct link32 *o, uint64_t v) { if ((uint32_t)v) *p32(v) = (uint32_t)(o->s->show ? o->s->show : 1); return 0; }
+static uint32_t W l32w_gethotkey(uint64_t t, uint64_t k) { return l32_gethotkey(L32_W(t), k); }
+static uint32_t W l32a_gethotkey(uint64_t t, uint64_t k) { return l32_gethotkey(L32_A(t), k); }
+static uint32_t W l32w_sethotkey(uint64_t t, uint64_t k) { L32_W(t)->s->hotkey = (WORD)k; return 0; }
+static uint32_t W l32a_sethotkey(uint64_t t, uint64_t k) { L32_A(t)->s->hotkey = (WORD)k; return 0; }
+static uint32_t W l32w_getshow(uint64_t t, uint64_t v) { return l32_getshow(L32_W(t), v); }
+static uint32_t W l32a_getshow(uint64_t t, uint64_t v) { return l32_getshow(L32_A(t), v); }
+static uint32_t W l32w_setshow(uint64_t t, uint64_t v) { L32_W(t)->s->show = (int)v; return 0; }
+static uint32_t W l32a_setshow(uint64_t t, uint64_t v) { L32_A(t)->s->show = (int)v; return 0; }
+
+static uint32_t W l32w_geticon(uint64_t t, uint64_t buf, uint64_t cap, uint64_t i)
+{
+    shlink_get(L32_W(t)->s, SHLINK_ICON, (WCHAR *)p32(buf), (int)cap);
+    if ((uint32_t)i) *p32(i) = (uint32_t)L32_W(t)->s->icon_index;
+    return 0;
+}
+
+static uint32_t W l32a_geticon(uint64_t t, uint64_t buf, uint64_t cap, uint64_t i)
+{
+    shlink_get_a(L32_A(t)->s, SHLINK_ICON, (char *)p32(buf), (int)cap);
+    if ((uint32_t)i) *p32(i) = (uint32_t)L32_A(t)->s->icon_index;
+    return 0;
+}
+
+static uint32_t W l32w_seticon(uint64_t t, uint64_t v, uint64_t i)
+{
+    shlink_set(L32_W(t)->s, SHLINK_ICON, (const WCHAR *)p32(v));
+    L32_W(t)->s->icon_index = (int)i;
+    return 0;
+}
+
+static uint32_t W l32a_seticon(uint64_t t, uint64_t v, uint64_t i)
+{
+    shlink_set_a(L32_A(t)->s, SHLINK_ICON, (const char *)p32(v));
+    L32_A(t)->s->icon_index = (int)i;
+    return 0;
+}
+
+static uint32_t W l32_resolve(uint64_t t, uint64_t hwnd, uint64_t flags) { return 0; }
+
+static uint32_t W l32f_classid(uint64_t t, uint64_t id)
+{
+    if ((uint32_t)id) memcpy(p32(id), shlink_clsid, 16);
+    return 0;
+}
+static uint32_t W l32f_isdirty(uint64_t t) { return 0; }
+static uint32_t W l32f_load(uint64_t t, uint64_t file, uint64_t mode) { return (uint32_t)shlink_load(L32_FILE(t)->s, (const WCHAR *)p32(file)); }
+static uint32_t W l32f_save(uint64_t t, uint64_t file, uint64_t remember) { return (uint32_t)shlink_save(L32_FILE(t)->s, (const WCHAR *)p32(file)); }
+static uint32_t W l32f_savecompleted(uint64_t t, uint64_t file) { return 0; }
+
+/* the vtables, made once */
+static uint32_t *link32_vt;
+static pthread_mutex_t link32_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int link32_vtables(void)
+{
+    static const struct { const char *name, *sig; void *fn; } m[] = {
+        { "IShellLinkW::QueryInterface", "ppp", (void *)l32w_qi }, { "IShellLinkW::AddRef", "p", (void *)l32w_addref },
+        { "IShellLinkW::Release", "p", (void *)l32w_release }, { "IShellLinkW::GetPath", "ppipu", (void *)l32w_getpath },
+        { "IShellLinkW::GetIDList", "pp", (void *)l32_notimpl }, { "IShellLinkW::SetIDList", "pp", (void *)l32_notimpl },
+        { "IShellLinkW::GetDescription", "ppi", (void *)l32w_getdesc }, { "IShellLinkW::SetDescription", "pp", (void *)l32w_setdesc },
+        { "IShellLinkW::GetWorkingDirectory", "ppi", (void *)l32w_getdir }, { "IShellLinkW::SetWorkingDirectory", "pp", (void *)l32w_setdir },
+        { "IShellLinkW::GetArguments", "ppi", (void *)l32w_getargs }, { "IShellLinkW::SetArguments", "pp", (void *)l32w_setargs },
+        { "IShellLinkW::GetHotkey", "pp", (void *)l32w_gethotkey }, { "IShellLinkW::SetHotkey", "pu", (void *)l32w_sethotkey },
+        { "IShellLinkW::GetShowCmd", "pp", (void *)l32w_getshow }, { "IShellLinkW::SetShowCmd", "pi", (void *)l32w_setshow },
+        { "IShellLinkW::GetIconLocation", "ppip", (void *)l32w_geticon }, { "IShellLinkW::SetIconLocation", "ppi", (void *)l32w_seticon },
+        { "IShellLinkW::SetRelativePath", "ppu", (void *)l32w_setrel }, { "IShellLinkW::Resolve", "phu", (void *)l32_resolve },
+        { "IShellLinkW::SetPath", "pp", (void *)l32w_setpath },
+        { "IPersistFile::QueryInterface", "ppp", (void *)l32f_qi }, { "IPersistFile::AddRef", "p", (void *)l32f_addref },
+        { "IPersistFile::Release", "p", (void *)l32f_release }, { "IPersistFile::GetClassID", "pp", (void *)l32f_classid },
+        { "IPersistFile::IsDirty", "p", (void *)l32f_isdirty }, { "IPersistFile::Load", "ppu", (void *)l32f_load },
+        { "IPersistFile::Save", "ppu", (void *)l32f_save }, { "IPersistFile::SaveCompleted", "pp", (void *)l32f_savecompleted },
+        { "IPersistFile::GetCurFile", "pp", (void *)l32_notimpl },
+        { "IShellLinkA::QueryInterface", "ppp", (void *)l32a_qi }, { "IShellLinkA::AddRef", "p", (void *)l32a_addref },
+        { "IShellLinkA::Release", "p", (void *)l32a_release }, { "IShellLinkA::GetPath", "ppipu", (void *)l32a_getpath },
+        { "IShellLinkA::GetIDList", "pp", (void *)l32_notimpl }, { "IShellLinkA::SetIDList", "pp", (void *)l32_notimpl },
+        { "IShellLinkA::GetDescription", "ppi", (void *)l32a_getdesc }, { "IShellLinkA::SetDescription", "pp", (void *)l32a_setdesc },
+        { "IShellLinkA::GetWorkingDirectory", "ppi", (void *)l32a_getdir }, { "IShellLinkA::SetWorkingDirectory", "pp", (void *)l32a_setdir },
+        { "IShellLinkA::GetArguments", "ppi", (void *)l32a_getargs }, { "IShellLinkA::SetArguments", "pp", (void *)l32a_setargs },
+        { "IShellLinkA::GetHotkey", "pp", (void *)l32a_gethotkey }, { "IShellLinkA::SetHotkey", "pu", (void *)l32a_sethotkey },
+        { "IShellLinkA::GetShowCmd", "pp", (void *)l32a_getshow }, { "IShellLinkA::SetShowCmd", "pi", (void *)l32a_setshow },
+        { "IShellLinkA::GetIconLocation", "ppip", (void *)l32a_geticon }, { "IShellLinkA::SetIconLocation", "ppi", (void *)l32a_seticon },
+        { "IShellLinkA::SetRelativePath", "ppu", (void *)l32a_setrel }, { "IShellLinkA::Resolve", "phu", (void *)l32_resolve },
+        { "IShellLinkA::SetPath", "pp", (void *)l32a_setpath },
+    };
+    pthread_mutex_lock(&link32_lock);
+    if (!link32_vt) {
+        uint32_t *vt = h32_alloc(sizeof m / sizeof *m * 4, 1);
+        int ok = vt != NULL;
+        for (size_t i = 0; ok && i < sizeof m / sizeof *m; i++) ok = (vt[i] = stub_for(m[i].name, m[i].sig, m[i].fn)) != 0;
+        if (ok) link32_vt = vt;
+        else h32_free(vt);
+    }
+    pthread_mutex_unlock(&link32_lock);
+    return link32_vt != NULL;
+}
+
+static uint32_t link32_create(uint64_t iid, uint64_t out)
+{
+    if (!link32_vtables()) return 0x8007000eu;
+    struct link32 *o = h32_alloc(sizeof *o, 1);
+    struct shlink *s = calloc(1, sizeof *s);
+    if (!o || !s) {
+        h32_free(o);
+        free(s);
+        return 0x8007000eu;
+    }
+    uint32_t vt = (uint32_t)(uintptr_t)link32_vt;
+    o->vt_w = vt;
+    o->vt_file = vt + 4 * 21;
+    o->vt_a = vt + 4 * 30;
+    o->s = s;
+    uint32_t r = l32_query(o, iid, out);
+    if (r) {
+        free(s);
+        h32_free(o);
+    }
+    return r;
 }

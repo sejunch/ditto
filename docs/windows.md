@@ -503,13 +503,13 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
   가져오기를 그렇게 찾고 하나라도 없으면 그만두기 때문입니다. 그런 함수를 실제로
   부르면 이름을 밝히고 멈춥니다.
 
-시험: `make check-pe32`가 `user/w64/test/pe32/t32api.c`(87가지)를 실행 비트 없는
+시험: `make check-pe32`가 `user/w64/test/pe32/t32api.c`(107가지)를 실행 비트 없는
 파일로 Ditto에 넣고 `./t32api.exe`로 돌립니다. 함수는 모두 NSIS의 System 플러그인처럼
 `GetProcAddress`로 찾습니다.
 
 아직 없는 것: 32비트 구조적 예외(SEH)와 C++ 예외를 던지는 일(`RaiseException`,
-`RtlUnwind`), COM 개체(`IShellLink` 바로 가기는 만들지 못하고 설치기는 그 단계만
-건너뜀), 완료 포트와 스레드 풀·타이머 큐 콜백, 대기 타이머의 APC 루틴, `WSAIoctl`과
+`RtlUnwind`), 32비트 UCRT DLL(api-ms-win-crt-*)의 함수, 완료 포트와 스레드 풀·타이머 큐
+콜백, 대기 타이머의 APC 루틴, `WSAIoctl`과
 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
@@ -546,7 +546,8 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
   DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
   프로그램은 됩니다).
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는
-  함수가 많지 않고, COM 개체를 만드는 `CoCreateInstance`는 등록된 클래스가 없습니다.
+  함수가 많지 않고, `CoCreateInstance`로 만들 수 있는 개체는 셸의 ShellLink(.lnk 바로
+  가기를 쓰고 읽음, `IShellLinkW`·`IShellLinkA`·`IPersistFile`) 하나뿐입니다.
   소켓은 IPv4 위주이고
   `WSAAsyncSelect`, 겹친 입출력(`WSARecv`의 overlapped)은 없습니다.
 - **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),

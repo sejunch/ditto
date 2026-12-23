@@ -216,6 +216,7 @@ IMP HANDLE WINAPI CreateFileMappingW(HANDLE, void *, DWORD, DWORD, DWORD, LPCWST
 IMP void *WINAPI MapViewOfFile(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
 IMP BOOL WINAPI UnmapViewOfFile(const void *);
 IMP int WINAPI lstrlenW(LPCWSTR);
+IMP LPWSTR WINAPI lstrcatW(LPWSTR, LPCWSTR);
 IMP int WINAPI CompareStringOrdinal(LPCWSTR, int, LPCWSTR, int, BOOL);
 IMP LPWSTR *WINAPI CommandLineToArgvW(LPCWSTR, int *);
 IMP void *WINAPI LocalFree(void *);
@@ -257,6 +258,7 @@ IMP NTSTATUS WINAPI BCryptDestroyHash(void *);
 IMP NTSTATUS WINAPI BCryptCloseAlgorithmProvider(void *, ULONG);
 IMP long WINAPI CreateStreamOnHGlobal(void *, BOOL, void **);
 IMP long WINAPI StringFromCLSID(const void *, LPWSTR *);
+IMP long WINAPI CoCreateInstance(const void *, void *, DWORD, const void *, void **);
 IMP void WINAPI CoTaskMemFree(void *);
 
 #endif

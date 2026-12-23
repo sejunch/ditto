@@ -170,9 +170,15 @@ static gobj *new_obj(int type)
     return o;
 }
 
+/* A 32-bit program sees a DIB section's pixels, so they go below 4 GiB for one (pe32.c sets it). */
+int w64_low_dibs;
+
 static void free_obj(gobj *o)
 {
-    if (o->type == O_BITMAP) free(o->u.bmp.own);
+    if (o->type == O_BITMAP) {
+        if (o->u.bmp.own && h32_owns(o->u.bmp.own)) h32_free(o->u.bmp.own);
+        else free(o->u.bmp.own);
+    }
     if (o->type == O_BRUSH) free(o->u.brush.pat);
     free(o);
 }
@@ -1665,7 +1671,7 @@ WINAPI HANDLE gdi32_CreateDIBSection(HANDLE dc, const void *bmi_v, UINT usage, v
     }
     gobj *o = new_obj(O_BITMAP);
     if (!o) return NULL;
-    uint32_t *px = calloc((size_t)w * h, 4);
+    uint32_t *px = w64_low_dibs ? h32_alloc((size_t)w * h * 4, 1) : calloc((size_t)w * h, 4);
     if (!px) {
         free(o);
         set_error(ERROR_NOT_ENOUGH_MEMORY);

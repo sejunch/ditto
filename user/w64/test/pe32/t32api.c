@@ -248,6 +248,22 @@ static void locks(void)
 /* PROCESSENTRY32W (556 bytes) and MODULEENTRY32W (1064) in their 32-bit layouts */
 static u32 pe_buf[556 / 4], me_buf[1064 / 4];
 
+/* SLIST_HEADER: 8 bytes here, 8-aligned; entries begin with a 4-byte Next */
+static struct { u64 head; u32 after; } __attribute__((aligned(8))) sl = { 0, 0x88888888 };
+static u32 entries[3][2];
+
+static void slists(void)
+{
+    K(void, InitializeSListHead, (void *), &sl.head);
+    for (int i = 0; i < 3; i++) K(void *, InterlockedPushEntrySList, (void *, void *), &sl.head, entries[i]);
+    check("InterlockedPushEntrySList: depth 3", K(u16, QueryDepthSList, (void *), &sl.head) == 3);
+    check("InterlockedPopEntrySList: the last pushed", K(void *, InterlockedPopEntrySList, (void *), &sl.head) == entries[2]);
+    u32 *rest = K(u32 *, InterlockedFlushSList, (void *), &sl.head);
+    check("InterlockedFlushSList: the rest, linked", rest == entries[1] && rest[0] == (u32)entries[0] && !entries[0][0] &&
+                                                   K(u16, QueryDepthSList, (void *), &sl.head) == 0);
+    check("SLIST_HEADER is 8 bytes", sl.after == 0x88888888 && (u32)sl.head == 0);
+}
+
 static void toolhelp(void)
 {
     u32 me = K(u32, GetCurrentProcessId, (void));
@@ -512,6 +528,109 @@ static void sockets(void)
     check("gethostbyname: a 32-bit hostent", h && (h[2] >> 16) == 4 && h[3] && ((u8 **)h[3])[0][0] == 127);
 }
 
+static void *gdi;
+static int fonts_seen;
+static int API font_cb(const u16 *lf, const void *tm, u32 type, u32 lp)
+{
+    if (lp == 0x1234 && wlen(lf + 14) && lf[0]) fonts_seen++;   /* lfFaceName at 28, lfHeight first */
+    return 1;
+}
+
+static void drawing_and_more(void)
+{
+    u32 bmi[10];
+    memset(bmi, 0, sizeof bmi);
+    bmi[0] = 40;
+    bmi[1] = 8;
+    bmi[2] = (u32)-8;                                   /* top-down */
+    bmi[3] = 1 | 32 << 16;
+    u32 *bits = 0;
+    void *dib = CALL(gdi, void *, CreateDIBSection, (void *, void *, u32, u32 **, void *, u32), 0, bmi, 0, &bits, 0, 0);
+    check("CreateDIBSection: its pixels below 4 GiB, writable", dib && bits && (bits[9] = 0x00112233, 1));
+    void *dc = CALL(gdi, void *, CreateCompatibleDC, (void *), 0);
+    CALL(gdi, void *, SelectObject, (void *, void *), dc, dib);
+    check("and drawn on through a DC", CALL(gdi, u32, GetPixel, (void *, int, int), dc, 1, 1) == 0x00332211 &&
+                                         CALL(gdi, int, PatBlt, (void *, int, int, int, int, u32), dc, 0, 0, 8, 8, 0x00ff0062) &&
+                                         bits[0] == 0xffffff);
+    CALL(gdi, int, DeleteDC, (void *), dc);
+    CALL(gdi, int, DeleteObject, (void *), dib);
+    static u32 px[4] = { 1, 2, 3, 4 };
+    u32 bm[6] = { 0, 2, 2, 8, 1 | 32 << 16, (u32)px };
+    void *b = CALL(gdi, void *, CreateBitmapIndirect, (void *), bm);
+    check("CreateBitmapIndirect: a 24-byte BITMAP", b != 0);
+    CALL(gdi, int, DeleteObject, (void *), b);
+    u32 lb[3] = { 0, 0x0000ff, 0 };                     /* LOGBRUSH, 12 bytes */
+    void *pen = CALL(gdi, void *, ExtCreatePen, (u32, u32, void *, u32, void *), 0x10000, 2, lb, 0, 0);
+    check("ExtCreatePen: a 12-byte LOGBRUSH", pen != 0);
+    CALL(gdi, int, DeleteObject, (void *), pen);
+    static u8 want[92];
+    want[23] = 1;                                       /* DEFAULT_CHARSET */
+    void *sdc = CALL(user, void *, GetDC, (void *), 0);
+    CALL(gdi, int, EnumFontFamiliesExW, (void *, void *, void *, u32, u32), sdc, want, (void *)font_cb, 0x1234, 0);
+    check("EnumFontFamiliesExW calls the 32-bit function with a font", fonts_seen >= 1);
+    CALL(user, int, ReleaseDC, (void *, void *), 0, sdc);
+    static char up[] = "abc";
+    check("CharUpperA", CALL(user, char *, CharUpperA, (char *), up) == up && up[0] == 'A' && up[2] == 'C');
+    static char sp[64];
+    check("GetShortPathNameA", K(u32, GetShortPathNameA, (const char *, char *, u32), "C:\\x\\y.txt", sp, 64) == 10);
+    check("IsUserAnAdmin: yes (as Ditto runs things)", CALL(sh32, int, IsUserAnAdmin, (void)));
+    static char loc[16];
+    check("GetLocaleInfoA", K(int, GetLocaleInfoA, (u32, u32, char *, int), 0x400, 0x59 /* SISO639LANGNAME */, loc, 16) >= 3 &&
+                                loc[0]);
+    wchar *d = 0;
+    check("SHStrDupW", CALL(shlw, int, SHStrDupW, (const wchar *, wchar **), L"x", &d) == 0 && d && d[0] == 'x');
+    CALL(ole, void, CoTaskMemFree, (void *), d);
+    check("GetSystemDefaultLangID", K(u16, GetSystemDefaultLangID, (void)) != 0);
+}
+
+/* a shortcut through the shell's ShellLink: IShellLinkW, then IPersistFile, saved and read back */
+typedef struct { void **vt; } com;
+#define METHOD(o, i, ret, proto, ...) ((ret(API *) proto)(o)->vt[i])(__VA_ARGS__)
+
+static void shortcuts(void)
+{
+    static const u8 clsid[16] = { 0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46 };
+    static const u8 iid_w[16] = { 0xf9, 0x14, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46 };
+    static const u8 iid_file[16] = { 0x0b, 0x01, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46 };
+    CALL(ole, int, CoInitialize, (void *), 0);
+    com *link = 0, *file = 0;
+    int r = CALL(ole, int, CoCreateInstance, (const void *, void *, u32, const void *, com **), clsid, 0, 1, iid_w, &link);
+    check("CoCreateInstance(CLSID_ShellLink): an IShellLinkW", r == 0 && link);
+    if (!link) return;
+    METHOD(link, 20, int, (com *, const wchar *), link, L"C:\\Program Files\\T32\\t32.exe");          /* SetPath */
+    METHOD(link, 11, int, (com *, const wchar *), link, L"--hello");                                  /* SetArguments */
+    METHOD(link, 7, int, (com *, const wchar *), link, L"\xd55c\xae00 shortcut");                      /* SetDescription */
+    METHOD(link, 17, int, (com *, const wchar *, int), link, L"C:\\t32.ico", 3);                         /* SetIconLocation */
+    r = METHOD(link, 0, int, (com *, const void *, com **), link, iid_file, &file);
+    static wchar dir[260], path[260];
+    K(u32, GetTempPathW, (u32, wchar *), 260, dir);
+    unsigned n = wlen(dir);
+    const char *name = "t32api link.lnk";
+    for (unsigned i = 0; name[i]; i++) dir[n + i] = (u8)name[i];
+    dir[n + slen(name)] = 0;
+    check("IPersistFile::Save", r == 0 && file && METHOD(file, 6, int, (com *, const wchar *, int), file, dir, 1) == 0);
+    METHOD(file, 2, u32, (com *), file);
+    METHOD(link, 2, u32, (com *), link);
+    link = 0;
+    file = 0;
+    CALL(ole, int, CoCreateInstance, (const void *, void *, u32, const void *, com **), clsid, 0, 1, iid_file, &file);
+    r = file ? METHOD(file, 5, int, (com *, const wchar *, u32), file, dir, 0) : -1;   /* Load */
+    if (file) METHOD(file, 0, int, (com *, const void *, com **), file, iid_w, &link);
+    int icon = -1;
+    if (link) {
+        METHOD(link, 3, int, (com *, wchar *, int, void *, u32), link, path, 260, 0, 0);   /* GetPath */
+        check("IPersistFile::Load and GetPath give the target back", r == 0 && wsame(path, "C:\\Program Files\\T32\\t32.exe"));
+        METHOD(link, 10, int, (com *, wchar *, int), link, path, 260);                   /* GetArguments */
+        check("and its arguments", wsame(path, "--hello"));
+        METHOD(link, 6, int, (com *, wchar *, int), link, path, 260);                    /* GetDescription */
+        METHOD(link, 16, int, (com *, wchar *, int, int *), link, path + 100, 100, &icon); /* GetIconLocation */
+        check("its description and icon", path[0] == 0xd55c && path[1] == 0xae00 && icon == 3 && wsame(path + 100, "C:\\t32.ico"));
+        METHOD(link, 2, u32, (com *), link);
+    } else check("IPersistFile::Load and QueryInterface(IShellLinkW)", 0);
+    if (file) METHOD(file, 2, u32, (com *), file);
+    K(int, DeleteFileW, (const wchar *), dir);
+}
+
 unsigned API start(void)
 {
     out = GetStdHandle(-11);
@@ -523,12 +642,14 @@ unsigned API start(void)
     ole = LoadLibraryA("ole32.dll");
     rpc = LoadLibraryA("rpcrt4.dll");
     ws2 = LoadLibraryA("ws2_32.dll");
+    gdi = LoadLibraryA("gdi32.dll");
     check("the system DLLs load", k32 && adv && sh32 && user && shlw && ole && rpc);
     check("a function winrun has gets a stub even without a 32-bit form (packers look up every import)",
           GetProcAddress(k32, "RaiseException") != 0);
     mutexes();
     semaphores_and_events();
     locks();
+    slists();
     toolhelp();
     wow64_and_modules();
     memory();
@@ -536,6 +657,8 @@ unsigned API start(void)
     shell_and_strings();
     security();
     sockets();
+    drawing_and_more();
+    shortcuts();
     static char line[64];
     char *p = line;
     p = put(p, "t32api: ");

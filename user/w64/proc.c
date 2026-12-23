@@ -2112,6 +2112,49 @@ WINAPI int k32_lstrlenA(const char *s)
     return s ? strlen(s) : 0;
 }
 
+/* The old copy and append functions: no bounds, as on Windows (lstrcpyn takes a count). */
+WINAPI WCHAR *k32_lstrcpyW(WCHAR *d, const WCHAR *s)
+{
+    if (!d || !s) return NULL;
+    memcpy(d, s, (wlen(s) + 1) * sizeof(WCHAR));
+    return d;
+}
+
+WINAPI char *k32_lstrcpyA(char *d, const char *s)
+{
+    return d && s ? strcpy(d, s) : NULL;
+}
+
+WINAPI WCHAR *k32_lstrcatW(WCHAR *d, const WCHAR *s)
+{
+    if (!d || !s) return NULL;
+    k32_lstrcpyW(d + wlen(d), s);
+    return d;
+}
+
+WINAPI char *k32_lstrcatA(char *d, const char *s)
+{
+    return d && s ? strcat(d, s) : NULL;
+}
+
+WINAPI WCHAR *k32_lstrcpynW(WCHAR *d, const WCHAR *s, int n)
+{
+    if (!d || !s || n <= 0) return n == 0 ? d : NULL;
+    int i = 0;
+    for (; i < n - 1 && s[i]; i++) d[i] = s[i];
+    d[i] = 0;
+    return d;
+}
+
+WINAPI char *k32_lstrcpynA(char *d, const char *s, int n)
+{
+    if (!d || !s || n <= 0) return n == 0 ? d : NULL;
+    int i = 0;
+    for (; i < n - 1 && s[i]; i++) d[i] = s[i];
+    d[i] = 0;
+    return d;
+}
+
 static WCHAR wlower(WCHAR c)
 {
     if (c >= 'A' && c <= 'Z') return c + 32;
@@ -2251,6 +2294,8 @@ WINAPI WORD k32_GetUserDefaultLangID(void)
     return k32_GetUserDefaultLCID();
 }
 
+WINAPI WORD k32_GetSystemDefaultLangID(void) { return k32_GetUserDefaultLangID(); }
+
 WINAPI WORD k32_GetUserDefaultUILanguage(void)
 {
     return k32_GetUserDefaultLCID();
@@ -2337,6 +2382,35 @@ WINAPI int k32_GetLocaleInfoEx(const WCHAR *loc, DWORD type, WCHAR *buf, int cap
 WINAPI int k32_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *buf, int cap)
 {
     return k32_GetLocaleInfoEx(NULL, type, buf, cap);
+}
+
+/* the A form: the text in UTF-8 (the ANSI code page); the size in bytes */
+WINAPI int k32_GetLocaleInfoA(DWORD lcid, DWORD type, char *buf, int cap)
+{
+    if (type & 0x20000000) {                        /* LOCALE_RETURN_NUMBER: a DWORD */
+        DWORD v = 0;
+        if (!k32_GetLocaleInfoW(lcid, type, (WCHAR *)&v, 2)) return 0;
+        if (cap && (!buf || cap < 4)) {
+            set_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        if (cap) memcpy(buf, &v, 4);
+        return 4;
+    }
+    WCHAR w[256];
+    int n = k32_GetLocaleInfoW(lcid, type, w, 256);
+    if (n <= 0) return 0;
+    char *u = w2u(w, -1);
+    if (!u) return 0;
+    int len = (int)strlen(u) + 1;
+    if (cap && (!buf || cap < len)) {
+        free(u);
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if (cap) memcpy(buf, u, (size_t)len);
+    free(u);
+    return len;
 }
 
 WINAPI int k32_LCIDToLocaleName(DWORD lcid, WCHAR *buf, int cap, DWORD flags)
