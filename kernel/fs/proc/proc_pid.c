@@ -376,6 +376,9 @@ static int show_maps(struct pctx *c, struct sbuf *s)
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &mm->vmas) {
         struct vma *v = deck_entry(pos, struct vma, node);
+        /* an i386 program's system calls convert in areas above 4 GiB
+         * that are the kernel's (sys_ia32.c) */
+        if (mm->ia32 && v->start >= 0x100000000ULL) continue;
         struct map_snap *m = &snap[i++];
         m->start = v->start;
         m->end = v->end;

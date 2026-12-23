@@ -122,6 +122,9 @@ USER_DEBUG  := $(shell [ "$(GCC_MAJOR)" -ge 16 ] 2>/dev/null && echo -g0 || echo
 USER_CFLAGS := -static -std=gnu11 -D_GNU_SOURCE -O2 $(USER_DEBUG) -Wall -Wextra $(WERROR) -Wno-unused-parameter \
 	-Wno-sign-compare -Iuser/lib -Ikernel/include/uapi $(call cc-option,$(USER_CC),-fno-link-libatomic)
 USER_TESTS  := $(patsubst user/tests/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests/*.c)))
+# i386 test programs (user/tests32): freestanding, built by clang for i386.
+USER_TESTS32 := $(patsubst user/tests32/%.c,$(BUILD)/user/test/%,$(sort $(wildcard user/tests32/*.c)))
+USER_TESTS  += $(USER_TESTS32)
 USER_SBIN   := $(patsubst user/sbin/%.c,$(BUILD)/user/sbin/%,$(sort $(wildcard user/sbin/*.c)))
 USER_LIB_H  := $(wildcard user/lib/*.h)
 # Code shared by dsh and ditto-cmd (echo, printf, test).
@@ -468,6 +471,12 @@ $(DSH): $(DSH_OBJS) $(USER_LIB_OBJS)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
+
+$(USER_TESTS32): $(BUILD)/user/test/%: user/tests32/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,CC32,$<)
+	$(Q)$(CC) --target=i386-linux-gnu -m32 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -nostdlib -static \
+	    -fno-pic -fno-stack-protector -mno-sse -fuse-ld=lld $< -o $@
 
 $(BUILD)/user/test/%: user/tests/%.c $(USER_LIB_H)
 	@mkdir -p $(dir $@)

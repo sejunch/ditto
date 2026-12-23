@@ -36,7 +36,9 @@ struct tss {
     uint16_t iomap_base;
 } __packed;
 
-#define GDT_ENTRIES 9   /* null, kcode, kdata, ucode32, udata, ucode64, tss(2), spare */
+#define GDT_ENTRIES 12  /* null, kcode, kdata, ucode32, udata, ucode64, tss(2), spare, 3 TLS */
+#define GDT_TLS     9   /* the i386 TLS entries (set_thread_area): 9, 10, 11 */
+#define GDT_TLS_N   3
 
 struct cpu {
     struct cpu *self;           /* offset 0: used by this_cpu() */
@@ -79,6 +81,12 @@ _Static_assert(__builtin_offsetof(struct cpu, user_rsp) == CPU_OFF_USER_RSP, "cp
 _Static_assert(__builtin_offsetof(struct cpu, curr) == CPU_OFF_CURRENT, "cpu layout");
 
 void gdt_init_cpu(struct cpu *c);
+/* i386 TLS (gdt.c): put the thread's descriptors in this CPU's GDT, and load
+ * the user GS selector (from the kernel, with the user's GS base in place). */
+struct task;
+void tls_load(struct task *t);
+void set_user_gs(struct task *t, uint16_t sel);
+uint32_t tls_base(const struct task *t, uint16_t sel);   /* the base GS selects, 0 for none */
 
 #endif /* __ASSEMBLER__ */
 #endif

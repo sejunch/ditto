@@ -267,6 +267,11 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
         t->group = g;
     }
 
+    /* An i386 program's CLONE_SETTLS names a TLS descriptor, not a base. */
+    memcpy(t->tls, cur->tls, sizeof t->tls);
+    bool settls32 = (flags & CLONE_SETTLS) && cur->mm->ia32;
+    if (settls32 && (err = ia32_clone_tls(t, tls)) < 0) goto fail;
+
     err = task_register(t);
     if (err < 0) goto fail;
     t->tgid = (flags & CLONE_THREAD) ? cur->tgid : t->tid;
@@ -276,7 +281,9 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     t->user_ds = cur->user_ds;
     t->user_es = cur->user_es;
     t->user_fs = cur->user_fs;
-    t->fs_base = (flags & CLONE_SETTLS) ? tls : cur->fs_base;
+    t->user_gs = cur->user_gs;
+    t->fs_base = (flags & CLONE_SETTLS) && !settls32 ? tls : cur->fs_base;
+    t->ia32_scratch = (flags & CLONE_VM) ? 0 : cur->ia32_scratch;
     t->user_gs_base = cur->user_gs_base;
     t->start_ns = clock_monotonic_ns();
     if (flags & CLONE_CHILD_SETTID) t->set_child_tid = ctid;
@@ -416,6 +423,7 @@ __noreturn void do_exit(int status)
      * in a replay. */
     if (t->rr) rr_task_exit(t, status);
 
+    ia32_scratch_free(t, t->mm);
     task_lock(t);
     struct mm *mm = t->mm;
     struct files *files = t->files;

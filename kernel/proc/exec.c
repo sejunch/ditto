@@ -39,6 +39,12 @@
 #define SHEBANG_DEPTH  4
 #define PIE_BASE       0x0000555555554000ULL
 #define INTERP_BASE    0x00007FFFF7000000ULL
+/* 32-bit (i386) programs: everything below 4 GiB, where Linux puts it. */
+#define PIE32_BASE     0x56555000ULL
+#define INTERP32_BASE  0xF7F00000ULL
+#define MMAP32_BASE    0xF7000000ULL
+#define STACK32_TOP    0xFFFFE000ULL
+#define EM_386         3
 #define MAX_PHNUM      64
 #define PG             PAGE_SIZE
 
@@ -56,6 +62,17 @@ struct elf64_ehdr {
 struct elf64_phdr {
     uint32_t type, flags;
     uint64_t offset, vaddr, paddr, filesz, memsz, align;
+};
+
+struct elf32_ehdr {
+    uint8_t  ident[16];
+    uint16_t type, machine;
+    uint32_t version, entry, phoff, shoff, flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+
+struct elf32_phdr {
+    uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
 };
 
 #define ET_EXEC 2
@@ -97,6 +114,7 @@ struct elf_image {
     struct elf64_phdr ph[MAX_PHNUM];
     uint64_t base;          /* load bias */
     uint64_t lo, hi;        /* page-aligned span of the PT_LOAD segments (before bias) */
+    bool is32;              /* an i386 program (ELFCLASS32): read into the 64-bit forms */
 };
 
 /* The arguments being built for the new program. */
@@ -197,15 +215,42 @@ static int read_exact(struct file *f, void *buf, uint64_t len, uint64_t off)
 static int elf_read(struct elf_image *im)
 {
     struct elf64_ehdr *e = &im->eh;
-    if (read_exact(im->file, e, sizeof *e, 0)) return -ENOEXEC;
-    if (memcmp(e->ident, "\177ELF", 4) || e->ident[4] != 2 /* 64-bit */ ||
-        e->ident[5] != 1 /* little-endian */ || e->ident[6] != 1)
-        return -ENOEXEC;
-    if (e->machine != EM_X86_64 || (e->type != ET_EXEC && e->type != ET_DYN)) return -ENOEXEC;
-    if (e->phentsize != sizeof(struct elf64_phdr) || e->phnum == 0 || e->phnum > MAX_PHNUM)
-        return -ENOEXEC;
-    if (read_exact(im->file, im->ph, (uint64_t)e->phnum * sizeof(struct elf64_phdr), e->phoff))
-        return -ENOEXEC;
+    uint8_t id[16];
+    if (read_exact(im->file, id, sizeof id, 0)) return -ENOEXEC;
+    if (memcmp(id, "\177ELF", 4) || id[5] != 1 /* little-endian */ || id[6] != 1) return -ENOEXEC;
+    im->is32 = id[4] == 1;
+    if (im->is32) {
+        /* An i386 program: the same fields, in the 64-bit forms. */
+        struct elf32_ehdr e32;
+        if (read_exact(im->file, &e32, sizeof e32, 0)) return -ENOEXEC;
+        if (e32.machine != EM_386 || (e32.type != ET_EXEC && e32.type != ET_DYN)) return -ENOEXEC;
+        if (e32.phentsize != sizeof(struct elf32_phdr) || e32.phnum == 0 || e32.phnum > MAX_PHNUM)
+            return -ENOEXEC;
+        memcpy(e->ident, e32.ident, 16);
+        e->type = e32.type;
+        e->machine = e32.machine;
+        e->version = e32.version;
+        e->entry = e32.entry;
+        e->phoff = e32.phoff;
+        e->shoff = e32.shoff;
+        e->flags = e32.flags;
+        e->ehsize = e32.ehsize;
+        e->phentsize = e32.phentsize;
+        e->phnum = e32.phnum;
+        struct elf32_phdr p32[MAX_PHNUM];
+        if (read_exact(im->file, p32, (uint64_t)e->phnum * sizeof p32[0], e->phoff)) return -ENOEXEC;
+        for (int i = 0; i < e->phnum; i++)
+            im->ph[i] = (struct elf64_phdr){ p32[i].type, p32[i].flags, p32[i].offset, p32[i].vaddr,
+                                             p32[i].paddr, p32[i].filesz, p32[i].memsz, p32[i].align };
+    } else {
+        if (id[4] != 2) return -ENOEXEC;
+        if (read_exact(im->file, e, sizeof *e, 0)) return -ENOEXEC;
+        if (e->machine != EM_X86_64 || (e->type != ET_EXEC && e->type != ET_DYN)) return -ENOEXEC;
+        if (e->phentsize != sizeof(struct elf64_phdr) || e->phnum == 0 || e->phnum > MAX_PHNUM)
+            return -ENOEXEC;
+        if (read_exact(im->file, im->ph, (uint64_t)e->phnum * sizeof(struct elf64_phdr), e->phoff))
+            return -ENOEXEC;
+    }
     im->lo = UINT64_MAX;
     im->hi = 0;
     for (int i = 0; i < e->phnum; i++) {
@@ -214,6 +259,7 @@ static int elf_read(struct elf_image *im)
         if (p->filesz > p->memsz) return -ENOEXEC;
         if ((p->offset & (PG - 1)) != (p->vaddr & (PG - 1))) return -ENOEXEC;
         if (p->vaddr + p->memsz < p->vaddr || p->vaddr + p->memsz > USER_TOP) return -ENOEXEC;
+        if (im->is32 && p->vaddr + p->memsz > 0xFFFFFFFFULL) return -ENOEXEC;
         uint64_t lo = ALIGN_DOWN(p->vaddr, PG), hi = ALIGN_UP(p->vaddr + p->memsz, PG);
         if (lo < im->lo) im->lo = lo;
         if (hi > im->hi) im->hi = hi;
@@ -301,7 +347,7 @@ static uint64_t elf_phdr_addr(struct elf_image *im)
     for (int i = 0; i < im->eh.phnum; i++) {
         struct elf64_phdr *p = &im->ph[i];
         if (p->type == PT_LOAD && p->offset <= im->eh.phoff &&
-            im->eh.phoff + (uint64_t)im->eh.phnum * sizeof *p <= p->offset + p->filesz)
+            im->eh.phoff + (uint64_t)im->eh.phnum * im->eh.phentsize <= p->offset + p->filesz)
             return im->base + p->vaddr + (im->eh.phoff - p->offset);
     }
     return 0;
@@ -328,26 +374,30 @@ static uint64_t sb_push(struct stack_builder *s, const void *data, uint64_t len,
 static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
                        struct elf_image *interp, uint64_t *rsp)
 {
+    /* An i386 program gets the same stack in 4-byte words, below 4 GiB. */
+    bool w32 = exe->is32;
+    uint64_t top = w32 ? STACK32_TOP : USER_STACK_TOP, ws = w32 ? 4 : 8;
     uint64_t stack_size = current->group->rlim[RLIMIT_STACK].cur;
     if (stack_size < (1ULL << 20)) stack_size = 1ULL << 20;
     if (stack_size > (256ULL << 20)) stack_size = 256ULL << 20;   /* leave room for mmap */
-    int64_t r = mm_map(mm, USER_STACK_TOP - stack_size, stack_size, PROT_READ | PROT_WRITE,
+    if (w32 && stack_size > (64ULL << 20)) stack_size = 64ULL << 20;
+    int64_t r = mm_map(mm, top - stack_size, stack_size, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_GROWSDOWN, NULL, 0);
     if (r < 0) return (int)r;
-    mm->stack_top = USER_STACK_TOP;
+    mm->stack_top = top;
 
     struct stack_builder s;
     s.size = ARG_SPACE + PATH_MAX + 4096 + (uint64_t)(b->argc + b->envc + 64) * 8;
     s.k = vmalloc(s.size);
     if (!s.k) return -ENOMEM;
-    s.top = USER_STACK_TOP;
+    s.top = top;
     s.sp = s.top - 8;                                  /* a zero word marks the very top */
     memset(s.k, 0, s.size);
 
     int err = -E2BIG;
     uint64_t execfn = sb_push(&s, b->path, strlen(b->path) + 1, 1);
     uint64_t strings = sb_push(&s, b->buf, b->used, 1);
-    uint64_t platform = sb_push(&s, "x86_64", 7, 1);
+    uint64_t platform = sb_push(&s, w32 ? "i686" : "x86_64", w32 ? 5 : 7, 1);
     uint8_t rnd[16];
     get_random_bytes(rnd, sizeof rnd);
     if (current->rr) rr_exec_random(rnd);
@@ -370,38 +420,48 @@ static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
 
     uint32_t a, bx, c, d;
     cpuid(1, 0, &a, &bx, &c, &d);
+    const struct cred *cr = &current->group->cred;
     uint64_t aux[] = {
         AT_PHDR, elf_phdr_addr(exe),
-        AT_PHENT, sizeof(struct elf64_phdr),
+        AT_PHENT, exe->eh.phentsize,
         AT_PHNUM, exe->eh.phnum,
         AT_PAGESZ, PG,
         AT_BASE, interp ? interp->base : 0,
         AT_FLAGS, 0,
         AT_ENTRY, exe->base + exe->eh.entry,
-        AT_UID, current->group->cred.uid, AT_EUID, b->euid, AT_GID, current->group->cred.gid, AT_EGID, b->egid,
+        AT_UID, cr->uid, AT_EUID, b->euid, AT_GID, cr->gid, AT_EGID, b->egid,
         AT_PLATFORM, platform,
         AT_HWCAP, d,
         AT_CLKTCK, 100,
         AT_SECURE, b->secure,
         AT_RANDOM, random,
-        AT_HWCAP2, fsgsbase_enabled ? 2 : 0,    /* HWCAP2_FSGSBASE */
+        AT_HWCAP2, fsgsbase_enabled && !w32 ? 2 : 0,    /* HWCAP2_FSGSBASE */
         AT_EXECFN, execfn,
         AT_MINSIGSTKSZ, 2048 + fpu_state_size(),
         AT_NULL, 0,
     };
+    size_t naux = sizeof aux / 8;
     /* argc, argv[], NULL, envp[], NULL, auxv[]: argc must land 16-aligned. */
-    uint64_t words = 1 + (uint64_t)b->argc + 1 + (uint64_t)b->envc + 1 + sizeof aux / 8;
-    s.sp = (s.sp - words * 8) & ~15ULL;
-    s.sp += words * 8;
-    if (!sb_push(&s, aux, sizeof aux, 8)) { kfree(argv); goto out; }
-    uint64_t zero = 0;
-    sb_push(&s, &zero, 8, 8);
-    for (int i = b->envc - 1; i >= 0; i--) sb_push(&s, &argv[b->argc + i], 8, 8);
-    sb_push(&s, &zero, 8, 8);
-    for (int i = b->argc - 1; i >= 0; i--) sb_push(&s, &argv[i], 8, 8);
-    uint64_t argc = (uint64_t)b->argc;
-    if (!sb_push(&s, &argc, 8, 8)) { kfree(argv); goto out; }
+    uint64_t words = 1 + (uint64_t)b->argc + 1 + (uint64_t)b->envc + 1 + naux;
+    s.sp = (s.sp - words * ws) & ~15ULL;
+    s.sp += words * ws;
+    /* One table of words, written in the program's size. */
+    uint8_t *tab = kmalloc(words * 8);
+    if (!tab) { kfree(argv); err = -ENOMEM; goto out; }
+    uint64_t k = 0;
+#define PUTW(v) do { uint64_t v_ = (v); if (w32) { uint32_t x_ = (uint32_t)v_; memcpy(tab + k * 4, &x_, 4); } \
+                     else memcpy(tab + k * 8, &v_, 8); k++; } while (0)
+    PUTW((uint64_t)b->argc);
+    for (int i = 0; i < b->argc; i++) PUTW(argv[i]);
+    PUTW(0);
+    for (int i = 0; i < b->envc; i++) PUTW(argv[b->argc + i]);
+    PUTW(0);
+    for (size_t i = 0; i < naux; i++) PUTW(aux[i]);
+#undef PUTW
     kfree(argv);
+    uint64_t at = sb_push(&s, tab, words * ws, 16);
+    kfree(tab);
+    if (!at) goto out;
     if (s.sp & 15) panic("exec: misaligned initial stack");
 
     err = copy_to_user((void *)s.sp, s.k + (s.sp - (s.top - s.size)), s.top - s.sp) ? -EFAULT : 0;
@@ -599,13 +659,15 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
         if (!interp) { r = -ENOMEM; goto out; }
         if ((r = open_exec(b->interp, &interp->file))) goto out;
         if ((r = elf_read(interp))) goto out;
-        if (interp->eh.type != ET_DYN) { r = -ELIBBAD; goto out; }
+        if (interp->eh.type != ET_DYN || interp->is32 != exe->is32) { r = -ELIBBAD; goto out; }
         char dummy[PATH_MAX];
         if (elf_interp(interp, dummy) != 0) { r = -ELIBBAD; goto out; }
     }
-    exe->base = exe->eh.type == ET_DYN ? PIE_BASE - exe->lo : 0;
-    if (interp) interp->base = INTERP_BASE - interp->lo;
-    if (exe->base + exe->hi > INTERP_BASE || exe->base + exe->lo < USER_BASE) { r = -ENOEXEC; goto out; }
+    uint64_t pie = exe->is32 ? PIE32_BASE : PIE_BASE, ib = exe->is32 ? INTERP32_BASE : INTERP_BASE;
+    exe->base = exe->eh.type == ET_DYN ? pie - exe->lo : 0;
+    if (interp) interp->base = ib - interp->lo;
+    if (exe->base + exe->hi > ib || exe->base + exe->lo < USER_BASE) { r = -ENOEXEC; goto out; }
+    if (interp && interp->base + interp->hi > (exe->is32 ? STACK32_TOP - (64ULL << 20) : USER_STACK_TOP)) { r = -ENOEXEC; goto out; }
 
     /* Build the new address space while the old one stays intact. */
     struct mm *old_mm = t->mm, *mm = mm_create();
@@ -625,7 +687,8 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
         mm->exe_file = file_get(exe->file);
         /* Page aligned, as Linux: the heap starts on a page of its own. */
         mm->brk_start = mm->brk = ALIGN_UP(exe->base + exe->hi, PG);
-        mm->mmap_base = USER_MMAP_BASE;
+        mm->mmap_base = exe->is32 ? MMAP32_BASE : USER_MMAP_BASE;
+        mm->ia32 = exe->is32;
     }
     mutex_unlock(&mm->lock);
     if (!r) r = build_stack(mm, b, exe, interp, &rsp);    /* faults take mm->lock itself */
@@ -640,6 +703,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     }
 
     /* Point of no return. */
+    ia32_scratch_free(t, old_mm);
     if (old_mm) mm_put(old_mm);
     /* The saved ids follow the effective ones across exec (Linux). */
     cr->euid = cr->suid = cr->fsuid = b->euid;
@@ -675,8 +739,14 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     t->clear_child_tid = t->set_child_tid = 0;
     t->fs_base = 0;
     t->user_gs_base = 0;
-    t->user_ds = t->user_es = t->user_fs = 0;
-    __asm__ volatile("movw %w0, %%ds\n\tmovw %w0, %%es\n\tmovw %w0, %%fs" :: "r"(0));
+    /* 32-bit code needs valid data selectors; its TLS (set_thread_area) starts empty */
+    uint16_t dsel = exe->is32 ? SEL_UDATA : 0;
+    t->user_ds = t->user_es = dsel;
+    t->user_fs = 0;
+    __asm__ volatile("movw %w0, %%ds\n\tmovw %w0, %%es\n\tmovw %w1, %%fs" :: "r"(dsel), "r"(0));
+    memset(t->tls, 0, sizeof t->tls);
+    tls_load(t);
+    set_user_gs(t, 0);
     wrmsr(MSR_FS_BASE, 0);
     wrmsr(MSR_KERNEL_GS_BASE, 0);
     fpu_state_init(t->fpu);
@@ -689,7 +759,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     memset(frame, 0, sizeof *frame);
     frame->rip = interp ? interp->base + interp->eh.entry : exe->base + exe->eh.entry;
     frame->rsp = rsp;
-    frame->cs = SEL_UCODE;
+    frame->cs = exe->is32 ? SEL_UCODE32 : SEL_UCODE;
     frame->ss = SEL_UDATA;
     frame->rflags = RFLAGS_IF | 0x2;
     frame->error = (uint64_t)-2;                    /* no syscall return value to fix up */

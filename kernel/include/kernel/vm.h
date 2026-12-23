@@ -67,6 +67,7 @@ struct mm {
     uint64_t hiwater_rss;           /* peak resident pages (VmHWM) */
     uint64_t start_code, end_code, start_data, end_data;
     struct file *exe_file;          /* the program this address space runs */
+    bool ia32;                      /* an i386 program: 32-bit system calls, below 4 GiB */
 };
 
 #define USER_STACK_TOP   0x00007FFFFF000000ULL

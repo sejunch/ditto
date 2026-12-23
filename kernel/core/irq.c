@@ -63,7 +63,7 @@ void irq_init(void)
 static int alloc_vector(void)
 {
     for (int v = VEC_DEV_FIRST; v <= VEC_DEV_LAST; v++)
-        if (descs[v].src == SRC_NONE)
+        if (descs[v].src == SRC_NONE && v != VEC_IA32)     /* 0x80: i386 system calls */
             return v;
     return -ENOSPC;
 }

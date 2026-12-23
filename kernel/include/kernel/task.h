@@ -94,6 +94,11 @@ struct task {
     /* The user's data selectors (0 for 64-bit programs; 32-bit code needs
      * DS, ES and FS valid), switched with the task (sched.c). */
     uint16_t user_ds, user_es, user_fs;
+    /* i386 programs: GS selects one of the thread's TLS descriptors, which go
+     * into the CPU's GDT when it runs (set_thread_area, gdt.c). */
+    uint16_t user_gs;
+    uint64_t tls[3];
+    uint64_t ia32_scratch;          /* where its i386 calls convert (sys_ia32.c), 0 for none yet */
     uint64_t utime_ticks, stime_ticks;
     uint64_t start_ns;              /* monotonic time at creation */
 

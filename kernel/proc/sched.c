@@ -499,11 +499,13 @@ void schedule(void)
  * itself (FSGSBASE), its FS and GS bases: the CPU holds them while it runs. */
 void task_sync_user_state(struct task *t)
 {
-    uint16_t ds, es, fs;
-    __asm__ volatile("movw %%ds, %0\n\tmovw %%es, %1\n\tmovw %%fs, %2" : "=r"(ds), "=r"(es), "=r"(fs));
+    uint16_t ds, es, fs, gs;
+    __asm__ volatile("movw %%ds, %0\n\tmovw %%es, %1\n\tmovw %%fs, %2\n\tmovw %%gs, %3"
+                     : "=r"(ds), "=r"(es), "=r"(fs), "=r"(gs));
     t->user_ds = ds;
     t->user_es = es;
     t->user_fs = fs;
+    t->user_gs = gs;                /* i386 TLS; the kernel never loads GS itself */
     if (fsgsbase_enabled) {
         t->fs_base = rdmsr(MSR_FS_BASE);
         /* In the kernel the user's GS base sits in KERNEL_GS_BASE (swapgs). */
@@ -520,7 +522,12 @@ static void load_user_state(struct task *t)
     /* loading FS sets its base from the descriptor: the base comes after */
     if (fs != t->user_fs) __asm__ volatile("movw %0, %%fs" :: "r"(t->user_fs));
     wrmsr(MSR_FS_BASE, t->fs_base);
-    wrmsr(MSR_KERNEL_GS_BASE, t->user_gs_base);
+    /* i386 TLS: the thread's descriptors, then GS (its base comes with it) */
+    tls_load(t);
+    uint16_t gs;
+    __asm__ volatile("movw %%gs, %0" : "=r"(gs));
+    if (gs != t->user_gs) set_user_gs(t, t->user_gs);
+    wrmsr(MSR_KERNEL_GS_BASE, t->user_gs ? tls_base(t, t->user_gs) : t->user_gs_base);
 }
 
 void yield(void)

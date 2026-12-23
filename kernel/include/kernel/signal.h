@@ -174,6 +174,10 @@ bool signal_pending(struct task *t);
 /* Run default actions and set up handlers before returning to user mode. */
 void signal_deliver(struct trap_frame *f);
 int64_t sys_rt_sigreturn(struct trap_frame *f);
+/* i386 programs (signal.c): their sigreturns, and siginfo in their layout. */
+int64_t sys_ia32_sigreturn(struct trap_frame *f);
+int64_t sys_ia32_rt_sigreturn(struct trap_frame *f);
+void siginfo_to32(const struct ksiginfo *k, uint8_t out[128]);
 
 /* Change the blocked mask (SIGKILL/SIGSTOP can never be blocked). */
 void set_blocked(sigset_t mask);

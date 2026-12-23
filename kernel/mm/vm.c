@@ -549,6 +549,7 @@ struct mm *mm_dup(struct mm *src)
     dst->brk_start = src->brk_start;
     dst->brk = src->brk;
     dst->mmap_base = src->mmap_base;
+    dst->ia32 = src->ia32;
     dst->stack_top = src->stack_top;
     dst->start_stack = src->start_stack;
     dst->arg_start = src->arg_start; dst->arg_end = src->arg_end;

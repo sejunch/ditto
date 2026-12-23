@@ -180,8 +180,18 @@ Ray-Tracing Support For VMs".
   `docs/compat.md`에 남깁니다. 고칠 순서는 막힌 이유가 많은 것부터 정합니다.
 - **리눅스:**
   - 64비트 syscall: 지금 245개. 시험에서 나온 빠진 호출과 잘못된 동작부터 채웁니다.
-  - 32비트(i386) 프로그램: `int 0x80`과 32비트 syscall 표, 32비트 ELF 적재, 32비트
-    신호 프레임. 스팀과 옛 게임이 필요로 합니다.
+  - 32비트(i386) 프로그램: 첫 단계가 들어갔습니다(12월 23일). 32비트 ELF 적재(정적,
+    동적, PIE, `ld-linux.so.2`), `int 0x80`과 리눅스 32비트 번호 표(`kernel/sys/sys_ia32.c`),
+    set_thread_area와 GS로 닿는 TLS, 스레드마다 자기 TLS 서술자(clone CLONE_SETTLS), 32비트
+    신호 프레임 두 가지(sigreturn, rt_sigreturn), 구조체가 다른 호출의 변환(stat64, statfs64,
+    timespec/timeval/rusage 32비트, sigaction, sigaltstack, iovec, msghdr와 SCM_RIGHTS,
+    socketcall, ipc의 공유 메모리, fcntl64 잠금, 두 레지스터로 나눈 64비트 오프셋).
+    시험: `user/tests32/ia32.c`(C 라이브러리 없는 32비트 프로그램, `make test`)와, 우분투의
+    i386 glibc 2.39로 정적 BusyBox와 동적 프로그램(스레드, TLS, malloc, 신호, fork·exec)이
+    돌았습니다. 남은 것: vDSO(지금은 없어서 glibc가 `int 0x80`으로 부름), 32비트 robust
+    futex 목록과 rseq(ENOSYS로 두면 glibc가 알아서 비켜 감), 세마포어·메시지 큐, ptrace,
+    16비트 옛 호출 일부와 옛 stat·getdents. 변환은 스레드마다 4GiB 위에 둔 64KiB 작업 영역을
+    거칩니다(프로그램은 못 보고 `/proc/self/maps`에도 안 나옴).
   - 아주 옛 바이너리(a.out, libc5)는 마지막에 봅니다.
   - namespaces·seccomp, `/proc`·`/sys` 항목, inotify·fanotify, io_uring은 시험에서
     필요한 순서대로.
