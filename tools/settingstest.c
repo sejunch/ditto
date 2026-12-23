@@ -386,6 +386,11 @@ int main(int argc, char **argv)
     char *st = status_text();
     check("user_added_in_a_dialog", ok && strstr(st, "sejun 사용자를 만들었습니다"), st);
     free(st);
+    /* and made an administrator (the wheel group) */
+    ok = click("user:sejun") && click("user-admin");
+    st = status_text();
+    check("user_made_an_administrator", ok && strstr(st, "sejun: 관리자입니다"), st);
+    free(st);
 
     /* language, the power button, the start menu */
     ok = click("cat:language") && choose("lang.locale", "en_US.UTF-8");
@@ -444,6 +449,7 @@ int main(int argc, char **argv)
     check_console("power_button_now", "cat /proc/ditto/power_button", "reboot");
     check_console("shell_in_passwd", "grep ^root: /etc/passwd", ":/bin/dsh");
     check_console("password_hashed", "grep -c sejun:.6. /etc/shadow; grep -c pw1234 /etc/shadow", "1\n0");
+    check_console("administrator_in_wheel", "grep ^wheel: /etc/group", "sejun");
     check_console("settings_command_agrees", "settings get display.theme; settings get input.natural_scroll", "light\non");
 
     /* QEMU's power button: ACPI, and init restarts as Settings says */
@@ -475,6 +481,26 @@ int main(int argc, char **argv)
                   "nothing-here\noff");
     check_console("clock_set_by_hand", "settings set time.ntp off && settings set time.set '2030-01-02 03:04' && date +%Y",
                   "2030");
+    /* as an ordinary user: settings is setuid root and lets an administrator
+       in with their own password; the user's own password is their own */
+    machine_type(&m, "login -f sejun\n");
+    sleep_s(2);
+    check_console("user_session", "echo $USER $HOME", "sejun /home/sejun");
+    check_console("user_reads_settings", "settings get power.button", "reboot");
+    check_console("wrong_password_refused",
+                  "echo wrong | settings --password-stdin set sound.volume 30; echo rc=$?", "rc=3");
+    check_console("administrator_with_password",
+                  "echo pw1234 | settings --password-stdin set sound.volume 30; echo rc=$?; settings get sound.volume",
+                  "rc=0\n30");
+    check_console("environment_not_trusted",
+                  "echo pw1234 | SETTINGS_ROOT=/tmp settings --password-stdin set sound.volume 35; settings get sound.volume",
+                  "35");
+    check_console("own_password_changed",
+                  "printf 'pw1234\\nnew5678\\n' | settings --password-stdin user passwd sejun --stdin; echo rc=$?; "
+                  "echo new5678 | settings --password-stdin auth --self; echo rc=$?",
+                  "rc=0\nrc=0");
+    machine_type(&m, "exit\n");
+    check("back_to_root", wait_prompt(20), "");
     /* the pointer as fast as the test steers it best */
     check_console("set_from_the_command", "settings set input.pointer_speed 5 && settings get input.pointer_speed", "5");
 

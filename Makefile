@@ -332,6 +332,7 @@ WIN_CPIO   := $(foreach p,$(WIN_PROGS),bin/$(p)=$(BUILD)/user/win/$(p))
 SET_H      := $(wildcard user/settings/*.h)
 SET_OBJS   := $(addprefix $(BUILD)/user/settings/,conf.o store.o registry.o users.o)
 SETTINGS   := $(BUILD)/user/settings/settings
+SETTINGS_BIN := $(BUILD)/user/settings/settings-bin
 
 $(BUILD)/user/win/%.o: user/win/%.c $(WIN_H)
 	@mkdir -p $(dir $@)
@@ -373,7 +374,13 @@ $(BUILD)/user/settings/%.o: user/settings/%.c $(SET_H)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 $(BUILD)/user/settings/cli.o: $(DITTO_RELEASE)
-$(SETTINGS): $(BUILD)/user/settings/cli.o $(SET_OBJS)
+$(SETTINGS_BIN): $(BUILD)/user/settings/cli.o $(SET_OBJS)
+# Installed setuid root: it lets administrators (wheel) change the
+# machine's settings without being root, asking their password (cli.c).
+$(SETTINGS): $(SETTINGS_BIN)
+	$(call msg,SUID,$@)
+	$(Q)cp $< $@ && chmod 4755 $@
+$(DITTO_CPIO) $(BUILD)/test-initramfs.cpio: $(SETTINGS)
 $(BUILD)/user/settings/login: $(BUILD)/user/settings/login.o $(SET_OBJS)
 $(BUILD)/user/win/dsettings: $(BUILD)/user/win/dsettings.o $(BUILD)/user/win/ui.o $(BUILD)/user/win/image.o \
 	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
@@ -411,7 +418,7 @@ $(BUILD)/user/3d/dcave: $(addprefix $(BUILD)/user/3d/,dcave.o game.o cave.o art.
 $(BUILD)/user/3d/r3dtest: $(BUILD)/user/3d/r3dtest.o $(BUILD)/user/3d/r3d.o
 
 WIN_BINS   += $(G3D_BINS)
-WIN_BINS   += $(SETTINGS) $(BUILD)/user/settings/login
+WIN_BINS   += $(SETTINGS_BIN) $(BUILD)/user/settings/login
 WIN_CPIO   += $(SETTINGS_CPIO)
 WIN_CPIO   += bin/dcave=$(BUILD)/user/3d/dcave bin/r3dtest=$(BUILD)/user/3d/r3dtest
 

@@ -112,7 +112,16 @@ settings choices time.zone
 settings search 한영
 settings user add sejun 세준      # 계정; passwd는 echo 끄고 두 번 묻습니다
 settings user passwd sejun
+settings user admin sejun on      # 관리자로 (wheel 그룹)
 ```
+
+일반 사용자로 켜도 됩니다. `settings`는 setuid root로 깔려서, 읽기와 그 사용자의
+설정(`~/.config`)은 그 사용자로 하고(권한을 먼저 버림), 컴퓨터 전체의 설정·계정·디스크는
+관리자(root나 `wheel` 그룹)가 자기 비밀번호를 대야 바꿉니다. 자기 비밀번호와 셸은
+관리자가 아니어도 자기 것이니 바꿀 수 있습니다. 설정 앱은 이런 것을 `settings
+--password-stdin`으로 하고, 비밀번호는 처음 한 번 묻고 앱이 켜져 있는 동안 기억합니다.
+틀리면 종료 상태 3입니다. setuid로 불리면 `SETTINGS_ROOT`, `XDG_CONFIG_HOME`, `PATH`는
+믿지 않습니다. 새 사용자의 셸은 fish가 깔려 있으면 fish, 아니면 `/bin/sh`입니다.
 
 ## Firefox
 

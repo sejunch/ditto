@@ -39,6 +39,11 @@ bool users_check_password(const char *name, const char *pw);
 bool users_set_shell(const char *name, const char *shell, char *err, size_t errlen);
 bool users_set_full(const char *name, const char *full, char *err, size_t errlen);
 
+/* Administrators: root and the wheel group, who may change the machine's
+ * settings through the `settings` command (it runs as root for them). */
+bool users_is_admin(const char *name);
+bool users_set_admin(const char *name, bool admin, char *err, size_t errlen);
+
 /* The shells in /etc/shells (that are there, when only_installed). */
 int users_shells(char (*out)[128], int max, bool only_installed);
 

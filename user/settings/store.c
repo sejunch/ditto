@@ -431,3 +431,11 @@ bool st_read_line(const char *path, char *out, size_t len)
     while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) out[--n] = 0;
     return ok;
 }
+
+bool st_needs_root(const struct setting *s)
+{
+    if (s->flags & ST_ADMIN) return true;
+    if (s->flags & ST_USER) return false;
+    if (!strcmp(s->key, "user.shell")) return true;        /* /etc/passwd */
+    return s->type != ST_ACTION && s->type != ST_INFO;      /* /etc/ditto/settings.conf */
+}

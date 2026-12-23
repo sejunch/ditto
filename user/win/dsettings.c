@@ -30,8 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -59,7 +61,7 @@ enum hit_kind {
     H_CAT, H_TOGGLE, H_CHOICE, H_SLIDER, H_FIELD, H_APPLY, H_ACTION, H_POPUP_ITEM, H_SEARCH,
     H_USER, H_USER_ADD, H_USER_PASS, H_USER_RENAME, H_USER_DEL, H_USER_SHELL, H_USER_NOPASS,
     H_DISK_MOUNT, H_DISK_UMOUNT, H_DISK_BOOT, H_APP_UP, H_APP_DOWN, H_APP_HIDE, H_LOG_TAB, H_LOG_RELOAD,
-    H_DLG_FIELD, H_DLG_OK, H_DLG_CANCEL, H_DLG_CHECK, H_POPUP_BG,
+    H_DLG_FIELD, H_DLG_OK, H_DLG_CANCEL, H_DLG_CHECK, H_POPUP_BG, H_USER_ADMIN, H_PW_FIELD, H_PW_OK, H_PW_CANCEL,
 };
 struct hit {
     rect r;
@@ -174,11 +176,179 @@ static void open_dialog(enum dlg_kind k, const char *title, int target)
     focus_dlg = 0;
 }
 
+/* ---- what needs root ----
+ *
+ * Settings may run as an ordinary user.  What changes the machine (the
+ * accounts, the disks, the machine's settings) then goes through the
+ * `settings` command, which is setuid root and lets an administrator
+ * (root, or one in the wheel group) in with their own password: asked
+ * once here, kept while the app is open.  Root's app uses the command for
+ * the accounts and the disks too, so both take the same way. */
+
+static bool as_root;
+static char admin_pw[256];
+
+/* settings --password-stdin ARGS..., its input the password and then
+ * `extra` (a new password); what it said (its first line, without
+ * "settings: ") in out.  Its exit status. */
+static int run_settings(const char *const args[], const char *extra, char *out, size_t len)
+{
+    const char *argv[16];
+    int n = 0;
+    argv[n++] = "settings";
+    argv[n++] = "--password-stdin";
+    for (int i = 0; args[i] && n < 15; i++) argv[n++] = args[i];
+    argv[n] = NULL;
+    out[0] = 0;
+    int in[2], o[2];
+    if (pipe2(in, O_CLOEXEC) < 0) return -1;
+    if (pipe2(o, O_CLOEXEC) < 0) { close(in[0]); close(in[1]); return -1; }
+    pid_t p = fork();
+    if (p < 0) { close(in[0]); close(in[1]); close(o[0]); close(o[1]); return -1; }
+    if (p == 0) {
+        dup2(in[0], 0);
+        dup2(o[1], 1);
+        dup2(o[1], 2);
+        signal(SIGPIPE, SIG_DFL);
+        execv("/bin/settings", (char *const *)argv);
+        execvp("settings", (char *const *)argv);
+        _exit(127);
+    }
+    close(in[0]);
+    close(o[1]);
+    /* both lines fit the pipe, so writing first cannot wait on reading */
+    char buf[600];
+    int k = snprintf(buf, sizeof buf, "%s\n%s%s", admin_pw, extra ? extra : "", extra ? "\n" : "");
+    if (k > (int)sizeof buf - 1) k = (int)sizeof buf - 1;
+    for (int w = 0; w < k;) {
+        ssize_t r = write(in[1], buf + w, (size_t)(k - w));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;                      /* it stopped reading: said no */
+        w += (int)r;
+    }
+    explicit_bzero(buf, sizeof buf);
+    close(in[1]);
+    size_t got = 0;
+    for (;;) {
+        char b[256];
+        ssize_t r = read(o[0], b, sizeof b);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        for (ssize_t i = 0; i < r && got + 1 < len; i++) out[got++] = b[i];
+    }
+    out[got] = 0;
+    close(o[0]);
+    int st;
+    while (waitpid(p, &st, 0) < 0)
+        if (errno != EINTR) return -1;
+    out[strcspn(out, "\n")] = 0;
+    if (!strncmp(out, "settings: ", 10)) memmove(out, out + 10, strlen(out + 10) + 1);
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 127) st_copy(out, len, "/bin/settings를 실행하지 못했습니다");
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+/* Run it; false with what it said in err. */
+static bool admin_do(const char *const args[], const char *extra, char *err, size_t len)
+{
+    char out[400];
+    if (run_settings(args, extra, out, sizeof out) == 0) return true;
+    st_copy(err, len, out[0] ? out : "바꾸지 못했습니다");
+    return false;
+}
+
+static bool is_me(const char *name)
+{
+    char me[64];
+    st_user_name(me, sizeof me);
+    return !strcmp(me, name);
+}
+
+/* What waits for the password: done again once it is given. */
+enum pend_kind { P_NONE, P_SET, P_DIALOG, P_HIT };
+static struct {
+    enum pend_kind kind;
+    int a;
+    enum hit_kind hk;
+    bool self;
+    char v[512];
+} pend;
+
+/* the password question, over everything else */
+static struct {
+    bool open;
+    ui_field f;
+    char err[256];
+} pwdlg;
+
+static void ask_password(const char *err)
+{
+    pwdlg.open = true;
+    ui_field_set(&pwdlg.f, "");
+    st_copy(pwdlg.err, sizeof pwdlg.err, err ? err : "");
+}
+
+/* May what needs root go on now?  Not yet: the password is asked for and
+ * the step kept in pend; not at all: said why.  self: it is the user's
+ * own (their password, their shell), which needs no administrator. */
+static bool may(enum pend_kind k, int a, enum hit_kind hk, const char *v, bool self)
+{
+    if (as_root) return true;
+    pend.kind = k;
+    pend.a = a;
+    pend.hk = hk;
+    pend.self = self;
+    if (v != pend.v) st_copy(pend.v, sizeof pend.v, v ? v : "");
+    char out[400];
+    const char *args[] = { "auth", self ? "--self" : NULL, NULL };
+    int st = run_settings(args, NULL, out, sizeof out);
+    if (st == 0) { pend.kind = P_NONE; return true; }
+    if (st == 3 && strstr(out, "비밀번호")) {
+        ask_password(admin_pw[0] ? out : NULL);
+        explicit_bzero(admin_pw, sizeof admin_pw);
+        return false;
+    }
+    pend.kind = P_NONE;
+    say(true, "%s", out[0] ? out : "관리자만 바꿀 수 있습니다");
+    return false;
+}
+
 /* ---- loading the extra pages ---- */
 
 static void load_users(void)
 {
-    naccounts = users_list(accounts, 32);
+    if (as_root) {
+        naccounts = users_list(accounts, 32);
+        for (int i = 0; i < naccounts; i++) accounts[i].admin = accounts[i].uid == 0 || users_is_admin(accounts[i].name);
+    } else {
+        /* /etc/shadow is root's: the command says who has a password */
+        static char out[16384];
+        const char *argv[] = { "settings", "user", "list", "--tsv", NULL };
+        naccounts = 0;
+        if (st_run(argv, out, sizeof out) == 0) {
+            char *sv = NULL;
+            for (char *l = strtok_r(out, "\n", &sv); l && naccounts < 32; l = strtok_r(NULL, "\n", &sv)) {
+                char *f[8], *fs = NULL;
+                int nf = 0;
+                for (char *p = l; nf < 8; p = NULL) {
+                    char *t = strtok_r(p, "\t", &fs);
+                    if (!t) break;
+                    f[nf++] = t;
+                }
+                if (nf < 7) continue;
+                struct account *a = &accounts[naccounts++];
+                memset(a, 0, sizeof *a);
+                st_copy(a->name, sizeof a->name, f[0]);
+                a->uid = atoi(f[1]);
+                st_copy(a->home, sizeof a->home, f[2]);
+                st_copy(a->shell, sizeof a->shell, f[3]);
+                a->has_password = f[4][0] == '1';
+                a->locked = f[5][0] == '1';
+                a->admin = f[6][0] == '1';
+                if (nf >= 8) st_copy(a->full, sizeof a->full, f[7]);
+            }
+        }
+        if (!naccounts) naccounts = users_list(accounts, 32);  /* what /etc/passwd says */
+    }
     if (user_sel >= naccounts) user_sel = naccounts - 1;
     if (user_sel < 0) user_sel = 0;
 }
@@ -517,17 +687,21 @@ static int draw_users(surface *s, int y, rect clip)
         char t[256];
         snprintf(t, sizeof t, "%s%s%.80s%s", a->name, a->full[0] ? " (" : "", a->full, a->full[0] ? ")" : "");
         draw_text(s, r.x + 54, r.y + 6, t, UI_TEXT, clip);
-        snprintf(t, sizeof t, "uid %d · %s · %s · %s", a->uid, a->home, a->shell,
-                 a->has_password ? "비밀번호 있음" : a->locked ? "비밀번호 없음 (잠김)" : "비밀번호 없이 들어감");
+        snprintf(t, sizeof t, "uid %d · %s · %s · %s%s", a->uid, a->home, a->shell,
+                 a->has_password ? "비밀번호 있음" : a->locked ? "비밀번호 없음 (잠김)" : "비밀번호 없이 들어감",
+                 a->admin ? " · 관리자" : "");
         draw_text(s, r.x + 54, r.y + 26, t, UI_MUTED, clip);
         hit(rect_and(r, clip), H_USER, i, 0);
         y += 52;
     }
     y += 6;
-    static const char *const names[] = { "새 사용자", "비밀번호 바꾸기", "비밀번호 없애기", "이름 바꾸기", "셸 바꾸기", "지우기" };
-    static const enum hit_kind kinds[] = { H_USER_ADD, H_USER_PASS, H_USER_NOPASS, H_USER_RENAME, H_USER_SHELL, H_USER_DEL };
+    bool adm = user_sel < naccounts && accounts[user_sel].admin;
+    const char *const names[] = { "새 사용자", "비밀번호 바꾸기", "비밀번호 없애기", "이름 바꾸기", "셸 바꾸기",
+                                  adm ? "관리자에서 빼기" : "관리자로", "지우기" };
+    static const enum hit_kind kinds[] = { H_USER_ADD, H_USER_PASS, H_USER_NOPASS, H_USER_RENAME, H_USER_SHELL, H_USER_ADMIN,
+                                           H_USER_DEL };
     int x = SIDE + PAD;
-    for (int b = 0; b < 6; b++) {
+    for (int b = 0; b < 7; b++) {
         int w = text_width(names[b]) + 28;
         if (x + w > W - PAD) { x = SIDE + PAD; y += 40; }
         rect r = mkrect(x, y, w, 32);
@@ -777,6 +951,37 @@ static void draw_dialog(surface *s)
     hit(no, H_DLG_CANCEL, 0, 0);
 }
 
+/* The password question: over a dialog too. */
+static rect pw_rect(const surface *s) { return mkrect((s->w - 420) / 2, (s->h - 210) / 2, 420, 210); }
+
+static void draw_pwdlg(surface *s)
+{
+    if (!pwdlg.open) return;
+    nhits = 0;
+    fill_blend(s, surface_rect(s), 0x60000000);
+    rect r = pw_rect(s);
+    shadow_round(s, r, 12, 16, 0x50);
+    fill_round(s, r, 12, 0xFF000000 | UI_BG, CORNERS_ALL);
+    draw_text(s, r.x + 22, r.y + 20, "관리자 권한이 필요합니다", UI_TEXT, r);
+    char me[64], t[200];
+    st_user_name(me, sizeof me);
+    snprintf(t, sizeof t, "%.60s의 비밀번호를 적으세요", me);
+    draw_text(s, r.x + 22, r.y + 52, t, UI_MUTED, r);
+    rect fr = mkrect(r.x + 22, r.y + 80, r.w - 44, 32);
+    draw_field(s, fr, &pwdlg.f, true, true);
+    hit(fr, H_PW_FIELD, 0, 0);
+    if (pwdlg.err[0]) {
+        text_fit(pwdlg.err, r.w - 44, t, sizeof t);
+        draw_text(s, r.x + 22, r.y + 122, t, UI_DANGER, r);
+    }
+    rect ok = mkrect(r.x + r.w - 22 - 100 - 8 - 90, r.y + r.h - 46, 100, 32);
+    rect no = mkrect(r.x + r.w - 22 - 90, r.y + r.h - 46, 90, 32);
+    ui_button(s, ok, "확인", true, true);
+    ui_button(s, no, "취소", false, true);
+    hit(ok, H_PW_OK, 0, 0);
+    hit(no, H_PW_CANCEL, 0, 0);
+}
+
 /* DSETTINGS_DEBUG=file: where each control is after every redraw ("at KEY
  * x y w h", in the window), so a test driving the mouse (tools/settingstest.c)
  * can aim at a setting without knowing the layout. */
@@ -786,7 +991,7 @@ static void debug_hits(void)
 {
     if (debug_fd < 0) return;
     char buf[16384];
-    int n = snprintf(buf, sizeof buf, "dsettings: draw %s\n", popup >= 0 ? "popup" : dlg.kind != D_NONE ? "dialog" : "page");
+    int n = snprintf(buf, sizeof buf, "dsettings: draw %s\n", pwdlg.open ? "password" : popup >= 0 ? "popup" : dlg.kind != D_NONE ? "dialog" : "page");
     for (int i = 0; i < nhits && n < (int)sizeof buf - 200; i++) {
         const struct hit *h = &hits[i];
         char name[96];
@@ -799,6 +1004,13 @@ static void debug_hits(void)
         case H_USER_ADD: snprintf(name, sizeof name, "user-add"); break;
         case H_DLG_FIELD: snprintf(name, sizeof name, "dialog-field:%d", h->a); break;
         case H_DLG_OK: snprintf(name, sizeof name, "dialog-ok"); break;
+        case H_PW_FIELD: snprintf(name, sizeof name, "pw-field"); break;
+        case H_PW_OK: snprintf(name, sizeof name, "pw-ok"); break;
+        case H_USER: snprintf(name, sizeof name, "user:%s", accounts[h->a].name); break;
+        case H_USER_PASS: snprintf(name, sizeof name, "user-passwd"); break;
+        case H_USER_ADMIN: snprintf(name, sizeof name, "user-admin"); break;
+        case H_USER_SHELL: snprintf(name, sizeof name, "user-shell"); break;
+        case H_DISK_BOOT: snprintf(name, sizeof name, "disk-boot:%s", disks[h->a].dev); break;
         case H_SEARCH: snprintf(name, sizeof name, "search"); break;
         case H_APP_UP: snprintf(name, sizeof name, "app-up:%.60s", app_names[h->a]); break;
         case H_APP_HIDE: snprintf(name, sizeof name, "app-hide:%.60s", app_names[h->a]); break;
@@ -868,6 +1080,7 @@ static void redraw(void)
     draw_side(s);
     draw_popup(s);
     draw_dialog(s);
+    draw_pwdlg(s);
     dw_damage(win, surface_rect(s));
     debug_hits();
 }
@@ -887,7 +1100,17 @@ static void changed(int i)
 static void set_value(int i, const char *v)
 {
     char err[512];
-    if (st_set(st_table[i].key, v, err, sizeof err)) changed(i);
+    const struct setting *s = &st_table[i];
+    if (!as_root && st_needs_root(s)) {
+        /* the machine's: through the command, as an administrator */
+        if (!may(P_SET, i, 0, v, !strcmp(s->key, "user.shell"))) return;
+        const char *args[] = { "set", s->key, v, NULL };
+        if (admin_do(args, NULL, err, sizeof err)) changed(i);
+        else say(true, "%s", err);
+        refresh_values();
+        return;
+    }
+    if (st_set(s->key, v, err, sizeof err)) changed(i);
     else say(true, "%s", err);
     refresh_values();
 }
@@ -939,54 +1162,72 @@ static void dialog_ok(void)
     char err[256] = "";
     bool ok = true;
     const struct account *a = dlg.target >= 0 && dlg.target < naccounts ? &accounts[dlg.target] : NULL;
+    const struct disk *d = dlg.target >= 0 && dlg.target < ndisks ? &disks[dlg.target] : NULL;
+    /* what can be told before asking for the password */
+    if (dlg.kind == D_PASSWORD) {
+        if (strcmp(dlg.f[0].s, dlg.f[1].s)) { st_copy(dlg.err, sizeof dlg.err, "두 비밀번호가 다릅니다"); return; }
+        if (!dlg.f[0].len) { st_copy(dlg.err, sizeof dlg.err, "비밀번호를 적으세요 (없애려면 '비밀번호 없애기')"); return; }
+    }
+    if (dlg.kind == D_ADD_USER && !users_valid_name(dlg.f[0].s)) {
+        st_copy(dlg.err, sizeof dlg.err, "이름은 영어 소문자로 시작하고 소문자, 숫자, _, -만 쓸 수 있습니다 (32자까지)");
+        return;
+    }
+    if (dlg.kind == D_MOUNT && dlg.f[0].s[0] != '/') { st_copy(dlg.err, sizeof dlg.err, "폴더는 / 로 시작합니다"); return; }
+    if (dlg.kind != D_NONE && !may(P_DIALOG, 0, 0, NULL, dlg.kind == D_PASSWORD && a && is_me(a->name))) return;
     switch (dlg.kind) {
-    case D_ADD_USER:
-        ok = users_add(dlg.f[0].s, dlg.f[1].s, NULL, err, sizeof err);
-        if (ok && dlg.f[2].len) ok = users_set_password(dlg.f[0].s, dlg.f[2].s, err, sizeof err);
+    case D_ADD_USER: {
+        const char *add[] = { "user", "add", dlg.f[0].s, dlg.f[1].s, NULL };
+        ok = admin_do(add, NULL, err, sizeof err);
+        const char *pw[] = { "user", "passwd", dlg.f[0].s, "--stdin", NULL };
+        if (ok && dlg.f[2].len) ok = admin_do(pw, dlg.f[2].s, err, sizeof err);
         if (ok) say(false, "%s 사용자를 만들었습니다 (홈: /home/%s)", dlg.f[0].s, dlg.f[0].s);
         break;
-    case D_PASSWORD:
-        if (strcmp(dlg.f[0].s, dlg.f[1].s)) { ok = false; snprintf(err, sizeof err, "두 비밀번호가 다릅니다"); break; }
-        if (!dlg.f[0].len) { ok = false; snprintf(err, sizeof err, "비밀번호를 적으세요 (없애려면 '비밀번호 없애기')"); break; }
-        ok = a && users_set_password(a->name, dlg.f[0].s, err, sizeof err);
+    }
+    case D_PASSWORD: {
+        if (!a) { ok = false; break; }
+        const char *pw[] = { "user", "passwd", a->name, "--stdin", NULL };
+        ok = admin_do(pw, dlg.f[0].s, err, sizeof err);
         if (ok) say(false, "%s의 비밀번호를 바꿨습니다", a->name);
         break;
+    }
     case D_RENAME: {
-        char old[40];
-        st_copy(old, sizeof old, a ? a->name : "");
-        ok = a && users_rename(old, dlg.f[0].s, err, sizeof err);
-        if (ok && dlg.f[1].len) ok = users_set_full(dlg.f[0].s, dlg.f[1].s, err, sizeof err);
+        if (!a) { ok = false; break; }
+        char old[40], full[96];
+        st_copy(old, sizeof old, a->name);
+        st_copy(full, sizeof full, a->full);
+        const char *mv[] = { "user", "rename", old, dlg.f[0].s, NULL };
+        if (strcmp(old, dlg.f[0].s)) ok = admin_do(mv, NULL, err, sizeof err);
+        const char *fu[] = { "user", "full", dlg.f[0].s, dlg.f[1].s, NULL };
+        if (ok && strcmp(full, dlg.f[1].s)) ok = admin_do(fu, NULL, err, sizeof err);
         if (ok) {
             char who[64], e2[200];
             st_get("users.autologin", who, sizeof who);
-            if (!strcmp(who, old)) st_set("users.autologin", dlg.f[0].s, e2, sizeof e2);
+            const char *al[] = { "set", "users.autologin", dlg.f[0].s, NULL };
+            if (!strcmp(who, old) && strcmp(old, dlg.f[0].s)) admin_do(al, NULL, e2, sizeof e2);
             say(false, "%s → %s", old, dlg.f[0].s);
         }
         break;
     }
-    case D_DELETE_USER:
-        ok = a && users_delete(a->name, dlg.check, err, sizeof err);
+    case D_DELETE_USER: {
+        if (!a) { ok = false; break; }
+        const char *rm[] = { "user", "delete", a->name, dlg.check ? "--home" : NULL, NULL };
+        ok = admin_do(rm, NULL, err, sizeof err);
         if (ok) say(false, "%s 사용자를 지웠습니다%s", a->name, dlg.check ? " (홈 폴더도)" : "");
         break;
+    }
     case D_MOUNT: {
-        struct disk *d = &disks[dlg.target];
-        const char *dir = dlg.f[0].s;
-        if (dir[0] != '/') { ok = false; snprintf(err, sizeof err, "폴더는 / 로 시작합니다"); break; }
-        mkdir(dir, 0755);
-        char out[512] = "";
-        const char *argv[] = { "mount", d->dev, dir, NULL };
-        ok = st_run(argv, out, sizeof out) == 0;
-        if (!ok) { char *nl = strchr(out, '\n'); if (nl) *nl = 0; snprintf(err, sizeof err, "%.250s", out[0] ? out : "붙이지 못했습니다"); }
-        else say(false, "%s를 %s에 붙였습니다", d->dev, dir);
+        if (!d) { ok = false; break; }
+        const char *m[] = { "mount", d->dev, dlg.f[0].s, NULL };
+        ok = admin_do(m, NULL, err, sizeof err);
+        if (ok) say(false, "%s를 %s에 붙였습니다", d->dev, dlg.f[0].s);
+        else if (!err[0]) st_copy(err, sizeof err, "붙이지 못했습니다");
         break;
     }
     case D_UMOUNT: {
-        struct disk *d = &disks[dlg.target];
-        char out[512] = "";
-        const char *argv[] = { "umount", d->dir, NULL };
-        ok = st_run(argv, out, sizeof out) == 0;
-        if (!ok) { char *nl = strchr(out, '\n'); if (nl) *nl = 0; snprintf(err, sizeof err, "%.250s", out[0] ? out : "떼지 못했습니다 (쓰는 중?)"); }
-        else say(false, "%s를 뗐습니다", d->dev);
+        if (!d) { ok = false; break; }
+        const char *u[] = { "umount", d->dir, NULL };
+        ok = admin_do(u, NULL, err, sizeof err);
+        if (ok) say(false, "%s를 뗐습니다", d->dev);
         break;
     }
     case D_NONE: break;
@@ -995,46 +1236,102 @@ static void dialog_ok(void)
     for (int i = 0; i < 3; i++) explicit_bzero(dlg.f[i].s, sizeof dlg.f[i].s);
     dlg.kind = D_NONE;
     focus_kind = F_SEARCH;
+    st_reload();
     load_users();
     load_disks();
     refresh_values();
 }
 
-/* Keep or drop a disk's line in /etc/fstab. */
-static void toggle_fstab(int i)
+/* A button on the accounts or disks page that changes them at once. */
+static void admin_hit(enum hit_kind k, int i)
 {
-    struct disk *d = &disks[i];
-    if (!d->dir[0] || !strcmp(d->dir, "/")) return;
-    char *text = NULL;
-    FILE *f = fopen("/etc/fstab", "re");
-    size_t cap = 4096, n = 0;
-    text = malloc(cap);
-    if (!text) return;
-    text[0] = 0;
-    if (f) {
-        char line[512];
-        while (fgets(line, sizeof line, f)) {
-            char dev[64];
-            if (line[0] != '#' && sscanf(line, "%63s", dev) == 1 && !strcmp(dev, d->dev)) continue;
-            n += (size_t)snprintf(text + n, cap - n, "%s", line);
-        }
-        fclose(f);
-    }
-    if (!d->at_boot) n += (size_t)snprintf(text + n, cap - n, "%s %s %s defaults 0 0\n", d->dev, d->dir, d->type[0] ? d->type : "auto");
-    if (!n) n += (size_t)snprintf(text, cap, "# /etc/fstab: 켤 때 붙일 디스크 (설정 > 저장 장치)\n");
     char err[256];
-    FILE *o = fopen("/etc/fstab.new", "we");
-    bool ok = o && fputs(text, o) >= 0;
-    if (o && fclose(o) != 0) ok = false;
-    if (ok && rename("/etc/fstab.new", "/etc/fstab") < 0) ok = false;
-    free(text);
-    if (!ok) {
-        snprintf(err, sizeof err, "/etc/fstab: %s", strerror(errno));
-        say(true, "%s", err);
-    } else {
-        say(false, "%s: %s", d->dev, d->at_boot ? "켤 때 붙이지 않습니다" : "켤 때마다 붙입니다");
+    if (k == H_DISK_BOOT) {
+        if (i < 0 || i >= ndisks) return;
+        struct disk *d = &disks[i];
+        if (!d->dir[0] || !strcmp(d->dir, "/")) return;
+        if (!may(P_HIT, i, k, NULL, false)) return;
+        /* keep or drop its line in /etc/fstab */
+        const char *f[] = { "fstab", d->dev, d->dir, d->type[0] ? d->type : "auto", d->at_boot ? "off" : "on", NULL };
+        if (admin_do(f, NULL, err, sizeof err)) say(false, "%s: %s", d->dev, d->at_boot ? "켤 때 붙이지 않습니다" : "켤 때마다 붙입니다");
+        else say(true, "%s", err);
+        load_disks();
+        return;
     }
-    load_disks();
+    if (i < 0 || i >= naccounts) return;
+    const struct account *a = &accounts[i];
+    char name[40];
+    st_copy(name, sizeof name, a->name);
+    switch (k) {
+    case H_USER_NOPASS: {
+        if (!may(P_HIT, i, k, NULL, is_me(name))) return;
+        const char *c[] = { "user", "passwd", name, "--none", NULL };
+        if (admin_do(c, NULL, err, sizeof err)) say(false, "%s: 이제 비밀번호 없이 들어갑니다", name);
+        else say(true, "%s", err);
+        break;
+    }
+    case H_USER_SHELL: {
+        /* the next of the installed shells (/etc/shells) */
+        char sh[24][128];
+        int n = users_shells(sh, 24, true);
+        if (!n) { say(true, "/etc/shells에 설치된 셸이 없습니다"); return; }
+        int cur = 0;
+        for (int j = 0; j < n; j++)
+            if (!strcmp(sh[j], a->shell)) cur = j;
+        char next[128];
+        st_copy(next, sizeof next, sh[(cur + 1) % n]);
+        if (!may(P_HIT, i, k, NULL, is_me(name))) return;
+        const char *c[] = { "user", "shell", name, next, NULL };
+        if (admin_do(c, NULL, err, sizeof err)) say(false, "%s의 셸: %s (다시 로그인하면 바뀝니다)", name, next);
+        else say(true, "%s", err);
+        break;
+    }
+    case H_USER_ADMIN: {
+        if (a->uid == 0) { say(true, "root는 늘 관리자입니다"); return; }
+        bool to = !a->admin;
+        if (!may(P_HIT, i, k, NULL, false)) return;
+        const char *c[] = { "user", "admin", name, to ? "on" : "off", NULL };
+        if (admin_do(c, NULL, err, sizeof err))
+            say(false, "%s: %s", name, to ? "관리자입니다 (wheel 그룹)" : "관리자가 아닙니다");
+        else say(true, "%s", err);
+        break;
+    }
+    default: return;
+    }
+    st_reload();
+    load_users();
+    refresh_values();
+}
+
+/* The password was given: check it, then do what waited for it. */
+static void password_ok(void)
+{
+    st_copy(admin_pw, sizeof admin_pw, pwdlg.f.s);
+    explicit_bzero(pwdlg.f.s, sizeof pwdlg.f.s);
+    ui_field_set(&pwdlg.f, "");
+    char out[400];
+    const char *args[] = { "auth", pend.self ? "--self" : NULL, NULL };
+    int st = run_settings(args, NULL, out, sizeof out);
+    if (st != 0) {
+        explicit_bzero(admin_pw, sizeof admin_pw);
+        st_copy(pwdlg.err, sizeof pwdlg.err, out[0] ? out : "비밀번호가 맞지 않습니다");
+        return;
+    }
+    pwdlg.open = false;
+    enum pend_kind k = pend.kind;
+    pend.kind = P_NONE;
+    if (k == P_SET) set_value(pend.a, pend.v);
+    else if (k == P_DIALOG) dialog_ok();
+    else if (k == P_HIT) admin_hit(pend.hk, pend.a);
+}
+
+static void password_cancel(void)
+{
+    explicit_bzero(pwdlg.f.s, sizeof pwdlg.f.s);
+    ui_field_set(&pwdlg.f, "");
+    pwdlg.open = false;
+    pend.kind = P_NONE;
+    say(true, "바꾸지 않았습니다 (관리자 권한이 필요합니다)");
 }
 
 static void click(int x, int y, bool dbl)
@@ -1043,6 +1340,13 @@ static void click(int x, int y, bool dbl)
     struct hit *h = NULL;
     for (int i = nhits - 1; i >= 0; i--)
         if (rect_has(hits[i].r, x, y)) { h = &hits[i]; break; }
+    if (pwdlg.open) {
+        if (!h) return;
+        if (h->kind == H_PW_FIELD) ui_field_click(&pwdlg.f, h->r, x);
+        else if (h->kind == H_PW_OK) password_ok();
+        else if (h->kind == H_PW_CANCEL) password_cancel();
+        return;
+    }
     if (dlg.kind != D_NONE) {
         if (!h) return;
         if (h->kind == H_DLG_FIELD) { focus_dlg = h->a; ui_field_click(&dlg.f[h->a], h->r, x); }
@@ -1093,11 +1397,9 @@ static void click(int x, int y, bool dbl)
         set_value(h->a, fields[h->a].s);
         break;
     case H_ACTION: {
-        char err[512];
         say(false, "%s…", s->label);
         redraw();
-        if (st_set(s->key, fields[h->a].s, err, sizeof err)) changed(h->a);
-        else say(true, "%s", err);
+        set_value(h->a, fields[h->a].s);
         break;
     }
     case H_USER: user_sel = h->a; break;
@@ -1115,15 +1417,6 @@ static void click(int x, int y, bool dbl)
         dialog_field(0, "새 비밀번호", "", true);
         dialog_field(1, "한 번 더", "", true);
         break;
-    case H_USER_NOPASS: {
-        if (h->a >= naccounts) break;
-        char err[256];
-        if (users_set_password(accounts[h->a].name, "", err, sizeof err))
-            say(false, "%s: 이제 비밀번호 없이 들어갑니다", accounts[h->a].name);
-        else say(true, "%s", err);
-        load_users();
-        break;
-    }
     case H_USER_RENAME:
         if (h->a >= naccounts) break;
         if (accounts[h->a].uid == 0) { say(true, "root의 이름은 바꿀 수 없습니다"); break; }
@@ -1132,24 +1425,6 @@ static void click(int x, int y, bool dbl)
         dialog_field(1, "표시할 이름", accounts[h->a].full, false);
         snprintf(dlg.note, sizeof dlg.note, "홈 폴더가 /home/%s이면 함께 옮깁니다", accounts[h->a].name);
         break;
-    case H_USER_SHELL: {
-        if (h->a >= naccounts) break;
-        /* the list of shells, as the user.shell choice shows it, for this user */
-        char sh[24][128];
-        int n = users_shells(sh, 24, true);
-        int cur = 0;
-        for (int k = 0; k < n; k++)
-            if (!strcmp(sh[k], accounts[h->a].shell)) cur = k;
-        if (!n) { say(true, "/etc/shells에 설치된 셸이 없습니다"); break; }
-        char err[256];
-        const char *next = sh[(cur + 1) % n];
-        if (users_set_shell(accounts[h->a].name, next, err, sizeof err))
-            say(false, "%s의 셸: %s (다시 로그인하면 바뀝니다)", accounts[h->a].name, next);
-        else say(true, "%s", err);
-        load_users();
-        refresh_values();
-        break;
-    }
     case H_USER_DEL:
         if (h->a >= naccounts) break;
         open_dialog(D_DELETE_USER, "사용자 지우기", h->a);
@@ -1170,7 +1445,7 @@ static void click(int x, int y, bool dbl)
         open_dialog(D_UMOUNT, "디스크 떼기", h->a);
         snprintf(dlg.note, sizeof dlg.note, "%s를 %s에서 뗍니다. 쓰던 파일은 먼저 닫으세요.", disks[h->a].dev, disks[h->a].dir);
         break;
-    case H_DISK_BOOT: toggle_fstab(h->a); break;
+    case H_DISK_BOOT: case H_USER_NOPASS: case H_USER_SHELL: case H_USER_ADMIN: admin_hit(h->kind, h->a); break;
     case H_APP_UP: case H_APP_DOWN: {
         int i = h->a, j = h->kind == H_APP_UP ? i - 1 : i + 1;
         if (j < 0 || j >= napps) break;
@@ -1209,6 +1484,7 @@ static void click(int x, int y, bool dbl)
 
 static ui_field *focused_field(void)
 {
+    if (pwdlg.open) return &pwdlg.f;
     if (focus_kind == F_DIALOG && dlg.kind != D_NONE) return &dlg.f[focus_dlg];
     if (focus_kind == F_ROW && focus_row >= 0) return &fields[focus_row];
     return &search;
@@ -1217,6 +1493,12 @@ static ui_field *focused_field(void)
 static void key(const struct dw_ev_key *k)
 {
     bool ctrl = k->mods & DW_MOD_CTRL;
+    if (pwdlg.open) {
+        if (k->code == KEY_ESC) password_cancel();
+        else if (k->code == KEY_ENTER || k->code == KEY_KPENTER) password_ok();
+        else ui_field_key(&pwdlg.f, k);
+        return;
+    }
     if (dlg.kind != D_NONE) {
         if (k->code == KEY_ESC) { dlg.kind = D_NONE; focus_kind = F_SEARCH; return; }
         if (k->code == KEY_ENTER || k->code == KEY_KPENTER) { dialog_ok(); return; }
@@ -1231,14 +1513,7 @@ static void key(const struct dw_ev_key *k)
     if (ctrl && (k->text[0] | 0x20) == 'f') { focus_kind = F_SEARCH; search.sel = 0; search.cur = search.len; return; }
     if (focus_kind == F_ROW && focus_row >= 0) {
         if (k->code == KEY_ENTER || k->code == KEY_KPENTER) {
-            int i = focus_row;
-            if (st_table[i].type == ST_ACTION) {
-                char err[512];
-                if (st_set(st_table[i].key, fields[i].s, err, sizeof err)) changed(i);
-                else say(true, "%s", err);
-            } else {
-                set_value(i, fields[i].s);
-            }
+            set_value(focus_row, fields[focus_row].s);
             return;
         }
         if (k->code == KEY_ESC) {
@@ -1321,6 +1596,8 @@ int main(int argc, char **argv)
     if (argc == 2)
         for (int i = 0; i < st_ncats; i++)
             if (!strcmp(argv[1], st_cats[i].id) || !strcmp(argv[1], st_cats[i].label)) start = i;
+    as_root = geteuid() == 0;
+    signal(SIGPIPE, SIG_IGN);           /* settings may stop reading the password */
     if (getenv("DSETTINGS_DEBUG")) debug_fd = open(getenv("DSETTINGS_DEBUG"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
     if (dw_connect() < 0) {
         fprintf(stderr, "dsettings: 창 시스템이 없습니다 (dwin을 먼저 켜세요)\n");

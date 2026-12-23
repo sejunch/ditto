@@ -6,4 +6,5 @@ video:x:44:user
 input:x:101:user
 render:x:102:user
 user:x:1000:
+wheel:x:10:user
 nogroup:x:65534:

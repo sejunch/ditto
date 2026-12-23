@@ -107,6 +107,10 @@ bool st_relevant(const struct setting *s);
 
 /* Check, store and apply.  false with a reason in err. */
 bool st_set(const char *key, const char *value, char *err, size_t errlen);
+/* Whether changing it takes root (the machine's settings, the clock, the
+ * kernel's), and so goes through the `settings` command for others. */
+bool st_needs_root(const struct setting *s);
+
 /* Back to the default. */
 bool st_reset(const char *key, char *err, size_t errlen);
 /* What a change to it will take ("바로", "새로 켜는 프로그램부터"...). */
@@ -161,6 +165,9 @@ int st_run(const char *const argv[], char *out, size_t len);
 bool st_spawn(const char *const argv[]);
 /* The first line of a file. */
 bool st_read_line(const char *path, char *out, size_t len);
+
+/* A disk in /etc/fstab (on) or out of it, by its device. */
+bool st_fstab(const char *dev, const char *dir, const char *type, bool on, char *err, size_t errlen);
 
 /* ---- time ---- */
 /* Ask an NTP server for the time and set the clock; how far it moved (s). */

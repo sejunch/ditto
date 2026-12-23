@@ -1354,10 +1354,10 @@ const struct setting st_table[] = {
       .type = ST_BOOL, .def = "on", .flags = ST_ADMIN, .when = ST_NOW, .apply = apply_ntp },
     { "time.ntp_server", "time", "시간 서버", NULL, "ntp 서버", .type = ST_TEXT, .def = "pool.ntp.org",
       .flags = ST_ADMIN, .when = ST_NOW, .needs = "time.ntp=on" },
-    { "time.sync", "time", "지금 맞추기", NULL, "동기화 sync", .type = ST_ACTION, .needs = "time.ntp=on",
+    { "time.sync", "time", "지금 맞추기", NULL, "동기화 sync", .type = ST_ACTION, .flags = ST_ADMIN, .needs = "time.ntp=on",
       .apply = do_sync },
     { "time.set", "time", "직접 맞추기", "'2026-12-24 15:30' 꼴로 적고 Enter", "시각 바꾸기 set time",
-      .type = ST_ACTION, .needs = "time.ntp=off", .apply = do_set_time },
+      .type = ST_ACTION, .flags = ST_ADMIN, .needs = "time.ntp=off", .apply = do_set_time },
     { "time.24h", "time", "24시간제", "작업 표시줄의 시계", "24시간 오전 오후 clock",
       .type = ST_BOOL, .def = "off", .flags = ST_USER, .when = ST_NOW },
     { "time.seconds", "time", "시계에 초 보이기", NULL, "초 seconds", .type = ST_BOOL, .def = "off",
@@ -1571,4 +1571,37 @@ void st_terminal_shell(char *out, size_t len)
         return;
     }
     snprintf(out, len, "/bin/dsh");
+}
+
+/* ================================================================ */
+/* /etc/fstab: disks mounted at every boot                           */
+
+bool st_fstab(const char *dev, const char *dir, const char *type, bool on, char *err, size_t errlen)
+{
+    if (!dev[0] || dev[0] != '/' || !dir[0] || dir[0] != '/' || !strcmp(dir, "/") || strchr(dev, ' ') || strchr(dir, ' ')) {
+        say("장치와 폴더는 / 로 시작하고 빈칸이 없어야 합니다 (/는 안 됩니다)");
+        return false;
+    }
+    char p[512];
+    st_path("/etc/fstab", p, sizeof p);
+    char *old = file_get(p, NULL);
+    size_t cap = (old ? strlen(old) : 0) + 1024, n = 0;
+    char *text = malloc(cap);
+    if (!text) { free(old); return false; }
+    text[0] = 0;
+    if (old) {
+        char *sv = NULL;
+        for (char *l = strtok_r(old, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) {
+            char d[128];
+            if (l[0] != '#' && sscanf(l, "%127s", d) == 1 && !strcmp(d, dev)) continue;
+            n += (size_t)snprintf(text + n, cap - n, "%s\n", l);
+        }
+    }
+    if (!n) n += (size_t)snprintf(text, cap, "# /etc/fstab: 켤 때 붙일 디스크 (설정 > 저장 장치)\n");
+    if (on) n += (size_t)snprintf(text + n, cap - n, "%s %s %s defaults 0 0\n", dev, dir, type && type[0] ? type : "auto");
+    bool ok = file_put(p, text, 0644);
+    if (!ok) say("/etc/fstab: %s", strerror(errno));
+    free(text);
+    free(old);
+    return ok;
 }

@@ -283,8 +283,10 @@ bool users_add(const char *name, const char *full, const char *shell, char *err,
     }
     char home[300], line[700];
     snprintf(home, sizeof home, "/home/%s", name);
-    snprintf(line, sizeof line, "%s:x:%d:%d:%s:%s:%s", name, uid, gid, full ? full : "", home,
-             shell && *shell ? shell : "/bin/sh");
+    /* fish when it is there: what a new user is meant to get */
+    char fish[300];
+    if (!shell || !*shell) shell = access(st_path("/usr/bin/fish", fish, sizeof fish), X_OK) == 0 ? "/usr/bin/fish" : "/bin/sh";
+    snprintf(line, sizeof line, "%s:x:%d:%d:%s:%s:%s", name, uid, gid, full ? full : "", home, shell);
     table_set(&pw, -1, line);
     snprintf(line, sizeof line, "%s:!:%ld:0:99999:7:::", name, days_now());
     table_set(&sh, find(&sh, name), line);
@@ -618,4 +620,60 @@ int users_shells(char (*out)[128], int max, bool only_installed)
     }
     free(text);
     return n;
+}
+
+/* ---- administrators: the wheel group ---- */
+
+bool users_is_admin(const char *name)
+{
+    struct account a;
+    if (!users_get(name, &a)) return false;
+    if (a.uid == 0) return true;
+    struct table g;
+    table_load(&g, GROUP);
+    bool in = false;
+    int i = find(&g, "wheel");
+    if (i >= 0) {
+        char buf[1024], *f[MAX_FIELDS];
+        if (split(g.line[i], buf, sizeof buf, f) >= 4) {
+            char *sv = NULL;
+            for (char *m = strtok_r(f[3], ",", &sv); m && !in; m = strtok_r(NULL, ",", &sv)) in = !strcmp(m, name);
+        }
+    }
+    table_free(&g);
+    return in;
+}
+
+bool users_set_admin(const char *name, bool admin, char *err, size_t errlen)
+{
+    struct account a;
+    if (!users_get(name, &a)) {
+        fail(err, errlen, "%s: 그런 사용자가 없습니다", name);
+        return false;
+    }
+    if (a.uid == 0) return admin;
+    if (users_is_admin(name) == admin) return true;
+    struct table g;
+    table_load(&g, GROUP);
+    if (find(&g, "wheel") < 0) table_set(&g, -1, "wheel:x:10:");
+    if (admin) groups_add_member(&g, "wheel", name);
+    else {
+        /* out of wheel only */
+        int i = find(&g, "wheel");
+        char buf[1024], *f[MAX_FIELDS], members[768] = "", line[1100];
+        if (i >= 0 && split(g.line[i], buf, sizeof buf, f) >= 4) {
+            char *sv = NULL;
+            for (char *m = strtok_r(f[3], ",", &sv); m; m = strtok_r(NULL, ",", &sv)) {
+                if (!strcmp(m, name)) continue;
+                if (members[0]) strncat(members, ",", sizeof members - strlen(members) - 1);
+                strncat(members, m, sizeof members - strlen(members) - 1);
+            }
+            snprintf(line, sizeof line, "%s:%s:%s:%s", f[0], f[1], f[2], members);
+            table_set(&g, i, line);
+        }
+    }
+    bool ok = table_save(&g, GROUP, 0644);
+    table_free(&g);
+    if (!ok) fail(err, errlen, "/etc/group을 쓰지 못했습니다: %s", strerror(errno));
+    return ok;
 }
