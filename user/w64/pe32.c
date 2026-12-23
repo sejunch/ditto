@@ -21,6 +21,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <setjmp.h>
+#include <signal.h>
+#include <ucontext.h>
 #include "pe.h"
 #include "w64.h"
 #include "gui.h"
@@ -471,6 +473,18 @@ static uint32_t W k32_SleepConditionVariableSRW32(uint64_t cv, uint64_t l, uint6
 static uint32_t W k32_TryAcquireSRWLockExclusive32(uint64_t l);
 static uint32_t W k32_TryAcquireSRWLockShared32(uint64_t l);
 static uint32_t W k32_UnhandledExceptionFilter32(uint64_t ep);
+static uint32_t W k32_AddVectoredExceptionHandler32(uint64_t first, uint64_t fn);
+static uint32_t W k32_RemoveVectoredExceptionHandler32(uint64_t h);
+static uint32_t W k32_RaiseException32(uint64_t code, uint64_t flags, uint64_t n, uint64_t args);
+static uint32_t W nt_RtlUnwind32(uint64_t target, uint64_t ip, uint64_t rec, uint64_t retval);
+static uint32_t W crt_except_handler3(uint64_t rec, uint64_t frame, uint64_t ctx, uint64_t dc);
+static uint32_t W crt_except_handler4_common(uint64_t cookie, uint64_t check, uint64_t rec, uint64_t frame,
+                                             uint64_t ctx, uint64_t dc);
+static uint32_t W crt_global_unwind2(uint64_t frame);
+static uint32_t W crt_local_unwind2(uint64_t frame, uint64_t level);
+static uint32_t W crt_local_unwind4(uint64_t cookie, uint64_t frame, uint64_t level);
+static uint32_t W crt_XcptFilter(uint64_t code, uint64_t ep);
+static uint32_t W crt_CxxThrowException32(uint64_t obj, uint64_t ti);
 static uint32_t W k32_VirtualAllocEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type, uint64_t prot);
 static uint32_t W k32_VirtualFreeEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t type);
 static uint32_t W k32_VirtualProtectEx32(uint64_t h, uint64_t a, uint64_t n, uint64_t prot, uint64_t old);
@@ -1035,16 +1049,22 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "__getmainargs", "ppppp", (void *)crt_getmainargs },
     { "__wgetmainargs", "ppppp", (void *)crt_wgetmainargs },
     /* there for the exception machinery; stop the program if called */
-    { "_except_handler3", NULL, (void *)stop_here },
-    { "_except_handler4_common", NULL, (void *)stop_here },
+    { "_except_handler3", "pppp", (void *)crt_except_handler3 },
+    { "_except_handler4_common", "pppppp", (void *)crt_except_handler4_common },
+    { "_global_unwind2", "p", (void *)crt_global_unwind2 },
+    { "_local_unwind2", "pu", (void *)crt_local_unwind2 },
+    { "_local_unwind4", "ppu", (void *)crt_local_unwind4 },
     { "__CxxFrameHandler", NULL, (void *)stop_here },
     { "__CxxFrameHandler3", NULL, (void *)stop_here },
-    { "_CxxThrowException", NULL, (void *)stop_here },
-    { "_XcptFilter", NULL, (void *)stop_here },
+    { "_CxxThrowException", "pp", (void *)crt_CxxThrowException32 },
+    { "_XcptFilter", "up", (void *)crt_XcptFilter },
     { "?terminate@@YAXXZ", NULL, (void *)stop_here },
     { "??1type_info@@UAE@XZ", NULL, (void *)stop_here },
     { "_purecall", NULL, (void *)stop_here },
-    { "RaiseException", NULL, (void *)stop_here },
+    { "RaiseException", "uuup", (void *)k32_RaiseException32 },
+    { "RtlUnwind", "pppu", (void *)nt_RtlUnwind32 },
+    { "AddVectoredExceptionHandler", "up", (void *)k32_AddVectoredExceptionHandler32 },
+    { "RemoveVectoredExceptionHandler", "p", (void *)k32_RemoveVectoredExceptionHandler32 },
     /* winrun's own: arguments as they are (handles, values, pointers to
      * structures that look the same in 32 and 64 bits) */
     { "AreFileApisANSI", "", NULL },
@@ -2046,6 +2066,10 @@ struct import32 { const char *dll, *name; void *fn; const char *sig; int cdecl; 
 static struct import32 imports[MAX_IMPORTS];
 static int nimports;
 static pthread_mutex_t imports_lock = PTHREAD_MUTEX_INITIALIZER;   /* GetProcAddress from threads */
+static int seh_idx = -1;      /* the import KiUserExceptionDispatcher calls */
+static uint32_t W seh32_dispatch_import(uint64_t rec, uint64_t ctx);
+static void build_seh32(uint32_t stub);
+static void seh32_signals(void);
 
 /* the low page: stubs, the dispatcher and its variables */
 #define LOW_SIZE 0x20000
@@ -2077,6 +2101,11 @@ static pthread_mutex_t imports_lock = PTHREAD_MUTEX_INITIALIZER;   /* GetProcAdd
 #define V_CBGO    96        /* the 32-bit function and selector, */
 #define V_CBESP   104       /* and the esp to call it with */
 #define V_EDX     112       /* edx to return (the high half of a 64-bit result) */
+#define V_EBX     92        /* the program's ebx, esi, edi and ebp at its call (exceptions' contexts) */
+#define V_ESI     116
+#define V_EDI     120
+#define V_EBP     124
+#define V_JUMPCTX 0x800     /* a CONTEXT to go on from (seh32_jump) */
 #define G_CBLAND  48        /* (in the low page's own variables: LOW_CBLAND's far pointer) */
 #define TB_VARS 0x1000     /* in a thread's block: its TEB, then these variables */
 #define TB_SIZE 0x2000
@@ -2110,9 +2139,12 @@ static uint8_t *native;      /* low memory: the helpers' code, then the variable
 #define NAT_COMMODE    0x8c
 #define NAT_ADJUST     0x90
 
+static uint8_t *sehnat;      /* the exception helpers (below) */
+
 static void build_native(void)
 {
     native = h32_alloc(256, 1);
+    sehnat = h32_alloc(512, 1);
     if (!native) w64_die("32비트 도우미에 쓸 메모리가 없습니다", "no memory for the 32-bit helpers");
     /* _initterm(begin, end): call each non-null function pointer */
     static const uint8_t initterm[] = {
@@ -2146,8 +2178,12 @@ static void build_native(void)
     memcpy(native + NAT_EH_PROLOG, eh_prolog, sizeof eh_prolog);
 }
 
+static uint32_t cxxfh_thunk(void);
+
 static uint32_t native_of(const char *name)
 {
+    if (!strcmp(name, "__CxxFrameHandler3") || !strcmp(name, "__CxxFrameHandler") || !strcmp(name, "__CxxFrameHandler2"))
+        return cxxfh_thunk();
     static const struct { const char *name; int off; } t[] = {
         { "_initterm", NAT_INITTERM }, { "_initterm_e", NAT_INITTERM_E }, { "_EH_prolog", NAT_EH_PROLOG },
         { "_acmdln", NAT_ACMDLN }, { "_wcmdln", NAT_WCMDLN }, { "_fmode", NAT_FMODE },
@@ -2236,9 +2272,32 @@ typedef uint64_t (__attribute__((ms_abi)) *fn12)(uint64_t, uint64_t, uint64_t, u
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars);
 static __thread uint8_t *cur_vars;   /* the calling thread's variables, for callbacks */
 
+/* The callbacks (call32) going on in this thread, innermost last.  A
+ * 32-bit exception handler may never return to its callback: it goes on
+ * in the program's own frame (an __except block, a catch) further up the
+ * 32-bit stack.  The next call into winrun from above a callback's floor
+ * shows that, and the callback's 64-bit stack is given back. */
+#define NCB 64
+static __thread struct cbrec {
+    uint32_t floor;                     /* the 32-bit esp of the call that made the callback */
+    uint64_t stack64, rsp, cont;
+} cbstack[NCB];
+static __thread int ncb;
+
+static void abandoned_callbacks(uint8_t *vars, uint32_t esp32)
+{
+    while (ncb > 0 && esp32 >= cbstack[ncb - 1].floor) {
+        struct cbrec *r = &cbstack[--ncb];
+        *(uint64_t *)(vars + V_STACK64) = r->stack64;
+        *(uint64_t *)(vars + V_CBRSP) = r->rsp;
+        *(uint64_t *)(vars + V_CBCONT) = r->cont;
+    }
+}
+
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
 {
     uint32_t *teb = (uint32_t *)(vars - TB_VARS);
+    if (ncb) abandoned_callbacks(vars, (uint32_t)esp32);
     uint8_t *outer_vars = cur_vars;
     uint32_t outer_cur = *(uint32_t *)(vars + V_CUR);
     cur_vars = vars;
@@ -2385,6 +2444,8 @@ static void build_low(uint16_t cs64, uint16_t cs32)
         0x41, 0x89, 0xe4, 0x41, 0x89, 0xc5,                             /* mov r12d,esp; mov r13d,eax */
         0x64, 0x8b, 0x04, 0x25, 0x18, 0, 0, 0,                          /* mov eax,fs:[0x18]: the TEB */
         0x4c, 0x8d, 0xb0, 0x00, 0x10, 0, 0,                             /* lea r14,[rax+TB_VARS] */
+        0x41, 0x89, 0x5e, V_EBX, 0x41, 0x89, 0x76, V_ESI,               /* mov [r14+ebx],ebx; [r14+esi],esi */
+        0x41, 0x89, 0x7e, V_EDI, 0x41, 0x89, 0x6e, V_EBP,               /* mov [r14+edi],edi; [r14+ebp],ebp */
         0x49, 0x8b, 0x66, V_STACK64,                                    /* mov rsp,[r14+stack64] */
         0x57, 0x56,                                                     /* push rdi; push rsi */
     };
@@ -2422,6 +2483,12 @@ static void build_low(uint16_t cs64, uint16_t cs32)
     if (nimports < MAX_IMPORTS) {
         imports[nimports] = (struct import32){ "kernel32.dll", "ExitThread", fn_of("kernel32", "ExitThread"), "u", 0 };
         texit_idx = nimports++;
+    }
+    if (nimports < MAX_IMPORTS) {
+        /* what KiUserExceptionDispatcher calls (pe32_fault_c) */
+        imports[nimports] = (struct import32){ "ntdll.dll", "KiUserExceptionDispatcher", (void *)seh32_dispatch_import,
+                                               "pp", 0 };
+        seh_idx = nimports++;
     }
     for (int k = 0; k < 2; k++) {
         p = low + (k ? LOW_TEXIT : LOW_EXIT);
@@ -2559,6 +2626,8 @@ static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
     memcpy(st + 1, args, 4u * (uint32_t)n);
     uint64_t old_stack64 = *(uint64_t *)(vars + V_STACK64), old_rsp = *(uint64_t *)(vars + V_CBRSP),
              old_cont = *(uint64_t *)(vars + V_CBCONT);
+    int rec = ncb < NCB ? ncb++ : -1;
+    if (rec >= 0) cbstack[rec] = (struct cbrec){ cur, old_stack64, old_rsp, old_cont };
     uint32_t *teb = (uint32_t *)(vars - TB_VARS);
     teb[0x34 / 4] = w64_teb()->last_error;
     *(uint32_t *)(vars + V_CUR) = esp;
@@ -2612,11 +2681,836 @@ static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
             : "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
     vars = pv;
     w64_teb()->last_error = teb[0x34 / 4];
+    if (rec >= 0) ncb = rec;
     *(uint64_t *)(vars + V_STACK64) = old_stack64;
     *(uint64_t *)(vars + V_CBRSP) = old_rsp;
     *(uint64_t *)(vars + V_CBCONT) = old_cont;
     *(uint32_t *)(vars + V_CUR) = cur;
     return r;
+}
+
+/* ---- structured exceptions (32-bit) ----
+ *
+ * A 32-bit Windows program's exception handlers are a chain of frames
+ * on its stack that fs:[0] heads (each: the next frame, the handler).
+ * An exception, raised with RaiseException or a fault of the CPU, goes
+ * first to the vectored handlers, then to each frame's handler, innermost
+ * first, until one handles it (and goes on in its own frame, never
+ * coming back) or says to go on where it happened.
+ *
+ * A fault arrives as a signal while the CPU runs 32-bit code.  The
+ * signal handler (pe32_fault_entry, below) puts the exception record and
+ * the 32-bit CONTEXT on the program's stack and returns into
+ * KiUserExceptionDispatcher, a 32-bit stub that calls into winrun like
+ * any import; the walk of the chain is done there, outside the signal,
+ * and calls the handlers with call32.  To go on where the context says,
+ * the stub's other half loads the context's registers and jumps.
+ *
+ * The C runtime's handlers for __try (_except_handler3, and
+ * _except_handler4_common of Visual C++ 2005 and later) are winrun's:
+ * they run the program's filters and __finally blocks with ebp set to
+ * the function's frame, as the compiler expects, and jump to the
+ * __except block with the frame's own esp. */
+
+struct rec32 {
+    uint32_t code, flags, record, address, nparams, info[15];
+};
+
+#define CTX32_SIZE 0x2cc
+#define C32_EDI 0x9c
+#define C32_ESI 0xa0
+#define C32_EBX 0xa4
+#define C32_EDX 0xa8
+#define C32_ECX 0xac
+#define C32_EAX 0xb0
+#define C32_EBP 0xb4
+#define C32_EIP 0xb8
+#define C32_CS 0xbc
+#define C32_EFL 0xc0
+#define C32_ESP 0xc4
+#define C32_SS 0xc8
+#define C32_EXT 0xcc
+
+#define EH_NONCONTINUABLE 1
+#define EH_UNWINDING 2
+#define EH_EXIT_UNWIND 4
+#define EH_STACK_INVALID 8
+
+WINAPI _Noreturn void k32_ExitProcess(UINT code);
+void w64_console_restore(void);
+
+static uint8_t *sehnat;         /* the 32-bit helpers */
+#define SN_KIUED 0x00           /* KiUserExceptionDispatcher: [esp+4] the record, [esp+8] the context */
+#define SN_RESTORE 0x40         /* go on from the context at [esp+4] */
+#define SN_CALLEBP 0xa0         /* call [esp+4] with ebp = [esp+8], keeping the other registers */
+#define SN_CXXFH 0x100          /* __CxxFrameHandler3 (cxxfh_thunk) */
+#define SN_THIS0 0x120          /* call [esp+4] with ecx = [esp+8] */
+#define SN_THIS1 0x130          /* the same with one argument, [esp+12] */
+
+uint16_t pe32_sel32;            /* for the signal handler's entry */
+uint8_t pe32_fsgsbase;
+
+static uint32_t *u32(uint64_t a) { return (uint32_t *)(uintptr_t)(uint32_t)a; }
+static uint32_t p32a(const void *p) { return (uint32_t)(uintptr_t)p; }
+
+/* room on the program's stack below what is in use, for the length of this call into winrun */
+static void *stack32_alloc(uint32_t n)
+{
+    uint8_t *vars = cur_vars;
+    uint32_t cur = *(uint32_t *)(vars + V_CUR);
+    cur = (cur - n) & ~15u;
+    *(uint32_t *)(vars + V_CUR) = cur;
+    memset((void *)(uintptr_t)cur, 0, n);
+    return (void *)(uintptr_t)cur;
+}
+
+static void ctx32_set(uint8_t *ctx, int off, uint32_t v) { memcpy(ctx + off, &v, 4); }
+static uint32_t ctx32_get(const uint8_t *ctx, int off) { uint32_t v; memcpy(&v, ctx + off, 4); return v; }
+
+/* The context of the program at its call into winrun: going on means
+ * returning from the call (pop: the stdcall arguments' bytes). */
+static uint8_t *ctx32_of_call(uint32_t pop)
+{
+    uint8_t *vars = cur_vars;
+    uint32_t esp32 = *(uint32_t *)(vars + V_CUR);
+    uint8_t *ctx = stack32_alloc(CTX32_SIZE);
+    ctx32_set(ctx, 0, 0x1003f);                          /* CONTEXT_i386 | everything */
+    ctx32_set(ctx, C32_EBX, *(uint32_t *)(vars + V_EBX));
+    ctx32_set(ctx, C32_ESI, *(uint32_t *)(vars + V_ESI));
+    ctx32_set(ctx, C32_EDI, *(uint32_t *)(vars + V_EDI));
+    ctx32_set(ctx, C32_EBP, *(uint32_t *)(vars + V_EBP));
+    ctx32_set(ctx, C32_EIP, *u32(esp32));
+    ctx32_set(ctx, C32_ESP, esp32 + 4 + pop);
+    ctx32_set(ctx, C32_CS, sel32);
+    ctx32_set(ctx, C32_EFL, 0x202);
+    return ctx;
+}
+
+/* Go on in 32-bit code from a context; never returns.  The callbacks
+ * whose 32-bit frames lie below the context's esp are over: their
+ * 64-bit stack is given back now, and the next call into winrun starts
+ * where the outermost of them was called from. */
+static _Noreturn void seh32_jump(const uint8_t *ctx)
+{
+    uint8_t *vars = cur_vars;
+    uint8_t *jc = vars + V_JUMPCTX;
+    if (ctx != jc) memcpy(jc, ctx, CTX32_SIZE);
+    uint32_t target = ctx32_get(jc, C32_ESP);
+    abandoned_callbacks(vars, target);
+    /* the restore stub's argument, below everything in use */
+    uint32_t cur = *(uint32_t *)(vars + V_CUR);
+    if (target < cur) cur = target;
+    uint32_t esp = ((cur - 64) & ~15u) - 8;
+    uint32_t *st = (uint32_t *)(uintptr_t)esp;
+    st[0] = 0;
+    st[1] = p32a(jc);
+    *(uint32_t *)(vars + V_CBGO) = p32a(sehnat + SN_RESTORE);
+    *(uint64_t *)(vars + V_CBESP) = esp;
+    uint32_t *teb = (uint32_t *)(vars - TB_VARS);
+    teb[0x34 / 4] = w64_teb()->last_error;
+    void *pv = vars;
+    if (fsgsbase)
+        __asm__ volatile(
+            "mov 64(%%rdi), %%rax\n\t"
+            "wrfsbase %%rax\n\t"
+            "mov 104(%%rdi), %%rsp\n\t"
+            ".byte 0xff, 0x6f, 0x60\n\t"            /* jmp far [rdi+96] */
+            : "+D"(pv) : : "rax", "memory");
+    else
+        __asm__ volatile(
+            "mov %%rdi, %%r12\n\t"
+            "mov $158, %%eax\n\t"
+            "mov $0x1002, %%edi\n\t"
+            "mov 64(%%r12), %%rsi\n\t"
+            "syscall\n\t"
+            "mov 104(%%r12), %%rsp\n\t"
+            ".byte 0x41, 0xff, 0x6c, 0x24, 0x60\n\t"  /* jmp far [r12+96] */
+            : "+D"(pv) : : "rax", "rcx", "rsi", "r11", "r12", "memory");
+    __builtin_unreachable();
+}
+
+static uint32_t call_ebp(uint32_t fn, uint32_t ebp)
+{
+    uint32_t args[2] = { fn, ebp };
+    return call32(p32a(sehnat + SN_CALLEBP), args, 2);
+}
+
+/* the vectored handlers and the unhandled-exception filter of 32-bit code */
+static uint32_t vec32[32];
+static int nvec32;
+static pthread_mutex_t vec32_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t filter32;
+
+static uint32_t W k32_AddVectoredExceptionHandler32(uint64_t first, uint64_t fn)
+{
+    pthread_mutex_lock(&vec32_lock);
+    uint32_t r = 0;
+    if (nvec32 < 32) {
+        if (first) {
+            memmove(vec32 + 1, vec32, sizeof vec32[0] * (size_t)nvec32);
+            vec32[0] = (uint32_t)fn;
+        } else vec32[nvec32] = (uint32_t)fn;
+        nvec32++;
+        r = (uint32_t)fn;               /* the handle: the function itself */
+    }
+    pthread_mutex_unlock(&vec32_lock);
+    return r;
+}
+
+static uint32_t W k32_RemoveVectoredExceptionHandler32(uint64_t h)
+{
+    pthread_mutex_lock(&vec32_lock);
+    int found = 0;
+    for (int i = 0; i < nvec32 && !found; i++) {
+        if (vec32[i] == (uint32_t)h) {
+            memmove(vec32 + i, vec32 + i + 1, sizeof vec32[0] * (size_t)(nvec32 - i - 1));
+            nvec32--;
+            found = 1;
+        }
+    }
+    pthread_mutex_unlock(&vec32_lock);
+    return (uint32_t)found;
+}
+
+static uint32_t W k32_SetUnhandledExceptionFilter32(uint64_t f)
+{
+    return __atomic_exchange_n(&filter32, (uint32_t)f, __ATOMIC_SEQ_CST);
+}
+
+static uint32_t W k32_UnhandledExceptionFilter32(uint64_t ep) { return 0; }      /* EXCEPTION_CONTINUE_SEARCH */
+
+static const char *exception_name32(uint32_t code)
+{
+    switch (code) {
+    case 0xC0000005: return "접근 위반";
+    case 0xC0000094: return "정수를 0으로 나눔";
+    case 0xC0000095: return "정수 넘침";
+    case 0xC000001D: return "잘못된 명령";
+    case 0xC00000FD: return "스택 넘침";
+    case 0x80000003: return "중단점";
+    case 0xE06D7363: return "C++ 예외";
+    case 0xC0000025: return "계속할 수 없는 예외";
+    default: return (code & 0xC0000000u) == 0xC0000000u ? "오류" : "예외";
+    }
+}
+
+/* nothing handled it: the filter, then the report, and the end */
+static void unhandled32(struct rec32 *rec, uint8_t *ctx)
+{
+    uint32_t f = __atomic_load_n(&filter32, __ATOMIC_SEQ_CST);
+    if (f) {
+        uint32_t *ep = stack32_alloc(8);
+        ep[0] = p32a(rec);
+        ep[1] = p32a(ctx);
+        uint32_t arg = p32a(ep);
+        int32_t r = (int32_t)call32(f, &arg, 1);
+        if (r == -1) return;            /* EXCEPTION_CONTINUE_EXECUTION */
+        if (r == 1) k32_ExitProcess(rec->code);
+    }
+    char at[64];
+    if (rec->address >= image32 && rec->address - image32 < 0x10000000u)
+        snprintf(at, sizeof at, "%s+0x%x", strrchr(exe_path, '/') ? strrchr(exe_path, '/') + 1 : exe_path,
+                 rec->address - image32);
+    else
+        snprintf(at, sizeof at, "0x%08x", rec->address);
+    if (rec->code == 0xC0000005 && rec->nparams >= 2)
+        fprintf(stderr, "winrun: 처리되지 않은 예외 0x%08X (%s: 0x%x %s) 위치 %s\n", rec->code,
+                exception_name32(rec->code), rec->info[1], rec->info[0] == 1 ? "쓰기" : rec->info[0] == 8 ? "실행" : "읽기", at);
+    else
+        fprintf(stderr, "winrun: 처리되지 않은 예외 0x%08X (%s) 위치 %s\n", rec->code, exception_name32(rec->code), at);
+    if (getenv("WINRUN_VERBOSE"))
+        fprintf(stderr, "  eax=%x ebx=%x ecx=%x edx=%x esi=%x edi=%x ebp=%x esp=%x eip=%x\n", ctx32_get(ctx, C32_EAX),
+                ctx32_get(ctx, C32_EBX), ctx32_get(ctx, C32_ECX), ctx32_get(ctx, C32_EDX), ctx32_get(ctx, C32_ESI),
+                ctx32_get(ctx, C32_EDI), ctx32_get(ctx, C32_EBP), ctx32_get(ctx, C32_ESP), ctx32_get(ctx, C32_EIP));
+    fflush(stderr);
+    w64_console_restore();
+    _exit(rec->code == 0xE06D7363 ? 3 : rec->code & 0xff ? (int)(rec->code & 0xff) : 1);
+}
+
+/* is a frame of the chain where a frame may be: on the thread's stack, aligned */
+static int frame_ok(uint32_t frame)
+{
+    uint32_t *teb = (uint32_t *)(cur_vars - TB_VARS);
+    return frame >= teb[2] && frame + 8 <= teb[1] && !(frame & 3);
+}
+
+/* the dispatch: returns when the exception was dismissed (go on from ctx) */
+static void seh32_dispatch(struct rec32 *rec, uint8_t *ctx)
+{
+    uint32_t *ep = stack32_alloc(8);
+    ep[0] = p32a(rec);
+    ep[1] = p32a(ctx);
+    uint32_t v[32];
+    pthread_mutex_lock(&vec32_lock);
+    int nv = nvec32;
+    memcpy(v, vec32, sizeof v);
+    pthread_mutex_unlock(&vec32_lock);
+    for (int i = 0; i < nv; i++) {
+        uint32_t arg = p32a(ep);
+        if ((int32_t)call32(v[i], &arg, 1) == -1) return;  /* EXCEPTION_CONTINUE_EXECUTION */
+    }
+    uint32_t *teb = (uint32_t *)(cur_vars - TB_VARS);
+    uint32_t *dc = stack32_alloc(16);
+    for (uint32_t frame = teb[0]; frame != 0xffffffffu;) {
+        if (!frame_ok(frame)) {
+            rec->flags |= EH_STACK_INVALID;
+            break;
+        }
+        uint32_t *fr = u32(frame);
+        uint32_t args[4] = { p32a(rec), frame, p32a(ctx), p32a(dc) };
+        uint32_t r = call32(fr[1], args, 4);
+        if (r == 0) {                                       /* ExceptionContinueExecution */
+            if (!(rec->flags & EH_NONCONTINUABLE)) return;
+            struct rec32 *nr = stack32_alloc(sizeof *nr);
+            nr->code = 0xC0000025;                         /* STATUS_NONCONTINUABLE_EXCEPTION */
+            nr->flags = EH_NONCONTINUABLE;
+            nr->record = p32a(rec);
+            nr->address = rec->address;
+            rec = nr;
+            ep[0] = p32a(rec);
+        }
+        frame = fr[0];
+    }
+    unhandled32(rec, ctx);
+}
+
+/* the imported name of the dispatch, which KiUserExceptionDispatcher calls (stdcall) */
+static uint32_t W seh32_dispatch_import(uint64_t rec, uint64_t ctx)
+{
+    seh32_dispatch((struct rec32 *)(uintptr_t)(uint32_t)rec, (uint8_t *)(uintptr_t)(uint32_t)ctx);
+    return 0;
+}
+
+/* Unwind the frames above `target` (all, when it is 0): each handler is
+ * called with EH_UNWINDING to run its __finally blocks and destructors,
+ * and the frame leaves the chain. */
+static void unwind32(uint32_t target, struct rec32 *rec, uint8_t *ctx)
+{
+    uint32_t *teb = (uint32_t *)(cur_vars - TB_VARS);
+    if (!rec) {
+        rec = stack32_alloc(sizeof *rec);
+        rec->code = 0xC0000027;                            /* STATUS_UNWIND */
+    }
+    rec->flags |= EH_UNWINDING | (target ? 0 : EH_EXIT_UNWIND);
+    if (!ctx) ctx = ctx32_of_call(0);
+    uint32_t *dc = stack32_alloc(16);
+    for (uint32_t frame = teb[0]; frame != 0xffffffffu && frame != target;) {
+        if (!frame_ok(frame)) break;
+        uint32_t *fr = u32(frame);
+        uint32_t args[4] = { p32a(rec), frame, p32a(ctx), p32a(dc) };
+        call32(fr[1], args, 4);
+        teb[0] = fr[0];
+        frame = fr[0];
+    }
+}
+
+static uint32_t W k32_RaiseException32(uint64_t code, uint64_t flags, uint64_t n, uint64_t args)
+{
+    uint8_t *ctx = ctx32_of_call(16);
+    struct rec32 *rec = stack32_alloc(sizeof *rec);
+    rec->code = (uint32_t)code;
+    rec->flags = (uint32_t)flags & EH_NONCONTINUABLE;
+    rec->address = ctx32_get(ctx, C32_EIP);
+    rec->nparams = n > 15 ? 15 : (uint32_t)n;
+    for (uint32_t i = 0; args && i < rec->nparams; i++) rec->info[i] = u32(args)[i];
+    uint32_t eip = ctx32_get(ctx, C32_EIP), esp = ctx32_get(ctx, C32_ESP);
+    seh32_dispatch(rec, ctx);
+    /* dismissed: back to the caller, or where the handler moved the context */
+    if (ctx32_get(ctx, C32_EIP) != eip || ctx32_get(ctx, C32_ESP) != esp) seh32_jump(ctx);
+    return ctx32_get(ctx, C32_EAX);
+}
+
+static uint32_t W nt_RtlUnwind32(uint64_t target, uint64_t ip, uint64_t rec, uint64_t retval)
+{
+    uint8_t *ctx = ctx32_of_call(16);
+    unwind32((uint32_t)target, rec ? (struct rec32 *)u32(rec) : NULL, ctx);
+    if (ip && (uint32_t)ip != ctx32_get(ctx, C32_EIP)) {
+        ctx32_set(ctx, C32_EIP, (uint32_t)ip);
+        ctx32_set(ctx, C32_EAX, (uint32_t)retval);
+        seh32_jump(ctx);
+    }
+    return (uint32_t)retval;
+}
+
+/* ---- the C runtime's handlers for __try ----
+ * The frame the function registers: [ebp-0x18] its esp, [ebp-0x14] the
+ * EXCEPTION_POINTERS for its filters, [ebp-0x10] the next frame, [ebp-0xc]
+ * the handler, [ebp-8] the scope table, [ebp-4] the try level.  Each
+ * scope: the enclosing level, the filter (none: a __finally), the
+ * handler. */
+
+static uint32_t *scope32(uint32_t table, int eh4, uint32_t level)
+{
+    return u32(table + (eh4 ? 16 : 0) + 12 * level);
+}
+
+/* run the __finally blocks from the frame's level out to `stop` */
+static void local_unwind32(uint32_t *fr, uint32_t table, int eh4, uint32_t stop)
+{
+    uint32_t end = eh4 ? 0xfffffffeu : 0xffffffffu, ebp = p32a(fr) + 16;
+    while (fr[3] != end && fr[3] != stop && fr[3] != 0xffffffffu) {
+        uint32_t *e = scope32(table, eh4, fr[3]);
+        fr[3] = e[0];
+        if (!e[1]) call_ebp(e[2], ebp);
+    }
+}
+
+static uint32_t except_handler32(struct rec32 *rec, uint32_t frame, uint8_t *ctx, uint32_t table, int eh4)
+{
+    uint32_t *fr = u32(frame);
+    uint32_t ebp = frame + 16, end = eh4 ? 0xfffffffeu : 0xffffffffu;
+    if (rec->flags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
+        local_unwind32(fr, table, eh4, end);
+        return 1;                                           /* ExceptionContinueSearch */
+    }
+    uint32_t *xp = stack32_alloc(8);
+    xp[0] = p32a(rec);
+    xp[1] = p32a(ctx);
+    fr[-1] = p32a(xp);                                       /* [ebp-0x14]: GetExceptionInformation */
+    for (uint32_t level = fr[3]; level != end && level != 0xffffffffu;) {
+        uint32_t *e = scope32(table, eh4, level);
+        if (e[1]) {
+            int32_t r = (int32_t)call_ebp(e[1], ebp);
+            if (r < 0) return 0;                            /* EXCEPTION_CONTINUE_EXECUTION */
+            if (r > 0) {
+                /* EXCEPTION_EXECUTE_HANDLER: the frames inside unwind, then this
+                 * one's levels inside the handler's, and on to the __except block */
+                unwind32(frame, NULL, NULL);
+                local_unwind32(fr, table, eh4, level);
+                fr[3] = e[0];
+                uint8_t *jc = cur_vars + V_JUMPCTX;
+                memset(jc, 0, CTX32_SIZE);
+                ctx32_set(jc, 0, 0x10007);
+                ctx32_set(jc, C32_EBP, ebp);
+                ctx32_set(jc, C32_ESP, fr[-2]);             /* [ebp-0x18] */
+                ctx32_set(jc, C32_EIP, e[2]);
+                ctx32_set(jc, C32_EFL, 0x202);
+                seh32_jump(jc);
+            }
+        }
+        level = e[0];
+    }
+    return 1;
+}
+
+static uint32_t W crt_except_handler3(uint64_t rec, uint64_t frame, uint64_t ctx, uint64_t dc)
+{
+    return except_handler32((struct rec32 *)u32(rec), (uint32_t)frame, (uint8_t *)u32(ctx), u32(frame)[2], 0);
+}
+
+/* the scope table is kept XORed with the security cookie */
+static uint32_t W crt_except_handler4_common(uint64_t cookie, uint64_t check, uint64_t rec, uint64_t frame,
+                                             uint64_t ctx, uint64_t dc)
+{
+    uint32_t table = u32(frame)[2] ^ (cookie ? *u32(cookie) : 0);
+    return except_handler32((struct rec32 *)u32(rec), (uint32_t)frame, (uint8_t *)u32(ctx), table, 1);
+}
+
+static uint32_t W crt_global_unwind2(uint64_t frame)
+{
+    unwind32((uint32_t)frame, NULL, NULL);
+    return 0;
+}
+
+static uint32_t W crt_local_unwind2(uint64_t frame, uint64_t level)
+{
+    local_unwind32(u32(frame), u32(frame)[2], 0, (uint32_t)level);
+    return 0;
+}
+
+static uint32_t W crt_local_unwind4(uint64_t cookie, uint64_t frame, uint64_t level)
+{
+    local_unwind32(u32(frame), u32(frame)[2] ^ (cookie ? *u32(cookie) : 0), 1, (uint32_t)level);
+    return 0;
+}
+
+static uint32_t W crt_XcptFilter(uint64_t code, uint64_t ep) { return 0; }  /* EXCEPTION_CONTINUE_SEARCH */
+
+/* ---- C++ exceptions (32-bit) ----
+ * Visual C++'s x86 way: _CxxThrowException raises 0xE06D7363 with the
+ * object and its ThrowInfo (its destructor, and the types it can be
+ * caught as).  Each function with try blocks or destructors registers a
+ * frame on the fs:[0] chain whose handler jumps to __CxxFrameHandler3
+ * with the function's FuncInfo in eax (the "state" of the function,
+ * kept at [frame+8], says where in it the exception happened).  The
+ * handler looks for a try block around the state with a catch of a
+ * matching type; it copies the object into the catch's variable,
+ * unwinds the frames inside and its own function to the try block (each
+ * state's unwind action destroys a local), calls the catch block (with
+ * ebp the function's, frame + 12) and goes on at the address the catch
+ * block returns, with the function's own esp ([frame-4]). */
+
+#define CXX_EXCEPTION 0xE06D7363u
+#define CXX_MAGIC 0x19930520u
+
+struct funcinfo32 { uint32_t magic, max_state, unwind_map, ntry, try_map, nip, ip_map; };
+struct unwind32e { int32_t to; uint32_t action; };
+struct tryblock32 { int32_t low, high, catch_high, ncatch; uint32_t handlers; };
+struct handler32 { uint32_t adjectives, type; int32_t disp; uint32_t addr; };
+struct catchable32 { uint32_t props, type; int32_t mdisp, pdisp, vdisp; uint32_t size, copy; };
+struct throwinfo32 { uint32_t attrs, unwind, fwd, types; };
+
+static __thread uint32_t cxx_obj, cxx_ti;       /* the exception whose catch runs: what throw; throws */
+
+/* a member function (thiscall: this in ecx), with no argument or one */
+static uint32_t call_this(uint32_t fn, uint32_t self, int nargs, uint32_t arg)
+{
+    uint32_t args[3] = { fn, self, arg };
+    return call32(p32a(sehnat + (nargs ? SN_THIS1 : SN_THIS0)), args, nargs ? 3 : 2);
+}
+
+static _Noreturn void cxx_terminate32(const char *why)
+{
+    fprintf(stderr, "winrun: 32비트 프로그램의 C++ 예외: %s (terminate)\n", why);
+    w64_console_restore();
+    _exit(3);
+}
+
+static uint32_t W crt_CxxThrowException32(uint64_t obj, uint64_t ti)
+{
+    if (!obj && !ti) {
+        obj = cxx_obj;                  /* throw; */
+        ti = cxx_ti;
+        if (!ti) cxx_terminate32("다시 던질 예외가 없습니다");
+    }
+    uint8_t *ctx = ctx32_of_call(8);
+    struct rec32 *rec = stack32_alloc(sizeof *rec);
+    rec->code = CXX_EXCEPTION;
+    rec->flags = EH_NONCONTINUABLE;
+    rec->address = ctx32_get(ctx, C32_EIP);
+    rec->nparams = 3;
+    rec->info[0] = CXX_MAGIC;
+    rec->info[1] = (uint32_t)obj;
+    rec->info[2] = (uint32_t)ti;
+    seh32_dispatch(rec, ctx);
+    unhandled32(rec, ctx);
+    return 0;
+}
+
+/* run the unwind actions from the function's state out to `target` */
+static void cxx_unwind_to(uint32_t frame, const struct funcinfo32 *fi, int32_t target)
+{
+    uint32_t *fr = u32(frame);
+    int32_t cur = (int32_t)fr[2];
+    const struct unwind32e *map = (const struct unwind32e *)u32(fi->unwind_map);
+    while (cur > target && cur >= 0 && (uint32_t)cur < fi->max_state) {
+        int32_t next = map[cur].to;
+        fr[2] = (uint32_t)next;
+        if (map[cur].action) call_ebp(map[cur].action, frame + 12);
+        cur = next;
+    }
+    fr[2] = (uint32_t)target;
+}
+
+static const char *type_name32(uint32_t td) { return td ? (const char *)u32(td + 8) : ""; }
+
+static int cxx_type_match(const struct handler32 *h, const struct catchable32 *c, const struct throwinfo32 *ti)
+{
+    const char *hn = type_name32(h->type);
+    if (!*hn) return 1;                                 /* catch (...) */
+    if (h->type != c->type && strcmp(hn, type_name32(c->type))) return 0;
+    if ((c->props & 2) && !(h->adjectives & 8)) return 0;   /* only by reference */
+    if ((ti->attrs & 1) && !(h->adjectives & 1)) return 0;  /* a const object to a non-const catch */
+    if ((ti->attrs & 2) && !(h->adjectives & 2)) return 0;
+    return 1;
+}
+
+/* the object as the catch's type sees it: base class offsets, virtual bases */
+static uint32_t cxx_adjust(uint32_t p, const struct catchable32 *c)
+{
+    uint32_t r = p + (uint32_t)c->mdisp;
+    if (c->pdisp >= 0) {
+        uint32_t vbt = *u32(p + (uint32_t)c->pdisp);
+        r += (uint32_t)*(const int32_t *)u32(vbt + (uint32_t)c->vdisp) + (uint32_t)c->pdisp;
+    }
+    return r;
+}
+
+static void cxx_build_catch(const struct handler32 *h, const struct catchable32 *c, uint32_t frame, uint32_t obj)
+{
+    if (!*type_name32(h->type) || !h->disp) return;    /* catch (...), or a catch without a variable */
+    uint32_t dst = frame + 12 + (uint32_t)h->disp;
+    if (h->adjectives & 8) {                            /* a reference: the object itself */
+        *u32(dst) = cxx_adjust(obj, c);
+        return;
+    }
+    if (c->props & 1) {                                 /* a simple type: its bytes; a pointer, adjusted */
+        memcpy(u32(dst), u32(obj), c->size);
+        if (c->size == 4 && type_name32(c->type)[0] == '.' && type_name32(c->type)[1] == 'P' && *u32(dst))
+            *u32(dst) = cxx_adjust(*u32(dst), c);
+        return;
+    }
+    uint32_t src = cxx_adjust(obj, c);
+    if (c->copy) call_this(c->copy, dst, 1, src);       /* the copy constructor */
+    else memcpy(u32(dst), u32(src), c->size);
+}
+
+static _Noreturn void cxx_catch(uint32_t frame, const struct funcinfo32 *fi, const struct tryblock32 *tb,
+                                const struct handler32 *h, const struct catchable32 *c, uint32_t obj,
+                                const struct throwinfo32 *ti)
+{
+    cxx_build_catch(h, c, frame, obj);
+    unwind32(frame, NULL, NULL);                        /* the frames inside this one */
+    cxx_unwind_to(frame, fi, tb->low);                  /* this function, to the try block */
+    u32(frame)[2] = (uint32_t)(tb->high + 1);
+    uint32_t outer_obj = cxx_obj, outer_ti = cxx_ti;
+    cxx_obj = obj;
+    cxx_ti = p32a(ti);
+    /* a catch block keeps its own esp in [frame-4] (for throws inside it): the function's goes back after */
+    uint32_t esp = u32(frame)[-1];
+    uint32_t cont = call_ebp(h->addr, frame + 12);
+    u32(frame)[-1] = esp;
+    cxx_obj = outer_obj;
+    cxx_ti = outer_ti;
+    if (ti->unwind) call_this(ti->unwind, obj, 0, 0);  /* the catch is over: the object's end */
+    uint8_t *jc = cur_vars + V_JUMPCTX;
+    memset(jc, 0, CTX32_SIZE);
+    ctx32_set(jc, 0, 0x10007);
+    ctx32_set(jc, C32_EBP, frame + 12);
+    ctx32_set(jc, C32_ESP, esp);                        /* the function's esp, as [frame-4] had it */
+    ctx32_set(jc, C32_EIP, cont);
+    ctx32_set(jc, C32_EFL, 0x202);
+    seh32_jump(jc);
+}
+
+/* __CxxFrameHandler3, with the FuncInfo the thunk took from eax */
+static uint32_t W crt_cxx_frame_handler(uint64_t fi_, uint64_t rec_, uint64_t frame_, uint64_t ctx_, uint64_t dc)
+{
+    const struct funcinfo32 *fi = (const struct funcinfo32 *)u32(fi_);
+    struct rec32 *rec = (struct rec32 *)u32(rec_);
+    uint32_t frame = (uint32_t)frame_;
+    if (!fi || fi->magic - CXX_MAGIC > 2) return 1;
+    if (rec->flags & (EH_UNWINDING | EH_EXIT_UNWIND)) {
+        if (fi->max_state) cxx_unwind_to(frame, fi, -1);
+        return 1;                                       /* ExceptionContinueSearch */
+    }
+    /* a structured exception passes C++ frames (catch (...) takes them only with /EHa) */
+    if (rec->code != CXX_EXCEPTION || rec->nparams < 3 || rec->info[0] - CXX_MAGIC > 2 || !rec->info[2]) return 1;
+    uint32_t obj = rec->info[1];
+    const struct throwinfo32 *ti = (const struct throwinfo32 *)u32(rec->info[2]);
+    const uint32_t *types = u32(ti->types);
+    int32_t state = (int32_t)u32(frame)[2];
+    const struct tryblock32 *tb = (const struct tryblock32 *)u32(fi->try_map);
+    for (uint32_t i = 0; i < fi->ntry; i++) {
+        if (state < tb[i].low || state > tb[i].high) continue;
+        const struct handler32 *hs = (const struct handler32 *)u32(tb[i].handlers);
+        for (int32_t k = 0; k < tb[i].ncatch; k++)
+            for (uint32_t t = 0; t < types[0]; t++) {
+                const struct catchable32 *c = (const struct catchable32 *)u32(types[1 + t]);
+                if (cxx_type_match(&hs[k], c, ti)) cxx_catch(frame, fi, &tb[i], &hs[k], c, obj, ti);
+            }
+    }
+    return 1;
+}
+
+/* the 32-bit thunk that __CxxFrameHandler3's importers call (with eax the FuncInfo) */
+static uint32_t cxxfh_thunk(void)
+{
+    static uint32_t thunk;
+    if (thunk) return thunk;
+    if (!low || !sehnat) return 1;                    /* --info32: only whether it is there */
+    if (nimports >= MAX_IMPORTS - 1) return 0;
+    int idx = nimports++;
+    imports[idx] = (struct import32){ "vcruntime140.dll", "__CxxFrameHandler3", (void *)crt_cxx_frame_handler,
+                                      "ppppp", 0 };
+    uint32_t stub_at = (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * idx);
+    uint8_t *p = sehnat + SN_CXXFH;
+    for (int i = 0; i < 4; i++) *p++ = 0xff, *p++ = 0x74, *p++ = 0x24, *p++ = 0x10;    /* push [esp+16], 4 times */
+    *p++ = 0x50;                                        /* push eax: the FuncInfo */
+    *p++ = 0xb8;                                        /* mov eax, the import's stub */
+    p = emit32(p, stub_at);
+    *p++ = 0xff, *p++ = 0xd0;                           /* call eax (stdcall: it pops the five) */
+    *p++ = 0xc3;                                        /* ret: cdecl to the caller */
+    return thunk = p32a(sehnat + SN_CXXFH);
+}
+
+/* ---- faults: from the signal to KiUserExceptionDispatcher ---- */
+
+void pe32_fault_c(int sig, siginfo_t *si, ucontext_t *uc, uint8_t *vars);
+void pe32_fault_c64(int sig, siginfo_t *si, ucontext_t *uc);
+void pe32_fault_entry(int sig, siginfo_t *si, void *uc);
+
+/* rdi, rsi, rdx: the signal's; from 32-bit code FS is the program's TEB:
+ * winrun's own FS for the C code, and the program's again after */
+__asm__(".text\n"
+        ".globl pe32_fault_entry\n"
+        "pe32_fault_entry:\n\t"
+        "movzwl 0xb8(%rdx), %eax\n\t"               /* uc_mcontext.gregs[REG_CSGSFS]: cs */
+        "cmpw pe32_sel32(%rip), %ax\n\t"
+        "jne pe32_fault_c64\n\t"
+        "push %rbx\n\tpush %r12\n\tpush %r13\n\tpush %r14\n\t"
+        "sub $8, %rsp\n\t"
+        "mov %edi, %r12d\n\tmov %rsi, %r13\n\tmov %rdx, %r14\n\t"
+        "mov %fs:0x18, %ebx\n\t"                    /* the 32-bit TEB's self pointer */
+        "lea 0x1000(%rbx), %rbx\n\t"                /* its variables (TB_VARS) */
+        "cmpb $0, pe32_fsgsbase(%rip)\n\t"
+        "je 1f\n\t"
+        "mov 56(%rbx), %rax\n\twrfsbase %rax\n\tjmp 2f\n"
+        "1:\n\tmov $158, %eax\n\tmov $0x1002, %edi\n\tmov 56(%rbx), %rsi\n\tsyscall\n"
+        "2:\n\tmov %r12d, %edi\n\tmov %r13, %rsi\n\tmov %r14, %rdx\n\tmov %rbx, %rcx\n\t"
+        "call pe32_fault_c\n\t"
+        "cmpb $0, pe32_fsgsbase(%rip)\n\t"
+        "je 3f\n\t"
+        "mov 64(%rbx), %rax\n\twrfsbase %rax\n\tjmp 4f\n"
+        "3:\n\tmov $158, %eax\n\tmov $0x1002, %edi\n\tmov 64(%rbx), %rsi\n\tsyscall\n"
+        "4:\n\tadd $8, %rsp\n\t"
+        "pop %r14\n\tpop %r13\n\tpop %r12\n\tpop %rbx\n\t"
+        "ret\n");
+
+/* a fault in winrun's own (64-bit) code: a bug in winrun */
+void pe32_fault_c64(int sig, siginfo_t *si, ucontext_t *uc)
+{
+    char m[160];
+    snprintf(m, sizeof m, "winrun: %s at %p, inside winrun (a bug in Ditto's Windows layer)\n", strsignal(sig),
+             (void *)uc->uc_mcontext.gregs[REG_RIP]);
+    if (write(2, m, strlen(m)) < 0) {
+    }
+    signal(sig, SIG_DFL);       /* fault again, this time fatally */
+}
+
+void pe32_fault_c(int sig, siginfo_t *si, ucontext_t *uc, uint8_t *vars)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    uint32_t eip = (uint32_t)g[REG_RIP], esp = (uint32_t)g[REG_RSP];
+    struct rec32 rec;
+    memset(&rec, 0, sizeof rec);
+    switch (sig) {
+    case SIGSEGV:
+    case SIGBUS:
+        rec.code = 0xC0000005;
+        rec.nparams = 2;
+        rec.info[0] = g[REG_ERR] & 0x10 ? 8 : g[REG_ERR] & 2 ? 1 : 0;   /* execute, write, read */
+        rec.info[1] = (uint32_t)(uintptr_t)si->si_addr;
+        if (esp - (uint32_t)(uintptr_t)si->si_addr < 0x10000u && (uint32_t)(uintptr_t)si->si_addr <= esp)
+            rec.code = 0xC00000FD;                         /* STATUS_STACK_OVERFLOW */
+        break;
+    case SIGFPE:
+        rec.code = si->si_code == FPE_INTDIV ? 0xC0000094 : si->si_code == FPE_INTOVF ? 0xC0000095 :
+                   si->si_code == FPE_FLTDIV ? 0xC000008E : si->si_code == FPE_FLTOVF ? 0xC0000091 :
+                   si->si_code == FPE_FLTUND ? 0xC0000093 : si->si_code == FPE_FLTRES ? 0xC000008F : 0xC0000090;
+        break;
+    case SIGILL:
+        rec.code = 0xC000001D;
+        break;
+    case SIGTRAP:
+        if (eip && ((const uint8_t *)(uintptr_t)eip)[-1] == 0xcc) {
+            rec.code = 0x80000003;                         /* int3: eip at the instruction, as Windows says */
+            eip--;
+        } else rec.code = 0x80000004;                      /* a single step */
+        break;
+    default:
+        rec.code = 0xC0000005;
+    }
+    rec.address = eip;
+    /* the record and the context below the program's esp, then the stub's arguments */
+    uint32_t sp = (esp - 64) & ~15u;
+    sp -= CTX32_SIZE;
+    uint8_t *ctx = (uint8_t *)(uintptr_t)sp;
+    sp -= sizeof rec;
+    memcpy((void *)(uintptr_t)sp, &rec, sizeof rec);
+    uint32_t rp = sp;
+    sp -= 12;
+    memset(ctx, 0, CTX32_SIZE);
+    ctx32_set(ctx, 0, 0x1003f);
+    ctx32_set(ctx, C32_EAX, (uint32_t)g[REG_RAX]);
+    ctx32_set(ctx, C32_EBX, (uint32_t)g[REG_RBX]);
+    ctx32_set(ctx, C32_ECX, (uint32_t)g[REG_RCX]);
+    ctx32_set(ctx, C32_EDX, (uint32_t)g[REG_RDX]);
+    ctx32_set(ctx, C32_ESI, (uint32_t)g[REG_RSI]);
+    ctx32_set(ctx, C32_EDI, (uint32_t)g[REG_RDI]);
+    ctx32_set(ctx, C32_EBP, (uint32_t)g[REG_RBP]);
+    ctx32_set(ctx, C32_EIP, eip);
+    ctx32_set(ctx, C32_ESP, esp);
+    ctx32_set(ctx, C32_EFL, (uint32_t)g[REG_EFL]);
+    ctx32_set(ctx, C32_CS, sel32);
+    uint16_t ss;
+    __asm__("mov %%ss, %0" : "=r"(ss));
+    ctx32_set(ctx, C32_SS, ss);
+    if (uc->uc_mcontext.fpregs) memcpy(ctx + C32_EXT, uc->uc_mcontext.fpregs, 512);
+    uint32_t *st = (uint32_t *)(uintptr_t)sp;
+    st[0] = 0;
+    st[1] = rp;
+    st[2] = p32a(ctx);
+    g[REG_RIP] = (greg_t)(uintptr_t)(sehnat + SN_KIUED);
+    g[REG_RSP] = sp;
+    (void)vars;
+}
+
+/* the 32-bit helpers; stub: the dispatch import's stub */
+static void build_seh32(uint32_t stub)
+{
+    if (!sehnat) sehnat = h32_alloc(512, 1);
+    if (!sehnat) w64_die("32비트 예외 처리에 쓸 메모리가 없습니다", "no memory for 32-bit exception handling");
+    uint8_t *p = sehnat + SN_KIUED;
+    static const uint8_t k1[] = {
+        0x8b, 0x5c, 0x24, 0x08,                     /* mov ebx,[esp+8]: the context */
+        0x53,                                       /* push ebx */
+        0xff, 0x74, 0x24, 0x08,                     /* push dword [esp+8]: the record */
+        0xb8,                                       /* mov eax, the dispatch's stub */
+    };
+    memcpy(p, k1, sizeof k1);
+    p += sizeof k1;
+    p = emit32(p, stub);
+    static const uint8_t k2[] = {
+        0xff, 0xd0,                                 /* call eax: back when dismissed */
+        0x53, 0x6a, 0x00,                           /* push ebx; push 0 */
+        0xb8,                                       /* mov eax, restore */
+    };
+    memcpy(p, k2, sizeof k2);
+    p += sizeof k2;
+    p = emit32(p, p32a(sehnat + SN_RESTORE));
+    *p++ = 0xff, *p++ = 0xe0;                       /* jmp eax */
+    static const uint8_t r[] = {
+        0x8b, 0x4c, 0x24, 0x04,                     /* mov ecx,[esp+4] */
+        0x8b, 0xa1, 0xc4, 0, 0, 0,                  /* mov esp,[ecx+Esp] */
+        0xff, 0xb1, 0xb8, 0, 0, 0,                  /* push [ecx+Eip] */
+        0xff, 0xb1, 0xc0, 0, 0, 0,                  /* push [ecx+EFlags] */
+        0x8b, 0xb9, 0x9c, 0, 0, 0,                  /* mov edi,[ecx+Edi] */
+        0x8b, 0xb1, 0xa0, 0, 0, 0,                  /* mov esi,[ecx+Esi] */
+        0x8b, 0x99, 0xa4, 0, 0, 0,                  /* mov ebx,[ecx+Ebx] */
+        0x8b, 0x91, 0xa8, 0, 0, 0,                  /* mov edx,[ecx+Edx] */
+        0x8b, 0x81, 0xb0, 0, 0, 0,                  /* mov eax,[ecx+Eax] */
+        0x8b, 0xa9, 0xb4, 0, 0, 0,                  /* mov ebp,[ecx+Ebp] */
+        0x8b, 0x89, 0xac, 0, 0, 0,                  /* mov ecx,[ecx+Ecx] */
+        0x9d, 0xc3,                                 /* popfd; ret */
+    };
+    memcpy(sehnat + SN_RESTORE, r, sizeof r);
+    static const uint8_t ce[] = {
+        0x55, 0x53, 0x56, 0x57,                     /* push ebp, ebx, esi, edi */
+        0x8b, 0x44, 0x24, 0x14,                     /* mov eax,[esp+20]: the function */
+        0x8b, 0x6c, 0x24, 0x18,                     /* mov ebp,[esp+24] */
+        0xff, 0xd0,                                 /* call eax */
+        0x5f, 0x5e, 0x5b, 0x5d, 0xc3,               /* pop edi, esi, ebx, ebp; ret */
+    };
+    memcpy(sehnat + SN_CALLEBP, ce, sizeof ce);
+    static const uint8_t t0[] = {
+        0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08,     /* mov eax,[esp+4]; mov ecx,[esp+8] */
+        0xff, 0xd0, 0xc3,                                   /* call eax; ret */
+    };
+    static const uint8_t t1[] = {
+        0x8b, 0x44, 0x24, 0x04, 0x8b, 0x4c, 0x24, 0x08,     /* mov eax,[esp+4]; mov ecx,[esp+8] */
+        0xff, 0x74, 0x24, 0x0c, 0xff, 0xd0, 0xc3,           /* push [esp+12]; call eax (it pops it); ret */
+    };
+    memcpy(sehnat + SN_THIS0, t0, sizeof t0);
+    memcpy(sehnat + SN_THIS1, t1, sizeof t1);
+}
+
+static void seh32_signals(void)
+{
+    pe32_sel32 = sel32;
+    pe32_fsgsbase = (uint8_t)fsgsbase;
+    void w64_altstack(void);
+    w64_altstack();
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = pe32_fault_entry;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
 }
 
 /* Maps a PE32 image below 4 GiB (at its base, or elsewhere relocated): the image, or NULL with a message. */
@@ -2730,6 +3624,8 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     fsgsbase = (getauxval(AT_HWCAP2) & 2) != 0;       /* HWCAP2_FSGSBASE */
     sel32 = (uint16_t)(cs64 - 0x10);
     build_low(cs64, sel32);
+    if (seh_idx >= 0) build_seh32(stub(seh_idx));
+    seh32_signals();
     /* sections' protections: code executable; the low page runs too */
     mprotect(img, size, PROT_READ | PROT_WRITE | PROT_EXEC);
     mprotect(low, LOW_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
@@ -6087,15 +6983,6 @@ static uint32_t W k32_VirtualProtectEx32(uint64_t h, uint64_t a, uint64_t n, uin
     return 0;
 }
 
-/* The filter is kept and given back; a 32-bit program's crash is reported
- * by winrun, and the filter is not called. */
-static uint32_t filter32;
-static uint32_t W k32_SetUnhandledExceptionFilter32(uint64_t f)
-{
-    return __atomic_exchange_n(&filter32, (uint32_t)f, __ATOMIC_SEQ_CST);
-}
-
-static uint32_t W k32_UnhandledExceptionFilter32(uint64_t ep) { return 0; }      /* EXCEPTION_CONTINUE_SEARCH */
 
 /* the calling 32-bit thread's stack, from its thread block */
 static uint32_t W k32_GetCurrentThreadStackLimits32(uint64_t low_out, uint64_t high_out)

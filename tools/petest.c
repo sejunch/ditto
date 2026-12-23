@@ -349,7 +349,7 @@ static bool sh_ok(const char *fmt, ...)
 
 static bool build_pe32(const char *tmp, const char *root)
 {
-    if (!have_prog("clang") || !have_prog("lld-link") || !have_prog("llvm-dlltool")) return false;
+    if (!have_prog("clang") || !have_prog("clang++") || !have_prog("lld-link") || !have_prog("llvm-dlltool")) return false;
     char *d32 = xasprintf("%s/user/w64/test/pe32", src_dir()), *b32 = xasprintf("%s/b32", tmp);
     mkdir(b32, 0755);
     const char *link = "lld-link /nologo /entry:start@0 /subsystem:console /nodefaultlib /dynamicbase";
@@ -364,7 +364,15 @@ static bool build_pe32(const char *tmp, const char *root)
          sh_ok("%s '/out:%s/t32crt.exe' '%s/t32crt.o' '%s/k32.lib' '%s/crt.lib'", link, root, b32, b32, b32) &&
          sh_ok("llvm-dlltool -m i386 -k -d '%s/adv.def' -l '%s/adv.lib'", d32, b32) &&
          sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32reg.c' -o '%s/t32reg.o'", d32, b32) &&
-         sh_ok("%s '/out:%s/t32reg.exe' '%s/t32reg.o' '%s/k32.lib' '%s/adv.lib'", link, root, b32, b32, b32);
+         sh_ok("%s '/out:%s/t32reg.exe' '%s/t32reg.o' '%s/k32.lib' '%s/adv.lib'", link, root, b32, b32, b32) &&
+         /* structured exceptions: at -O0, for clang counts only calls it can't prove nounwind
+            as able to raise inside __try, and a fault must come from inside it */
+         sh_ok("clang --target=i686-pc-windows-msvc -O0 -fms-extensions -c '%s/t32seh.c' -o '%s/t32seh.o'", d32, b32) &&
+         sh_ok("%s '/out:%s/t32seh.exe' '%s/t32seh.o' '%s/k32.lib' '%s/crt.lib'", link, root, b32, b32, b32) &&
+         sh_ok("llvm-dlltool -m i386 -k -d '%s/cxx.def' -l '%s/cxx.lib'", d32, b32) &&
+         sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fexceptions -fcxx-exceptions "
+               "-c '%s/t32cxx.cpp' -o '%s/t32cxx.o'", d32, b32) &&
+         sh_ok("%s '/out:%s/t32cxx.exe' '%s/t32cxx.o' '%s/k32.lib' '%s/cxx.lib'", link, root, b32, b32, b32);
     free(d32), free(b32);
     return ok;
 }
@@ -462,6 +470,39 @@ static void check_pe32(void)
         }
         free(out), free(s);
     }
+
+    /* exceptions: structured, and C++ */
+    static const struct {
+        const char *cmd, *last, *ok;
+    } runs3[] = {
+        {"winrun /mnt/t32seh.exe", "t32seh: 13 passed, 0 failed",
+         "32-bit structured exceptions: faults, RaiseException, __except filters, __finally, vectored handlers"},
+        {"winrun /mnt/t32cxx.exe", "t32cxx: 12 passed, 0 failed",
+         "32-bit C++ exceptions: catch by type and by base, copies, destructors while unwinding, rethrow"},
+        {"WINRUN_PE32_MOVE=1 winrun /mnt/t32cxx.exe", "t32cxx: 12 passed, 0 failed",
+         "32-bit C++ exceptions in a program loaded away from its base"},
+    };
+    for (size_t i = 0; i < 3; i++) {
+        out = run(runs3[i].cmd, 300, &st);
+        char *l = last_line(out);
+        if (st == 0 && !strcmp(l, runs3[i].last)) {
+            ok(runs3[i].ok);
+        } else {
+            char *m = xasprintf("%s (status %d)", runs3[i].cmd, st);
+            fail(m, out);
+            free(m);
+        }
+        free(out), free(l);
+    }
+    out = run("winrun /mnt/t32seh.exe crash", 300, &st);
+    if (st == 5 && has(out, "처리되지 않은 예외 0xC0000005") && has(out, "t32seh.exe+0x"))
+        ok("an unhandled 32-bit fault is reported with where it happened, status 5");
+    else {
+        char *m = xasprintf("winrun t32seh.exe crash (status %d)", st);
+        fail(m, out);
+        free(m);
+    }
+    free(out);
 
     /* a program an installer registered (an uninstall entry) is a tile in the start menu */
     char *name = utf16_hex("윈도우 시험 앱"), *icon = utf16_hex("\"C:\\mnt\\t32.exe\",0");

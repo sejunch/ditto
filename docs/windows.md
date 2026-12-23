@@ -101,9 +101,8 @@ Firefox는 원래대로 여러 프로세스로 돕니다. 부모 프로세스가
 같은 `MOZ_DISABLE_*_SANDBOX` 환경 변수를 줍니다. 시험할 때는 처음 실행 화면과
 이용 약관 창이 나오지 않게 미리 값을 적은 시험용 프로필(`user.js`에
 `browser.aboutwelcome.enabled`, `browser.preonboarding.enabled` 등)을 썼습니다.
-GPU·소켓·RDD 프로세스는 아직 `user.js`의 `layers.gpu-process.enabled`,
-`network.process.enabled`, `media.rdd-process.enabled`를 `false`로 두고
-시험했습니다.
+프로세스 설정은 기본값 그대로 두면 내용 프로세스 둘과 유틸리티 프로세스 하나가
+뜹니다(GPU 가속이 없으니 GPU 프로세스는 Firefox가 띄우지 않습니다).
 
 ## 어떻게 동작하나
 
@@ -509,8 +508,24 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 파일로 Ditto에 넣고 `./t32api.exe`로 돌립니다. 함수는 모두 NSIS의 System 플러그인처럼
 `GetProcAddress`로 찾습니다.
 
-아직 없는 것: 32비트 구조적 예외(SEH)와 C++ 예외를 던지는 일(`RaiseException`,
-`RtlUnwind`), 32비트 UCRT DLL(api-ms-win-crt-*)의 함수, 완료 포트와 스레드 풀·타이머 큐
+**예외**: 32비트 프로그램의 예외 처리기는 `fs:[0]`이 가리키는 스택 위의 사슬입니다.
+CPU의 오류(널 포인터, 0으로 나누기, `int3`)는 32비트 코드가 도는 중에 시그널로
+오는데, winrun의 시그널 처리기가 예외 기록과 32비트 `CONTEXT`를 프로그램의 스택에
+만들고 `KiUserExceptionDispatcher` 자리의 32비트 코드로 돌아갑니다. 거기서 다른
+가져온 함수처럼 winrun을 불러, 벡터 처리기(`AddVectoredExceptionHandler`)부터
+사슬의 처리기를 하나씩 부릅니다. `RaiseException`, `RtlUnwind`, C 런타임의
+`__try` 처리기(`_except_handler3`, Visual C++ 2005 이후의 `_except_handler4_common`,
+`_global_unwind2`, `_local_unwind2`·`_local_unwind4`)와 C++의
+`_CxxThrowException`·`__CxxFrameHandler3`(FuncInfo를 eax로 받음: 형식으로 catch
+찾기, 기반 클래스, 복사 생성자, 되감으며 지역 변수의 소멸자, `throw;`)를 winrun이
+짰습니다. 필터·`__finally`·catch 블록은 함수의 ebp로 부르고, `__except` 블록과
+catch 다음으로는 함수 자신의 esp로 건너갑니다. 처리기가 돌아오지 않고 건너가서
+버려지는 64비트 스택은 그때 돌려받아서, 예외를 수천 번 던져도 스택이 줄지 않습니다.
+아무도 처리하지 않으면 `SetUnhandledExceptionFilter`의 필터를 부르고, 없으면
+64비트처럼 `처리되지 않은 예외 0x... 위치 프로그램.exe+0x...`를 알리고 끝납니다.
+`make check-pe`가 `t32seh.c`(13가지)와 `t32cxx.cpp`(12가지)로 시험합니다.
+
+아직 없는 것: 32비트 UCRT DLL(api-ms-win-crt-*)의 함수, 완료 포트와 스레드 풀·타이머 큐
 콜백, 대기 타이머의 APC 루틴, `WSAIoctl`과
 겹친 소켓 입출력.
 
