@@ -129,6 +129,18 @@ AHCI로 디스크 읽기(파티션 포함), CD 읽기와 마운트, DittoFS 만�
   자신을 가리키는 인덱스 B-트리, 깨끗하게 꺼지지 않은 볼륨. 모두 알리고, 나머지는
   계속 읽히고, 멈추지 않아야 합니다.
 
+## 파일 변경 알림 (inotify)
+
+리눅스의 inotify(`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`)가 있어서
+Node의 `fs.watch`(libuv), Claude Code, GNU `tail -F` 같은 프로그램이 파일이 바뀌는 것을
+기다릴 수 있습니다. 알림은 VFS에서 나오므로 DittoFS, ext4, FAT, exFAT, ramfs/tmpfs 등
+모든 파일 시스템에서 같습니다. 만들기·지우기·옮기기(쿠키로 짝지음)·쓰기·닫기·속성 바꾸기,
+감시 대상 자체가 지워지거나 옮겨지는 것, 마운트 해제, 큐 넘침(16384개)을 리눅스와 같은
+순서와 모양으로 알리고, `IN_ONESHOT`, `IN_MASK_ADD`, `IN_EXCL_UNLINK`, `IN_ONLYDIR`,
+`IN_DONT_FOLLOW`, `FIONREAD`, poll/epoll을 지원합니다. 아무도 감시하지 않을 때 드는 값은
+파일 연산마다 원자적 읽기 하나입니다. 시험: `make test T=inotify`, `make check-linux`의
+`tail -F`. 아직 없는 것: fanotify, 메모리 매핑으로 쓴 내용의 `IN_MODIFY`(리눅스도 없음).
+
 ## 아직 없는 것
 
 UDF(블루레이), Btrfs, XFS, APFS, HFS+, NTFS와 ISO 쓰기.
@@ -147,6 +159,11 @@ host's real e2fsprogs. exFAT, ISO 9660 and NTFS are tested against Python
 tools written for these tests from the published format descriptions,
 independently of the kernel drivers; no volume made by Windows or by Linux's
 own tools has been tried yet.
+
+File change notification: Linux's inotify, generated in the VFS so every file
+system has it, with Linux's event order and rules (rename cookies, IN_IGNORED,
+IN_Q_OVERFLOW at 16384 events, IN_ONESHOT, IN_MASK_ADD, IN_EXCL_UNLINK, FIONREAD,
+poll and epoll); `make test T=inotify`.
 
 Disks: virtio-blk (`/dev/vda`...) and SATA through any AHCI controller
 (`/dev/sda`... for disks and SSDs, `/dev/sr0`... for read-only CD/DVD

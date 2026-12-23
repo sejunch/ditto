@@ -7,6 +7,7 @@
 #include <kernel/block.h>
 #include <kernel/vfs.h>
 #include <kernel/eventpoll.h>
+#include <kernel/inotify.h>
 #include <kernel/pipe.h>
 #include <kernel/vm.h>
 #include <kernel/errno.h>
@@ -44,6 +45,7 @@ struct file *file_open_inode(struct inode *ino, struct dentry *d, uint32_t flags
     }
     if (flags & O_PATH) f->fops = NULL;
     f->flags &= ~(uint32_t)O_NOCTTY;
+    if (d && !(flags & O_PATH)) fsnotify_dentry(d, IN_OPEN);
     return f;
 }
 
@@ -58,6 +60,8 @@ void file_put(struct file *f)
     if (!f) return;
     if (__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     if (f->ep_links) eventpoll_release(f);
+    if (f->dentry && f->fops && !(f->flags & O_PATH) && fsnotify_active())
+        fsnotify_dentry(f->dentry, (f->flags & O_ACCMODE) != O_RDONLY ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE);
     if (f->fops && f->fops->release) f->fops->release(f->inode, f);
     if (f->inode) inode_put(f->inode);
     if (f->dentry) dput(f->dentry);
@@ -86,11 +90,14 @@ int64_t vfs_read(struct file *f, void *buf, uint64_t len, bool user)
     if (!f->fops || !f->fops->read) return -EINVAL;
     if (!seekable(f)) {
         uint64_t dummy = 0;
-        return f->fops->read(f, buf, len, &dummy, user);
+        int64_t n = f->fops->read(f, buf, len, &dummy, user);
+        if (n > 0) fsnotify_file(f, IN_ACCESS);
+        return n;
     }
     mutex_lock(&f->pos_lock);
     int64_t n = f->fops->read(f, buf, len, &f->pos, user);
     mutex_unlock(&f->pos_lock);
+    if (n > 0) fsnotify_file(f, IN_ACCESS);
     return n;
 }
 
@@ -100,12 +107,15 @@ int64_t vfs_write(struct file *f, const void *buf, uint64_t len, bool user)
     if (!f->fops || !f->fops->write) return -EINVAL;
     if (!seekable(f)) {
         uint64_t dummy = 0;
-        return f->fops->write(f, buf, len, &dummy, user);
+        int64_t n = f->fops->write(f, buf, len, &dummy, user);
+        if (n > 0) fsnotify_file(f, IN_MODIFY);
+        return n;
     }
     mutex_lock(&f->pos_lock);
     if (f->flags & O_APPEND) f->pos = f->inode->size;
     int64_t n = f->fops->write(f, buf, len, &f->pos, user);
     mutex_unlock(&f->pos_lock);
+    if (n > 0) fsnotify_file(f, IN_MODIFY);
     return n;
 }
 
@@ -115,7 +125,9 @@ int64_t vfs_pread(struct file *f, void *buf, uint64_t len, uint64_t off, bool us
     if (!seekable(f)) return -ESPIPE;
     if (S_ISDIR(f->inode->mode)) return -EISDIR;
     if (!f->fops || !f->fops->read) return -EINVAL;
-    return f->fops->read(f, buf, len, &off, user);
+    int64_t n = f->fops->read(f, buf, len, &off, user);
+    if (n > 0) fsnotify_file(f, IN_ACCESS);
+    return n;
 }
 
 int64_t vfs_pwrite(struct file *f, const void *buf, uint64_t len, uint64_t off, bool user)
@@ -123,7 +135,9 @@ int64_t vfs_pwrite(struct file *f, const void *buf, uint64_t len, uint64_t off, 
     if (!can_write(f)) return -EBADF;
     if (!seekable(f)) return -ESPIPE;
     if (!f->fops || !f->fops->write) return -EINVAL;
-    return f->fops->write(f, buf, len, &off, user);
+    int64_t n = f->fops->write(f, buf, len, &off, user);
+    if (n > 0) fsnotify_file(f, IN_MODIFY);
+    return n;
 }
 
 int64_t vfs_lseek(struct file *f, int64_t off, int whence)
@@ -158,6 +172,7 @@ int64_t vfs_getdents(struct file *f, void *buf, uint64_t len, bool user)
     if (n > 0) {
         int r = vfs_copy_out(buf, kbuf, (uint64_t)n, user);
         if (r) { f->pos = before; n = r; }
+        else fsnotify_file(f, IN_ACCESS);
     } else if (n == 0 && klen > 0) {
         /* Nothing fitted although entries remain: the buffer is too small. */
         uint8_t probe[sizeof(struct linux_dirent64) + NAME_MAX + 8];

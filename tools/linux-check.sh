@@ -77,6 +77,13 @@ c.shmctl(i, 0, None)
 b = c.shmat(i, None, 0)
 c.shmctl(i, 2, st)
 print(ctypes.string_at(b, 10).decode(), n1, nat(), c.shmdt(a), c.shmdt(b), c.shmget(0x5eed, 4096, 0) < 0)'
+# GNU tail -F follows a file by inotify (on the file and its directory) and
+# finds it again after it is renamed away and made anew.
+t "tail -F (inotify)" sh -c 'rm -f tf tf.old out; : > tf
+(sleep 1; echo one >> tf; sleep 1; mv tf tf.old; echo two > tf; sleep 2) & w=$!
+tail -n0 -F --pid=$w tf > out 2>/dev/null & tp=$!
+sleep 0.5; ino=$(ls -l /proc/$tp/fd | grep -c inotify)
+wait $tp; r=$(tr "\n" " " < out); echo "inotify fds: $ino, read: $r"; [ "$ino" = 1 ] && [ "$r" = "one two " ]'
 t "git clone" sh -c 'rm -rf clone && git clone -q repo clone && git -C clone log --oneline | wc -l'
 mj() { rm -rf mj && mkdir mj && cd mj || return 1
   for i in 1 2 3 4 5 6 7 8; do echo "int f$i(void){return $i;}" > f$i.c; done
