@@ -842,3 +842,9 @@ void drm_init(void)
     devfs_add("dri/card0", S_IFCHR | 0666, MKDEV(DRM_MAJOR, 0));
     printk("drm: /dev/dri/card0 %ux%u (모드 설정, 덤 버퍼)\n", fbi.width, fbi.height);
 }
+
+/* The screen changed its mode (FBIOPUT_VSCREENINFO through /dev/fb0). */
+void drm_screen_changed(void)
+{
+    if (have_drm) fbcon_get_info(&fbi);
+}

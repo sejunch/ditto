@@ -588,6 +588,7 @@ static const char *const keynames[][2] = {
     {"#", "shift-3"}, {"$", "shift-4"}, {"%", "shift-5"}, {"(", "shift-9"}, {")", "shift-0"},
     {"\\", "backslash"}, {"`", "grave_accent"}, {"*", "shift-8"}, {"+", "shift-equal"}, {"&", "shift-7"},
     {">", "shift-dot"}, {"<", "shift-comma"}, {"|", "shift-backslash"}, {"\b", "backspace"},
+    {"^", "shift-6"}, {"@", "shift-2"}, {"[", "bracket_left"}, {"]", "bracket_right"},
 };
 
 void machine_type(struct machine *m, const char *text)
@@ -701,8 +702,11 @@ void pointer_to(struct machine *m, int x, int y)
         }
         if (nx == x && ny == y) return;
         int dx = x - nx, dy = y - ny;
-        dx = dx < -STEP ? -STEP : dx > STEP ? STEP : dx;
-        dy = dy < -STEP ? -STEP : dy > STEP ? STEP : dy;
+        /* one count at a time when it does not settle (a pointer sped up
+           or slowed down in Settings jumps past the target) */
+        int step = i < 300 ? STEP : 1;
+        dx = dx < -step ? -step : dx > step ? step : dx;
+        dy = dy < -step ? -step : dy > step ? step : dy;
         machine_cmdf(m, "mouse_move %d %d", dx, dy);
         sleep_s(0.025);
     }

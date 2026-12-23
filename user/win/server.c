@@ -30,6 +30,8 @@
 #include "../lib/deck.h"
 #include "appsearch.h"
 #include "desktop.h"
+#include "image.h"
+#include "../settings/settings.h"
 #include "stats.h"
 #include <dirent.h>
 
@@ -66,18 +68,58 @@
 #define BAR_H     44            /* task bar */
 #define GRIP      14            /* resize corner */
 
-#define C_ACCENT       0x3b82f6
-#define C_ACCENT_HI    0x5b9bff
-#define C_TITLE        0x2b2f37
-#define C_TITLE_OFF    0x1f2227
-#define C_TITLE_TEXT   0xe6e9ef
-#define C_TEXT_DIM     0x8a909a
-#define C_OUTLINE      0x454b56
-#define C_OUTLINE_OFF  0x30343b
-#define C_BODY         0x1e2127     /* where a program has not drawn yet */
-#define C_BUTTON_HI    0x3a3f48
-#define C_CLOSE_HI     0xe5484d
-#define C_BAR_TEXT     0xe6e9ef
+/* The frame's colours: dark, or light (Settings > 화면 > 테마), with the
+ * accent colour chosen there. */
+struct theme {
+    uint32_t accent, accent_hi;
+    uint32_t title, title_off, title_text, text_dim, outline, outline_off;
+    uint32_t body;                      /* where a program has not drawn yet */
+    uint32_t button_hi, close_hi, icon_on, icon_off;
+    uint32_t bar, bar_line, bar_text;   /* bar: 0xAARRGGBB */
+    uint32_t task_on, task_up;          /* task buttons, 0xAARRGGBB */
+    uint32_t panel, panel_line, search, tile_sel, sep, power, ime_off, hint, ime_text;
+};
+static const struct theme dark_theme = {
+    0x3b82f6, 0x5b9bff, 0x2b2f37, 0x1f2227, 0xe6e9ef, 0x8a909a, 0x454b56, 0x30343b, 0x1e2127,
+    0x3a3f48, 0xe5484d, 0xd0d4da, 0x6f757e, 0xE8111419, 0x2a2f38, 0xe6e9ef, 0x30ffffff, 0x12ffffff,
+    0x1b1e25, 0x363b45, 0x262a33, 0x26ffffff, 0x30343c, 0x2a2f38, 0x2a2f38, 0x6f757e, 0xffffff,
+};
+static const struct theme light_theme = {
+    0x3b82f6, 0x5b9bff, 0xe4e7ec, 0xf1f3f6, 0x1f2328, 0x6b7280, 0xc3c9d2, 0xd8dce2, 0xffffff,
+    0xd2d7de, 0xe5484d, 0x374151, 0x9ca3af, 0xEEf3f4f6, 0xd1d5db, 0x1f2328, 0x1c000000, 0x0c000000,
+    0xf8f9fb, 0xd1d5db, 0xffffff, 0x14000000, 0xe5e7eb, 0xe8eaee, 0xd1d5db, 0x9ca3af, 0x374151,
+};
+static struct theme th;
+
+/* What Settings says (user/settings), read at start and again whenever a
+ * settings file changes (apply_settings). */
+static struct {
+    bool h24, seconds;
+    const char *keys_plain, *keys_shifted;      /* the keyboard layout's letters */
+    bool key_hangeul, key_ralt, key_shift_space;
+    int speed;                                  /* 1..10, 5 as the mouse says */
+    bool natural, left_handed;
+    int blank_min;                              /* 0: never */
+    char pinned[512], hidden[512];
+    int night, night_strength;                  /* 0 off, 1 on, 2 in the evening */
+    char wallpaper[16], wp_color[16], wp_file[512], wp_fit[16];
+    int mode_w, mode_h, scale;
+    char zone[64];
+} cfg = { .key_hangeul = true, .key_ralt = true, .key_shift_space = true, .speed = 5, .scale = 1 };
+static int list_index(const char *list, const char *name);
+
+#define C_ACCENT       (th.accent)
+#define C_ACCENT_HI    (th.accent_hi)
+#define C_TITLE        (th.title)
+#define C_TITLE_OFF    (th.title_off)
+#define C_TITLE_TEXT   (th.title_text)
+#define C_TEXT_DIM     (th.text_dim)
+#define C_OUTLINE      (th.outline)
+#define C_OUTLINE_OFF  (th.outline_off)
+#define C_BODY         (th.body)
+#define C_BUTTON_HI    (th.button_hi)
+#define C_CLOSE_HI     (th.close_hi)
+#define C_BAR_TEXT     (th.bar_text)
 
 static int put_utf8(char *o, uint32_t cp)
 {
@@ -98,6 +140,14 @@ static size_t fb_len;
 /* Screens that are not 0x00RRGGBB in 32 bits (a VESA BIOS may only offer
  * 24 or 16 bits a pixel) get each pixel converted on the way out. */
 static bool fb_native;
+/* Settings (user/settings): the screen drawn twice as big (display.scale)
+ * and warmer at night (display.night_light) go through convert_rect; the
+ * screen is written directly only when neither is on. */
+static int FW, FH;              /* the screen in pixels; W and H are what windows see */
+static int scale = 1;
+static bool tint_on;
+static uint8_t tint_g[256], tint_b[256];
+static bool fb_direct;
 static uint8_t *fb_bytes;       /* the same mapping, byte-addressed */
 static int fb_line, fb_bpp;     /* bytes a line, bytes a pixel */
 static struct fb_bitfield fb_r, fb_g, fb_b;
@@ -281,10 +331,8 @@ static rect shift(rect r, int ox, int oy) { return mkrect(r.x - ox, r.y - oy, r.
 
 /* The desktop: a dark diagonal gradient with soft glows of colour, worked
  * out once, dithered so the slow changes of shade show no bands. */
-static void make_wallpaper(void)
+static void gradient_wallpaper(void)
 {
-    wallpaper = (surface){ calloc((size_t)W * H, 4), W, H, W };
-    if (!wallpaper.px) { perror("dwin"); exit(1); }
     static const struct { float x, y, r; uint32_t c; float k; } glow[] = {
         { 0.16f, 0.20f, 0.60f, 0x5b3fd9, 0.42f },     /* violet, top left */
         { 0.90f, 0.88f, 0.62f, 0x0fa3a3, 0.32f },     /* teal, bottom right */
@@ -320,6 +368,33 @@ static void make_wallpaper(void)
     }
 }
 
+/* The desktop as Settings says: the gradient, one colour, or a picture. */
+static void make_wallpaper(void)
+{
+    free(wallpaper.px);
+    wallpaper = (surface){ calloc((size_t)W * H, 4), W, H, W };
+    if (!wallpaper.px) { perror("dwin"); exit(1); }
+    if (!strcmp(cfg.wallpaper, "color")) {
+        const char *c = cfg.wp_color[0] == '#' ? cfg.wp_color + 1 : cfg.wp_color;
+        fill(&wallpaper, surface_rect(&wallpaper), (uint32_t)strtoul(c, NULL, 16) & 0xffffff);
+        return;
+    }
+    if (!strcmp(cfg.wallpaper, "image") && cfg.wp_file[0]) {
+        surface pic;
+        char err[160];
+        if (image_load(cfg.wp_file, &pic, err, sizeof err)) {
+            enum image_fit fit = !strcmp(cfg.wp_fit, "fit") ? FIT_FIT : !strcmp(cfg.wp_fit, "stretch") ? FIT_STRETCH
+                               : !strcmp(cfg.wp_fit, "center") ? FIT_CENTER : FIT_FILL;
+            fill(&wallpaper, surface_rect(&wallpaper), 0x101418);
+            image_draw_fit(&wallpaper, &pic, fit);
+            free(pic.px);
+            return;
+        }
+        fprintf(stderr, "dwin: 배경 그림 %s: %s\n", cfg.wp_file, err);
+    }
+    gradient_wallpaper();
+}
+
 static int hover_button = -1;   /* title-bar button under the pointer, of the top window */
 
 static void draw_button(surface *v, const struct window *w, int which, bool on, int ox, int oy)
@@ -327,7 +402,7 @@ static void draw_button(surface *v, const struct window *w, int which, bool on, 
     rect r = shift(button_of(w, which), ox, oy);
     bool hot = on && hover_button == which;
     if (hot) fill_round(v, r, 6, 0xFF000000 | (which == B_CLOSE ? C_CLOSE_HI : C_BUTTON_HI), CORNERS_ALL);
-    uint32_t c = hot && which == B_CLOSE ? 0xffffff : on ? 0xd0d4da : 0x6f757e;
+    uint32_t c = hot && which == B_CLOSE ? 0xffffff : on ? th.icon_on : th.icon_off;
     int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
     switch (which) {
     case B_CLOSE:
@@ -417,6 +492,7 @@ static const struct app apps[] = {
     { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe", NULL, NULL },
     { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe", NULL, NULL },
     { "광선추적", "한랭 hanlang 레이 트레이싱 ray tracer GPU 광선 추적 3D", "광", 0x0d9488, "/bin/hanray", NULL, NULL },
+    { "설정", "설정 settings 제어판 control panel 환경 설정 dsettings 시스템 화면 네트워크 소리", "설", 0x64748b, "/bin/dsettings", NULL, NULL },
 };
 #define NSTATIC ((int)(sizeof apps / sizeof apps[0]))
 
@@ -669,9 +745,22 @@ static int shown_apps(int *out)
 {
     char q[160];
     query_text(q, sizeof q);
+    /* Settings: the pinned ones first, in their order; hidden ones only
+     * when searched for. */
+    int order[NAPPS], rank[NAPPS], total = NSTATIC + nlinux;
+    for (int i = 0; i < total; i++) {
+        int p = list_index(cfg.pinned, app_at(i)->name);
+        rank[i] = p >= 0 ? p : 1000 + i;
+        int k = i;
+        while (k > 0 && rank[order[k - 1]] > rank[i]) { order[k] = order[k - 1]; k--; }
+        order[k] = i;
+    }
     int n = 0;
-    for (int i = 0; i < NSTATIC + nlinux && n < LP_COLS * LP_ROWS; i++)
+    for (int j = 0; j < total && n < LP_COLS * LP_ROWS; j++) {
+        int i = order[j];
+        if (!q[0] && list_index(cfg.hidden, app_at(i)->name) >= 0) continue;
         if (app_there[i] && (appsearch_match(q, app_at(i)->name) || appsearch_match(q, app_at(i)->keys))) out[n++] = i;
+    }
     return n;
 }
 
@@ -700,8 +789,8 @@ static void draw_bar(surface *v, int ox, int oy)
 {
     rect all = surface_rect(v);
     int y0 = H - BAR_H - oy;
-    fill_blend(v, mkrect(-ox, y0, W, BAR_H), 0xE8111419);
-    hline(v, -ox, y0, W, 0x2a2f38);
+    fill_blend(v, mkrect(-ox, y0, W, BAR_H), th.bar);
+    hline(v, -ox, y0, W, th.bar_line);
 
     /* The launcher button: a square of dots. */
     rect s = shift(start_rect(), ox, oy);
@@ -717,8 +806,8 @@ static void draw_bar(surface *v, int ox, int oy)
     for (int i = 0; i < n; i++) {
         rect r = shift(rs[i], ox, oy);
         bool on = focused() == ws[i];
-        if (on) fill_round(v, r, 8, 0x30ffffff, CORNERS_ALL);
-        else if (!ws[i]->minimized) fill_round(v, r, 8, 0x12ffffff, CORNERS_ALL);
+        if (on) fill_round(v, r, 8, th.task_on, CORNERS_ALL);
+        else if (!ws[i]->minimized) fill_round(v, r, 8, th.task_up, CORNERS_ALL);
         /* Under it: a long bar for the window with the keyboard, a dot
            for the others that are up. */
         if (on) fill_round(v, mkrect(r.x + r.w / 2 - 10, r.y + r.h - 3, 20, 3), 1, 0xFF000000 | C_ACCENT_HI, CORNERS_ALL);
@@ -731,9 +820,9 @@ static void draw_bar(surface *v, int ox, int oy)
     int cw = text_width(clock_text);
     draw_text(v, W - cw - 16 - ox, H - BAR_H + 14 - oy, clock_text, C_BAR_TEXT, all);
     rect ime = shift(mkrect(W - cw - 16 - 14 - 30, H - BAR_H + 10, 30, 24), ox, oy);
-    fill_round(v, ime, 6, hangul_on ? 0xFF000000 | C_ACCENT : 0xFF2a2f38, CORNERS_ALL);
+    fill_round(v, ime, 6, 0xFF000000 | (hangul_on ? C_ACCENT : th.ime_off), CORNERS_ALL);
     const char *m = hangul_on ? "한" : "A";
-    draw_text(v, ime.x + (ime.w - text_width(m)) / 2, ime.y + 4, m, 0xffffff, all);
+    draw_text(v, ime.x + (ime.w - text_width(m)) / 2, ime.y + 4, m, hangul_on ? 0xffffff : th.ime_text, all);
 }
 
 static void draw_launcher(surface *v, int ox, int oy)
@@ -741,18 +830,18 @@ static void draw_launcher(surface *v, int ox, int oy)
     rect all = surface_rect(v);
     rect p = shift(launcher_rect(), ox, oy);
     shadow_round(v, mkrect(p.x, p.y + 6, p.w, p.h), LP_RAD, 24, 0x90);
-    fill_round(v, p, LP_RAD, 0xFF1b1e25, CORNERS_ALL);
-    frame_round(v, p, LP_RAD, 0xFF363b45, CORNERS_ALL);
+    fill_round(v, p, LP_RAD, 0xFF000000 | th.panel, CORNERS_ALL);
+    frame_round(v, p, LP_RAD, 0xFF000000 | th.panel_line, CORNERS_ALL);
 
     /* The search box. */
     rect s = shift(search_rect(), ox, oy);
-    fill_round(v, s, 10, 0xFF262a33, CORNERS_ALL);
+    fill_round(v, s, 10, 0xFF000000 | th.search, CORNERS_ALL);
     frame_round(v, s, 10, 0xFF000000 | C_ACCENT, CORNERS_ALL);
     frame_round(v, mkrect(s.x + 14, s.y + 11, 13, 13), 6, 0xFF9aa1ab, CORNERS_ALL);       /* a lens */
     line(v, s.x + 25, s.y + 22, s.x + 30, s.y + 27, 0x9aa1ab, 2);
     int tx = s.x + 42, ty = s.y + (s.h - FONT_H) / 2;
     if (!query[0] && !query_preedit) {
-        draw_text(v, tx, ty, "앱 이름이나 초성으로 찾기", 0x6f757e, all);
+        draw_text(v, tx, ty, "앱 이름이나 초성으로 찾기", th.hint, all);
         fill(v, mkrect(tx, ty, 2, FONT_H), C_ACCENT_HI);
     } else {
         int x = draw_text(v, tx, ty, query, C_TITLE_TEXT, all);
@@ -773,7 +862,7 @@ static void draw_launcher(surface *v, int ox, int oy)
     for (int k = 0; k < n; k++) {
         const struct app *a = app_at(shown[k]);
         rect t = shift(tile_rect(k), ox, oy);
-        if (k == sel) fill_round(v, mkrect(t.x + 4, t.y + 2, t.w - 8, t.h - 4), 12, 0x26ffffff, CORNERS_ALL);
+        if (k == sel) fill_round(v, mkrect(t.x + 4, t.y + 2, t.w - 8, t.h - 4), 12, th.tile_sel, CORNERS_ALL);
         rect ic = mkrect(t.x + (t.w - 56) / 2, t.y + 10, 56, 56);
         fill_round(v, ic, 14, 0xFF000000 | a->color, CORNERS_ALL);
         fill_round(v, mkrect(ic.x, ic.y, ic.w, ic.h / 2), 14, 0x1effffff, CORNER_TL | CORNER_TR);   /* sheen */
@@ -789,13 +878,13 @@ static void draw_launcher(surface *v, int ox, int oy)
     }
 
     /* Below: the keys, and leaving the window system. */
-    hline(v, p.x + 20, p.y + p.h - 58, p.w - 40, 0x30343c);
+    hline(v, p.x + 20, p.y + p.h - 58, p.w - 40, th.sep);
     draw_text(v, p.x + 22, p.y + p.h - 38, "Enter 실행 · 화살표 고르기 · Esc 닫기", C_TEXT_DIM, all);
     rect pw = shift(power_rect(), ox, oy);
-    fill_round(v, pw, 8, 0xFF2a2f38, CORNERS_ALL);
+    fill_round(v, pw, 8, 0xFF000000 | th.power, CORNERS_ALL);
     int px = pw.x + 14, py = pw.y + pw.h / 2;
     frame_round(v, mkrect(px - 1, py - 6, 13, 13), 6, 0xFFf07178, CORNERS_ALL);        /* ⏻ */
-    fill(v, mkrect(px + 4, py - 9, 3, 8), 0x2a2f38);
+    fill(v, mkrect(px + 4, py - 9, 3, 8), th.power);
     vline(v, px + 5, py - 8, 7, 0xf07178);
     draw_text(v, px + 22, pw.y + (pw.h - FONT_H) / 2, "창 시스템 끝내기", C_TITLE_TEXT, all);
 }
@@ -873,19 +962,26 @@ static uint32_t to_screen(uint32_t c)
            (b >> (8 - fb_b.length)) << fb_b.offset;
 }
 
-/* Copy r of the back picture to a screen of another format. */
+/* Copy r of the back picture to a screen of another format, or scaled, or
+ * with the night light's warmer colours. */
 static void convert_rect(rect r)
 {
     r = rect_and(r, surface_rect(&back));
     for (int y = r.y; y < r.y + r.h; y++) {
         const uint32_t *s = back.px + (long)y * back.stride + r.x;
-        uint8_t *d = fb_bytes + (long)y * fb_line + (long)r.x * fb_bpp;
-        for (int x = 0; x < r.w; x++, d += fb_bpp) {
-            uint32_t v = to_screen(s[x]);
-            d[0] = (uint8_t)v;
-            d[1] = (uint8_t)(v >> 8);
-            if (fb_bpp > 2) d[2] = (uint8_t)(v >> 16);
-            if (fb_bpp > 3) d[3] = (uint8_t)(v >> 24);
+        for (int sy = 0; sy < scale; sy++) {
+            uint8_t *d = fb_bytes + (long)(y * scale + sy) * fb_line + (long)r.x * scale * fb_bpp;
+            for (int x = 0; x < r.w; x++) {
+                uint32_t c = s[x];
+                if (tint_on) c = (c & 0xff0000) | (uint32_t)tint_g[c >> 8 & 255] << 8 | tint_b[c & 255];
+                uint32_t v = to_screen(c);
+                for (int sx = 0; sx < scale; sx++, d += fb_bpp) {
+                    if (fb_bpp == 4) { *(uint32_t *)d = v; continue; }
+                    d[0] = (uint8_t)v;
+                    d[1] = (uint8_t)(v >> 8);
+                    if (fb_bpp > 2) d[2] = (uint8_t)(v >> 16);
+                }
+            }
         }
     }
 }
@@ -1062,7 +1158,7 @@ static void compose(rect r)
 
 static void to_screen_rect(rect r)
 {
-    if (fb_native) copy_rect(fb, fb_stride, &back, r);
+    if (fb_direct) copy_rect(fb, fb_stride, &back, r);
     else convert_rect(r);
 }
 
@@ -1078,7 +1174,7 @@ static void show_rect(rect r)
     rect pr = rect_and(pointer_rect(), r);
     rect rest[2];
     int nrest;
-    if (rect_empty(pr) && fb_native && !verify_fast) {
+    if (rect_empty(pr) && fb_direct && !verify_fast) {
         surface screen = { fb, W, H, fb_stride };
         if (compose_fast(r, rest, &nrest, &screen)) {
             st_fast++;
@@ -1089,7 +1185,7 @@ static void show_rect(rect r)
             return;
         }
     }
-    if (!rect_empty(pr) && fb_native && !verify_fast && (pr.w < r.w || pr.h < r.h)) {
+    if (!rect_empty(pr) && fb_direct && !verify_fast && (pr.w < r.w || pr.h < r.h)) {
         /* Around the pointer by itself (the direct way, if it can), then
          * the pointer's square through the back picture. */
         rect around[4] = {
@@ -1230,6 +1326,226 @@ static const char shifted[58] = {
 };
 /* The keypad (Num Lock on), keys 71..83. */
 static const char keypad[13] = { '7', '8', '9', '-', '4', '5', '6', '+', '1', '2', '3', '0', '.' };
+/* Other layouts (Settings > 입력 > 키보드 배열): the same keys typing other
+ * letters.  Hangul stays where the keys are (2-set goes by position). */
+static const char dvorak_plain[58] = {
+    0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '[', ']', 0, 0,
+    '\'', ',', '.', 'p', 'y', 'f', 'g', 'c', 'r', 'l', '/', '=', 0, 0,
+    'a', 'o', 'e', 'u', 'i', 'd', 'h', 't', 'n', 's', '-', '`', 0, '\\',
+    ';', 'q', 'j', 'k', 'x', 'b', 'm', 'w', 'v', 'z', 0, '*', 0, ' ',
+};
+static const char dvorak_shifted[58] = {
+    0, 0, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '{', '}', 0, 0,
+    '"', '<', '>', 'P', 'Y', 'F', 'G', 'C', 'R', 'L', '?', '+', 0, 0,
+    'A', 'O', 'E', 'U', 'I', 'D', 'H', 'T', 'N', 'S', '_', '~', 0, '|',
+    ':', 'Q', 'J', 'K', 'X', 'B', 'M', 'W', 'V', 'Z', 0, '*', 0, ' ',
+};
+static const char colemak_plain[58] = {
+    0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 0, 0,
+    'q', 'w', 'f', 'p', 'g', 'j', 'l', 'u', 'y', ';', '[', ']', 0, 0,
+    'a', 'r', 's', 't', 'd', 'h', 'n', 'e', 'i', 'o', '\'', '`', 0, '\\',
+    'z', 'x', 'c', 'v', 'b', 'k', 'm', ',', '.', '/', 0, '*', 0, ' ',
+};
+static const char colemak_shifted[58] = {
+    0, 0, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0, 0,
+    'Q', 'W', 'F', 'P', 'G', 'J', 'L', 'U', 'Y', ':', '{', '}', 0, 0,
+    'A', 'R', 'S', 'T', 'D', 'H', 'N', 'E', 'I', 'O', '"', '~', 0, '|',
+    'Z', 'X', 'C', 'V', 'B', 'K', 'M', '<', '>', '?', 0, '*', 0, ' ',
+};
+/* ---- following Settings ---- */
+
+static void open_screen(int want_w, int want_h, int want_scale);
+static void place(struct window *w, int x, int y, int ww, int wh);
+
+/* Input and the screen going dark after a while (Settings > 전원). */
+static uint64_t last_input_ns;
+static bool blanked;
+
+static uint64_t mono_ns(void);
+
+static void note_input(void)
+{
+    last_input_ns = mono_ns();
+    if (blanked) {
+        blanked = false;
+        damage_add(mkrect(0, 0, W, H));
+    }
+}
+
+static void blank_screen(void)
+{
+    blanked = true;
+    for (int y = 0; y < FH; y++) memset(fb_bytes + (long)y * fb_line, 0, (size_t)FW * fb_bpp);
+}
+
+/* The night light: green a little and blue more taken away. */
+static void set_tint(bool on)
+{
+    for (int i = 0; i < 256; i++) {
+        tint_g[i] = (uint8_t)(i * (1000 - 3 * cfg.night_strength) / 1000);
+        tint_b[i] = (uint8_t)(i * (1000 - 7 * cfg.night_strength) / 1000);
+    }
+    tint_on = on;
+    fb_direct = fb_native && scale == 1 && !tint_on;
+    damage_add(mkrect(0, 0, W, H));
+}
+
+static uint32_t accent_of(const char *name, bool hi)
+{
+    static const struct { const char *name; uint32_t c, hi; } acc[] = {
+        { "blue", 0x3b82f6, 0x5b9bff }, { "violet", 0x8b5cf6, 0xa78bfa }, { "green", 0x10b981, 0x34d399 },
+        { "orange", 0xf97316, 0xfb923c }, { "pink", 0xec4899, 0xf472b6 }, { "teal", 0x14b8a6, 0x2dd4bf },
+    };
+    for (size_t i = 0; i < sizeof acc / sizeof acc[0]; i++)
+        if (!strcmp(name, acc[i].name)) return hi ? acc[i].hi : acc[i].c;
+    return hi ? acc[0].hi : acc[0].c;
+}
+
+/* The screen changed size: windows that no longer fit come back in,
+ * maximized ones fill the new screen. */
+static void fit_windows(void)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {
+        struct window *w = deck_entry(pos, struct window, node);
+        if (w->maximized) {
+            place(w, BORDER, TITLE_H + BORDER, W - 2 * BORDER, H - BAR_H - TITLE_H - 2 * BORDER);
+            continue;
+        }
+        int x = w->x, y = w->y, ww = w->w, wh = w->h;
+        if (ww > W - 2 * BORDER) ww = W - 2 * BORDER;
+        if (wh > H - BAR_H - TITLE_H - 2 * BORDER) wh = H - BAR_H - TITLE_H - 2 * BORDER;
+        if (x + ww > W) x = W - ww - BORDER;
+        if (y + wh > H - BAR_H) y = H - BAR_H - wh;
+        if (x < BORDER) x = BORDER;
+        if (y < TITLE_H + BORDER) y = TITLE_H + BORDER;
+        if (x != w->x || y != w->y || ww != w->w || wh != w->h) place(w, x, y, ww, wh);
+    }
+    if (px_ >= W) px_ = W - 1;
+    if (py_ >= H) py_ = H - 1;
+}
+
+static uint64_t settings_stamp, settings_seen_ns;
+
+/* Read the settings; `first` at start.  Only what changed is redone. */
+static void apply_settings(bool first)
+{
+    char v[512];
+    st_reload();
+    settings_stamp = st_stamp();
+
+    st_get("display.theme", v, sizeof v);
+    th = !strcmp(v, "light") ? light_theme : dark_theme;
+    st_get("display.accent", v, sizeof v);
+    th.accent = accent_of(v, false);
+    th.accent_hi = accent_of(v, true);
+
+    cfg.h24 = st_get_bool("time.24h");
+    cfg.seconds = st_get_bool("time.seconds");
+    st_get("input.layout", v, sizeof v);
+    cfg.keys_plain = !strcmp(v, "dvorak") ? dvorak_plain : !strcmp(v, "colemak") ? colemak_plain : plain;
+    cfg.keys_shifted = !strcmp(v, "dvorak") ? dvorak_shifted : !strcmp(v, "colemak") ? colemak_shifted : shifted;
+    cfg.key_hangeul = st_get_bool("input.hangul_key");
+    cfg.key_ralt = st_get_bool("input.hangul_ralt");
+    cfg.key_shift_space = st_get_bool("input.hangul_shift_space");
+    cfg.speed = st_get_int("input.pointer_speed");
+    if (cfg.speed < 1 || cfg.speed > 10) cfg.speed = 5;
+    cfg.natural = st_get_bool("input.natural_scroll");
+    cfg.left_handed = st_get_bool("input.left_handed");
+    cfg.blank_min = st_get_int("power.blank");
+    st_get("launcher.pinned", cfg.pinned, sizeof cfg.pinned);
+    st_get("launcher.hidden", cfg.hidden, sizeof cfg.hidden);
+    if (first && st_get_bool("input.start_hangul")) hangul_on = true;
+
+    /* The time zone: programs started from here get it too. */
+    st_get("time.zone", v, sizeof v);
+    if (strcmp(v, cfg.zone)) {
+        st_copy(cfg.zone, sizeof cfg.zone, v);
+        char z[128], p[160];
+        snprintf(z, sizeof z, "/usr/share/zoneinfo/%.60s", v);
+        if (access(st_path(z, p, sizeof p), R_OK) == 0) {
+            snprintf(z, sizeof z, ":%.60s", v);
+            setenv("TZ", z, 1);
+        } else if (!strcmp(v, "Asia/Seoul")) {
+            setenv("TZ", "KST-9", 1);
+        }
+        tzset();
+        clock_text[0] = 0;
+    }
+
+    /* The screen's mode and scale. */
+    st_get("display.resolution", v, sizeof v);
+    int mw = 0, mh = 0;
+    if (sscanf(v, "%dx%d", &mw, &mh) != 2) mw = mh = 0;
+    st_get("display.scale", v, sizeof v);
+    int sc = !strcmp(v, "200") ? 2 : 1;
+    bool screen_changed = false;
+    if (first) {
+        cfg.mode_w = mw, cfg.mode_h = mh, cfg.scale = sc;
+    } else if (mw != cfg.mode_w || mh != cfg.mode_h || sc != cfg.scale) {
+        cfg.mode_w = mw, cfg.mode_h = mh, cfg.scale = sc;
+        open_screen(mw, mh, sc);
+        screen_changed = true;
+        fit_windows();
+    }
+
+    /* The night light. */
+    st_get("display.night_light", v, sizeof v);
+    cfg.night = !strcmp(v, "on") ? 1 : !strcmp(v, "evening") ? 2 : 0;
+    cfg.night_strength = st_get_int("display.night_strength");
+    if (cfg.night_strength < 10 || cfg.night_strength > 90) cfg.night_strength = 50;
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    set_tint(cfg.night == 1 || (cfg.night == 2 && (tm.tm_hour >= 19 || tm.tm_hour < 7)));
+
+    /* The wallpaper, made again only when it changed. */
+    char wp[16], col[16], file[512], fit[16];
+    st_get("display.wallpaper", wp, sizeof wp);
+    st_get("display.wallpaper_color", col, sizeof col);
+    st_get("display.wallpaper_file", file, sizeof file);
+    st_get("display.wallpaper_fit", fit, sizeof fit);
+    if (first || screen_changed || strcmp(wp, cfg.wallpaper) || strcmp(col, cfg.wp_color) || strcmp(file, cfg.wp_file) ||
+        strcmp(fit, cfg.wp_fit)) {
+        st_copy(cfg.wallpaper, sizeof cfg.wallpaper, wp);
+        st_copy(cfg.wp_color, sizeof cfg.wp_color, col);
+        st_copy(cfg.wp_file, sizeof cfg.wp_file, file);
+        st_copy(cfg.wp_fit, sizeof cfg.wp_fit, fit);
+        if (!first) make_wallpaper();
+    }
+    clock_text[0] = 0;
+    damage_add(mkrect(0, 0, W, H));
+}
+
+/* Every half second at most: did a settings file change? */
+static void check_settings(void)
+{
+    uint64_t now = mono_ns();
+    if (now - settings_seen_ns < 500000000ull) return;
+    settings_seen_ns = now;
+    if (st_stamp() != settings_stamp) apply_settings(false);
+    if (cfg.blank_min > 0 && !blanked && now - last_input_ns > (uint64_t)cfg.blank_min * 60000000000ull) blank_screen();
+}
+
+/* Is name in the comma-separated list? */
+static int list_index(const char *list, const char *name)
+{
+    int i = 0;
+    const char *p = list;
+    size_t n = strlen(name);
+    while (*p) {
+        while (*p == ' ' || *p == ',') p++;
+        const char *e = strchr(p, ',');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+        while (l && p[l - 1] == ' ') l--;
+        if (l && l == n && !strncmp(p, name, n)) return i;
+        if (l) i++;
+        p += l;
+        while (*p && *p != ',') p++;
+    }
+    return -1;
+}
+
 
 static uint32_t mods(void)
 {
@@ -1308,6 +1624,7 @@ static void close_request(struct window *w);
 
 static void key(uint8_t byte)
 {
+    note_input();
     uint32_t code = byte & 0x7F;
     bool down = !(byte & 0x80);
     switch (code) {
@@ -1317,10 +1634,15 @@ static void key(uint8_t byte)
     case KEY_RIGHTCTRL: ctrl_r = down; send_key(code, down, NULL); return;
     case KEY_LEFTALT: alt_l = down; send_key(code, down, NULL); return;
     case KEY_RIGHTALT:                          /* where 한/영 sits on Korean laptops */
-        if (down && !alt_r) toggle_hangul();
+        if (cfg.key_ralt) {
+            if (down && !alt_r) toggle_hangul();
+            alt_r = down;
+            return;
+        }
         alt_r = down;
+        send_key(code, down, NULL);
         return;
-    case KEY_HANGEUL: if (down) toggle_hangul(); return;
+    case KEY_HANGEUL: if (down && cfg.key_hangeul) toggle_hangul(); return;
     case KEY_HANJA: return;
     case KEY_LEFTMETA: case KEY_RIGHTMETA:
         if (!down && meta) toggle_menu();
@@ -1337,7 +1659,7 @@ static void key(uint8_t byte)
         running = false;
         return;
     }
-    if (code == KEY_SPACE && (m & DW_MOD_SHIFT) && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) {
+    if (code == KEY_SPACE && cfg.key_shift_space && (m & DW_MOD_SHIFT) && !(m & (DW_MOD_CTRL | DW_MOD_ALT))) {
         toggle_hangul();
         return;
     }
@@ -1345,7 +1667,7 @@ static void key(uint8_t byte)
 
     bool shift = m & DW_MOD_SHIFT;
     char ch = 0;
-    if (code < 58) ch = shift ? shifted[code] : plain[code];
+    if (code < 58) ch = shift ? cfg.keys_shifted[code] : cfg.keys_plain[code];
     if (ch >= 'a' && ch <= 'z' && caps) ch = (char)(ch - 'a' + 'A');
     else if (ch >= 'A' && ch <= 'Z' && caps) ch = (char)(ch - 'A' + 'a');
     if (code >= 71 && code <= 83) ch = keypad[code - 71];
@@ -1763,10 +2085,24 @@ static void mouse_packet(const uint8_t *p)
      * host's. */
     int dx = (int8_t)p[1], dy = -(int8_t)p[2];
     int dz = (int8_t)(uint8_t)(p[3] << 4) >> 4;
+    note_input();
+    /* Settings: the speed (5 is as the mouse moves; half when the screen
+     * is drawn twice as big), the wheel's direction and the buttons. */
+    if (cfg.speed != 5 || scale != 1) {
+        static int fx, fy;                      /* what is left over, in tenths */
+        fx += dx * cfg.speed * 2 / scale;
+        fy += dy * cfg.speed * 2 / scale;
+        dx = fx / 10;
+        dy = fy / 10;
+        fx -= dx * 10;
+        fy -= dy * 10;
+    }
+    if (cfg.natural) dz = -dz;
     int ox = px_, oy = py_;
     move_pointer(px_ + dx, py_ + dy);
     if (px_ != ox || py_ != oy) pointer_moved();
     uint32_t now = p[0] & 7, was = buttons_held;
+    if (cfg.left_handed) now = (now & 4) | (now & 1) << 1 | (now & 2) >> 1;
     for (uint32_t b = 1; b <= 4; b <<= 1) {
         if ((now & b) && !(was & b)) { buttons_held |= b; button_down(b); }
         else if (!(now & b) && (was & b)) { buttons_held &= ~b; button_up(b); }
@@ -1966,7 +2302,13 @@ static void update_clock(void)
     localtime_r(&t, &tm);
     char s[32];
     int h12 = tm.tm_hour % 12 ? tm.tm_hour % 12 : 12;
-    snprintf(s, sizeof s, "%s %d:%02d", tm.tm_hour < 12 ? "오전" : "오후", h12, tm.tm_min);
+    char sec[8] = "";
+    if (cfg.seconds) snprintf(sec, sizeof sec, ":%02d", tm.tm_sec % 60);
+    if (cfg.h24) snprintf(s, sizeof s, "%d:%02d%s", tm.tm_hour, tm.tm_min, sec);
+    else snprintf(s, sizeof s, "%s %d:%02d%s", tm.tm_hour < 12 ? "오전" : "오후", h12, tm.tm_min, sec);
+    /* the night light in the evening: on from 7 pm to 7 am */
+    bool evening = tm.tm_hour >= 19 || tm.tm_hour < 7;
+    if (cfg.night == 2 && evening != tint_on) set_tint(evening);
     if (strcmp(s, clock_text)) {
         strcpy(clock_text, s);
         damage_add(mkrect(W - 200, H - BAR_H, 200, BAR_H));
@@ -2009,19 +2351,36 @@ static void die(const char *what)
     exit(1);
 }
 
-static void open_screen(void)
+/* Take the screen, in the mode Settings asks for (want_w x want_h, 0 for
+ * the one there is) and at the scale it asks for.  Again when either
+ * changes: the old mapping goes, windows stay where they fit. */
+static void open_screen(int want_w, int want_h, int want_scale)
 {
     int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
     if (fd < 0) die("/dev/fb0 (그래픽 화면이 없습니다)");
     struct fb_var_screeninfo v;
     struct fb_fix_screeninfo x;
-    if (ioctl(fd, FBIOGET_VSCREENINFO, &v) < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &x) < 0) die("/dev/fb0");
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &v) < 0) die("/dev/fb0");
+    if (want_w > 0 && want_h > 0 && ((int)v.xres != want_w || (int)v.yres != want_h)) {
+        struct fb_var_screeninfo nv = v;
+        nv.xres = nv.xres_virtual = (uint32_t)want_w;
+        nv.yres = nv.yres_virtual = (uint32_t)want_h;
+        if (ioctl(fd, FBIOPUT_VSCREENINFO, &nv) < 0)
+            fprintf(stderr, "dwin: 화면을 %dx%d로 바꾸지 못했습니다\n", want_w, want_h);
+        ioctl(fd, FBIOGET_VSCREENINFO, &v);
+    }
+    if (ioctl(fd, FBIOGET_FSCREENINFO, &x) < 0) die("/dev/fb0");
+    if (fb) munmap(fb, fb_len);
     if (v.bits_per_pixel != 32 && v.bits_per_pixel != 24 && v.bits_per_pixel != 16) {
         errno = ENOTSUP;
         die("16, 24, 32비트 화면만 됩니다");
     }
-    W = (int)v.xres;
-    H = (int)v.yres;
+    FW = (int)v.xres;
+    FH = (int)v.yres;
+    /* Twice as big only where half the screen is still room enough. */
+    scale = want_scale == 2 && FW >= 1920 && FH >= 1080 ? 2 : 1;
+    W = FW / scale;
+    H = FH / scale;
     fb_line = (int)x.line_length;
     fb_bpp = (int)v.bits_per_pixel / 8;
     fb_stride = fb_line / 4;
@@ -2040,8 +2399,10 @@ static void open_screen(void)
     /* The mapping keeps the device open; when dwin ends in any way the
      * kernel gives the screen back to the text console. */
     close(fd);
+    free(back.px);
     back = (surface){ calloc((size_t)W * H, 4), W, H, W };
     if (!back.px) die("메모리");
+    fb_direct = fb_native && scale == 1 && !tint_on;
 }
 
 static void open_input(void)
@@ -2139,7 +2500,15 @@ int main(int argc, char **argv)
         return 1;
     }
     open_socket();
-    open_screen();
+    {
+        /* the mode and scale Settings asks for, before anything is drawn */
+        char v[64];
+        int mw = 0, mh = 0;
+        st_get("display.resolution", v, sizeof v);
+        if (sscanf(v, "%dx%d", &mw, &mh) != 2) mw = mh = 0;
+        st_get("display.scale", v, sizeof v);
+        open_screen(mw, mh, !strcmp(v, "200") ? 2 : 1);
+    }
     open_input();
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
@@ -2151,7 +2520,9 @@ int main(int argc, char **argv)
     if (getenv("DWIN_STATS")) stats_fd = open(getenv("DWIN_STATS"), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOCTTY);
     verify_fast = stats_fd >= 0 && getenv("DWIN_VERIFY");
     if (stats_fd >= 0) signal(SIGUSR1, on_usr1);
+    apply_settings(true);
     make_wallpaper();
+    last_input_ns = mono_ns();
     px_ = W / 2;
     py_ = H / 2;
     update_clock();
@@ -2187,9 +2558,11 @@ int main(int argc, char **argv)
             for (int i = 0; i < nc; i++)
                 if (p[3 + i].revents) read_client(cs[i]);
         }
+        check_settings();
         update_clock();
         update_shape();
-        flush_screen();
+        if (blanked) ndamage = 0;              /* dark until the next key or move */
+        else flush_screen();
         if (report_asked) { report_asked = 0; stats_dump(); }
     }
     restore();

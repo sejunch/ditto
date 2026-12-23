@@ -17,16 +17,31 @@
 
 #include "dwin.h"
 
-/* The apps' light look, next to the server's dark frame. */
-#define UI_BG        0xffffff
-#define UI_PANEL     0xf3f4f6       /* side bars, tool bars */
-#define UI_LINE      0xe5e7eb
-#define UI_TEXT      0x111827
-#define UI_MUTED     0x6b7280
-#define UI_ACCENT    0x2563eb
-#define UI_SELECT    0xdbeafe       /* chosen rows, selected text */
-#define UI_HOVER     0xeef2f7
-#define UI_DANGER    0xdc2626
+/* The apps' colours: light next to the server's dark frame, or dark,
+ * with the accent colour chosen in Settings (display.theme and
+ * display.accent).  They are read when the program starts. */
+struct ui_palette {
+    uint32_t bg, panel, line, text, muted, accent, select, hover, danger;
+    uint32_t border;            /* buttons and fields */
+    uint32_t disabled;          /* text that cannot be used */
+    uint32_t accent_line;       /* the edge of a pressed button */
+    bool dark;
+};
+extern struct ui_palette ui_pal;
+/* Read the theme again (done once by itself at start). */
+void ui_theme_load(void);
+/* An accent name ("blue", "violet"...) as 0xRRGGBB, and its lighter shade. */
+uint32_t ui_accent_rgb(const char *name, bool light);
+
+#define UI_BG        (ui_pal.bg)
+#define UI_PANEL     (ui_pal.panel)     /* side bars, tool bars */
+#define UI_LINE      (ui_pal.line)
+#define UI_TEXT      (ui_pal.text)
+#define UI_MUTED     (ui_pal.muted)
+#define UI_ACCENT    (ui_pal.accent)
+#define UI_SELECT    (ui_pal.select)    /* chosen rows, selected text */
+#define UI_HOVER     (ui_pal.hover)
+#define UI_DANGER    (ui_pal.danger)
 
 /* A flat button with rounded corners; `on` draws it pressed/active. */
 void ui_button(surface *s, rect r, const char *label, bool on, bool enabled);

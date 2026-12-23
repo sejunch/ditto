@@ -165,7 +165,7 @@ static int futex_wait(uint64_t uaddr, bool private_, uint32_t val, uint64_t dead
      * sleep is not followed (Linux follows it; this is rarely relied on). */
     if (realtime && deadline_ns != UINT64_MAX) {
         int64_t mono_now = (int64_t)clock_monotonic_ns();
-        int64_t real_now = clock_boot_epoch() * (int64_t)NSEC_PER_SEC + mono_now;
+        int64_t real_now = clock_realtime_ns();
         int64_t left = (int64_t)deadline_ns - real_now;
         deadline_ns = left <= 0 ? 0 : (uint64_t)(mono_now + left);
     }

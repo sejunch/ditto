@@ -19,3 +19,9 @@ if sh /lib/ditto/linux-disk > /dev/null 2>&1; then
         sh /lib/ditto/get-fish > /var/log/ditto-get-fish.log 2>&1 &
     fi
 fi
+# What Settings keeps (/etc/ditto/settings.conf and the files it writes)
+# that the kernel and the network forget at power-off: a fixed address and
+# DNS, the computer's name, the volume, key repeat, the power button, the
+# mounts in /etc/fstab, the clock from the time server.
+S=/usr/lib/ditto/bin/settings; [ -x $S ] || S=/bin/settings
+[ -x $S ] && $S apply boot

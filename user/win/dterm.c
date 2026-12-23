@@ -26,6 +26,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include "../settings/settings.h"
 
 /* The console's terminal emulator, compiled for user space. */
 #include <kernel/term.h>
@@ -278,14 +279,10 @@ static void reap(void)
 
 int main(int argc, char **argv)
 {
-    /* the user's login shell from /etc/passwd (fish), started as a login
-       shell; Ditto's dsh when it is missing */
+    /* The shell Settings chose for the terminal, else the login shell from
+     * /etc/passwd (fish), started as a login shell; Ditto's dsh when missing. */
     static char shell[256];
-    struct passwd *pw = getpwuid(getuid());
-    if (pw && pw->pw_shell && pw->pw_shell[0] == '/' && access(pw->pw_shell, X_OK) == 0)
-        snprintf(shell, sizeof shell, "%s", pw->pw_shell);
-    else
-        snprintf(shell, sizeof shell, "%s", access(DSH, X_OK) == 0 ? DSH : "/bin/dsh");
+    st_terminal_shell(shell, sizeof shell);
     char *dflt[] = { shell, NULL };
     char **prog = argc > 1 ? argv + 1 : dflt;
     login_shell = argc <= 1;

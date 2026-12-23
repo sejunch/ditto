@@ -145,13 +145,37 @@ uint64_t clock_monotonic_ns(void)
     return (uint64_t)(((unsigned __int128)delta * ns_mult) >> 32);
 }
 
-int64_t clock_boot_epoch(void) { return boot_epoch; }
+/* What settimeofday and clock_settime moved the wall clock by, in ns. */
+static int64_t realtime_step_ns;
+
+int64_t clock_boot_epoch(void)
+{
+    return boot_epoch + __atomic_load_n(&realtime_step_ns, __ATOMIC_RELAXED) / (int64_t)NSEC_PER_SEC;
+}
+
+int64_t clock_realtime_ns(void)
+{
+    return boot_epoch * (int64_t)NSEC_PER_SEC + (int64_t)clock_monotonic_ns() +
+           __atomic_load_n(&realtime_step_ns, __ATOMIC_RELAXED);
+}
 
 void clock_realtime(struct timespec_k *ts)
 {
-    uint64_t ns = clock_monotonic_ns();
-    ts->sec = boot_epoch + (int64_t)(ns / NSEC_PER_SEC);
-    ts->nsec = (int64_t)(ns % NSEC_PER_SEC);
+    int64_t ns = clock_realtime_ns();
+    ts->sec = ns / (int64_t)NSEC_PER_SEC;
+    ts->nsec = ns % (int64_t)NSEC_PER_SEC;
+    if (ts->nsec < 0) { ts->nsec += (int64_t)NSEC_PER_SEC; ts->sec--; }
+}
+
+void clock_set_realtime(int64_t sec, int64_t nsec)
+{
+    int64_t want = sec * (int64_t)NSEC_PER_SEC + nsec;
+    int64_t base = boot_epoch * (int64_t)NSEC_PER_SEC + (int64_t)clock_monotonic_ns();
+    __atomic_store_n(&realtime_step_ns, want - base, __ATOMIC_RELAXED);
+    /* The RTC keeps it for the next boot (whole seconds, UTC). */
+    struct rtc_time t;
+    unix_to_rtc(sec, &t);
+    rtc_write(&t);
 }
 
 void ndelay(uint64_t ns)

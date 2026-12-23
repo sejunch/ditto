@@ -27,6 +27,11 @@ struct fbcon_info {
     bool ram;                       /* ordinary memory (a virtio GPU shows it): mapped write-back */
 };
 bool fbcon_get_info(struct fbcon_info *out);
+/* The modes the screen can be switched to (WxH pairs), and switching:
+ * only the std VGA can; 0 or -errno. */
+int fbcon_modes(uint32_t (*out)[2], int max);
+int fbcon_set_mode(uint32_t w, uint32_t h);
+void drm_screen_changed(void);          /* drm.c: the mode changed */
 /* KD_GRAPHICS (on) or KD_TEXT; call with the console lock held. */
 void fbcon_set_graphics(bool on);
 
@@ -63,5 +68,10 @@ void ps2kbd_init(void);
 /* Scancode set 1 bytes from any keyboard (0xE0 prefixes included). */
 void kbd_scancodes(const uint8_t *b, int n);
 uint8_t kbd_leds(void);                 /* bit 0 Num Lock, bit 1 Caps Lock */
+/* Key repeat for every keyboard: the PS/2 one's typematic rate, the USB
+ * ones' repeat thread.  Values are rounded to what the PS/2 keyboard can
+ * do (250-1000 ms, 33-500 ms) and the rounded ones are kept. */
+void kbd_set_repeat(int *delay_ms, int *period_ms);
+void kbd_get_repeat(int *delay_ms, int *period_ms);
 
 #endif

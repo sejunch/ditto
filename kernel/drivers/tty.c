@@ -515,7 +515,7 @@ static int64_t tty_ioctl(struct file *f, uint32_t cmd, uint64_t arg)
         return -EIO;
     case TIOCGPTN: case TIOCSPTLCK: case TIOCGPTLCK: case TIOCGPTPEER:
         return pty_ioctl(t, f, cmd, arg);
-    case KDGKBTYPE: case KDGETMODE: case KDSETMODE: case KDGKBMODE: case KDSKBMODE:
+    case KDGKBTYPE: case KDGETMODE: case KDSETMODE: case KDGKBMODE: case KDSKBMODE: case KDKBDREP:
         return vt_kd_ioctl(t, cmd, arg);
     default:
         return -ENOTTY;

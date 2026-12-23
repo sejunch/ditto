@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Name[ko]=파일
+Exec=dfiles %f
+MimeType=inode/directory;
+Categories=System;FileManager;

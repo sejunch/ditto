@@ -8,6 +8,8 @@
  *          dest/=srcdir/  a directory and the files directly in srcdir
  *          dest/          a directory
  *          dest@target    a symbolic link
+ *          +archive       every entry of another archive (the later of two
+ *                         entries with one name is what unpacking leaves)
  *
  * Every entry is owned by root with time 0, so the archive depends only
  * on the files' contents and modes.
@@ -53,6 +55,28 @@ static char *clean(const char *s, bool strip_end)
     if (strip_end)
         while (n && s[n - 1] == '/') n--;
     return xstrndup(s, n);
+}
+
+/* The entries of another newc archive, all but its trailer. */
+static void add_archive(const char *path)
+{
+    size_t len, p = 0;
+    uint8_t *a = read_file(path, &len);
+    while (p + 110 <= len && !memcmp(a + p, "070701", 6)) {
+        char f[9] = { 0 };
+        uint32_t v[13];
+        for (int i = 0; i < 13; i++) {
+            memcpy(f, a + p + 6 + 8 * i, 8);
+            v[i] = (uint32_t)strtoul(f, NULL, 16);
+        }
+        size_t name = p + 110, body = (name + v[11] + 3) & ~(size_t)3, end = (body + v[6] + 3) & ~(size_t)3;
+        if (end > len) die("%s: cut short", path);
+        if (!strcmp((const char *)a + name, "TRAILER!!!")) break;
+        buf_add(&out, a + p, end - p);
+        if (v[0] >= ino) ino = v[0] + 1;
+        p = end;
+    }
+    free(a);
 }
 
 static void add_file(const char *dest, const char *src, bool strip_end)
@@ -105,6 +129,8 @@ int main(int argc, char **argv)
             char *dest = xstrndup(s, eq - s);
             add_file(dest, eq + 1, false);
             free(dest);
+        } else if (s[0] == '+') {
+            add_archive(s + 1);
         } else if (at) {
             char *dest = clean(xstrndup(s, at - s), false);
             add(dest, S_IFLNK | 0777, at + 1, strlen(at + 1));

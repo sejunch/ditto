@@ -293,6 +293,8 @@ static void scancode(uint8_t b)
 /* Every keyboard goes through scancode(): the PS/2 one from its interrupt,
  * USB ones (drivers/usb_hid.c) translated to the same set 1 bytes. */
 static spinlock_t kbd_lock = SPINLOCK_INIT("kbd");
+static int rep_delay = 500, rep_period = 33;     /* what the keyboard was set to */
+static bool have_ps2kbd;
 
 /* The lock keys, as HID numbers its LEDs: Num 1, Caps 2. */
 uint8_t kbd_leds(void)
@@ -350,5 +352,52 @@ void ps2kbd_init(void)
     cmd(0xAE);                                  /* enable the keyboard port */
     wait_write();
     outb(I8042_DATA, 0xF4);                     /* and scanning */
+    have_ps2kbd = true;
     printk("ps2kbd: 키보드 준비됨 (한/영: 한/영 키, 오른쪽 Alt, Shift+Space)\n");
+}
+
+/* ---- key repeat ---- */
+
+/* The typematic byte: bits 5-6 the delay (250 ms steps from 250), bits
+ * 0-4 the period, (8 + A) * 2^B * 4.17 ms with A bits 0-2 and B bits 3-4. */
+static uint8_t typematic(int *delay, int *period)
+{
+    int d = (*delay + 125) / 250 - 1;
+    if (d < 0) d = 0;
+    if (d > 3) d = 3;
+    *delay = (d + 1) * 250;
+    int best = 0, best_ms = 0, best_err = 1 << 30;
+    for (int r = 0; r < 32; r++) {
+        int a = r & 7, b = r >> 3;
+        int ms = ((8 + a) << b) * 417 / 100;
+        int err = ms > *period ? ms - *period : *period - ms;
+        if (err < best_err) { best_err = err; best = r; best_ms = ms; }
+    }
+    *period = best_ms;
+    return (uint8_t)(d << 5 | best);
+}
+
+void kbd_set_repeat(int *delay_ms, int *period_ms)
+{
+    int d = *delay_ms < 0 ? rep_delay : *delay_ms, p = *period_ms < 0 ? rep_period : *period_ms;
+    uint8_t t = typematic(&d, &p);
+    rep_delay = d;
+    rep_period = p;
+    *delay_ms = d;
+    *period_ms = p;
+    if (!have_ps2kbd) return;
+    /* The keyboard answers each byte with 0xFA, which scancode() drops. */
+    uint64_t fl = spin_lock_irqsave(&kbd_lock);
+    wait_write();
+    outb(I8042_DATA, 0xF3);
+    for (int i = 0; i < 100000 && !(inb(I8042_STATUS) & ST_OUT_FULL); i++) { }
+    wait_write();
+    outb(I8042_DATA, t);
+    spin_unlock_irqrestore(&kbd_lock, fl);
+}
+
+void kbd_get_repeat(int *delay_ms, int *period_ms)
+{
+    *delay_ms = rep_delay;
+    *period_ms = rep_period;
 }

@@ -10,6 +10,12 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/acpi.h>
+#include <kernel/irq.h>
+#include <kernel/proc.h>
+#include <kernel/sched.h>
+#include <kernel/signal.h>
+#include <kernel/time.h>
+#include <kernel/wait.h>
 #include <kernel/mm.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
@@ -178,10 +184,17 @@ static void parse_fadt(const struct acpi_sdt *f)
     acpi.pm1a_cnt = (uint16_t)FADT_U32(64);
     acpi.pm1b_cnt = (uint16_t)FADT_U32(68);
     acpi.pm_tmr = (uint16_t)FADT_U32(76);
+    acpi.sci_irq = len >= 48 ? (uint16_t)(b[46] | b[47] << 8) : 0;
+    acpi.smi_cmd = FADT_U32(48);
+    acpi.acpi_enable = len > 52 ? b[52] : 0;
+    acpi.pm1a_evt = (uint16_t)FADT_U32(56);
+    acpi.pm1b_evt = (uint16_t)FADT_U32(60);
+    acpi.pm1_evt_len = len > 88 ? b[88] : 0;
     if (len > 108) acpi.century_reg = b[108];
     if (len >= 111) memcpy(&acpi.boot_flags, b + 109, 2);
     uint32_t flags = FADT_U32(112);
     acpi.pm_tmr_32bit = flags & (1u << 8);
+    acpi.pwrbtn_fixed = !(flags & (1u << 4));      /* PWR_BUTTON clear: fixed feature */
     if (len >= 129 && (flags & (1u << 10))) {
         memcpy(&acpi.reset_reg, b + 116, sizeof acpi.reset_reg);
         acpi.reset_value = b[128];
@@ -326,4 +339,72 @@ void acpi_init(void)
     printk("acpi: rev %u, oem \"%s\", %d cpu(s), %d ioapic(s), %d override(s)%s%s\n",
            acpi.revision, acpi.oem, acpi.ncpus, acpi.nioapics, acpi.niso,
            acpi.hpet_addr ? ", hpet" : "", acpi.pm_tmr ? ", pm timer" : "");
+}
+
+/* ---- the power button ---- */
+
+#define PM1_PWRBTN (1u << 8)
+#define PM1_SCI_EN 1u
+
+volatile uint64_t acpi_button_presses;
+static int button_action;                       /* 0 poweroff, 1 reboot, 2 ignore */
+static volatile bool button_pending;
+static struct wait_queue button_wq = WAIT_QUEUE_INIT(button_wq);
+
+int acpi_button_action(void) { return button_action; }
+void acpi_button_set_action(int a) { if (a >= 0 && a <= 2) button_action = a; }
+
+static void sci_irq(void *ctx)
+{
+    (void)ctx;
+    uint16_t st = inw(acpi.pm1a_evt);
+    if (acpi.pm1b_evt) st |= inw(acpi.pm1b_evt);
+    if (!(st & PM1_PWRBTN)) return;
+    outw(acpi.pm1a_evt, PM1_PWRBTN);             /* write 1 to clear */
+    if (acpi.pm1b_evt) outw(acpi.pm1b_evt, PM1_PWRBTN);
+    acpi_button_presses++;
+    button_pending = true;
+    wake_up(&button_wq);
+}
+
+/* Out of the interrupt: ask init to shut down the way `init 0` / `init 6`
+ * does (SIGUSR2 powers off, SIGTERM reboots), so programs end cleanly. */
+static void button_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        wait_event(&button_wq, button_pending);
+        button_pending = false;
+        int a = button_action;
+        printk("acpi: 전원 단추 (%s)\n", a == 0 ? "끄기" : a == 1 ? "다시 시작" : "무시");
+        if (a == 2 || !init_task) continue;
+        send_signal_group(init_task, a == 0 ? SIGUSR2 : SIGTERM, NULL);
+    }
+}
+
+void acpi_button_init(void)
+{
+    if (!acpi.present || !acpi.pm1a_evt || acpi.pm1_evt_len < 4 || !acpi.pwrbtn_fixed || !acpi.sci_irq ||
+        acpi.sci_irq > 15)
+        return;
+    /* ACPI mode: the firmware hands the events to us (SCI) instead of SMM. */
+    if (acpi.pm1a_cnt && !(inw(acpi.pm1a_cnt) & PM1_SCI_EN) && acpi.smi_cmd && acpi.acpi_enable) {
+        outb((uint16_t)acpi.smi_cmd, acpi.acpi_enable);
+        for (int i = 0; i < 300 && !(inw(acpi.pm1a_cnt) & PM1_SCI_EN); i++) udelay(1000);
+    }
+    if (acpi.pm1a_cnt && !(inw(acpi.pm1a_cnt) & PM1_SCI_EN)) {
+        printk("acpi: ACPI 모드로 바꾸지 못해 전원 단추를 받지 않습니다\n");
+        return;
+    }
+    if (!kthread_run(button_thread, NULL, "acpi-button")) return;
+    uint16_t en = (uint16_t)(acpi.pm1_evt_len / 2);
+    outw(acpi.pm1a_evt, PM1_PWRBTN);             /* an old press */
+    if (irq_request_isa((uint8_t)acpi.sci_irq, sci_irq, NULL, "acpi") < 0) {
+        printk("acpi: SCI(IRQ %u)를 받지 못함\n", acpi.sci_irq);
+        return;
+    }
+    outw((uint16_t)(acpi.pm1a_evt + en), (uint16_t)(inw((uint16_t)(acpi.pm1a_evt + en)) | PM1_PWRBTN));
+    if (acpi.pm1b_evt)
+        outw((uint16_t)(acpi.pm1b_evt + en), (uint16_t)(inw((uint16_t)(acpi.pm1b_evt + en)) | PM1_PWRBTN));
+    printk("acpi: 전원 단추 준비됨 (SCI IRQ %u)\n", acpi.sci_irq);
 }

@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -74,7 +74,7 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest fishtest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
+SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
 TEST_NAMES := boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -322,13 +322,17 @@ $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLI
 # The graphical window system (user/win): the display server dwin and its
 # programs.  The terminal reuses the console's emulator and the Hangul
 # input method from the kernel's sources, compiled again for user space.
-WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dwbench dwl wltest wlbench kmstest
+WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dsettings dwbench dwl wltest wlbench kmstest
 WIN_BINS   := $(addprefix $(BUILD)/user/win/,$(WIN_PROGS))
-WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H)
+WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H) $(wildcard user/settings/*.h)
 WIN_KSRC   := kernel/core/term.c kernel/lib/utf8.c kernel/lib/hangul.c
 WIN_KOBJS  := $(patsubst %.c,$(BUILD)/user/win/k/%.o,$(notdir $(WIN_KSRC)))
 WIN_CFLAGS := $(USER_CFLAGS) -Ikernel/include
 WIN_CPIO   := $(foreach p,$(WIN_PROGS),bin/$(p)=$(BUILD)/user/win/$(p))
+SET_H      := $(wildcard user/settings/*.h)
+SET_OBJS   := $(addprefix $(BUILD)/user/settings/,conf.o store.o registry.o users.o)
+SETTINGS   := $(BUILD)/user/settings/settings
+SETTINGS_BIN := $(BUILD)/user/settings/settings-bin
 
 $(BUILD)/user/win/%.o: user/win/%.c $(WIN_H)
 	@mkdir -p $(dir $@)
@@ -345,9 +349,9 @@ $(BUILD)/user/win/k/%.o: kernel/lib/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(WIN_CFLAGS) -c $< -o $@
 
-$(BUILD)/user/win/dwin: $(BUILD)/user/win/server.o $(BUILD)/user/win/gfx.o $(BUILD)/user/win/k/hangul.o
+$(BUILD)/user/win/dwin: $(BUILD)/user/win/server.o $(BUILD)/user/win/gfx.o $(BUILD)/user/win/image.o $(BUILD)/user/win/k/hangul.o $(SET_OBJS)
 $(BUILD)/user/win/dterm: $(BUILD)/user/win/dterm.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o \
-	$(BUILD)/user/win/k/term.o $(BUILD)/user/win/k/utf8.o
+	$(BUILD)/user/win/k/term.o $(BUILD)/user/win/k/utf8.o $(SET_OBJS)
 $(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dwl: $(BUILD)/user/win/dwl.o $(BUILD)/user/win/xwm.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/wltest: $(BUILD)/user/win/wltest.o
@@ -358,9 +362,46 @@ $(BUILD)/user/win/dmon: $(BUILD)/user/win/dmon.o $(BUILD)/user/win/dwin.o $(BUIL
 $(BUILD)/user/win/dpaint: $(BUILD)/user/win/dpaint.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dxview: $(BUILD)/user/win/dxview.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dedit: $(BUILD)/user/win/dedit.o $(BUILD)/user/win/textbuf.o $(BUILD)/user/win/ui.o \
-	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
 $(BUILD)/user/win/dfiles: $(BUILD)/user/win/dfiles.o $(BUILD)/user/win/fileops.o $(BUILD)/user/win/ui.o \
-	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
+	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
+
+# Settings (user/settings): the table of every setting and the code that
+# applies them, shared by the `settings` command, the Settings app
+# (dsettings) and the programs that follow settings (dwin, dterm, dfiles).
+$(BUILD)/user/settings/%.o: user/settings/%.c $(SET_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+$(BUILD)/user/settings/cli.o: $(DITTO_RELEASE)
+$(SETTINGS_BIN): $(BUILD)/user/settings/cli.o $(SET_OBJS)
+# Installed setuid root: it lets administrators (wheel) change the
+# machine's settings without being root, asking their password (cli.c).
+$(SETTINGS): $(SETTINGS_BIN)
+	$(call msg,SUID,$@)
+	$(Q)cp $< $@ && chmod 4755 $@
+$(DITTO_CPIO) $(BUILD)/test-initramfs.cpio: $(SETTINGS)
+$(BUILD)/user/settings/login: $(BUILD)/user/settings/login.o $(SET_OBJS)
+$(BUILD)/user/win/dsettings: $(BUILD)/user/win/dsettings.o $(BUILD)/user/win/ui.o $(BUILD)/user/win/image.o \
+	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
+# The time zones Settings offers, from the build machine's tz database.
+ZONES := Asia/Seoul Asia/Pyongyang Asia/Tokyo Asia/Shanghai Asia/Hong_Kong Asia/Taipei Asia/Manila \
+	Asia/Ho_Chi_Minh Asia/Bangkok Asia/Jakarta Asia/Singapore Asia/Kolkata Asia/Dubai Asia/Vladivostok \
+	Australia/Sydney Pacific/Auckland Pacific/Honolulu America/Anchorage America/Los_Angeles \
+	America/Denver America/Chicago America/New_York America/Toronto America/Mexico_City \
+	America/Sao_Paulo Europe/London Europe/Paris Europe/Berlin Europe/Madrid Europe/Rome \
+	Europe/Istanbul Europe/Moscow Africa/Cairo Africa/Johannesburg UTC
+ZONEINFO_HOST ?= /usr/share/zoneinfo
+ZONE_FILES := $(wildcard $(addprefix $(ZONEINFO_HOST)/,$(ZONES)))
+ZONE_DIRS := usr/share/zoneinfo/ $(sort $(foreach z,$(ZONES),$(if $(findstring /,$(z)),usr/share/zoneinfo/$(firstword $(subst /, ,$(z)))/)))
+# Which Ditto this is (Settings > 시스템 정보): the commit, written again
+# only when it changes so the image is not built again for nothing.
+DITTO_RELEASE := $(BUILD)/ditto-release
+DITTO_RELEASE_TEXT := $(shell git -c safe.directory='*' log -1 --format='커밋 %h (%cd)' --date=short 2>/dev/null)
+$(shell mkdir -p $(BUILD); [ "$$(cat $(DITTO_RELEASE) 2>/dev/null)" = "$(DITTO_RELEASE_TEXT)" ] || \
+	echo "$(DITTO_RELEASE_TEXT)" > $(DITTO_RELEASE))
+SETTINGS_CPIO := bin/settings=$(SETTINGS) bin/login=$(BUILD)/user/settings/login etc/ditto-release=$(DITTO_RELEASE) $(ZONE_DIRS) \
+	$(foreach f,$(ZONE_FILES),usr/share/zoneinfo/$(patsubst $(ZONEINFO_HOST)/%,%,$(f))=$(f))
 
 # 3D drawn by the CPU (user/3d): the renderer r3d, its test, and the game
 # dcave ("빛 동굴"), which opens a window of the window system.
@@ -377,6 +418,8 @@ $(BUILD)/user/3d/dcave: $(addprefix $(BUILD)/user/3d/,dcave.o game.o cave.o art.
 $(BUILD)/user/3d/r3dtest: $(BUILD)/user/3d/r3dtest.o $(BUILD)/user/3d/r3d.o
 
 WIN_BINS   += $(G3D_BINS)
+WIN_BINS   += $(SETTINGS_BIN) $(BUILD)/user/settings/login
+WIN_CPIO   += $(SETTINGS_CPIO)
 WIN_CPIO   += bin/dcave=$(BUILD)/user/3d/dcave bin/r3dtest=$(BUILD)/user/3d/r3dtest
 
 # The same game built as a Windows program (dcave.exe, see PE_DCAVE
@@ -443,7 +486,7 @@ $(BUILD)/user/rr/%.o: user/rr/%.c $(wildcard user/rr/*.h) kernel/include/uapi/di
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) -Ikernel/include/uapi -c $< -o $@
 
-$(DRR): $(DRR_OBJS)
+$(DRR): $(DRR_OBJS) $(SET_OBJS)
 	@mkdir -p $(dir $@)
 	$(call msg,ULD,$@)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $^ -o $@
@@ -486,6 +529,8 @@ $(USER_TESTS32): $(BUILD)/user/test/%: user/tests32/%.c
 	$(Q)$(CC) --target=i386-linux-gnu -m32 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -nostdlib -static \
 	    -fno-pic -fno-stack-protector -mno-sse -fuse-ld=lld $< -o $@
 
+# The settings test compiles the settings code into itself.
+$(BUILD)/user/test/settings: $(wildcard user/settings/*.c user/settings/*.h)
 $(BUILD)/user/test/%: user/tests/%.c $(USER_LIB_H)
 	@mkdir -p $(dir $@)
 	$(call msg,UCC,$<)
@@ -1193,3 +1238,14 @@ check-net: kernel $(DITTO_CPIO) $(TOOLS_DIR)/nettest
 	@for c in $(NET_CARDS); do \
 	    timeout 400 env NET_CARD=$$c QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
 	        $(TOOLS_DIR)/nettest $(BUILD)/ditto.bin $(DITTO_CPIO) || exit 1; done
+
+# Settings: the app changes settings of every kind, the machine starts
+# again, and what was set is still there and in effect.  /etc and /root
+# live on a disk that outlives the machine (tools/settings-rc.sh), as they
+# do when Ditto's root is on its disk.  See tools/settingstest.c.
+SETTINGS_TEST_CPIO := $(BUILD)/settings-test.cpio
+$(SETTINGS_TEST_CPIO): $(DITTO_CPIO) tools/settings-rc.sh rootfs/etc/rc $(TOOLS_DIR)/mkcpio
+	$(call msg,CPIO,$@)
+	$(Q)$(TOOLS_DIR)/mkcpio $@ +$(DITTO_CPIO) etc/rc=tools/settings-rc.sh lib/ditto/rc.real=rootfs/etc/rc keep/
+check-settings: kernel $(SETTINGS_TEST_CPIO) $(TOOLS_DIR)/settingstest $(TOOLS_DIR)/mkfs.dittofs
+	@timeout 900 $(TOOLS_DIR)/settingstest $(BUILD)/ditto.bin $(SETTINGS_TEST_CPIO) $(FONT_SRC)

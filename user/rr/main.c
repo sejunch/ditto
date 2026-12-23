@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "../settings/settings.h"
 
 extern char **environ;
 
@@ -125,8 +126,12 @@ static int cmd_record(int argc, char **argv)
     }
     char defname[4200];
     if (!out) {
+        /* in the folder Settings names for recordings (rr.dir), else here */
         const char *b = strrchr(path, '/');
-        snprintf(defname, sizeof defname, "%s.drr", b ? b + 1 : path);
+        char dir[1024];
+        st_get("rr.dir", dir, sizeof dir);
+        if (dir[0]) snprintf(defname, sizeof defname, "%.1000s/%.255s.drr", dir, b ? b + 1 : path);
+        else snprintf(defname, sizeof defname, "%s.drr", b ? b + 1 : path);
         out = defname;
     }
     int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -214,8 +219,9 @@ int check_program(const struct trace *t, int force)
 
 static int cmd_replay(int argc, char **argv)
 {
-    uint32_t flags = DRR_REPLAY_ECHO;
-    int force = 0, i = 0;
+    /* Settings > 녹화·재생: quiet and forced replays by default */
+    uint32_t flags = st_get_bool("rr.replay_quiet") ? 0 : DRR_REPLAY_ECHO;
+    int force = st_get_bool("rr.replay_force"), i = 0;
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "-q")) flags &= ~DRR_REPLAY_ECHO;
         else if (!strcmp(argv[i], "-f")) force = 1;

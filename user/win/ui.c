@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "ui.h"
+#include "../settings/settings.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -17,14 +18,63 @@
 
 #define CLIP_PATH "/tmp/.dwin-clipboard"
 
+/* ---- the theme ---- */
+
+/* The light look by default; ui_theme_load() runs before main(). */
+struct ui_palette ui_pal = {
+    0xffffff, 0xf3f4f6, 0xe5e7eb, 0x111827, 0x6b7280, 0x2563eb, 0xdbeafe, 0xeef2f7, 0xdc2626,
+    0xd1d5db, 0x9ca3af, 0x93c5fd, false,
+};
+
+uint32_t ui_accent_rgb(const char *name, bool light)
+{
+    static const struct { const char *name; uint32_t c, hi; } acc[] = {
+        { "blue", 0x2563eb, 0x60a5fa }, { "violet", 0x7c3aed, 0xa78bfa }, { "green", 0x059669, 0x34d399 },
+        { "orange", 0xea580c, 0xfb923c }, { "pink", 0xdb2777, 0xf472b6 }, { "teal", 0x0d9488, 0x2dd4bf },
+    };
+    for (size_t i = 0; i < sizeof acc / sizeof acc[0]; i++)
+        if (name && !strcmp(name, acc[i].name)) return light ? acc[i].hi : acc[i].c;
+    return light ? acc[0].hi : acc[0].c;
+}
+
+/* a mixed with b, k of 256 parts b */
+static uint32_t mix(uint32_t a, uint32_t b, int k)
+{
+    uint32_t o = 0;
+    for (int s = 0; s < 24; s += 8) {
+        int x = (int)(a >> s & 255), y = (int)(b >> s & 255);
+        o |= (uint32_t)(x + (y - x) * k / 256) << s;
+    }
+    return o;
+}
+
+void ui_theme_load(void)
+{
+    char theme[32], accent[32];
+    st_get("display.theme", theme, sizeof theme);
+    st_get("display.accent", accent, sizeof accent);
+    if (!strcmp(theme, "dark")) {
+        uint32_t a = ui_accent_rgb(accent, true);
+        ui_pal = (struct ui_palette){ 0x1e2127, 0x262a31, 0x363b44, 0xe6e9ef, 0x9aa1ab, a, mix(0x1e2127, a, 70),
+                                      0x2a2f37, 0xf87171, 0x454b56, 0x6b7280, mix(0x1e2127, a, 140), true };
+    } else {
+        uint32_t a = ui_accent_rgb(accent, false);
+        ui_pal = (struct ui_palette){ 0xffffff, 0xf3f4f6, 0xe5e7eb, 0x111827, 0x6b7280, a, mix(0xffffff, a, 40),
+                                      0xeef2f7, 0xdc2626, 0xd1d5db, 0x9ca3af, mix(0xffffff, a, 110), false };
+        if (!strcmp(accent, "blue") || !accent[0]) { ui_pal.select = 0xdbeafe; ui_pal.accent_line = 0x93c5fd; }
+    }
+}
+
+__attribute__((constructor)) static void ui_theme_init(void) { ui_theme_load(); }
+
 void ui_button(surface *s, rect r, const char *label, bool on, bool enabled)
 {
     uint32_t bg = on ? 0xFF000000 | UI_SELECT : 0xFF000000 | UI_BG;
     fill_round(s, r, 6, bg, CORNERS_ALL);
-    frame_round(s, r, 6, 0xFF000000 | (on ? 0x93c5fd : 0xd1d5db), CORNERS_ALL);
+    frame_round(s, r, 6, 0xFF000000 | (on ? ui_pal.accent_line : ui_pal.border), CORNERS_ALL);
     int w = text_width(label);
     draw_text(s, r.x + (r.w - w) / 2, r.y + (r.h - FONT_H) / 2, label,
-              !enabled ? 0x9ca3af : on ? UI_ACCENT : UI_TEXT, r);
+              !enabled ? ui_pal.disabled : on ? UI_ACCENT : UI_TEXT, r);
 }
 
 void ui_scrollbar(surface *s, rect r, int total, int shown, int first)
@@ -182,7 +232,7 @@ void ui_field_preedit(ui_field *f, uint32_t cp)
 void ui_field_draw(surface *s, rect r, ui_field *f, bool focused)
 {
     fill_round(s, r, 6, 0xFF000000 | UI_BG, CORNERS_ALL);
-    frame_round(s, r, 6, 0xFF000000 | (focused ? UI_ACCENT : 0xd1d5db), CORNERS_ALL);
+    frame_round(s, r, 6, 0xFF000000 | (focused ? UI_ACCENT : ui_pal.border), CORNERS_ALL);
     rect in = mkrect(r.x + 8, r.y + 1, r.w - 16, r.h - 2);
     char pre[8] = { 0 };
     if (f->pre) ui_put_utf8(pre, f->pre);

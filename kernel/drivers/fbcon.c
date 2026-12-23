@@ -25,6 +25,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/fbcon.h>
+#include <kernel/errno.h>
 #include <kernel/virtio_gpu.h>
 #include <kernel/multiboot.h>
 #include <kernel/pci.h>
@@ -273,7 +274,7 @@ static struct screen fb_screen = {
 
 #define VBE_INDEX 0x01CE
 #define VBE_DATA  0x01CF
-enum { VBE_ID, VBE_XRES, VBE_YRES, VBE_BPP, VBE_ENABLE, VBE_BANK, VBE_VIRT_W, VBE_VIRT_H };
+enum { VBE_ID, VBE_XRES, VBE_YRES, VBE_BPP, VBE_ENABLE, VBE_BANK, VBE_VIRT_W, VBE_VIRT_H, VBE_X_OFF, VBE_Y_OFF, VBE_VRAM_64K };
 #define VBE_ENABLED 0x01
 #define VBE_LFB     0x40
 
@@ -290,6 +291,8 @@ static uint16_t vbe_read(uint16_t reg)
 }
 
 static struct pci_dev *std_vga;
+static bool fb_std;                 /* the mode is ours to change (std VGA) */
+static uint64_t std_vram;           /* its video memory, bytes */
 
 static int std_vga_probe(struct pci_dev *d)
 {
@@ -338,7 +341,11 @@ static bool std_vga_mode(void)
     fb.gpos = 8;
     fb.bpos = 0;
     fb.phys = lfb;
-    fb.vram = ioremap(lfb, (uint64_t)fb.pitch * h, PTE_CACHE_WC);
+    /* All of video memory is mapped, so a bigger mode needs no new mapping. */
+    std_vram = (uint64_t)vbe_read(VBE_VRAM_64K) * 65536;
+    if (std_vram < (uint64_t)fb.pitch * h) std_vram = (uint64_t)fb.pitch * h;
+    fb.vram = ioremap(lfb, std_vram, PTE_CACHE_WC);
+    fb_std = fb.vram != NULL;
     return fb.vram != NULL;
 }
 
@@ -406,4 +413,90 @@ struct screen *fbcon_init(void)
     printk("fbcon: %ux%u, %u비트 (%s), 글자 %dx%d칸, 글꼴 %u구간\n", fb.width, fb.height, fb.bpp,
            from, cols, rows, font.nranges);
     return &fb_screen;
+}
+
+/* ---- changing the mode ---- */
+
+/* The modes offered on the std VGA, those that fit its memory. */
+static const uint16_t std_modes[][2] = {
+    { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1152, 864 }, { 1280, 720 }, { 1280, 800 },
+    { 1280, 1024 }, { 1360, 768 }, { 1440, 900 }, { 1600, 900 }, { 1600, 1200 }, { 1680, 1050 },
+    { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 },
+};
+
+int fbcon_modes(uint32_t (*out)[2], int max)
+{
+    int n = 0;
+    if (!fb_ready) return 0;
+    if (!fb_std) {                              /* the loader's or a virtio GPU's: just that one */
+        if (max > 0) { out[0][0] = fb.width; out[0][1] = fb.height; n = 1; }
+        return n;
+    }
+    for (unsigned i = 0; i < sizeof std_modes / sizeof std_modes[0] && n < max; i++) {
+        if ((uint64_t)std_modes[i][0] * std_modes[i][1] * 4 > std_vram) continue;
+        out[n][0] = std_modes[i][0];
+        out[n][1] = std_modes[i][1];
+        n++;
+    }
+    return n;
+}
+
+struct mode_arg { uint32_t w, h; uint32_t *shadow, *old; bool ok; };
+
+static void set_mode_locked(void *p)
+{
+    struct mode_arg *a = p;
+    vbe_write(VBE_ENABLE, 0);
+    vbe_write(VBE_XRES, (uint16_t)a->w);
+    vbe_write(VBE_YRES, (uint16_t)a->h);
+    vbe_write(VBE_BPP, 32);
+    vbe_write(VBE_VIRT_W, (uint16_t)a->w);
+    vbe_write(VBE_ENABLE, VBE_ENABLED | VBE_LFB);
+    a->ok = vbe_read(VBE_XRES) == a->w && vbe_read(VBE_YRES) == a->h;
+    if (!a->ok) {                               /* the card said no: the old mode again */
+        vbe_write(VBE_ENABLE, 0);
+        vbe_write(VBE_XRES, (uint16_t)fb.width);
+        vbe_write(VBE_YRES, (uint16_t)fb.height);
+        vbe_write(VBE_BPP, 32);
+        vbe_write(VBE_VIRT_W, (uint16_t)fb.width);
+        vbe_write(VBE_ENABLE, VBE_ENABLED | VBE_LFB);
+        a->old = a->shadow;
+        return;
+    }
+    a->old = fb.shadow;
+    fb.shadow = a->shadow;
+    fb.width = a->w;
+    fb.height = a->h;
+    fb.pitch = a->w * 4;
+    uint32_t bg = native(palette[0]);
+    for (uint64_t i = 0; i < (uint64_t)fb.width * fb.height; i++) fb.shadow[i] = bg;
+    int cols = (int)(fb.width / CELL_W), rows = (int)(fb.height / CELL_H);
+    if (cols > FBCON_MAX_COLS) cols = FBCON_MAX_COLS;
+    if (rows > FBCON_MAX_ROWS) rows = FBCON_MAX_ROWS;
+    fb.xoff = (fb.width - (uint32_t)cols * CELL_W) / 2;
+    fb.yoff = (fb.height - (uint32_t)rows * CELL_H) / 2;
+    fb_screen.cols = cols;
+    fb_screen.rows = rows;
+    cur_x = -1;
+}
+
+int fbcon_set_mode(uint32_t w, uint32_t h)
+{
+    if (!fb_ready) return -ENODEV;
+    if (w == fb.width && h == fb.height) return 0;
+    if (!fb_std) return -EINVAL;
+    bool offered = false;
+    for (unsigned i = 0; i < sizeof std_modes / sizeof std_modes[0]; i++)
+        offered |= std_modes[i][0] == w && std_modes[i][1] == h;
+    if (!offered || (uint64_t)w * h * 4 > std_vram) return -EINVAL;
+    struct mode_arg a = { w, h, vmalloc((uint64_t)w * h * 4), NULL, false };
+    if (!a.shadow) return -ENOMEM;
+    console_run_locked(set_mode_locked, &a);
+    vfree(a.old);
+    if (!a.ok) return -EINVAL;
+    /* The text area is a new size: the console starts again on it, with
+     * the kernel log drawn anew (it shows when the screen is text again). */
+    vt_switch_screen(&fb_screen);
+    printk("fbcon: 화면 %ux%u\n", w, h);
+    return 0;
 }

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Name[ko]=터미널
+Exec=dterm
+Categories=System;TerminalEmulator;

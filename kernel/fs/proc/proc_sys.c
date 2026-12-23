@@ -7,7 +7,10 @@
 #include <kernel/net.h>
 #include "procfs.h"
 
+#include <kernel/acpi.h>
 #include <kernel/block.h>
+#include <kernel/fbcon.h>
+#include <kernel/syscall.h>
 #include <kernel/pci.h>
 #include <kernel/sound.h>
 #include <kernel/errno.h>
@@ -429,6 +432,74 @@ NET_SHOW(tcp, tcp_describe)
 NET_SHOW(udp, udp_describe)
 NET_SHOW(unix, unix_describe)
 
+/* /proc/ditto/power_button: what the power button does. */
+static const char *const button_names[] = { "poweroff", "reboot", "ignore" };
+static int show_power_button(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "%s\n", button_names[acpi_button_action()]);
+    return 0;
+}
+
+/* The word written, without blanks or the newline, into out. */
+static bool proc_word(const char *buf, size_t len, char *out, size_t cap)
+{
+    while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' ')) len--;
+    while (len && *buf == ' ') buf++, len--;
+    if (len + 1 > cap) return false;
+    memcpy(out, buf, len);
+    out[len] = 0;
+    return true;
+}
+
+static int64_t write_power_button(struct pctx *c, const char *buf, size_t len)
+{
+    (void)c;
+    char w[16];
+    if (!capable()) return -EPERM;
+    if (!proc_word(buf, len, w, sizeof w)) return -EINVAL;
+    for (int i = 0; i < 3; i++)
+        if (!strcmp(w, button_names[i])) {
+            acpi_button_set_action(i);
+            return (int64_t)len;
+        }
+    return -EINVAL;
+}
+
+/* /proc/ditto/strace: tracing system calls as the strace= boot option does. */
+static int show_strace(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    char b[128];
+    syscall_trace_get(b, sizeof b);
+    sb_printf(s, "%s\n", b);
+    return 0;
+}
+
+static int64_t write_strace(struct pctx *c, const char *buf, size_t len)
+{
+    (void)c;
+    char w[128];
+    if (!capable()) return -EPERM;
+    if (!proc_word(buf, len, w, sizeof w)) return -EINVAL;
+    syscall_trace_set(w);
+    return (int64_t)len;
+}
+
+/* /proc/ditto/fb_modes: the screen modes /dev/fb0 can switch to, the one
+ * in use marked with a star. */
+static int show_fb_modes(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    uint32_t m[32][2];
+    int n = fbcon_modes(m, 32);
+    struct fbcon_info fi;
+    bool have = fbcon_get_info(&fi);
+    for (int i = 0; i < n; i++)
+        sb_printf(s, "%ux%u%s\n", m[i][0], m[i][1], have && fi.width == m[i][0] && fi.height == m[i][1] ? " *" : "");
+    return 0;
+}
+
 /* The tree.  Each entry names its directory by index, so keep the order. */
 enum {
     D_ROOT, E_SELF, E_THREAD_SELF, E_MEMINFO, E_UPTIME, E_LOADAVG, E_CPUINFO, E_VERSION,
@@ -438,6 +509,7 @@ enum {
     E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP, E_DITTO_SOUND,
     D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
     D_SYS_FS, D_INOTIFY, E_IN_EVENTS, E_IN_WATCHES, E_IN_INSTANCES,
+    E_DITTO_POWER_BUTTON, E_DITTO_STRACE, E_DITTO_FB_MODES,
     N_FIXED
 };
 
@@ -487,5 +559,8 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_IN_EVENTS] = { "max_queued_events", D_INOTIFY, FK_FILE, 0444, show_in_events, NULL, NULL },
     [E_IN_WATCHES] = { "max_user_watches", D_INOTIFY, FK_FILE, 0444, show_in_watches, NULL, NULL },
     [E_IN_INSTANCES] = { "max_user_instances", D_INOTIFY, FK_FILE, 0444, show_in_instances, NULL, NULL },
+    [E_DITTO_POWER_BUTTON] = { "power_button", D_DITTO, FK_FILE, 0644, show_power_button, write_power_button, NULL },
+    [E_DITTO_STRACE] = { "strace", D_DITTO, FK_FILE, 0644, show_strace, write_strace, NULL },
+    [E_DITTO_FB_MODES] = { "fb_modes", D_DITTO, FK_FILE, 0444, show_fb_modes, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

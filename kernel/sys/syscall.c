@@ -65,6 +65,32 @@ void syscall_trace_only(const char *names)
     trace_only[n + 2] = 0;
 }
 
+/* /proc/ditto/strace: "off", "on" or the programs traced ("a,b"). */
+void syscall_trace_set(const char *spec)
+{
+    if (!strcmp(spec, "off") || !strcmp(spec, "0") || !spec[0]) {
+        syscall_trace_all = false;
+        trace_only[0] = 0;
+    } else if (!strcmp(spec, "on") || !strcmp(spec, "1")) {
+        trace_only[0] = 0;
+        syscall_trace_all = true;
+    } else {
+        syscall_trace_only(spec);
+        syscall_trace_all = true;
+    }
+}
+
+size_t syscall_trace_get(char *out, size_t len)
+{
+    const char *s = !syscall_trace_all ? "off" : !trace_only[0] ? "on" : trace_only + 1;
+    size_t n = strlen(s);
+    if (syscall_trace_all && trace_only[0]) n--;           /* the closing comma */
+    if (n + 1 > len) n = len - 1;
+    memcpy(out, s, n);
+    out[n] = 0;
+    return n;
+}
+
 static bool traced(const struct task *t)
 {
     if (!syscall_trace_all) return false;

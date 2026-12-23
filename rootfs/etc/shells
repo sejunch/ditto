@@ -1,3 +1,4 @@
+# /etc/shells: the shells one can log in with (Settings > 사용자, chsh).
 /bin/sh
 /usr/bin/sh
 /bin/bash
@@ -6,6 +7,7 @@
 /usr/bin/dash
 /bin/fish
 /usr/bin/fish
+/usr/bin/zsh
 /bin/dsh
 /usr/bin/dsh
 /usr/lib/ditto/bin/dsh

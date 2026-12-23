@@ -118,12 +118,19 @@ static int64_t fb_ioctl(struct file *f, uint32_t cmd, uint64_t arg)
         return copy_to_user(u, &v, sizeof v) ? -EFAULT : 0;
     }
     case FBIOPUT_VSCREENINFO: {
-        /* The mode is the console's; a request for it is fine, any other
-         * is answered with the mode there is (as drivers that cannot
-         * switch do). */
+        /* Another size is a mode switch, where the screen can (fbcon.c: the
+         * std VGA, the sizes in /proc/ditto/fb_modes); anything else is
+         * answered with the mode there is (as drivers that cannot switch do).
+         * A program that has the screen mapped maps it again after. */
         struct fb_var_screeninfo want, v;
         if (copy_from_user(&want, u, sizeof want)) return -EFAULT;
         fill_var(&v);
+        if ((want.xres != v.xres || want.yres != v.yres) && want.bits_per_pixel == v.bits_per_pixel &&
+            fbcon_set_mode(want.xres, want.yres) == 0) {
+            fbcon_get_info(&fbi);
+            drm_screen_changed();
+            fill_var(&v);
+        }
         if (want.xres != v.xres || want.yres != v.yres || want.bits_per_pixel != v.bits_per_pixel) {
             if (copy_to_user(u, &v, sizeof v)) return -EFAULT;
             return -EINVAL;

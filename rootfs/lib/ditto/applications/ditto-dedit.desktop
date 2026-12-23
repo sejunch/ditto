@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Text Editor
+Name[ko]=텍스트 편집기
+Exec=dedit %f
+MimeType=text/plain;text/x-csrc;text/x-chdr;text/markdown;application/x-shellscript;
+Categories=Utility;TextEditor;

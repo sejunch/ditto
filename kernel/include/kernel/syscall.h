@@ -401,6 +401,8 @@ extern bool syscall_trace_quiet;
 /* Boot option strace=a,b: trace only programs with these names, and show
  * each call as it starts too, so a call that never returns is seen. */
 void syscall_trace_only(const char *names);
+void syscall_trace_set(const char *spec);         /* "off", "on" or "prog1,prog2" */
+size_t syscall_trace_get(char *out, size_t len);
 /* Under strace, report a fault signal sent to a traced program. */
 void syscall_trace_fault(int sig, int code, uint64_t addr);
 

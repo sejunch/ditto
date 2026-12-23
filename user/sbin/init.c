@@ -7,8 +7,9 @@
  *   1. names the machine from /etc/hostname
  *   2. shows the banner and /etc/motd, and what became of the root
  *   3. runs /etc/rc, if there is one, and waits for it
- *   4. starts root's login shell (/etc/passwd: fish) on the console in a
- *      session of its own, and starts a new one whenever it ends
+ *   4. starts /bin/login on the console in a session of its own (the
+ *      auto-login user's login shell, fish, or a name and password), and
+ *      starts a new one whenever it ends
  *   5. collects every orphan that ends (they all become init's children)
  *   6. on SIGTERM or SIGINT reboots, on SIGUSR2 powers off, on SIGUSR1
  *      halts: it asks every process to end (SIGTERM), waits a little,
@@ -483,6 +484,13 @@ static pid_t start_shell(void)
     if (chdir(home) < 0 && chdir("/") < 0) _exit(1);
     char cwd[256];
     setenv("PWD", getcwd(cwd, sizeof cwd) ? cwd : "/", 1);
+    /* login starts the session Settings asks for: the auto-login user
+     * (root at first) or a name and password, in their login shell (fish).
+     * ditto.shell= (the tests) skips it and starts that shell for root. */
+    if (!cmd_opt("ditto.shell", want, sizeof want)) {
+        const char *login = access("/usr/lib/ditto/bin/login", X_OK) == 0 ? "/usr/lib/ditto/bin/login" : "/bin/login";
+        if (access(login, X_OK) == 0) execl(login, "login", (char *)NULL);
+    }
     /* a leading '-' makes it a login shell: /etc/profile, ~/.profile */
     char argv0[64];
     const char *base = strrchr(shell, '/');
