@@ -26,7 +26,7 @@
 # dependencies first itself, then builds the AUR ones in dependency
 # order, and installs what was built with pacman -U.
 #
-# Settings (DISK/ditto/arch.conf, shell variables; the tests point them
+# Settings (/etc/ditto/arch.conf, shell variables; the tests point them
 # at a local server): ARCH_MIRROR, ARCH_BOOTSTRAP (the tarball's address;
 # its signature is the same address with .sig), ARCH_KEYRING (in the
 # first root), ARCH_BASE_PKGS, AUR_URL.
@@ -45,13 +45,16 @@
 cmd=$1
 R=$2
 shift 2
-A=$R/.arch
+# with no doubled slash when R is "/" (the one tree): "mounted" compares
+# A's paths with /proc/mounts, which writes them plainly
+A=${R%/}/.arch
 ARCH_MIRROR=https://geo.mirror.pkgbuild.com
 ARCH_BOOTSTRAP=
 ARCH_KEYRING=/usr/share/keyrings/archlinux.gpg
 ARCH_BASE_PKGS="base-devel git jq"
 AUR_URL=https://aur.archlinux.org
-[ -r "$R/ditto/arch.conf" ] && . "$R/ditto/arch.conf"
+if [ -r /etc/ditto/arch.conf ]; then . /etc/ditto/arch.conf
+elif [ -r "$R/ditto/arch.conf" ]; then . "$R/ditto/arch.conf"; fi
 [ -n "$ARCH_BOOTSTRAP" ] || ARCH_BOOTSTRAP=$ARCH_MIRROR/iso/latest/archlinux-bootstrap-x86_64.tar.zst
 
 ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin LANG=C.UTF-8 TERM=dumb"

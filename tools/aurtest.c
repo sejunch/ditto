@@ -464,12 +464,12 @@ int main(int argc, char **argv)
     if (getenv("AURTEST_LOG")) vm.log = fopen(getenv("AURTEST_LOG"), "w");
     int st;
     char *r = run("sh /lib/ditto/linux-disk", 120, &st);
-    if (strcmp(last_line(r), "/.linux")) die("the Linux files were not found: %s", r);
-    char *c = xasprintf("rm -f /.linux/etc/apt/sources.list.d/ditto.sources; "
-                        "echo 'deb [trusted=yes] http://10.0.2.2:%d/apt ./' > /.linux/etc/apt/sources.list.d/test.list; "
+    if (strcmp(last_line(r), "/")) die("the Linux files were not found: %s", r);
+    char *c = xasprintf("mkdir -p /etc/ditto; rm -f /etc/apt/sources.list.d/ditto.sources; "
+                        "echo 'deb [trusted=yes] http://10.0.2.2:%d/apt ./' > /etc/apt/sources.list.d/test.list; "
                         "printf 'ARCH_MIRROR=http://10.0.2.2:%d\\nARCH_BOOTSTRAP=http://10.0.2.2:%d/iso/bad/archlinux-bootstrap-x86_64.tar.gz\\n"
                         "ARCH_KEYRING=/usr/share/keyrings/ditto-test.gpg\\nARCH_BASE_PKGS=ditto-arch-base\\nAUR_URL=http://10.0.2.2:%d\\n' "
-                        "> /.linux/ditto/arch.conf",
+                        "> /etc/ditto/arch.conf",
                         port, port, port, port);
     run(c, 60, NULL);
 
@@ -480,14 +480,14 @@ int main(int argc, char **argv)
     check("a package apt lacks: offers to set up the Arch side; no is no",
           has(r, "기본 저장소에 없는 것: ditto-arch-hello") && has(r, "깔까요? [Y/n]") && has(r, "st=1") &&
               !has(r, "pacman"), r);
-    r = run("pkg setup-arch -y; echo st=$?; ls -a /.linux | grep -c '^.arch'", 600, NULL);
+    r = run("pkg setup-arch -y; echo st=$?; ls -a / | grep -c '^.arch'", 600, NULL);
     check("a tarball whose signature is not its own is refused",
           has(r, "서명이 맞지 않습니다") && has(r, "st=1") && !strcmp(last_line(r), "0"), r);
-    r = run("sed -i 's#/iso/bad/#/iso/latest/#' /.linux/ditto/arch.conf; pkg setup-arch -y; echo st=$?", 3000, NULL);
+    r = run("sed -i 's#/iso/bad/#/iso/latest/#' /etc/ditto/arch.conf; pkg setup-arch -y; echo st=$?", 3000, NULL);
     check("setup: tarball checked, unpacked, pacman's keyring made, base packages installed",
           has(r, "서명 확인: 아치 리눅스 열쇠") && has(r, "아치 리눅스 쪽이 준비됐습니다") && has(r, "st=0"), r);
     r = run("linux --arch --root pacman -Q; linux --arch --root pacman-key --list-keys | grep -c 'Ditto test signing'; "
-            "linux --arch --root grep -c '^Server = http://10.0.2.2' /etc/pacman.d/mirrorlist; ls /.linux/var/cache/ditto-arch",
+            "linux --arch --root grep -c '^Server = http://10.0.2.2' /etc/pacman.d/mirrorlist; ls /var/cache/ditto-arch",
             300, NULL);
     check("the Arch side: the base package, the keyring holds the Arch key, the mirror set, the tarball gone",
           has(r, "ditto-arch-base 1.0-1") && has(r, "\n1\n1") && !has(r, "bootstrap.tar"), r);
@@ -499,7 +499,7 @@ int main(int argc, char **argv)
     r = run("pkg install ditto-arch-hello; echo st=$?", 600, NULL);
     check("an Arch repository package (its signature checked)",
           has(r, "아치 저장소에서 깝니다: ditto-arch-hello") && has(r, "st=0") && !has(r, "error"), r);
-    r = run("linux ditto-arch-hello; linux --arch id -un; linux --arch sh -c 'echo from-arch > /tmp/shared-test'; cat /.linux/tmp/shared-test", 300, NULL);
+    r = run("linux ditto-arch-hello; linux --arch id -un; linux --arch sh -c 'echo from-arch > /tmp/shared-test'; cat /tmp/shared-test", 300, NULL);
     check("it runs, found in the Arch root by name, as the user, sharing /tmp",
           has(r, "hello from the Arch side, base of the Arch side") && has(r, "\nuser\n") && has(r, "from-arch"), r);
     r = run("echo n | pkg install ditto-aur-greet; echo st=$?", 900, NULL);
@@ -509,7 +509,7 @@ int main(int argc, char **argv)
               has(r, "GREET-INSTALL-HOOK") && has(r, "아무도 검사하지 않은") &&
               has(r, "ditto-aur-greet을(를) 빌드해 깔까요? [y/N]") && has(r, "그만둡니다") && has(r, "st=1") &&
               !has(r, "makepkg"), r);
-    r = run("test -e /.linux/.arch/usr/bin/ditto-aur-greet || test -e /.linux/.arch/usr/share/ditto-arch-lib || echo none-there; "
+    r = run("test -e /.arch/usr/bin/ditto-aur-greet || test -e /.arch/usr/share/ditto-arch-lib || echo none-there; "
             "linux --arch --root pacman -Q ditto-aur-base 2>&1", 60, NULL);
     check("and nothing was installed", has(r, "none-there") && has(r, "was not found"), r);
     r = run("printf 'y\\ny\\n' | pkg install ditto-aur-greet; echo st=$?", 1800, NULL);
@@ -519,7 +519,7 @@ int main(int argc, char **argv)
               strstr(r, "==> ditto-aur-base 빌드") < strstr(r, "==> ditto-aur-greet 빌드") &&
               has(r, "GREET-INSTALL-HOOK ran") && has(r, "st=0"), r);
     r = run("linux ditto-aur-greet; linux --arch --root pacman -Qqe | grep ditto; echo --; linux --arch --root pacman -Qqd | grep ditto; "
-            "stat -c %u /.linux/home/user/.cache/pkg-aur/ditto-aur-greet/ditto-aur-greet-2.1-1-any.pkg.tar.zst",
+            "stat -c %u /home/user/.cache/pkg-aur/ditto-aur-greet/ditto-aur-greet-2.1-1-any.pkg.tar.zst",
             300, NULL);
     check("it runs; asked-for explicit, the rest dependencies; built by the user (uid 1000)",
           has(r, "AUR greet 2.1, base from the AUR") && has(r, "ditto-aur-greet\n") &&
@@ -532,7 +532,7 @@ int main(int argc, char **argv)
           has(r, "아치 인사\t터미널: ditto-arch-hello (아치)") && has(r, "AUR 인사\t창: ditto-aur-greet (아치)"), r);
     r = run("pkg show ditto-aur-greet", 300, NULL);
     check("pkg show for an AUR package", has(r, "투표 42") && has(r, "빌드 의존: ditto-arch-lib"), r);
-    r = run("pkg remove ditto-aur-greet; echo st=$?; test -e /.linux/.arch/usr/bin/ditto-aur-greet || echo gone", 300, NULL);
+    r = run("pkg remove ditto-aur-greet; echo st=$?; test -e /.arch/usr/bin/ditto-aur-greet || echo gone", 300, NULL);
     check("pkg remove takes it out of the Arch side (and its AUR dependency, no longer needed)",
           has(r, "st=0") && has(r, "removing ditto-aur-base") && has(r, "gone"), r);
     r = run("pkg install -y ditto-aur-greet < /dev/null; echo st=$?; linux ditto-aur-greet", 1800, NULL);
@@ -544,9 +544,11 @@ int main(int argc, char **argv)
     r = run("pkg install ditto-apt-hi; linux ditto-apt-hi; pkg list | grep ditto-apt", 600, NULL);
     check("apt still comes first", has(r, "hi from apt") && has(r, "apt   ditto-apt-hi 1.0"), r);
 
-    char *ps = run("ps; cat /proc/mounts", 60, NULL);
-    run("for m in home run tmp proc dev; do umount /.linux/.arch/$m; done; "
-        "for m in run tmp proc dev; do umount /.linux/$m; done; umount /.linux; sync", 120, NULL);
+    run("for m in home run tmp proc dev; do umount /.arch/$m; done; sync", 120, NULL);
+    /* what still holds the root open for writing when it goes read-only */
+    char *ps = run("ps; cat /proc/mounts; mount -o remount,ro / && echo remount-ro-ok; "
+                   "ls -l /proc/[0-9]*/fd 2>/dev/null | grep -v -e /dev/ -e pipe: -e socket: -e anon_inode | tail -n 40", 60, NULL);
+    if (!ditto_poweroff(&vm, 60)) check("powers off", false, "");
     vm_close(&vm);
 
     size_t dl;
