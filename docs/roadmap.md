@@ -122,6 +122,15 @@ Ray-Tracing Support For VMs".
   프로그램과 클립보드를 잇는 것입니다.
 
   ![X 서버 없이 Wayland로 뜬 GTK 3 창](img/gtk-wayland.png)
+- **Claude Code:** 12월 23일에 Ditto에서 돕니다. 공식 Node.js 22와 npm의 Claude Code
+  2.1.42(`claude --version` 7초, 대화 화면이 터미널에 뜸), 그리고 Anthropic 설치 스크립트가
+  까는 네이티브 판 2.1.357(1초, AVX2 있는 CPU)이 고치지 않은 그대로 돕니다. 이를 위해
+  고친 것: 열린 파일 자체를 묻는 statx(AT_EMPTY_PATH)가 ENOTDIR을 내던 것, 직렬 터미널에서
+  출력 비우기(TCSETSW)가 끝나지 않을 수 있던 것. Claude Code는 Ditto에 넣지 않고(Anthropic의
+  프로그램), `claude` 명령이 처음 불릴 때 묻고 공식 설치 스크립트로 리눅스 프로그램 디스크에
+  깝니다. `make check-claude`가 이 컴퓨터의 Node와 Claude Code를 시험용 디스크에 담아 확인합니다.
+  아직: timer_create, inotify_init1, io_uring(없으면 libuv가 다른 길로 감), vDSO(시계 호출이
+  시스템 호출로 갑니다).
 - **외부 앱 설치 (apt):** 마왕님 결정(12월 21일)으로 pacman 대신 apt입니다. 지금의
   우분투 디스크를 그대로 두고, Ditto 안에서 그 디스크의 `apt`와 `dpkg`가 돌게 해
   우분투 꾸러미를 받아 깝니다. Xwayland(`xwayland` 꾸러미), 스팀, Node와 Claude

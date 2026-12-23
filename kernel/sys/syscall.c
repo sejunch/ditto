@@ -52,6 +52,7 @@ static const syscall_fn table[NR_SYSCALLS] = {
 };
 
 bool syscall_trace_all;
+bool syscall_trace_quiet;           /* strace_quiet: leave out the clock and getpid, which programs call most */
 static char trace_only[128];        /* ",a,b," or empty for everything */
 
 void syscall_trace_only(const char *names)
@@ -118,7 +119,7 @@ void syscall_dispatch(struct trap_frame *f)
     bkl_enter();                    /* trap_return lets it go */
     sti();
     int64_t r;
-    bool tr = traced(t);
+    bool tr = traced(t) && !(syscall_trace_quiet && (nr == SYS_clock_gettime || nr == SYS_getpid || nr == SYS_gettid));
     if (tr && trace_only[0])
         printk("[%d %s] %s(%#lx, %#lx, %#lx, %#lx) ...\n", t->tid, t->name, syscall_name(nr),
                f->rdi, f->rsi, f->rdx, f->r10);
@@ -138,7 +139,7 @@ void syscall_dispatch(struct trap_frame *f)
     if (t->rr) r = rr_syscall_exit(f, r);
 done:
     f->rax = (uint64_t)r;
-    if (tr || traced(t)) trace(t, nr, f, r);     /* execve renames the task */
+    if (tr || (nr == SYS_execve && traced(t))) trace(t, nr, f, r);     /* execve renames the task */
     /* A debugger single-stepping over SYSCALL: the step ends here, not one
      * instruction later (the trap flag only acts after the return). */
     if ((f->rflags & RFLAGS_TF) && t->group && t->group->ptraced && nr != SYS_rt_sigreturn)

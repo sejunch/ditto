@@ -52,6 +52,7 @@ static int patharg_get(struct patharg *pa, int dirfd, const char *upath, bool al
     pa->base = NULL;
     pa->path = user_path_alloc(upath, allow_empty);
     if (IS_ERR_VALUE(pa->path)) { int r = (int)PTR_ERR(pa->path); pa->path = NULL; return r; }
+    if (allow_empty && !pa->path[0]) return 0;     /* AT_EMPTY_PATH: dirfd is the file itself, of any kind */
     int r = dirfd_base(dirfd, pa->path, &pa->base);
     if (r) { kfree(pa->path); pa->path = NULL; }
     return r;

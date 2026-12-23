@@ -1,0 +1,29 @@
+#!/bin/sh
+# claude [인자...]: Claude Code를 실행합니다.
+# Claude Code는 Ditto에 들어 있지 않고(Anthropic의 프로그램입니다), 처음 부를 때 묻고 나서
+# Anthropic의 공식 설치 스크립트(https://claude.ai/install.sh)로 리눅스 프로그램 디스크의
+# /root/.local/bin에 받아 깝니다. 그다음부터는 그것을 리눅스 프로그램으로 돌립니다.
+R=$(sh /lib/ditto/linux-disk)
+if [ -z "$R" ]; then
+    echo "claude: 리눅스 프로그램 파일을 찾지 못했습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
+    exit 1
+fi
+sh /lib/ditto/linux-enter "$R"
+ENV="PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=${TERM:-xterm-256color}"
+BIN=/root/.local/bin/claude
+if [ ! -x "$R$BIN" ]; then
+    printf "Claude Code가 아직 없습니다. Anthropic의 공식 설치 스크립트로 받아 깔까요? [Y/n] "
+    read a
+    case "$a" in n*|N*|아*) exit 1 ;; esac
+    if ! chroot "$R" /usr/bin/env -i $ENV sh -c 'command -v curl' >/dev/null 2>&1; then
+        pkg install curl ca-certificates || exit 1
+    fi
+    chroot "$R" /usr/bin/env -i $ENV bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || {
+        echo "claude: 설치하지 못했습니다. 인터넷 연결을 확인하세요." >&2
+        exit 1
+    }
+fi
+# 지금 폴더가 리눅스 쪽에도 있으면 거기서 시작합니다.
+DIR=$(pwd)
+[ -d "$R$DIR" ] || DIR=/root
+exec chroot "$R" /usr/bin/env -i $ENV sh -c 'cd "$1" && shift && exec "$@"' sh "$DIR" "$BIN" "$@"

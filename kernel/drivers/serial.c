@@ -246,7 +246,13 @@ static size_t uart_write_room(struct tty *t)
 static size_t uart_chars_in_buffer(struct tty *t)
 {
     struct uart *u = t->driver_data;
+    /* Sending goes on from here too, so a wait for the output to drain
+     * (tcdrain, TCSETSW) ends even when the transmitter's interrupt does
+     * not come. */
+    uint64_t f = spin_lock_irqsave(&u->lock);
+    tx_fill(u);
     size_t n = u->tx_head - u->tx_tail;
+    spin_unlock_irqrestore(&u->lock, f);
     if (!(inb(u->port + UART_LSR) & LSR_TX_IDLE)) n++;
     return n;
 }

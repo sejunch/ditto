@@ -397,6 +397,7 @@ const char *syscall_name(uint64_t nr);
 
 /* Per-process system-call tracing (the `trace` command). */
 extern bool syscall_trace_all;
+extern bool syscall_trace_quiet;
 /* Boot option strace=a,b: trace only programs with these names, and show
  * each call as it starts too, so a call that never returns is seen. */
 void syscall_trace_only(const char *names);

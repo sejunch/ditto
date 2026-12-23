@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mkrootfs: an ext4 disk image holding a small Ubuntu, taken from this machine.
 
-    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR]
+    python3 tools/mkrootfs.py OUT.img [SIZE_MB] [--with-gcc] [--with-x] [--firefox=TAR] [--node=DIR]
 
 The build host's own Debian or Ubuntu packages are copied, file by file
 (as `dpkg -L` lists them, without manuals and translations), together
@@ -23,6 +23,10 @@ them through its Linux system call layer after
 download.mozilla.org gives it) into /opt/firefox, links /usr/bin/firefox
 to it, and copies the libraries it loads (GTK, X, ALSA, D-Bus...) from
 the host like any other program.
+
+--node=DIR copies a Node.js folder (bin/node, lib/node_modules with the
+npm packages installed in it) into /opt/node and links its programs from
+/usr/bin.
 
 The image is for testing and trying Ditto; it is not part of Ditto and
 is not distributed with it (the packages keep their own licences, which
@@ -374,6 +378,19 @@ def main():
             os.symlink("/opt/firefox/firefox", st.dest("/usr/bin/firefox"))
             for dp, _, fs in os.walk(ffdir):
                 todo += [os.path.join(dp, f) for f in fs if is_elf(os.path.join(dp, f))]
+        # Node.js, as nodejs.org builds it (a folder with bin/node and
+        # lib/node_modules), in /opt/node, with whatever npm packages it holds.
+        nd = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--node=")), None)
+        if nd:
+            if not os.path.isfile(os.path.join(nd, "bin", "node")):
+                raise SystemExit("mkrootfs: %s has no bin/node" % nd)
+            os.makedirs(st.dest("/opt"), exist_ok=True)
+            shutil.copytree(nd, st.dest("/opt/node"), symlinks=True)
+            for b in os.listdir(st.dest("/opt/node/bin")):
+                link = st.dest("/usr/bin/" + b)
+                if not os.path.lexists(link):
+                    os.symlink("/opt/node/bin/" + b, link)
+            todo.append(os.path.join(nd, "bin", "node"))
         # Every shared library a program or library here loads.
         todo += [p for p in list(st.copied) if os.path.isfile(p) and is_elf(p)]
         seen = set()
