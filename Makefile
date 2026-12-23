@@ -71,7 +71,7 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
-TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -299,9 +299,9 @@ check-dld: $(DLD_HOST)
 	@sh tools/dldtest.sh $(DLD_HOST)
 
 # das against GNU as, byte for byte: hand-written cases, then gcc's output
-# for every C file of Ditto at three optimisation levels (tools/dastest.py).
-check-das: $(DAS_HOST)
-	@python3 tools/dastest.py $(DAS_HOST) --cflags "-fno-asynchronous-unwind-tables -ffreestanding \
+# for every C file of Ditto at three optimisation levels (tools/dastest.c).
+check-das: $(DAS_HOST) $(TOOLS_DIR)/dastest
+	@$(TOOLS_DIR)/dastest $(DAS_HOST) --cflags "-fno-asynchronous-unwind-tables -ffreestanding \
 	    -Ikernel/include -Iuser/lib -Ikernel/include/uapi" user/tc/tests/*.s \
 	    $(sort $(wildcard kernel/*/*.c kernel/*/*/*.c user/*/*.c user/tc/tests/dld/*.c))
 
