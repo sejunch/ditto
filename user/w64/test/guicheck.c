@@ -627,6 +627,38 @@ static void ansi_checks(void)
     DestroyWindow(h);
 }
 
+/* a window that draws its own frame: WM_NCCALCSIZE gives it the whole
+ * window as its client area, and WM_WINDOWPOSCHANGED brings WM_SIZE
+ * through DefWindowProc */
+static int frame_poschanged, frame_size_w;
+static LRESULT WINAPI frame_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x0083 /* WM_NCCALCSIZE */ && wp) return 0;     /* no frame */
+    if (msg == 0x0047 /* WM_WINDOWPOSCHANGED */) frame_poschanged++;
+    if (msg == WM_SIZE) frame_size_w = (int)(lp & 0xffff);
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void frame_checks(void)
+{
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = frame_proc;
+    wc.lpszClassName = L"DittoFrame";
+    check(RegisterClassExW(&wc) != 0, "RegisterClassExW (테두리를 스스로 그리는 창)");
+    HWND h = CreateWindowExW(0, L"DittoFrame", L"frame", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
+    RECT cr;
+    GetClientRect(h, &cr);
+    check(h && cr.right == 300 && cr.bottom == 200, "WM_NCCALCSIZE가 0을 돌려주면 창 전체가 클라이언트 영역");
+    frame_poschanged = 0;
+    SetWindowPos(h, NULL, 0, 0, 340, 220, SWP_NOMOVE | SWP_NOZORDER);
+    GetClientRect(h, &cr);
+    check(frame_poschanged == 1 && frame_size_w == 340 && cr.right == 340 && cr.bottom == 220,
+          "SetWindowPos: WM_WINDOWPOSCHANGED, 그리고 DefWindowProc가 보내는 WM_SIZE");
+    DestroyWindow(h);
+}
+
 void start(void)
 {
     out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -635,6 +667,7 @@ void start(void)
     input_checks();
     memory_dc_checks();
     ansi_checks();
+    frame_checks();
     msgbox_checks();
     end_checks();
     put("  guicheck: 검사 ");

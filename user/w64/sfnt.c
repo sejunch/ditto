@@ -7,8 +7,8 @@
  * the tables (names from 'name', weight, width and slope from 'OS/2',
  * metrics from 'head', 'hhea', 'OS/2' and 'post', character to glyph
  * from 'cmap' formats 4 and 12, advances from 'hmtx' and 'vmtx') and
- * the outlines of 'glyf' glyphs, composite ones included.  Fonts whose
- * outlines are in 'CFF ' are listed and measured but draw nothing.
+ * the outlines of 'glyf' glyphs, composite ones included.  The outlines of
+ * 'CFF ' fonts (Type 2 charstrings, CID-keyed ones included) are read too.
  *
  * Outlines are drawn by summing, for each edge, the area it covers in
  * each pixel it crosses (as font-rs does), then a running sum along each
@@ -44,6 +44,8 @@ int sfnt_is_cff(const struct sfnt *f)
 {
     return f->cff;
 }
+
+static void cff_init(struct sfnt *f);
 
 /* the table directory of face `index` */
 int sfnt_open(struct sfnt *f, const uint8_t *d, size_t n, int index)
@@ -88,6 +90,7 @@ int sfnt_open(struct sfnt *f, const uint8_t *d, size_t n, int index)
     f->hmtx = sfnt_table(f, SFNT_TAG('h', 'm', 't', 'x'), &f->hmtx_len);
     f->vmtx = sfnt_table(f, SFNT_TAG('v', 'm', 't', 'x'), &f->vmtx_len);
     f->os2 = sfnt_table(f, SFNT_TAG('O', 'S', '/', '2'), &f->os2_len);
+    if (f->cff) cff_init(f);
     /* the best character map: full Unicode, then the BMP, then symbols */
     uint32_t cl;
     const uint8_t *cmap = sfnt_table(f, SFNT_TAG('c', 'm', 'a', 'p'), &cl);
@@ -223,8 +226,11 @@ static const uint8_t *glyph_data(const struct sfnt *f, uint16_t g, uint32_t *len
     return f->glyf + a;
 }
 
+static int cff_box(const struct sfnt *f, uint16_t g, int *xmin, int *ymin, int *xmax, int *ymax);
+
 int sfnt_glyph_box(const struct sfnt *f, uint16_t g, int *xmin, int *ymin, int *xmax, int *ymax)
 {
+    if (f->cff) return cff_box(f, g, xmin, ymin, xmax, ymax);
     uint32_t len;
     const uint8_t *p = glyph_data(f, g, &len);
     if (!p) {
@@ -244,6 +250,545 @@ int sfnt_glyph_box(const struct sfnt *f, uint16_t g, int *xmin, int *ymin, int *
 struct xf {
     float a, b, c, d, e, f;
 };
+
+/* ---- CFF outlines (the Compact Font Format, Adobe TN 5176, and Type 2
+ * charstrings, TN 5177) ---- */
+
+/* an INDEX at off: how many objects, and where object i lies */
+static int idx_count(const struct sfnt *f, uint32_t off)
+{
+    if (!off || off + 2 > f->cff_len) return 0;
+    return u16(f->cffd + off);
+}
+
+static uint32_t idx_offset(const uint8_t *p, int size)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < size; i++) v = v << 8 | p[i];
+    return v;
+}
+
+static const uint8_t *idx_get(const struct sfnt *f, uint32_t off, int i, uint32_t *len)
+{
+    int n = idx_count(f, off);
+    if (i < 0 || i >= n || off + 3 > f->cff_len) return NULL;
+    int size = f->cffd[off + 2];
+    if (size < 1 || size > 4) return NULL;
+    uint32_t table = off + 3, data = table + (uint32_t)(n + 1) * size - 1;
+    if (table + (uint32_t)(n + 1) * size > f->cff_len) return NULL;
+    uint32_t a = idx_offset(f->cffd + table + (uint32_t)i * size, size);
+    uint32_t b = idx_offset(f->cffd + table + (uint32_t)(i + 1) * size, size);
+    if (b < a || (uint64_t)data + b > f->cff_len) return NULL;
+    *len = b - a;
+    return f->cffd + data + a;
+}
+
+/* the offset just after an INDEX */
+static uint32_t idx_end(const struct sfnt *f, uint32_t off)
+{
+    int n = idx_count(f, off);
+    if (!n) return off + 2;
+    if (off + 3 > f->cff_len) return f->cff_len;
+    int size = f->cffd[off + 2];
+    if (size < 1 || size > 4 || off + 3 + (uint32_t)(n + 1) * size > f->cff_len) return f->cff_len;
+    uint32_t last = idx_offset(f->cffd + off + 3 + (uint32_t)n * size, size);
+    return off + 3 + (uint32_t)(n + 1) * size - 1 + last;
+}
+
+/* the operands of operator op in a DICT (two-byte operators as 1200 + b1);
+ * how many there were, or -1 when op isn't there */
+static int dict_find(const uint8_t *p, uint32_t len, int op, double *vals, int max)
+{
+    double st[48];
+    int n = 0;
+    const uint8_t *e = p + len;
+    while (p < e) {
+        int b = *p++;
+        if (b <= 21) {
+            int o = b;
+            if (b == 12) {
+                if (p >= e) break;
+                o = 1200 + *p++;
+            }
+            if (o == op) {
+                for (int i = 0; i < n && i < max; i++) vals[i] = st[i];
+                return n;
+            }
+            n = 0;
+        } else if (b == 28 || b == 29 || b == 30 || (b >= 32 && b <= 254)) {
+            double v = 0;
+            if (b == 28) {
+                if (e - p < 2) break;
+                v = (int16_t)u16(p);
+                p += 2;
+            } else if (b == 29) {
+                if (e - p < 4) break;
+                v = (int32_t)u32(p);
+                p += 4;
+            } else if (b == 30) {
+                /* a real number, in nibbles: read, not needed exactly */
+                char buf[64];
+                int k = 0, done = 0;
+                while (p < e && !done) {
+                    int byte = *p++;
+                    for (int h = 0; h < 2 && !done; h++) {
+                        int nb = h ? byte & 15 : byte >> 4;
+                        if (nb <= 9 && k < 60) buf[k++] = (char)('0' + nb);
+                        else if (nb == 0xa && k < 60) buf[k++] = '.';
+                        else if (nb == 0xb && k < 60) buf[k++] = 'E';
+                        else if (nb == 0xc && k < 59) buf[k++] = 'E', buf[k++] = '-';
+                        else if (nb == 0xe && k < 60) buf[k++] = '-';
+                        else if (nb == 0xf) done = 1;
+                    }
+                }
+                buf[k] = 0;
+                v = strtod(buf, NULL);
+            } else if (b <= 246) {
+                v = b - 139;
+            } else if (b <= 250) {
+                if (p >= e) break;
+                v = (b - 247) * 256 + *p++ + 108;
+            } else {
+                if (p >= e) break;
+                v = -(b - 251) * 256 - *p++ - 108;
+            }
+            if (n < 48) st[n++] = v;
+        } else {
+            break;
+        }
+    }
+    return -1;
+}
+
+/* the local subroutines of a Private DICT given as (size, offset) */
+static uint32_t private_subrs(const struct sfnt *f, const uint8_t *dict, uint32_t len)
+{
+    double v[2];
+    if (dict_find(dict, len, 18, v, 2) != 2) return 0;
+    uint32_t size = (uint32_t)v[0], off = (uint32_t)v[1];
+    if (off >= f->cff_len || size > f->cff_len - off) return 0;
+    double s[1];
+    if (dict_find(f->cffd + off, size, 19, s, 1) != 1) return 0;
+    uint32_t subrs = off + (uint32_t)s[0];
+    return subrs < f->cff_len ? subrs : 0;
+}
+
+static void cff_init(struct sfnt *f)
+{
+    f->cffd = sfnt_table(f, SFNT_TAG('C', 'F', 'F', ' '), &f->cff_len);
+    if (!f->cffd || f->cff_len < 4 || f->cffd[0] != 1) {
+        f->cffd = NULL;
+        return;
+    }
+    uint32_t names = f->cffd[2];
+    uint32_t top = idx_end(f, names);
+    uint32_t strings = idx_end(f, top);
+    f->gsubr_off = idx_end(f, strings);
+    if (f->gsubr_off + 2 > f->cff_len) f->gsubr_off = 0;
+    uint32_t tl;
+    const uint8_t *td = idx_get(f, top, 0, &tl);
+    double v[2];
+    if (!td || dict_find(td, tl, 17, v, 1) != 1) {
+        f->cffd = NULL;
+        return;
+    }
+    f->cs_off = (uint32_t)v[0];
+    if (dict_find(td, tl, 1206, v, 1) == 1 && v[0] != 2) {     /* CharstringType 1 isn't read */
+        f->cffd = NULL;
+        return;
+    }
+    f->lsubr_off = private_subrs(f, td, tl);
+    if (dict_find(td, tl, 1236, v, 1) == 1) f->fdarray_off = (uint32_t)v[0];
+    if (dict_find(td, tl, 1237, v, 1) == 1) f->fdselect_off = (uint32_t)v[0];
+}
+
+/* the local subroutines glyph g calls: a CID font's are its FD's */
+static uint32_t glyph_subrs(const struct sfnt *f, uint16_t g)
+{
+    if (!f->fdarray_off || !f->fdselect_off || f->fdselect_off >= f->cff_len) return f->lsubr_off;
+    const uint8_t *p = f->cffd + f->fdselect_off, *e = f->cffd + f->cff_len;
+    int fd = -1;
+    if (p[0] == 0) {
+        if (p + 1 + g < e) fd = p[1 + g];
+    } else if (p[0] == 3 && e - p >= 3) {
+        int n = u16(p + 1);
+        const uint8_t *r = p + 3;
+        for (int i = 0; i < n && r + 5 <= e; i++, r += 3)
+            if (g >= u16(r) && g < u16(r + 3)) {
+                fd = r[2];
+                break;
+            }
+    }
+    if (fd < 0) return 0;
+    uint32_t dl;
+    const uint8_t *d = idx_get(f, f->fdarray_off, fd, &dl);
+    return d ? private_subrs(f, d, dl) : 0;
+}
+
+static int subr_bias(int n)
+{
+    return n < 1240 ? 107 : n < 33900 ? 1131 : 32768;
+}
+
+struct cs {
+    const struct sfnt *f;
+    const struct xf *t;
+    const struct sfnt_sink *s;
+    uint32_t lsubrs;
+    float st[48];
+    int sp;
+    float x, y;
+    int nhints, open, width_done, ended;
+};
+
+static void cs_point(const struct cs *c, float x, float y, float *ox, float *oy)
+{
+    *ox = c->t->a * x + c->t->c * y + c->t->e;
+    *oy = c->t->b * x + c->t->d * y + c->t->f;
+}
+
+static void cs_move(struct cs *c, float dx, float dy)
+{
+    if (c->open) c->s->close(c->s->ctx);
+    c->x += dx;
+    c->y += dy;
+    float px, py;
+    cs_point(c, c->x, c->y, &px, &py);
+    c->s->move(c->s->ctx, px, py);
+    c->open = 1;
+}
+
+static void cs_line(struct cs *c, float dx, float dy)
+{
+    c->x += dx;
+    c->y += dy;
+    float px, py;
+    cs_point(c, c->x, c->y, &px, &py);
+    c->s->line(c->s->ctx, px, py);
+}
+
+static void cs_curve(struct cs *c, float dx1, float dy1, float dx2, float dy2, float dx3, float dy3)
+{
+    float x1 = c->x + dx1, y1 = c->y + dy1;
+    float x2 = x1 + dx2, y2 = y1 + dy2;
+    c->x = x2 + dx3;
+    c->y = y2 + dy3;
+    float p[6];
+    cs_point(c, x1, y1, &p[0], &p[1]);
+    cs_point(c, x2, y2, &p[2], &p[3]);
+    cs_point(c, c->x, c->y, &p[4], &p[5]);
+    if (c->s->cubic) {
+        c->s->cubic(c->s->ctx, p[0], p[1], p[2], p[3], p[4], p[5]);
+    } else {
+        /* the curve as straight pieces, for a sink that takes none */
+        float sx, sy;
+        cs_point(c, x1 - dx1, y1 - dy1, &sx, &sy);
+        for (int i = 1; i <= 8; i++) {
+            float t = i / 8.0f, u = 1 - t;
+            float qx = u * u * u * sx + 3 * u * u * t * p[0] + 3 * u * t * t * p[2] + t * t * t * p[4];
+            float qy = u * u * u * sy + 3 * u * u * t * p[1] + 3 * u * t * t * p[3] + t * t * t * p[5];
+            c->s->line(c->s->ctx, qx, qy);
+        }
+    }
+}
+
+/* the width before the first stack-clearing operator, when there is one:
+ * an operator that takes an even count of operands has it when the count
+ * is odd (odd_width), one that takes an odd count when it is even */
+static int cs_args(struct cs *c, int odd_width)
+{
+    int base = 0;
+    if (!c->width_done) {
+        if ((c->sp & 1) == odd_width) base = 1;
+        c->width_done = 1;
+    }
+    return base;
+}
+
+static int cs_run(struct cs *c, const uint8_t *p, uint32_t len, int depth)
+{
+    if (depth > 10) return -1;
+    const uint8_t *e = p + len;
+    while (p < e && !c->ended) {
+        int b = *p++;
+        if (b >= 32 || b == 28 || b == 255) {
+            float v;
+            if (b == 28) {
+                if (e - p < 2) return -1;
+                v = (int16_t)u16(p);
+                p += 2;
+            } else if (b == 255) {
+                if (e - p < 4) return -1;
+                v = (int32_t)u32(p) / 65536.0f;
+                p += 4;
+            } else if (b <= 246) {
+                v = (float)(b - 139);
+            } else if (b <= 250) {
+                if (p >= e) return -1;
+                v = (float)((b - 247) * 256 + *p++ + 108);
+            } else {
+                if (p >= e) return -1;
+                v = (float)(-(b - 251) * 256 - *p++ - 108);
+            }
+            if (c->sp >= 48) return -1;
+            c->st[c->sp++] = v;
+            continue;
+        }
+        float *a = c->st;
+        int n = c->sp, i;
+        switch (b) {
+        case 1:                 /* hstem */
+        case 3:                 /* vstem */
+        case 18:                /* hstemhm */
+        case 23:                /* vstemhm */
+            i = cs_args(c, 1);
+            c->nhints += (n - i) / 2;
+            c->sp = 0;
+            break;
+        case 19:                /* hintmask */
+        case 20:                /* cntrmask */
+            i = cs_args(c, 1);
+            c->nhints += (n - i) / 2;
+            p += (c->nhints + 7) / 8;
+            c->sp = 0;
+            break;
+        case 21:                /* rmoveto */
+            i = cs_args(c, 1);
+            if (n - i >= 2) cs_move(c, a[i], a[i + 1]);
+            c->sp = 0;
+            break;
+        case 22:                /* hmoveto */
+            i = cs_args(c, 0);
+            if (n - i >= 1) cs_move(c, a[i], 0);
+            c->sp = 0;
+            break;
+        case 4:                 /* vmoveto */
+            i = cs_args(c, 0);
+            if (n - i >= 1) cs_move(c, 0, a[i]);
+            c->sp = 0;
+            break;
+        case 5:                 /* rlineto */
+            for (i = 0; i + 1 < n; i += 2) cs_line(c, a[i], a[i + 1]);
+            c->sp = 0;
+            break;
+        case 6:                 /* hlineto */
+        case 7:                 /* vlineto */
+            for (i = 0; i < n; i++) {
+                if ((i & 1) == (b == 7)) cs_line(c, a[i], 0);
+                else cs_line(c, 0, a[i]);
+            }
+            c->sp = 0;
+            break;
+        case 8:                 /* rrcurveto */
+            for (i = 0; i + 5 < n; i += 6) cs_curve(c, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5]);
+            c->sp = 0;
+            break;
+        case 24:                /* rcurveline */
+            for (i = 0; i + 5 < n - 2; i += 6) cs_curve(c, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5]);
+            if (i + 1 < n) cs_line(c, a[i], a[i + 1]);
+            c->sp = 0;
+            break;
+        case 25:                /* rlinecurve */
+            for (i = 0; i + 1 < n - 6; i += 2) cs_line(c, a[i], a[i + 1]);
+            if (i + 5 < n) cs_curve(c, a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5]);
+            c->sp = 0;
+            break;
+        case 26:                /* vvcurveto */
+            i = 0;
+            {
+                float dx1 = 0;
+                if (n & 1) dx1 = a[i++];
+                for (; i + 3 < n; i += 4) {
+                    cs_curve(c, dx1, a[i], a[i + 1], a[i + 2], 0, a[i + 3]);
+                    dx1 = 0;
+                }
+            }
+            c->sp = 0;
+            break;
+        case 27:                /* hhcurveto */
+            i = 0;
+            {
+                float dy1 = 0;
+                if (n & 1) dy1 = a[i++];
+                for (; i + 3 < n; i += 4) {
+                    cs_curve(c, a[i], dy1, a[i + 1], a[i + 2], a[i + 3], 0);
+                    dy1 = 0;
+                }
+            }
+            c->sp = 0;
+            break;
+        case 30:                /* vhcurveto */
+        case 31:                /* hvcurveto */
+        {
+            int h = b == 31;
+            for (i = 0; i + 3 < n; i += 4) {
+                float last = n - i == 5 ? a[i + 4] : 0;
+                if (h) cs_curve(c, a[i], 0, a[i + 1], a[i + 2], last, a[i + 3]);
+                else cs_curve(c, 0, a[i], a[i + 1], a[i + 2], a[i + 3], last);
+                h = !h;
+            }
+            c->sp = 0;
+            break;
+        }
+        case 10:                /* callsubr */
+        case 29:                /* callgsubr */
+        {
+            if (!n) return -1;
+            uint32_t base = b == 10 ? c->lsubrs : c->f->gsubr_off;
+            int k = (int)a[--c->sp] + subr_bias(idx_count(c->f, base));
+            uint32_t sl;
+            const uint8_t *sp = idx_get(c->f, base, k, &sl);
+            if (!sp || cs_run(c, sp, sl, depth + 1) < 0) return -1;
+            break;
+        }
+        case 11:                /* return */
+            return 0;
+        case 14:                /* endchar */
+            cs_args(c, 1);
+            if (c->open) c->s->close(c->s->ctx);
+            c->open = 0;
+            c->ended = 1;
+            c->sp = 0;
+            return 0;
+        case 12: {
+            if (p >= e) return -1;
+            int x = *p++;
+            switch (x) {
+            case 35:            /* flex */
+                if (n >= 12) {
+                    cs_curve(c, a[0], a[1], a[2], a[3], a[4], a[5]);
+                    cs_curve(c, a[6], a[7], a[8], a[9], a[10], a[11]);
+                }
+                break;
+            case 34:            /* hflex */
+                if (n >= 7) {
+                    cs_curve(c, a[0], 0, a[1], a[2], a[3], 0);
+                    cs_curve(c, a[4], 0, a[5], -a[2], a[6], 0);
+                }
+                break;
+            case 36:            /* hflex1 */
+                if (n >= 9) {
+                    cs_curve(c, a[0], a[1], a[2], a[3], a[4], 0);
+                    cs_curve(c, a[5], 0, a[6], a[7], a[8], -(a[1] + a[3] + a[7]));
+                }
+                break;
+            case 37:            /* flex1 */
+                if (n >= 11) {
+                    float dx = a[0] + a[2] + a[4] + a[6] + a[8], dy = a[1] + a[3] + a[5] + a[7] + a[9];
+                    cs_curve(c, a[0], a[1], a[2], a[3], a[4], a[5]);
+                    if (fabsf(dx) > fabsf(dy)) cs_curve(c, a[6], a[7], a[8], a[9], a[10], -dy);
+                    else cs_curve(c, a[6], a[7], a[8], a[9], -dx, a[10]);
+                }
+                break;
+            case 9:             /* abs */
+                if (n) a[n - 1] = fabsf(a[n - 1]);
+                continue;
+            case 10:            /* add */
+            case 11:            /* sub */
+            case 12:            /* div */
+            case 24:            /* mul */
+                if (n >= 2) {
+                    float r = x == 10 ? a[n - 2] + a[n - 1] : x == 11 ? a[n - 2] - a[n - 1]
+                            : x == 24 ? a[n - 2] * a[n - 1] : (a[n - 1] ? a[n - 2] / a[n - 1] : 0);
+                    a[n - 2] = r;
+                    c->sp--;
+                }
+                continue;
+            case 14:            /* neg */
+                if (n) a[n - 1] = -a[n - 1];
+                continue;
+            case 18:            /* drop */
+                if (n) c->sp--;
+                continue;
+            case 27:            /* dup */
+                if (n && n < 48) a[c->sp++] = a[n - 1];
+                continue;
+            case 28:            /* exch */
+                if (n >= 2) {
+                    float t = a[n - 1];
+                    a[n - 1] = a[n - 2];
+                    a[n - 2] = t;
+                }
+                continue;
+            default:            /* the rest (storage, conditions, random) aren't drawn */
+                break;
+            }
+            c->sp = 0;
+            break;
+        }
+        default:
+            c->sp = 0;
+            break;
+        }
+    }
+    return 0;
+}
+
+static int cff_outline(const struct sfnt *f, uint16_t g, const struct xf *t, const struct sfnt_sink *s)
+{
+    uint32_t len;
+    const uint8_t *p = f->cffd ? idx_get(f, f->cs_off, g, &len) : NULL;
+    if (!p) return 0;
+    struct cs c;
+    memset(&c, 0, sizeof c);
+    c.f = f;
+    c.t = t;
+    c.s = s;
+    c.lsubrs = glyph_subrs(f, g);
+    int r = cs_run(&c, p, len, 0);
+    if (c.open) s->close(s->ctx);
+    return r;
+}
+
+/* a CFF glyph's box: its outline's points, control points included */
+struct bbox {
+    float x0, y0, x1, y1;
+    int any;
+};
+
+static void bb_add(void *ctx, float x, float y)
+{
+    struct bbox *b = ctx;
+    if (!b->any || x < b->x0) b->x0 = x;
+    if (!b->any || y < b->y0) b->y0 = y;
+    if (!b->any || x > b->x1) b->x1 = x;
+    if (!b->any || y > b->y1) b->y1 = y;
+    b->any = 1;
+}
+
+static void bb_quad(void *ctx, float cx, float cy, float x, float y)
+{
+    bb_add(ctx, cx, cy);
+    bb_add(ctx, x, y);
+}
+
+static void bb_cubic(void *ctx, float ax, float ay, float bx, float by, float x, float y)
+{
+    bb_add(ctx, ax, ay);
+    bb_add(ctx, bx, by);
+    bb_add(ctx, x, y);
+}
+
+static void bb_close(void *ctx)
+{
+}
+
+static int cff_box(const struct sfnt *f, uint16_t g, int *xmin, int *ymin, int *xmax, int *ymax)
+{
+    struct bbox b = {0};
+    struct sfnt_sink s = {&b, bb_add, bb_add, bb_quad, bb_close, bb_cubic};
+    struct xf t = {1, 0, 0, 1, 0, 0};
+    cff_outline(f, g, &t, &s);
+    if (!b.any) {
+        *xmin = *ymin = *xmax = *ymax = 0;
+        return 0;
+    }
+    *xmin = (int)floorf(b.x0);
+    *ymin = (int)floorf(b.y0);
+    *xmax = (int)ceilf(b.x1);
+    *ymax = (int)ceilf(b.y1);
+    return 1;
+}
 
 static void emit_contour(const float *xs, const float *ys, const uint8_t *on, int n, const struct sfnt_sink *s)
 {
@@ -297,6 +842,7 @@ static void emit_contour(const float *xs, const float *ys, const uint8_t *on, in
 
 static int outline(const struct sfnt *f, uint16_t g, const struct xf *t, const struct sfnt_sink *s, int depth)
 {
+    if (f->cff) return cff_outline(f, g, t, s);
     uint32_t len;
     const uint8_t *p = glyph_data(f, g, &len);
     if (!p) return 0;
@@ -530,6 +1076,23 @@ static void r_quad(void *c, float cx, float cy, float x, float y)
     }
 }
 
+/* a cubic curve as straight pieces, as many as its bend needs */
+static void r_cubic(void *c, float ax, float ay, float bx, float by, float x, float y)
+{
+    struct pen *p = c;
+    float x0 = p->x, y0 = p->y;
+    float d1x = x0 - 2 * ax + bx, d1y = y0 - 2 * ay + by, d2x = ax - 2 * bx + x, d2y = ay - 2 * by + y;
+    float dd = sqrtf(fmaxf(d1x * d1x + d1y * d1y, d2x * d2x + d2y * d2y));
+    int n = 1 + (int)sqrtf(dd * 6);
+    if (n > 48) n = 48;
+    for (int i = 1; i <= n; i++) {
+        float t = (float)i / n, u = 1 - t;
+        float nx = u * u * u * x0 + 3 * u * u * t * ax + 3 * u * t * t * bx + t * t * t * x;
+        float ny = u * u * u * y0 + 3 * u * u * t * ay + 3 * u * t * t * by + t * t * t * y;
+        r_line(c, nx, ny);
+    }
+}
+
 static void r_close(void *c)
 {
     struct pen *p = c;
@@ -544,7 +1107,7 @@ int sfnt_draw(const struct sfnt *f, uint16_t g, float scale, float ox, float oy,
     struct raster r = {calloc((size_t)(w + 2) * ((size_t)h + 1), sizeof(float)), w, h};
     if (!r.acc) return -1;
     struct pen p = {&r, 0, 0, 0, 0};
-    struct sfnt_sink s = {&p, r_move, r_line, r_quad, r_close};
+    struct sfnt_sink s = {&p, r_move, r_line, r_quad, r_close, r_cubic};
     int rc = sfnt_outline(f, g, scale, ox, oy, 1, &s);
     for (int y = 0; y < h; y++) {
         float a = 0;

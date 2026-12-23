@@ -17,7 +17,7 @@ struct sfnt {
     size_t size;
     const uint8_t *dir;                 /* the table directory */
     int ntables;
-    int cff;                            /* outlines in 'CFF ' (not drawn) */
+    int cff;                            /* outlines in 'CFF ' (Type 2 charstrings) */
     unsigned upem;
     int loca_long;
     int xmin, ymin, xmax, ymax;
@@ -27,6 +27,9 @@ struct sfnt {
     const uint8_t *glyf, *loca, *hmtx, *vmtx, *os2, *cmap;
     uint32_t glyf_len, loca_len, hmtx_len, vmtx_len, os2_len, cmap_len;
     int symbol;                         /* the character map is a symbol font's */
+    /* 'CFF ' outlines: the table, and its INDEXes as offsets in it (0: none) */
+    const uint8_t *cffd;
+    uint32_t cff_len, cs_off, gsubr_off, lsubr_off, fdarray_off, fdselect_off;
 };
 
 struct sfnt_metrics {
@@ -41,6 +44,8 @@ struct sfnt_sink {
     void (*line)(void *ctx, float x, float y);
     void (*quad)(void *ctx, float cx, float cy, float x, float y);
     void (*close)(void *ctx);
+    /* a cubic curve (CFF outlines); without it the curve comes as lines */
+    void (*cubic)(void *ctx, float c1x, float c1y, float c2x, float c2y, float x, float y);
 };
 
 int sfnt_face_count(const uint8_t *d, size_t n);

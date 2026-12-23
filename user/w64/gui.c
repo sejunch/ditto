@@ -112,6 +112,10 @@
 #define SWP_NOACTIVATE 0x0010
 #define SWP_SHOWWINDOW 0x0040
 #define SWP_HIDEWINDOW 0x0080
+#define SWP_FRAMECHANGED 0x0020
+#define SWP_NOCLIENTSIZE 0x0800
+#define SWP_NOCLIENTMOVE 0x1000
+#define WM_WINDOWPOSCHANGING 0x0046
 
 #define PM_REMOVE 0x0001
 
@@ -459,6 +463,8 @@ typedef struct wnd {
     int nextra;
     struct queue *q;
     int visible, destroying, created;
+    /* the frame around the client area, as WM_NCCALCSIZE last gave it */
+    int nc_set, ncl, nct, ncr, ncb;
     /* a top-level window's picture: the window system's, or its own */
     dw_window *dw;
     uint32_t *own;
@@ -533,10 +539,23 @@ static void insets(DWORD style, DWORD ex, int menu, int *l, int *t, int *r, int 
     *t = f + ((style & WS_CAPTION) == WS_CAPTION ? CAPTION_H : 0) + (menu ? 20 : 0);
 }
 
+/* a window's frame: what its WM_NCCALCSIZE said, or what its style draws */
+static void win_insets(const wnd *w, int *l, int *t, int *r, int *b)
+{
+    if (w->nc_set) {
+        *l = w->ncl;
+        *t = w->nct;
+        *r = w->ncr;
+        *b = w->ncb;
+    } else {
+        insets(w->style, w->exstyle, 0, l, t, r, b);
+    }
+}
+
 static void set_client(wnd *w)
 {
     int l, t, r, b;
-    insets(w->style, w->exstyle, 0, &l, &t, &r, &b);
+    win_insets(w, &l, &t, &r, &b);
     w->cw = w->w - l - r;
     w->ch = w->ht - t - b;
     if (w->cw < 0) w->cw = 0;
@@ -547,7 +566,7 @@ static void set_client(wnd *w)
 static void client_origin(const wnd *w, int *x, int *y)
 {
     int l, t, r, b;
-    insets(w->style, w->exstyle, 0, &l, &t, &r, &b);
+    win_insets(w, &l, &t, &r, &b);
     *x = w->x + l;
     *y = w->y + t;
 }
@@ -656,7 +675,7 @@ int gui_window_target(HANDLE hwnd, int whole, gsurf *s, int *ox, int *oy, RECT *
     RECT c = { x, y, x + w->cw, y + w->ch };
     if (whole) {
         int l, tt, r, b;
-        insets(w->style, w->exstyle, 0, &l, &tt, &r, &b);
+        win_insets(w, &l, &tt, &r, &b);
         x -= l;
         y -= tt;
         c = (RECT){ x, y, x + w->w, y + w->ht };
@@ -894,6 +913,55 @@ static LRESULT call_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static LRESULT sendm(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp) { return call_proc(hwnd, msg, wp, lp); }
 
+typedef struct {
+    HANDLE hwnd, after;
+    int x, y, cx, cy;
+    UINT flags;
+} WINDOWPOS;
+
+typedef struct {
+    RECT rgrc[3];
+    WINDOWPOS *pos;
+} NCCALCSIZE_PARAMS;
+
+static void invalidate_all(wnd *w, int erase);
+
+/* ask a window for its frame (WM_NCCALCSIZE): a program that draws its
+ * own title bar makes its client area the whole window this way.  The
+ * client area is set from the answer; 1 when its size changed. */
+static int calc_nc(HANDLE hwnd)
+{
+    gui_lock();
+    wnd *w = W(hwnd);
+    if (!w) {
+        gui_unlock();
+        return 0;
+    }
+    RECT r = { w->x, w->y, w->x + w->w, w->y + w->ht };
+    WINDOWPOS pos = { hwnd, NULL, w->x, w->y, w->w, w->ht, 0 };
+    gui_unlock();
+    NCCALCSIZE_PARAMS p = { { r, r, r }, &pos };
+    sendm(hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
+    gui_lock();
+    w = W(hwnd);
+    int changed = 0;
+    if (w) {
+        int old_cw = w->cw, old_ch = w->ch;
+        RECT c = p.rgrc[0];
+        w->ncl = c.left - r.left > 0 ? c.left - r.left : 0;
+        w->nct = c.top - r.top > 0 ? c.top - r.top : 0;
+        w->ncr = r.right - c.right > 0 ? r.right - c.right : 0;
+        w->ncb = r.bottom - c.bottom > 0 ? r.bottom - c.bottom : 0;
+        w->nc_set = 1;
+        set_client(w);
+        changed = w->cw != old_cw || w->ch != old_ch;
+        if (changed && !(w->style & WS_CHILD)) make_picture(w);
+        if (changed) invalidate_all(w, 1);
+    }
+    gui_unlock();
+    return changed;
+}
+
 WINAPI LRESULT user32_SendMessageW(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (hwnd == (HANDLE)0xffff) {
@@ -1128,7 +1196,12 @@ static HANDLE create_window(DWORD ex, const WCHAR *cls_name, const WCHAR *title,
     /* the procedure sees the names as it wants them: call_proc turns
      * these into UTF-8 for an "A" procedure */
     CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, ex };
-    if (!sendm(h, WM_NCCREATE, 0, (LPARAM)&cs) || sendm(h, WM_CREATE, 0, (LPARAM)&cs) == -1) {
+    if (!sendm(h, WM_NCCREATE, 0, (LPARAM)&cs)) {
+        user32_DestroyWindow(h);
+        return NULL;
+    }
+    calc_nc(h);
+    if (sendm(h, WM_CREATE, 0, (LPARAM)&cs) == -1) {
         user32_DestroyWindow(h);
         return NULL;
     }
@@ -1389,7 +1462,11 @@ WINAPI BOOL user32_ShowWindow(HANDLE hwnd, int cmd)
 
 WINAPI BOOL user32_ShowWindowAsync(HANDLE hwnd, int cmd) { return user32_ShowWindow(hwnd, cmd); }
 
-static void move_size(HANDLE hwnd, int x, int y, int cx, int cy, int move, int size)
+/* SetWindowPos's work: WM_WINDOWPOSCHANGING lets the window change the
+ * place, then the frame is asked for again if the size or the frame
+ * changed, and WM_WINDOWPOSCHANGED tells it (DefWindowProc turns that
+ * into WM_SIZE and WM_MOVE) */
+static void move_size(HANDLE hwnd, HANDLE after, int x, int y, int cx, int cy, UINT flags)
 {
     gui_lock();
     wnd *w = W(hwnd);
@@ -1397,39 +1474,73 @@ static void move_size(HANDLE hwnd, int x, int y, int cx, int cy, int move, int s
         gui_unlock();
         return;
     }
-    int old_cw = w->cw, old_ch = w->ch, oldx = w->x, oldy = w->y;
+    WINDOWPOS pos = { hwnd, after, x, y, cx, cy, flags };
+    if (flags & SWP_NOMOVE) {
+        pos.x = w->x;
+        pos.y = w->y;
+    }
+    if (flags & SWP_NOSIZE) {
+        pos.cx = w->w;
+        pos.cy = w->ht;
+    }
+    gui_unlock();
+    sendm(hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&pos);
+    int move = !(pos.flags & SWP_NOMOVE), size = !(pos.flags & SWP_NOSIZE);
+    gui_lock();
+    w = W(hwnd);
+    if (!w) {
+        gui_unlock();
+        return;
+    }
+    int old_cw = w->cw, old_ch = w->ch, oldx = w->x, oldy = w->y, old_w = w->w, old_h = w->ht;
     if (move) {
-        w->x = x;
-        w->y = y;
+        w->x = pos.x;
+        w->y = pos.y;
     }
     if (size) {
-        w->w = cx < 0 ? 0 : cx;
-        w->ht = cy < 0 ? 0 : cy;
+        w->w = pos.cx < 0 ? 0 : pos.cx;
+        w->ht = pos.cy < 0 ? 0 : pos.cy;
         set_client(w);
     }
+    int reframe = (size && (w->w != old_w || w->ht != old_h)) || (flags & SWP_FRAMECHANGED);
+    gui_unlock();
+    if (reframe) calc_nc(hwnd);
+    gui_lock();
+    w = W(hwnd);
+    if (!w) {
+        gui_unlock();
+        return;
+    }
     int resized = w->cw != old_cw || w->ch != old_ch;
+    int moved = w->x != oldx || w->y != oldy;
     if (resized && !(w->style & WS_CHILD)) make_picture(w);
-    if (resized || (move && (w->style & WS_CHILD) && (x != oldx || y != oldy))) {
+    if (resized || (moved && (w->style & WS_CHILD))) {
         invalidate_all(w, 1);
         if ((w->style & WS_CHILD) && W(w->parent)) invalidate_all(W(w->parent), 1);
     }
-    int cw = w->cw, ch = w->ch, nx = w->x, ny = w->y;
+    pos.x = w->x;
+    pos.y = w->y;
+    pos.cx = w->w;
+    pos.cy = w->ht;
     gui_unlock();
-    if (resized) sendm(hwnd, WM_SIZE, 0, (LPARAM)((uint32_t)cw | (uint32_t)ch << 16));
-    if (move && (nx != oldx || ny != oldy)) sendm(hwnd, WM_MOVE, 0, (LPARAM)((uint32_t)(nx & 0xffff) | (uint32_t)(ny & 0xffff) << 16));
+    pos.flags = (pos.flags & ~(SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE)) | (resized ? 0 : SWP_NOCLIENTSIZE) |
+                (moved ? 0 : SWP_NOCLIENTMOVE);
+    if (!resized) pos.flags |= SWP_NOSIZE;
+    if (!moved) pos.flags |= SWP_NOMOVE;
+    if (resized || moved || (flags & SWP_FRAMECHANGED)) sendm(hwnd, WM_WINDOWPOSCHANGED, 0, (LPARAM)&pos);
 }
 
 WINAPI BOOL user32_MoveWindow(HANDLE hwnd, int x, int y, int cx, int cy, BOOL repaint)
 {
     if (!Wset(hwnd)) return FALSE;
-    move_size(hwnd, x, y, cx, cy, 1, 1);
+    move_size(hwnd, NULL, x, y, cx, cy, 0);
     return TRUE;
 }
 
 WINAPI BOOL user32_SetWindowPos(HANDLE hwnd, HANDLE after, int x, int y, int cx, int cy, UINT flags)
 {
     if (!Wset(hwnd)) return FALSE;
-    move_size(hwnd, x, y, cx, cy, !(flags & SWP_NOMOVE), !(flags & SWP_NOSIZE));
+    move_size(hwnd, after, x, y, cx, cy, flags);
     if (flags & SWP_SHOWWINDOW) user32_ShowWindow(hwnd, (flags & SWP_NOACTIVATE) ? SW_SHOWNA : 5);
     if (flags & SWP_HIDEWINDOW) user32_ShowWindow(hwnd, SW_HIDE);
     return TRUE;
@@ -1452,7 +1563,7 @@ static void screen_origin(wnd *w, int *x, int *y)
     int px, py;
     in_picture(w, &px, &py);
     int l, tt, r, b;
-    insets(t->style, t->exstyle, 0, &l, &tt, &r, &b);
+    win_insets(t, &l, &tt, &r, &b);
     *x = t->x + l + px;
     *y = t->y + tt + py;
 }
@@ -1465,7 +1576,7 @@ WINAPI BOOL user32_GetWindowRect(HANDLE hwnd, RECT *r)
         int x, y;
         screen_origin(w, &x, &y);
         int l, t, rr, b;
-        insets(w->style, w->exstyle, 0, &l, &t, &rr, &b);
+        win_insets(w, &l, &t, &rr, &b);
         *r = (RECT){ x - l, y - t, x - l + w->w, y - t + w->ht };
     } else if (hwnd == DESKTOP) {
         *r = (RECT){ 0, 0, screen_w, screen_h };
@@ -2531,7 +2642,7 @@ static void handle_dw(dw_event *ev)
         gui_lock();
         wnd *t = W(top);
         int l, tt, r, b;
-        insets(t->style, t->exstyle, 0, &l, &tt, &r, &b);
+        win_insets(t, &l, &tt, &r, &b);
         t->cw = ev->win->pic.w;
         t->ch = ev->win->pic.h;
         t->w = t->cw + l + r;
@@ -2987,6 +3098,36 @@ WINAPI BOOL user32_InSendMessage(void) { return FALSE; }
 static LRESULT def_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp, int unicode)
 {
     switch (msg) {
+    case WM_NCCALCSIZE: {
+        /* the frame the style draws */
+        RECT *r = wp ? &((NCCALCSIZE_PARAMS *)lp)->rgrc[0] : (RECT *)lp;
+        gui_lock();
+        wnd *w = W(hwnd);
+        if (w && r) {
+            int l, t, rr, b;
+            insets(w->style, w->exstyle, 0, &l, &t, &rr, &b);
+            r->left += l;
+            r->top += t;
+            r->right -= rr;
+            r->bottom -= b;
+            if (r->right < r->left) r->right = r->left;
+            if (r->bottom < r->top) r->bottom = r->top;
+        }
+        gui_unlock();
+        return 0;
+    }
+    case WM_WINDOWPOSCHANGED: {
+        const WINDOWPOS *p = (const WINDOWPOS *)lp;
+        gui_lock();
+        wnd *w = W(hwnd);
+        int cw = w ? w->cw : 0, ch = w ? w->ch : 0;
+        gui_unlock();
+        if (!w || !p) return 0;
+        if (!(p->flags & SWP_NOCLIENTSIZE)) sendm(hwnd, WM_SIZE, 0, (LPARAM)((uint32_t)cw | (uint32_t)ch << 16));
+        if (!(p->flags & SWP_NOCLIENTMOVE))
+            sendm(hwnd, WM_MOVE, 0, (LPARAM)((uint32_t)(p->x & 0xffff) | (uint32_t)(p->y & 0xffff) << 16));
+        return 0;
+    }
     case WM_NCCREATE: {
         const CREATESTRUCTW *cs = (const CREATESTRUCTW *)lp;
         gui_lock();

@@ -982,6 +982,15 @@ static void g_quad(void *c, float cx, float cy, float x, float y)
     g->y = y;
 }
 
+static void g_cubic(void *c, float ax, float ay, float bx, float by, float x, float y)
+{
+    struct geo *g = c;
+    struct point2 b[3] = {{ax, ay}, {bx, by}, {x, y}};
+    ((sink_beziers_fn)VT(g->sink)[7])(g->sink, b, 1);
+    g->x = x;
+    g->y = y;
+}
+
 static void g_close(void *c)
 {
     struct geo *g = c;
@@ -1001,7 +1010,7 @@ static WINAPI HRESULT fc_GetGlyphRunOutline(struct font_face *f, float em, const
     if (!sink) return E_INVALIDARG;
     ((sink_fill_fn)VT(sink)[3])(sink, 1);           /* D2D1_FILL_MODE_WINDING */
     struct geo g = {sink, 0, 0, 0};
-    struct sfnt_sink s = {&g, g_move, g_line, g_quad, g_close};
+    struct sfnt_sink s = {&g, g_move, g_line, g_quad, g_close, g_cubic};
     float scale = em / (float)f->f.upem, x = 0;
     for (uint32_t i = 0; i < n; i++) {
         float a;
