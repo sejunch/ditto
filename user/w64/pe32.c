@@ -275,6 +275,15 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W u32_MessageBoxIndirectW(uint64_t p);
+static uint32_t W reg_open32(uint64_t key, uint64_t sub, uint64_t opt, uint64_t sam, uint64_t out);
+static uint32_t W reg_create32(uint64_t key, uint64_t sub, uint64_t r, uint64_t cls, uint64_t opt, uint64_t sam,
+                               uint64_t sa, uint64_t out, uint64_t disp);
+static uint32_t W reg_denied(void);
+static uint32_t W reg_not_found(void);
+static uint32_t W reg_no_more(void);
+static uint32_t W k32_true0(void);
+static uint32_t W adv_LookupPrivilegeValue(uint64_t sys, uint64_t name, uint64_t luid);
 static uint32_t W s_lstrcatW(uint64_t d, uint64_t a);
 static uint32_t W s_lstrcpyA(uint64_t d, uint64_t a);
 static uint32_t W s_lstrcmpiA(uint64_t a, uint64_t b);
@@ -362,6 +371,40 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetFullPathNameW", "pupp", (void *)k32_GetFullPathNameW32 },
     { "GetFullPathNameA", "pupp", (void *)k32_GetFullPathNameA32 },
     { "SetErrorMode", "u", NULL },
+    { "MessageBoxIndirectW", "p", (void *)u32_MessageBoxIndirectW },
+    { "LoadImageW", "mpuiiu", NULL },
+    { "LoadImageA", "mpuiiu", NULL },
+    { "GetDC", "h", NULL },
+    { "ReleaseDC", "hh", NULL },
+    { "GetDeviceCaps", "hi", NULL },
+    { "CreateFontIndirectW", "p", NULL },
+    { "SelectObject", "hh", NULL },
+    { "DeleteObject", "h", NULL },
+    { "CreateBrushIndirect", "p", NULL },
+    { "SetBkMode", "hi", NULL },
+    { "SetBkColor", "hu", NULL },
+    { "SetTextColor", "hu", NULL },
+    { "GetWindowLongPtrW", "hi", NULL },
+    /* the registry: winrun has none to read or write yet (every key is absent, writes refused) */
+    { "RegOpenKeyExW", "hpuup", (void *)reg_open32 },
+    { "RegOpenKeyExA", "hpuup", (void *)reg_open32 },
+    { "RegCreateKeyExW", "hpuppuspp", (void *)reg_create32 },
+    { "RegCreateKeyExA", "hpuppuspp", (void *)reg_create32 },
+    { "RegSetValueExW", "hpuupu", (void *)reg_denied },
+    { "RegSetValueExA", "hpuupu", (void *)reg_denied },
+    { "RegDeleteValueW", "hp", (void *)reg_not_found },
+    { "RegDeleteKeyW", "hp", (void *)reg_not_found },
+    { "RegEnumKeyW", "hupu", (void *)reg_no_more },
+    { "RegEnumValueW", "hupppppp", (void *)reg_no_more },
+    { "RegQueryValueExW", "hppppp", (void *)reg_not_found },
+    { "RegQueryValueExA", "hppppp", (void *)reg_not_found },
+    { "RegCloseKey", "h", (void *)k32_true0 },
+    { "AdjustTokenPrivileges", "huppp" "p", (void *)k32_true1 },
+    { "LookupPrivilegeValueW", "ppp", (void *)adv_LookupPrivilegeValue },
+    { "SetFileSecurityW", "pup", (void *)k32_true1 },
+    { "OpenProcessToken", "hup", NULL },
+    { "GetTempFileNameW", "ppup", NULL },
+    { "GetTempFileNameA", "ppup", NULL },
     { "lstrcatW", "pp", (void *)s_lstrcatW },
     { "lstrcpyA", "pp", (void *)s_lstrcpyA },
     { "lstrcmpiA", "pp", (void *)s_lstrcmpiA },
@@ -2831,4 +2874,39 @@ static uint32_t W s_CharPrevW(uint64_t start, uint64_t p)
     w--;
     if (w > s0 && *w >= 0xdc00 && *w < 0xe000 && w[-1] >= 0xd800 && w[-1] < 0xdc00) w--;
     return (uint32_t)(uintptr_t)w;
+}
+
+static uint32_t W reg_open32(uint64_t key, uint64_t sub, uint64_t opt, uint64_t sam, uint64_t out)
+{
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
+    return 2;                                           /* ERROR_FILE_NOT_FOUND */
+}
+
+static uint32_t W reg_create32(uint64_t key, uint64_t sub, uint64_t r, uint64_t cls, uint64_t opt, uint64_t sam,
+                               uint64_t sa, uint64_t out, uint64_t disp)
+{
+    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
+    return 5;                                           /* ERROR_ACCESS_DENIED */
+}
+
+static uint32_t W reg_denied(void) { return 5; }
+static uint32_t W reg_not_found(void) { return 2; }
+static uint32_t W reg_no_more(void) { return 259; }    /* ERROR_NO_MORE_ITEMS */
+static uint32_t W k32_true0(void) { return 0; }
+
+static uint32_t W adv_LookupPrivilegeValue(uint64_t sys, uint64_t name, uint64_t luid)
+{
+    if ((uint32_t)luid) memset((void *)(uintptr_t)(uint32_t)luid, 0, 8);
+    return 1;
+}
+
+WINAPI int user32_MessageBoxW(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT type);
+
+/* MSGBOXPARAMSW, 32-bit: cbSize, hwndOwner, hInstance, lpszText, lpszCaption, dwStyle, ... */
+static uint32_t W u32_MessageBoxIndirectW(uint64_t p)
+{
+    const uint32_t *m = (const uint32_t *)(uintptr_t)(uint32_t)p;
+    if (!m) return 0;
+    return (uint32_t)user32_MessageBoxW((HANDLE)(intptr_t)(int32_t)m[1], (const WCHAR *)(uintptr_t)m[3],
+                                        (const WCHAR *)(uintptr_t)m[4], m[5] & 0xfffff);
 }

@@ -2031,3 +2031,279 @@ WINAPI BOOL k32_FlushConsoleInputBuffer(HANDLE h)
     w64_console_input_flush();
     return TRUE;
 }
+
+/* ---- temporary file names, free space, short names, INI files ---- */
+
+#include <sys/statvfs.h>
+
+/* dir\PPPXXXX.tmp; with unique 0 a new, empty file of a free number */
+WINAPI UINT k32_GetTempFileNameW(const WCHAR *dir, const WCHAR *prefix, UINT unique, WCHAR *buf)
+{
+    char *d = w2u(dir, -1), *p = prefix ? w2u(prefix, -1) : strdup("");
+    if (!d || !p) {
+        free(d);
+        free(p);
+        set_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    p[strlen(p) > 3 ? 3 : strlen(p)] = 0;
+    size_t dl = strlen(d);
+    const char *sep = dl && (d[dl - 1] == '\\' || d[dl - 1] == '/') ? "" : "\\";
+    UINT n = unique & 0xffff, start = n ? n : (UINT)((uint32_t)time(NULL) ^ (uint32_t)getpid()) & 0xffff;
+    UINT result = 0;
+    for (UINT k = 0; k < 0x10000; k++) {
+        n = unique ? unique & 0xffff : ((start + k) & 0xffff ? (start + k) & 0xffff : 1);
+        char name[PATH_MAX];
+        snprintf(name, sizeof name, "%s%s%s%X.tmp", d, sep, p, n);
+        if (unique) {
+            result = unique;
+        } else {
+            char *u = win_to_unix(name);
+            int fd = u ? open(u, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644) : -1;
+            int e = errno;
+            free(u);
+            if (fd < 0) {
+                if (e == EEXIST) continue;
+                errno = e;
+                fail_errno();
+                break;
+            }
+            close(fd);
+            result = n;
+        }
+        size_t wl;
+        WCHAR *w = u2w(name, -1, &wl);
+        if (w) {
+            memcpy(buf, w, (wl + 1) * sizeof(WCHAR));
+            free(w);
+        }
+        break;
+    }
+    free(d);
+    free(p);
+    return result;
+}
+
+WINAPI UINT k32_GetTempFileNameA(const char *dir, const char *prefix, UINT unique, char *buf)
+{
+    WCHAR *wd = u2w(dir, -1, NULL), *wp = prefix ? u2w(prefix, -1, NULL) : NULL, wb[PATH_MAX];
+    UINT r = k32_GetTempFileNameW(wd, wp, unique, wb);
+    free(wd);
+    free(wp);
+    if (r) {
+        char *u = w2u(wb, -1);
+        strcpy(buf, u ? u : "");
+        free(u);
+    }
+    return r;
+}
+
+static int free_space(const WCHAR *root, uint64_t *avail, uint64_t *total, uint64_t *freeb)
+{
+    char *u = root ? wwin_to_unix(root) : strdup(".");
+    struct statvfs v;
+    int r = u ? statvfs(u, &v) : -1;
+    free(u);
+    if (r < 0) return fail_errno(), 0;
+    *avail = (uint64_t)v.f_bavail * v.f_frsize;
+    *total = (uint64_t)v.f_blocks * v.f_frsize;
+    *freeb = (uint64_t)v.f_bfree * v.f_frsize;
+    return 1;
+}
+
+WINAPI BOOL k32_GetDiskFreeSpaceExW(const WCHAR *root, uint64_t *avail, uint64_t *total, uint64_t *freeb)
+{
+    uint64_t a, t, f;
+    if (!free_space(root, &a, &t, &f)) return FALSE;
+    if (avail) *avail = a;
+    if (total) *total = t;
+    if (freeb) *freeb = f;
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetDiskFreeSpaceExA(const char *root, uint64_t *avail, uint64_t *total, uint64_t *freeb)
+{
+    WCHAR *w = root ? u2w(root, -1, NULL) : NULL;
+    BOOL r = k32_GetDiskFreeSpaceExW(w, avail, total, freeb);
+    free(w);
+    return r;
+}
+
+/* 4 KiB clusters of 8 sectors; the counts capped at 32 bits, as Windows does */
+WINAPI BOOL k32_GetDiskFreeSpaceW(const WCHAR *root, DWORD *spc, DWORD *bps, DWORD *freec, DWORD *totalc)
+{
+    uint64_t a, t, f;
+    if (!free_space(root, &a, &t, &f)) return FALSE;
+    if (spc) *spc = 8;
+    if (bps) *bps = 512;
+    if (freec) *freec = a / 4096 > 0xffffffffu ? 0xffffffffu : (DWORD)(a / 4096);
+    if (totalc) *totalc = t / 4096 > 0xffffffffu ? 0xffffffffu : (DWORD)(t / 4096);
+    return TRUE;
+}
+
+WINAPI BOOL k32_GetDiskFreeSpaceA(const char *root, DWORD *spc, DWORD *bps, DWORD *freec, DWORD *totalc)
+{
+    WCHAR *w = root ? u2w(root, -1, NULL) : NULL;
+    BOOL r = k32_GetDiskFreeSpaceW(w, spc, bps, freec, totalc);
+    free(w);
+    return r;
+}
+
+/* No 8.3 names here: the short and long forms of a path are the path */
+static DWORD same_path(const WCHAR *in, WCHAR *out, DWORD cap)
+{
+    if (!in) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    char *u = wwin_to_unix(in);
+    struct stat st;
+    int ok = u && stat(u, &st) == 0;
+    free(u);
+    if (!ok) {
+        set_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    DWORD n = 0;
+    while (in[n]) n++;
+    if (n + 1 > cap) return n + 1;
+    if (out != in) memmove(out, in, (n + 1) * sizeof(WCHAR));
+    return n;
+}
+
+WINAPI DWORD k32_GetShortPathNameW(const WCHAR *in, WCHAR *out, DWORD cap) { return same_path(in, out, cap); }
+WINAPI DWORD k32_GetLongPathNameW(const WCHAR *in, WCHAR *out, DWORD cap) { return same_path(in, out, cap); }
+
+/* INI files, as UTF-8 text: [section] lines and key=value lines */
+static char *ini_read(const WCHAR *file)
+{
+    char *u = wwin_to_unix(file);
+    FILE *f = u ? fopen(u, "rb") : NULL;
+    free(u);
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *s = n >= 0 ? malloc((size_t)n + 1) : NULL;
+    if (s) s[fread(s, 1, (size_t)n, f)] = 0;
+    fclose(f);
+    if (s && (unsigned char)s[0] == 0xef && (unsigned char)s[1] == 0xbb && (unsigned char)s[2] == 0xbf)
+        memmove(s, s + 3, strlen(s + 3) + 1);       /* a UTF-8 byte order mark */
+    return s;
+}
+
+static char *trim(char *a, char *b)
+{
+    while (a < b && (*a == ' ' || *a == '\t')) a++;
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+    *b = 0;
+    return a;
+}
+
+WINAPI DWORD k32_GetPrivateProfileStringW(const WCHAR *sec, const WCHAR *key, const WCHAR *def, WCHAR *out, DWORD cap,
+                                          const WCHAR *file)
+{
+    if (!out || !cap) return 0;
+    char *s = file ? ini_read(file) : NULL, *usec = sec ? w2u(sec, -1) : NULL, *ukey = key ? w2u(key, -1) : NULL;
+    char *found = NULL;
+    if (s && usec && ukey) {
+        int in = 0;
+        for (char *line = s; *line;) {
+            char *end = strchr(line, '\n'), *next = end ? end + 1 : line + strlen(line);
+            if (!end) end = line + strlen(line);
+            char *t = trim(line, end);
+            if (*t == '[') {
+                char *close = strchr(t, ']');
+                if (close) *close = 0;
+                in = !strcasecmp(t + 1, usec);
+            } else if (in && *t != ';') {
+                char *eq = strchr(t, '=');
+                if (eq) {
+                    char *k = trim(t, eq), *v = trim(eq + 1, eq + 1 + strlen(eq + 1));
+                    if (!strcasecmp(k, ukey)) {
+                        found = v;
+                        break;
+                    }
+                }
+            }
+            line = next;
+        }
+    }
+    const WCHAR *src = NULL;
+    WCHAR *conv = NULL;
+    if (found) src = conv = u2w(found, -1, NULL);
+    else src = def;
+    DWORD n = 0;
+    if (src) while (src[n] && n + 1 < cap) { out[n] = src[n]; n++; }
+    out[n] = 0;
+    free(conv);
+    free(s);
+    free(usec);
+    free(ukey);
+    return n;
+}
+
+WINAPI BOOL k32_WritePrivateProfileStringW(const WCHAR *sec, const WCHAR *key, const WCHAR *val, const WCHAR *file)
+{
+    if (!sec || !file) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    char *s = ini_read(file), *usec = w2u(sec, -1), *ukey = key ? w2u(key, -1) : NULL, *uval = val ? w2u(val, -1) : NULL;
+    size_t cap = (s ? strlen(s) : 0) + strlen(usec) + (ukey ? strlen(ukey) : 0) + (uval ? strlen(uval) : 0) + 16;
+    char *o = malloc(cap);
+    size_t on = 0;
+    int in = 0, done = !ukey || !uval;              /* a deletion is done once it is skipped */
+    int seen = 0;
+    for (char *line = s; line && *line;) {
+        char *end = strchr(line, '\n'), *next = end ? end + 1 : line + strlen(line);
+        if (!end) end = line + strlen(line);
+        size_t len = (size_t)(end - line);
+        char copy[1024];
+        snprintf(copy, sizeof copy, "%.*s", (int)len, line);
+        char *t = trim(copy, copy + strlen(copy));
+        int keep = 1;
+        if (*t == '[') {
+            if (in && !done) {                      /* the key was not in the section: add it at its end */
+                on += (size_t)sprintf(o + on, "%s=%s\r\n", ukey, uval);
+                done = 1;
+            }
+            char *close = strchr(t, ']');
+            if (close) *close = 0;
+            in = !strcasecmp(t + 1, usec);
+            if (in) {
+                seen = 1;
+                if (!ukey) keep = 0;                /* the whole section goes */
+            }
+        } else if (in) {
+            char *eq = strchr(t, '=');
+            if (!ukey) keep = 0;
+            else if (eq && !strcasecmp(trim(t, eq), ukey)) {
+                keep = 0;
+                if (uval && !done) on += (size_t)sprintf(o + on, "%s=%s\r\n", ukey, uval);
+                done = 1;
+            }
+        }
+        if (keep) {
+            memcpy(o + on, line, (size_t)(next - line));
+            on += (size_t)(next - line);
+        }
+        line = next;
+    }
+    if (!done) {
+        if (!seen) on += (size_t)sprintf(o + on, "[%s]\r\n", usec);
+        on += (size_t)sprintf(o + on, "%s=%s\r\n", ukey, uval);
+    }
+    char *u = wwin_to_unix(file);
+    FILE *f = u ? fopen(u, "wb") : NULL;
+    BOOL ok = f && fwrite(o, 1, on, f) == on;
+    if (f) fclose(f);
+    free(u);
+    free(o);
+    free(s);
+    free(usec);
+    free(ukey);
+    free(uval);
+    if (!ok) set_error(ERROR_ACCESS_DENIED);
+    return ok;
+}
