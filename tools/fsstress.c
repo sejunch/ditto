@@ -6,7 +6,7 @@
  *     fsstress write DIR     make the files below in DIR, checking as it goes
  *     fsstress verify DIR    check the state `write` left (after a remount)
  *
- * File contents follow pattern(), which tools/ext4test.py mirrors to check
+ * File contents follow pattern(), which tools/ext4test.c mirrors to check
  * the same files from the host with debugfs.
  *
  * What it does, and why:
@@ -77,7 +77,7 @@ static const char *P(const char *fmt, ...)
     return b;
 }
 
-/* Byte o of a file with this seed (tools/ext4test.py has the same). */
+/* Byte o of a file with this seed (tools/ext4test.c has the same). */
 static uint8_t pattern(uint32_t seed, uint64_t o)
 {
     uint64_t x = (o >> 12) * 2654435761u + seed * 40503u;

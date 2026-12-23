@@ -127,7 +127,7 @@ winrun의 winmm은 `waveOutOpen`마다 `/dev/dsp`를 열어, 프로그램의 형
 `make check-sound`는 QEMU에 출력을 WAV 파일로 녹음하는 AC'97 카드를 붙여
 Ditto를 부팅하고, `/test/sound`가 OSS 호출을 하나씩 확인한 뒤 음을 일곱 개
 냅니다(`tone`, `play`, 크기를 50으로 줄인 음, 윈도우 `wavecheck.exe`가 `waveOut`으로
-낸 두 음). 그다음 `tools/soundtest.py`가 녹음을 조용한 곳에서 잘라 음마다
+낸 두 음). 그다음 `tools/soundtest.c`가 녹음을 조용한 곳에서 잘라 음마다
 높이(채널별로 0을 지나는 횟수), 길이, 중간에 끊긴 곳이 없는지, 크기를 잽니다.
 네 번 돌립니다: AC'97이 빠르기를 바꾸는 경우(VRA), `ac97=novra`로 드라이버가
 빠르기를 바꾸는 경우, HD Audio(명령 고리, 코덱의 증폭기로 크기), 그리고 증폭기

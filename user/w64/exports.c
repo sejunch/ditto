@@ -3,7 +3,7 @@
  * GetProcAddress.
  *
  * The table itself is made at build time from the other files here (see
- * tools/w64exports.py).  Windows keeps one function in several DLLs:
+ * tools/w64exports.c).  Windows keeps one function in several DLLs:
  * kernel32 forwards many of its exports to ntdll and kernelbase, and the
  * "API sets" (api-ms-win-core-synch-l1-2-0.dll and the like) are names
  * for groups of kernelbase's functions.  So a lookup in kernel32,

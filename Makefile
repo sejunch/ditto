@@ -58,6 +58,27 @@ Q := @
 msg = @printf '  %-8s %s\n' $(1) $(2)
 endif
 
+# Build tools (tools/*.c): C programs for the build machine, in build/host.
+# HOST_CC and HOST_CFLAGS are set with the other host programs below.
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck
+TOOLS_DIR  := $(BUILD)/host
+# for the test programs that run them
+export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
+export DITTO_SRC   := $(CURDIR)
+$(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c tools/tool.h
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@
+$(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
+# The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
+TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest
+$(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lpthread -lm
+$(addprefix $(TOOLS_DIR)/,dfstest disktest nvmetest ahcitest): tools/dfs.c tools/dfs.h
+$(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest): tools/disks.c tools/disks.h
+
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(call msg,CC,$<)
@@ -70,21 +91,21 @@ $(BUILD)/%.o: %.S
 
 # The system-call table lists every sys_* handler; regenerate it when any
 # kernel source changes (the file is only rewritten if its contents change).
-kernel/sys/syscall_list.inc: $(filter-out kernel/sys/syscall.c,$(KERNEL_C)) tools/syscall_names.txt tools/gen_syscall_list.py
-	$(Q)python3 tools/gen_syscall_list.py tools/syscall_names.txt $@ $(KERNEL_C)
+kernel/sys/syscall_list.inc: $(filter-out kernel/sys/syscall.c,$(KERNEL_C)) tools/syscall_names.txt $(TOOLS_DIR)/gen_syscall_list
+	$(Q)$(TOOLS_DIR)/gen_syscall_list tools/syscall_names.txt $@ $(KERNEL_C)
 $(BUILD)/kernel/sys/syscall.o: kernel/sys/syscall_list.inc
 
 KLD := $(LD) -nostdlib -z max-page-size=4096 -T kernel/arch/x86_64/kernel.ld
 
 # Two-pass link: pass 1 with an empty symbol table, then the real table.
 # The table section comes after all code, so pass 1 addresses are final.
-$(BUILD)/ditto.elf: $(KERNEL_OBJ) kernel/arch/x86_64/kernel.ld tools/gen_kallsyms.py
+$(BUILD)/ditto.elf: $(KERNEL_OBJ) kernel/arch/x86_64/kernel.ld $(TOOLS_DIR)/gen_kallsyms
 	$(call msg,LD,$@)
-	$(Q)python3 tools/gen_kallsyms.py > $(BUILD)/kallsyms0.S
+	$(Q)$(TOOLS_DIR)/gen_kallsyms > $(BUILD)/kallsyms0.S
 	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/kallsyms0.S -o $(BUILD)/kallsyms0.o
 	$(Q)$(KLD) -o $(BUILD)/ditto.pass1.elf $(KERNEL_OBJ) $(BUILD)/kallsyms0.o
 	$(Q)$(NM) -n $(BUILD)/ditto.pass1.elf > $(BUILD)/ditto.pass1.nm
-	$(Q)python3 tools/gen_kallsyms.py $(BUILD)/ditto.pass1.nm > $(BUILD)/kallsyms.S
+	$(Q)$(TOOLS_DIR)/gen_kallsyms $(BUILD)/ditto.pass1.nm > $(BUILD)/kallsyms.S
 	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/kallsyms.S -o $(BUILD)/kallsyms.o
 	$(Q)$(KLD) -o $@ $(KERNEL_OBJ) $(BUILD)/kallsyms.o
 	$(Q)$(NM) -n $@ | grep -i ' t ' > $(BUILD)/ditto.nm.check; \
@@ -278,9 +299,9 @@ check-dld: $(DLD_HOST)
 	@sh tools/dldtest.sh $(DLD_HOST)
 
 # das against GNU as, byte for byte: hand-written cases, then gcc's output
-# for every C file of Ditto at three optimisation levels (tools/dastest.py).
-check-das: $(DAS_HOST)
-	@python3 tools/dastest.py $(DAS_HOST) --cflags "-fno-asynchronous-unwind-tables -ffreestanding \
+# for every C file of Ditto at three optimisation levels (tools/dastest.c).
+check-das: $(DAS_HOST) $(TOOLS_DIR)/dastest
+	@$(TOOLS_DIR)/dastest $(DAS_HOST) --cflags "-fno-asynchronous-unwind-tables -ffreestanding \
 	    -Ikernel/include -Iuser/lib -Ikernel/include/uapi" user/tc/tests/*.s \
 	    $(sort $(wildcard kernel/*/*.c kernel/*/*/*.c user/*/*.c user/tc/tests/dld/*.c))
 
@@ -460,15 +481,15 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 
 # Windows programs (user/w64): winrun loads a 64-bit Windows .exe and
 # answers its calls into kernel32, ntdll and the other system DLLs.  The
-# table of those functions is made from the sources by tools/w64exports.py.
+# table of those functions is made from the sources by tools/w64exports.c.
 W64_SRCS   := $(sort $(wildcard user/w64/*.c))
 W64_OBJS   := $(patsubst user/w64/%.c,$(BUILD)/user/w64/%.o,$(W64_SRCS))
 W64_H      := $(wildcard user/w64/*.h)
 
-$(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) tools/w64exports.py
+$(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) $(TOOLS_DIR)/w64exports
 	@mkdir -p $(dir $@)
 	$(call msg,GEN,$@)
-	$(Q)python3 tools/w64exports.py $(filter %.c,$^) > $@.tmp && mv $@.tmp $@
+	$(Q)$(TOOLS_DIR)/w64exports $(filter %.c,$^) > $@.tmp && mv $@.tmp $@
 
 $(BUILD)/user/w64/exports.o: $(BUILD)/user/w64/exports.inc
 
@@ -535,19 +556,19 @@ check-crypto: $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
 check-tls: kernel $(BUILD)/ditto-initramfs.cpio
 	@QEMU="$(QEMU)" timeout 900 python3 tools/tlstest.py vm $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio
 
-# mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.py).
-check-fs: $(DFS_HOST)
-	@python3 tools/dfstest.py $(BUILD)/host
+# mkfs.dittofs and fsck.dittofs against damaged images (tools/dfstest.c).
+check-fs: $(DFS_HOST) $(TOOLS_DIR)/dfstest
+	@$(TOOLS_DIR)/dfstest $(BUILD)/host
 
 # SATA disks and a CD drive on QEMU's ICH9 AHCI controller, in a pc and a
-# q35 machine (tools/ahcitest.py).
-check-ahci: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" timeout 900 python3 tools/ahcitest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+# q35 machine (tools/ahcitest.c).
+check-ahci: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/ahcitest $(TOOLS_DIR)/mkiso
+	@QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/ahcitest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
 # NVMe SSDs: 512-byte and 4K-block disks, partitions, DittoFS, dd across
-# block edges, a clean shutdown, four CPUs, q35 (tools/nvmetest.py).
-check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" timeout 900 python3 tools/nvmetest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+# block edges, a clean shutdown, four CPUs, q35 (tools/nvmetest.c).
+check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/nvmetest
+	@QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/nvmetest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
 # USB on xHCI with no PS/2 controller: keyboard (typing, Caps Lock, Hangul,
 # key repeat), mouse, tablet, a hub, SuperSpeed and 4K-block disks, DittoFS,
@@ -555,24 +576,24 @@ check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
 check-usb: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST)
 	@QEMU="$(QEMU)" timeout 900 python3 tools/usbtest.py $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
 
-# DittoFS on a virtio disk: two boots, then crashes (tools/disktest.py).
-check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST)
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/disktest.py $(BUILD)/ditto.bin \
+# DittoFS on a virtio disk: two boots, then crashes (tools/disktest.c).
+check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/disktest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/disktest $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio $(BUILD)/host
 
 # ext2, ext3 and ext4 disks made by the host's mke2fs: Ditto mounts them,
 # runs fsstress (a static Linux program, tools/fsstress.c) from the disk,
-# and e2fsck -fn must find them clean afterwards (tools/ext4test.py).
+# and e2fsck -fn must find them clean afterwards (tools/ext4test.c).
 $(FSSTRESS): tools/fsstress.c
 	$(call msg,MUSL,$@)
 	$(Q)mkdir -p $(dir $@) && musl-gcc -static -O2 -Wall -Wextra -o $@ $<
 
-check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 900 python3 tools/ext4test.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+check-ext4: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/ext4test
+	@timeout 900 $(TOOLS_DIR)/ext4test $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
-# FAT12/16/32 against QEMU's vvfat, busybox mkdosfs and tools/fatcheck.py.
-check-fat: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 900 python3 tools/fattest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+# FAT12/16/32 against QEMU's vvfat, busybox mkdosfs and tools/fatcheck.c.
+check-fat: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/fattest $(TOOLS_DIR)/fatcheck
+	@timeout 900 $(TOOLS_DIR)/fattest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # exFAT read and write, against tools/mkexfat.py and tools/exfatcheck.py.
 check-exfat: kernel $(DITTO_CPIO) $(FSSTRESS)
@@ -582,17 +603,17 @@ check-exfat: kernel $(DITTO_CPIO) $(FSSTRESS)
 check-ntfs: kernel $(DITTO_CPIO) $(FSSTRESS)
 	@timeout 1800 python3 tools/ntfstest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
-# ISO 9660 (Rock Ridge, Joliet, plain) from tools/mkiso.py, read-only.
-check-iso: kernel $(DITTO_CPIO) $(FSSTRESS)
-	@timeout 900 python3 tools/isotest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
+# ISO 9660 (Rock Ridge, Joliet, plain) from tools/mkiso.c, read-only.
+check-iso: kernel $(DITTO_CPIO) $(FSSTRESS) $(TOOLS_DIR)/isotest $(TOOLS_DIR)/mkiso
+	@timeout 900 $(TOOLS_DIR)/isotest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FSSTRESS)
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
-check-linux: kernel $(DITTO_CPIO)
-	@timeout 2400 python3 tools/linuxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
+	@timeout 2400 $(TOOLS_DIR)/linuxtest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
-check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
-	@timeout 2400 python3 tools/apttest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/apttest
+	@timeout 2400 $(TOOLS_DIR)/apttest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
@@ -612,9 +633,9 @@ ROOTFS_DIRS := lib/ lib/ditto/ usr/ usr/share/ usr/share/doc/ usr/share/doc/ditt
 # loaded by the kernel from the root file system (kernel/drivers/fbcon.c).
 FONT := $(BUILD)/ditto-16.font
 FONT_SRC := $(sort $(wildcard fonts/*.hex))
-$(FONT): $(FONT_SRC) tools/mkfont.py
+$(FONT): $(FONT_SRC) $(TOOLS_DIR)/mkfont
 	$(call msg,FONT,$@)
-	$(Q)mkdir -p $(dir $@) && python3 tools/mkfont.py $@ $(FONT_SRC) >/dev/null
+	$(Q)mkdir -p $(dir $@) && $(TOOLS_DIR)/mkfont $@ $(FONT_SRC) >/dev/null
 FONT_CPIO := usr/ usr/share/ usr/share/fonts/ usr/share/fonts/ditto-16.font=$(FONT) \
 	usr/share/fonts/README.md=fonts/README.md usr/share/fonts/COPYING.GPL-2=fonts/COPYING.GPL-2
 
@@ -622,9 +643,9 @@ CA_CPIO := etc/ssl/ etc/ssl/certs/ etc/ssl/certs/ca-certificates.crt=$(CA_BUNDLE
 
 # The test initramfs: utest as PID 1 and every test program under /test.
 # BusyBox lives apart, in /opt/busybox/bin, so /bin holds Ditto's own.
-$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(HAN_TESTS) $(TC_TESTS) $(SH_TESTS) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(BUSYBOX) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
+	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ test/ test/sh/ tmp/ bin/ etc/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/utest bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -637,9 +658,9 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 tools/mkcpio.py
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
-	$(Q)python3 tools/mkcpio.py $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
+	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
@@ -676,14 +697,14 @@ run-serial: kernel $(DITTO_CPIO)
 	    -serial stdio -display none $(RUN_NET)
 
 # Boot the real image, type commands into its console and check the
-# answers, ending with poweroff.  See tools/boottest.py.
-check-boot: kernel $(DITTO_CPIO)
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+# answers, ending with poweroff.  See tools/boottest.c.
+check-boot: kernel $(DITTO_CPIO) $(TOOLS_DIR)/boottest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/boottest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 # Sound: boot with an AC'97 card, then HD Audio, recording to a WAV file, run
-# /test/sound, and measure the tones it played.  See tools/soundtest.py.
-check-sound: kernel $(BUILD)/test-initramfs.cpio
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 python3 tools/soundtest.py $(BUILD)/ditto.bin \
+# /test/sound, and measure the tones it played.  See tools/soundtest.c.
+check-sound: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/soundtest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 $(TOOLS_DIR)/soundtest $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio
 
 # Type on the screen console through the QEMU monitor and read the screen
@@ -746,9 +767,9 @@ $(PE_CXXCHECK): $(PE_DIR)/cxxcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/vcruntime1
 # the same program with its exception tables rewritten to FH4, the form
 # Visual C++ 2019 and later write (clang writes only FH3)
 PE_CXXCHECK4 := $(PE_DIR)/cxxcheck4.exe
-$(PE_CXXCHECK4): $(PE_CXXCHECK) tools/fh4conv.py
+$(PE_CXXCHECK4): $(PE_CXXCHECK) $(TOOLS_DIR)/fh4conv
 	$(call msg,FH4,$@)
-	$(Q)python3 tools/fh4conv.py $< $@ >/dev/null
+	$(Q)$(TOOLS_DIR)/fh4conv $< $@ >/dev/null
 
 # dlltest.exe and the DLLs it brings (user/w64/test/dll): a program
 # whose DLLs are loaded from its own folder
@@ -871,16 +892,16 @@ check-pe: kernel $(DITTO_CPIO)
 # Use the window system with the keyboard and the mouse through the QEMU
 # monitor and check the screen dumps.  See tools/wintest.py.
 # Mozilla's Firefox draws a page on Ditto (FIREFOX=firefox-*.tar.xz).
-check-firefox: kernel $(DITTO_CPIO)
+check-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1800 python3 tools/firefoxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 # A Wayland program in a Ditto window through dwl (tools/wltest.py).
-check-wayland: kernel $(DITTO_CPIO)
+check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1500 python3 tools/wltest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
 
 # Node.js and Claude Code (copied from this machine, for the test only) on the Linux programs' disk.
-check-claude: kernel $(DITTO_CPIO)
-	@timeout 1800 python3 tools/claudetest.py $(BUILD)/ditto.bin $(DITTO_CPIO)
+check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
+	@timeout 1800 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 check-win: kernel $(DITTO_CPIO)
 	@timeout 400 python3 tools/wintest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
@@ -969,16 +990,16 @@ $(BUILD)/boot/BOOTX64-copy.EFI: $(BUILD)/boot/efi-copy.obj
 efi: $(BOOT_EFI)
 
 disk: $(DISK_IMG)
-$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) tools/mkdisk.py tools/fat32.py \
+$(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) $(TOOLS_DIR)/mkdisk \
              $(if $(HAVE_EFI),$(BOOT_EFI))
-	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
+	@$(TOOLS_DIR)/mkdisk --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) \
 	    $(if $(HAVE_EFI),--efi $(BOOT_EFI)) -o $@
 
 # A folder to boot Ditto from without building it (docs/quickstart.md):
 # the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
-dist: kernel $(DITTO_CPIO) $(DISK_IMG)
-	@python3 tools/mkdist.py dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
+dist: kernel $(DITTO_CPIO) $(DISK_IMG) $(TOOLS_DIR)/mkdisk $(if $(LINUX),$(TOOLS_DIR)/mkrootfs)
+	@TOOLS=$(TOOLS_DIR) sh tools/mkdist.sh dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
 	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME)) \
 	    $(if $(LINUX),--linux --boot $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(if $(FIREFOX),--firefox $(FIREFOX)))
@@ -989,8 +1010,8 @@ run-disk: $(DISK_IMG)
 
 # The boot test again, but through the BIOS and the boot loader, setting
 # the command line in the loader's editor over the serial line.
-check-boot-disk: $(DISK_IMG)
-	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" python3 tools/boottest.py --disk $(DISK_IMG)
+check-boot-disk: $(DISK_IMG) $(TOOLS_DIR)/boottest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/boottest --disk $(DISK_IMG)
 
 # The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
 # machines: q35 with the kernel put in place by the loader, and the older
@@ -999,24 +1020,24 @@ check-boot-disk: $(DISK_IMG)
 OVMF_CODE ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd))
 OVMF_VARS ?= $(firstword $(wildcard /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd /usr/share/edk2/ovmf/OVMF_VARS.fd))
 UEFI_COPY_IMG := $(BUILD)/ditto-uefi-copy.img
-$(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio tools/mkdisk.py \
-                  tools/fat32.py $(BUILD)/boot/BOOTX64-copy.EFI
-	@python3 tools/mkdisk.py --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
+$(UEFI_COPY_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(TOOLS_DIR)/mkdisk \
+                  $(BUILD)/boot/BOOTX64-copy.EFI
+	@$(TOOLS_DIR)/mkdisk --mbr $(BOOT_MBR) --loader $(BOOT_LOADER) --kernel $(BUILD)/ditto.bin \
 	    --initrd $(BUILD)/ditto-initramfs.cpio --timeout 1 --efi $(BUILD)/boot/BOOTX64-copy.EFI -o $@
-check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG)
+check-boot-uefi: $(DISK_IMG) $(UEFI_COPY_IMG) $(TOOLS_DIR)/fat32test $(TOOLS_DIR)/boottest $(TOOLS_DIR)/fatcheck
 	@if [ -z "$(HAVE_EFI)" ] || [ -z "$(OVMF_CODE)" ] || [ -z "$(OVMF_VARS)" ]; then \
 	    echo "check-boot-uefi: skipped (needs clang, lld-link and OVMF)"; exit 0; fi; \
-	python3 tools/fat32.py && python3 tools/fatcheck.py check $(DISK_IMG) && \
+	$(TOOLS_DIR)/fat32test && $(TOOLS_DIR)/fatcheck check $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=q35 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
-	    python3 tools/boottest.py --uefi $(DISK_IMG) && \
+	    $(TOOLS_DIR)/boottest --uefi $(DISK_IMG) && \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) UEFI_MACHINE=pc UEFI_COPY=1 QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
-	    python3 tools/boottest.py --uefi $(UEFI_COPY_IMG)
+	    $(TOOLS_DIR)/boottest --uefi $(UEFI_COPY_IMG)
 
 # Boot with a virtio-net card on QEMU's user network and use it: DHCP,
-# ping, HTTP both ways, nc, UDP.  See tools/nettest.py.
+# ping, HTTP both ways, nc, UDP.  See tools/nettest.c.
 # Every card driver: virtio-net and the Intel PRO/1000 family.
 NET_CARDS ?= virtio-net-pci e1000 e1000e
-check-net: kernel $(DITTO_CPIO)
+check-net: kernel $(DITTO_CPIO) $(TOOLS_DIR)/nettest
 	@for c in $(NET_CARDS); do \
 	    timeout 400 env NET_CARD=$$c QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" \
-	        python3 tools/nettest.py $(BUILD)/ditto.bin $(DITTO_CPIO) || exit 1; done
+	        $(TOOLS_DIR)/nettest $(BUILD)/ditto.bin $(DITTO_CPIO) || exit 1; done

@@ -18,9 +18,9 @@
  *   6. builds a Multiboot information block and jumps to the kernel in
  *      32-bit protected mode, exactly as GRUB or QEMU's -kernel would.
  *
- * The header at offset 8 says where things are; tools/mkdisk.py fills it
+ * The header at offset 8 says where things are; tools/mkdisk.c fills it
  * in when it builds the disk image.  The kernel's own Multiboot header is
- * read by mkdisk.py too, so the loader only copies bytes where it is told.
+ * read by mkdisk too, so the loader only copies bytes where it is told.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -31,7 +31,7 @@ _start:
     jmp     real_start
     .org    8
 
-/* ---- the header (filled in by tools/mkdisk.py) ---- */
+/* ---- the header (filled in by tools/mkdisk.c) ---- */
 hdr_magic:      .ascii "DTOLDR01"
 kernel_lba:     .quad 0             /* first sector of the kernel's bytes */
 kernel_bytes:   .long 0             /* how many bytes to load */

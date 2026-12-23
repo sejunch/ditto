@@ -3,7 +3,7 @@
 
     python3 tools/firefoxtest.py KERNEL INITRD FIREFOX.tar.xz
 
-tools/mkrootfs.py builds the Ubuntu disk with X, GTK and Firefox
+tools/mkrootfs.c builds the Ubuntu disk with X, GTK and Firefox
 (--firefox), the test page tools/firefox/page.html goes in /root, and
 Ditto boots with the disk, mounts it, and runs
 
@@ -29,6 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dittovm import Ditto  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the build tools (tools/*.c), built into build/host
+TOOLS = os.environ.get("DITTO_TOOLS") or os.path.join(os.path.dirname(HERE), "build", "host")
 ENV = ("HOME=/root PATH=/usr/bin:/bin LANG=C.UTF-8 MOZ_CRASHREPORTER_DISABLE=1 MOZ_DISABLE_CONTENT_SANDBOX=1 "
        "MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1")
 
@@ -55,7 +57,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="firefoxtest.") as tmp:
         img = os.path.join(tmp, "ubuntu.img")
-        subprocess.run([sys.executable, os.path.join(HERE, "mkrootfs.py"), img, "2560", "--with-x",
+        subprocess.run([os.path.join(TOOLS, "mkrootfs"), img, "2560", "--with-x",
                         "--firefox=" + os.path.abspath(tar)], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["debugfs", "-w", "-R", "write %s /root/page.html" % os.path.join(HERE, "firefox", "page.html"),
                         img], check=True, capture_output=True)

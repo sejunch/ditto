@@ -1,7 +1,7 @@
 /*
  * ditto/font.h: the console font file, /usr/share/fonts/ditto-16.font.
  *
- * Made at build time by tools/mkfont.py from fonts/unifont-ditto.hex.
+ * Made at build time by tools/mkfont.c from fonts/unifont-ditto.hex.
  * The kernel reads it when it turns the framebuffer console on; it is a
  * file and not part of the kernel, so the font can be replaced (and keeps
  * its own license, fonts/README.md).  Little endian throughout.

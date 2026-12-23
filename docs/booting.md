@@ -48,12 +48,12 @@ LBA 1..64      2단계 로더 (boot/loader.S, 32 KiB 안)
 EFI 파티션이 3번 칸을 쓰는 것은 데이터 파티션이 있든 없든 2번
 (`/dev/vda2` 등)으로 남게 하려는 것입니다. 커널과 initramfs가 두 번
 들어가서 이미지가 그만큼 커지지만, 두 로더가 서로를 몰라도 됩니다.
-FAT32는 호스트에 mkfs.fat이나 mtools가 없어도 되도록 `tools/fat32.py`가
+FAT32는 호스트에 mkfs.fat이나 mtools가 없어도 되도록 `tools/fat32.c`가
 직접 씁니다. 512바이트 클러스터, FAT 두 벌, FSInfo와 6번 섹터의 예비 부트
-섹터까지 마이크로소프트 명세대로이고, `tools/fatcheck.py`(따로 만든
+섹터까지 마이크로소프트 명세대로이고, `tools/fatcheck.c`(따로 만든
 검사기)와 Ditto 자신의 FAT 드라이버로 확인합니다. Ditto 안에서는
 `mount -t vfat /dev/vda3 /mnt`처럼 열어서 `DITTO.CFG`를 고칠 수 있습니다.
-`tools/mkdisk.py`가 이미지를 만듭니다. 커널 파일의 Multiboot 헤더를 읽어서
+`tools/mkdisk.c`가 이미지를 만듭니다. 커널 파일의 Multiboot 헤더를 읽어서
 "어디에 몇 바이트를 올리고 어디로 뛸지"를 로더의 헤더에 적어 두기 때문에,
 로더는 시키는 대로 복사만 하면 됩니다. `--data 파일`을 주면 파일 시스템
 이미지(예: DittoFS)를 파티션 2로 함께 넣습니다.
@@ -154,7 +154,7 @@ make check-boot-uefi   # 같은 디스크를 UEFI 펌웨어(OVMF)로: q35 기계
                        # pc 기계 30가지
 ```
 
-`check-boot-uefi`는 먼저 `tools/fat32.py`의 자체 시험과 `tools/fatcheck.py`
+`check-boot-uefi`는 먼저 `tools/fat32test.c`의 자체 시험과 `tools/fatcheck.c`
 검사를 돌리고, OVMF로 두 번 부팅합니다. q35 기계에서는 로더가 커널을
 1 MiB에 바로 놓고, 셸이 뜬 뒤 Ditto의 FAT 드라이버로 EFI 파티션을 열어
 봅니다. pc 기계에서는 커널을 나가는 길에 옮기도록(`-DEFI_TEST_COPY`) 만든
