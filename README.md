@@ -88,7 +88,10 @@ root@ditto:~# ditto-rr debug run.drr                     # 되감기 디버거
 
 ## 빠르게 해 보기
 
-필요한 것: `clang`, `ld.lld`, `musl-gcc`, `python3`, `qemu-system-x86_64`.
+필요한 것: `clang`, `ld.lld`, `musl-gcc`, `cc`(빌드 도구 `tools/*.c`를 `build/host`에 만듦),
+`qemu-system-x86_64`. 빌드에는 파이썬이 필요 없습니다. 아직 C로 옮기지 않은 몇몇 시험
+(`check-usb`, `check-pe`, `check-tls`, `check-exfat`, `check-ntfs`, 화면을 읽는 시험 등)만
+`python3`를 씁니다.
 시험한 것은 우분투 24.04(clang 18, GCC 13)입니다. 더 새 컴파일러(아치 등)에서는
 새 경고가 빌드를 멈추지 않도록 경고를 오류로 바꾸지 않고(`make WERROR=-Werror`로
 되돌림), 아치의 musl 자리(`/usr/lib/musl/lib`)도 찾아 씁니다.

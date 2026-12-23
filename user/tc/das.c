@@ -15,7 +15,7 @@
  * absolute, GOT, PLT and TLS references.  Short and long branches are
  * chosen the way GNU as does it (relaxation), and the encodings are the
  * ones GNU as picks, so the output is byte for byte the same; the test
- * tools/dastest.py checks that against GNU as on real compiler output.
+ * tools/dastest.c checks that against GNU as on real compiler output.
  *
  * SPDX-License-Identifier: MIT
  */
