@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -229,6 +230,70 @@ T(shebang_script)
     CHECK_EQ(WEXITSTATUS(st), 0);
 }
 
+/* A Windows program runs without an execute bit (it goes to /bin/winrun,
+ * which reads it like any file); anything else without one is EACCES. */
+static int write_file(const char *path, const void *buf, size_t n, mode_t mode)
+{
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) return -1;
+    int ok = write(fd, buf, n) == (ssize_t)n;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+static int exec_status(const char *path, char *const argv[])
+{
+    pid_t p = fork();
+    if (p == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        dup2(null, 1);
+        dup2(null, 2);
+        execve(path, argv, (char *[]){ NULL });
+        _exit(errno == EACCES ? 113 : errno == ENOEXEC ? 108 : 100);
+    }
+    int st;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+T(exec_windows_program_without_x)
+{
+    char pe[128] = "MZ";
+    pe[0x3c] = 0x40;
+    memcpy(pe + 0x40, "PE\0\0", 4);         /* a PE header with no machine: winrun says so, 127 */
+    CHECK_EQ(write_file("/tmp/nox.exe", pe, sizeof pe, 0644), 0);
+    CHECK_EQ(exec_status("/tmp/nox.exe", (char *[]){ "nox.exe", NULL }), 127);
+    CHECK_ERR(access("/tmp/nox.exe", X_OK), EACCES);    /* access() still tells the truth */
+
+    char mz[128] = "MZ not a Windows program";     /* "MZ" without "PE": not one */
+    CHECK_EQ(write_file("/tmp/mz.bin", mz, sizeof mz, 0644), 0);
+    CHECK_EQ(exec_status("/tmp/mz.bin", (char *[]){ "mz.bin", NULL }), 113);
+    CHECK_EQ(chmod("/tmp/mz.bin", 0755), 0);
+    CHECK_EQ(exec_status("/tmp/mz.bin", (char *[]){ "mz.bin", NULL }), 108);
+
+    char sh[] = "#!/bin/sh\nexit 0\n";              /* a script without x stays refused */
+    CHECK_EQ(write_file("/tmp/nox.sh", sh, sizeof sh - 1, 0644), 0);
+    CHECK_EQ(exec_status("/tmp/nox.sh", (char *[]){ "nox.sh", NULL }), 113);
+
+    /* a real one, if the image has it: the Windows build of the cave game */
+    int in = open("/bin/dcave.exe", O_RDONLY);
+    if (in >= 0) {
+        struct stat st;
+        CHECK_EQ(fstat(in, &st), 0);
+        char *buf = malloc((size_t)st.st_size);
+        CHECK(buf && read(in, buf, (size_t)st.st_size) == st.st_size);
+        close(in);
+        CHECK_EQ(write_file("/tmp/cave.exe", buf, (size_t)st.st_size, 0600), 0);
+        free(buf);
+        CHECK_EQ(exec_status("/tmp/cave.exe", (char *[]){ "cave.exe", "--bench", "1", NULL }), 0);
+        unlink("/tmp/cave.exe");
+    }
+    unlink("/tmp/nox.exe");
+    unlink("/tmp/mz.bin");
+    unlink("/tmp/nox.sh");
+}
+
 T(groups_and_sessions)
 {
     pid_t me = getpid();
@@ -347,7 +412,7 @@ int main(int argc, char **argv)
         TCASE(fork_exit_status), TCASE(fork_copies_memory), TCASE(shared_mapping_is_shared),
         TCASE(many_children), TCASE(wnohang_and_rusage), TCASE(getppid_and_orphans),
         TCASE(killed_by_signal), TCASE(stop_and_continue), TCASE(vfork_shares_until_exec),
-        TCASE(execve_runs_program), TCASE(exec_closes_cloexec), TCASE(shebang_script),
+        TCASE(execve_runs_program), TCASE(exec_closes_cloexec), TCASE(shebang_script), TCASE(exec_windows_program_without_x),
         TCASE(groups_and_sessions), TCASE(pgrp_outlives_its_leader_until_reaped),
         TCASE(waitid_reports_state_changes),
     };

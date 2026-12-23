@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "w64.h"
+#include "shlink.h"
 
 #define VT_EMPTY 0
 #define VT_BSTR 8
@@ -173,10 +174,12 @@ WINAPI void *ole32_CoTaskMemAlloc(SIZE_T n) { return malloc(n ? n : 1); }
 WINAPI void *ole32_CoTaskMemRealloc(void *p, SIZE_T n) { return realloc(p, n ? n : 1); }
 WINAPI void ole32_CoTaskMemFree(void *p) { free(p); }
 
-/* no class is registered: programs fall back or report it */
+/* The shell's ShellLink (shlink.c) is the one class there is; for the
+ * rest programs fall back or report it */
 WINAPI int32_t ole32_CoCreateInstance(const void *clsid, void *outer, DWORD ctx, const void *iid, void **out)
 {
     if (out) *out = NULL;
+    if (clsid && iid && out && !outer && !memcmp(clsid, shlink_clsid, 16)) return shlink_create64(iid, out);
     return (int32_t)0x80040154;                     /* REGDB_E_CLASSNOTREG */
 }
 

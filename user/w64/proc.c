@@ -22,6 +22,7 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/syscall.h>
@@ -1746,6 +1747,13 @@ WINAPI BOOL advapi32_QueryServiceStatus(HANDLE h, void *status)
     return FALSE;
 }
 
+/* there are no services, so no handle to one to control */
+WINAPI BOOL advapi32_ControlService(HANDLE h, DWORD control, void *status)
+{
+    set_error(6);
+    return FALSE;
+}
+
 /* ---- time ---- */
 
 static uint64_t ft_now(void)
@@ -2104,6 +2112,49 @@ WINAPI int k32_lstrlenA(const char *s)
     return s ? strlen(s) : 0;
 }
 
+/* The old copy and append functions: no bounds, as on Windows (lstrcpyn takes a count). */
+WINAPI WCHAR *k32_lstrcpyW(WCHAR *d, const WCHAR *s)
+{
+    if (!d || !s) return NULL;
+    memcpy(d, s, (wlen(s) + 1) * sizeof(WCHAR));
+    return d;
+}
+
+WINAPI char *k32_lstrcpyA(char *d, const char *s)
+{
+    return d && s ? strcpy(d, s) : NULL;
+}
+
+WINAPI WCHAR *k32_lstrcatW(WCHAR *d, const WCHAR *s)
+{
+    if (!d || !s) return NULL;
+    k32_lstrcpyW(d + wlen(d), s);
+    return d;
+}
+
+WINAPI char *k32_lstrcatA(char *d, const char *s)
+{
+    return d && s ? strcat(d, s) : NULL;
+}
+
+WINAPI WCHAR *k32_lstrcpynW(WCHAR *d, const WCHAR *s, int n)
+{
+    if (!d || !s || n <= 0) return n == 0 ? d : NULL;
+    int i = 0;
+    for (; i < n - 1 && s[i]; i++) d[i] = s[i];
+    d[i] = 0;
+    return d;
+}
+
+WINAPI char *k32_lstrcpynA(char *d, const char *s, int n)
+{
+    if (!d || !s || n <= 0) return n == 0 ? d : NULL;
+    int i = 0;
+    for (; i < n - 1 && s[i]; i++) d[i] = s[i];
+    d[i] = 0;
+    return d;
+}
+
 static WCHAR wlower(WCHAR c)
 {
     if (c >= 'A' && c <= 'Z') return c + 32;
@@ -2243,6 +2294,8 @@ WINAPI WORD k32_GetUserDefaultLangID(void)
     return k32_GetUserDefaultLCID();
 }
 
+WINAPI WORD k32_GetSystemDefaultLangID(void) { return k32_GetUserDefaultLangID(); }
+
 WINAPI WORD k32_GetUserDefaultUILanguage(void)
 {
     return k32_GetUserDefaultLCID();
@@ -2329,6 +2382,35 @@ WINAPI int k32_GetLocaleInfoEx(const WCHAR *loc, DWORD type, WCHAR *buf, int cap
 WINAPI int k32_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *buf, int cap)
 {
     return k32_GetLocaleInfoEx(NULL, type, buf, cap);
+}
+
+/* the A form: the text in UTF-8 (the ANSI code page); the size in bytes */
+WINAPI int k32_GetLocaleInfoA(DWORD lcid, DWORD type, char *buf, int cap)
+{
+    if (type & 0x20000000) {                        /* LOCALE_RETURN_NUMBER: a DWORD */
+        DWORD v = 0;
+        if (!k32_GetLocaleInfoW(lcid, type, (WCHAR *)&v, 2)) return 0;
+        if (cap && (!buf || cap < 4)) {
+            set_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        if (cap) memcpy(buf, &v, 4);
+        return 4;
+    }
+    WCHAR w[256];
+    int n = k32_GetLocaleInfoW(lcid, type, w, 256);
+    if (n <= 0) return 0;
+    char *u = w2u(w, -1);
+    if (!u) return 0;
+    int len = (int)strlen(u) + 1;
+    if (cap && (!buf || cap < len)) {
+        free(u);
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if (cap) memcpy(buf, u, (size_t)len);
+    free(u);
+    return len;
 }
 
 WINAPI int k32_LCIDToLocaleName(DWORD lcid, WCHAR *buf, int cap, DWORD flags)
@@ -2578,9 +2660,38 @@ WINAPI BOOL k32_Beep(DWORD freq, DWORD ms)
     return TRUE;
 }
 
+/* PROCESS_MEMORY_COUNTERS(_EX): cb, PageFaultCount, then SIZE_Ts: the peak
+ * and current working set, four pool quotas (none here), the page file
+ * use and its peak, and (EX) the private bytes.  This process's from
+ * /proc/self/statm and getrusage; another's reads as zeros. */
 WINAPI BOOL k32_GetProcessMemoryInfo(HANDLE h, void *pmc, DWORD cb)
 {
-    memset(pmc, 0, cb);
+    if (cb < 72) {
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    uint8_t *o = pmc;
+    memset(o + 4, 0, cb - 4);
+    if (k32_GetProcessId(h) != (DWORD)getpid()) return TRUE;
+    struct rusage ru;
+    uint64_t size = 0, rss = 0, peak = 0;
+    FILE *f = fopen("/proc/self/statm", "re");
+    if (f) {
+        unsigned long long s, r;
+        if (fscanf(f, "%llu %llu", &s, &r) == 2) {
+            size = s * 4096;
+            rss = r * 4096;
+        }
+        fclose(f);
+    }
+    if (!getrusage(RUSAGE_SELF, &ru)) {
+        DWORD faults = (DWORD)(ru.ru_minflt + ru.ru_majflt);
+        memcpy(o + 4, &faults, 4);
+        peak = (uint64_t)ru.ru_maxrss * 1024;
+    }
+    if (peak < rss) peak = rss;
+    uint64_t v[9] = { peak, rss, 0, 0, 0, 0, size, size, size };
+    memcpy(o + 8, v, cb >= 80 ? 72 : 64);
     return TRUE;
 }
 

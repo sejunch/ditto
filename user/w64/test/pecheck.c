@@ -650,6 +650,40 @@ static void check_newer(void)
           "StringFromCLSID");
     if (gs) CoTaskMemFree(gs);
 
+    /* a shortcut: the shell's ShellLink, saved as a .lnk and read back */
+    static const BYTE clsid_link[16] = {0x01, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    static const BYTE iid_link[16] = {0xF9, 0x14, 0x02, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    static const BYTE iid_file[16] = {0x0B, 0x01, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    typedef long(WINAPI * set_s)(void *, LPCWSTR);
+    typedef long(WINAPI * get_s)(void *, LPWSTR, int);
+    typedef long(WINAPI * qi_f)(void *, const void *, void **);
+    typedef long(WINAPI * file_f)(void *, LPCWSTR, DWORD);
+    WCHAR lnk[300], got_path[300];
+    GetTempPathW(260, lnk);
+    lstrcatW(lnk, L"pecheck.lnk");
+    void *link = NULL, *pf = NULL;
+    ok = CoCreateInstance(clsid_link, NULL, 1, iid_link, &link) == 0 && link;
+    if (ok) {
+        void **vt = *(void ***)link;
+        ok = ((set_s)vt[20])(link, L"C:\\Windows\\notepad.exe") == 0 && ((set_s)vt[11])(link, L"a.txt") == 0 &&
+             ((qi_f)vt[0])(link, iid_file, &pf) == 0 && pf && ((file_f)(*(void ***)pf)[6])(pf, lnk, 1) == 0;
+        if (pf) ((com_rel)(*(void ***)pf)[2])(pf);
+        ((com_rel)vt[2])(link);
+    }
+    link = pf = NULL;
+    if (ok) ok = CoCreateInstance(clsid_link, NULL, 1, iid_file, &pf) == 0 && pf &&
+                 ((file_f)(*(void ***)pf)[5])(pf, lnk, 0) == 0 && ((qi_f)(*(void ***)pf)[0])(pf, iid_link, &link) == 0;
+    if (ok) {
+        void **vt = *(void ***)link;
+        typedef long(WINAPI * path_f)(void *, LPWSTR, int, void *, DWORD);
+        ok = ((path_f)vt[3])(link, got_path, 300, NULL, 0) == 0 && weq(got_path, L"C:\\Windows\\notepad.exe") &&
+             ((get_s)vt[10])(link, got_path, 300) == 0 && weq(got_path, L"a.txt");
+    }
+    if (link) ((com_rel)(*(void ***)link)[2])(link);
+    if (pf) ((com_rel)(*(void ***)pf)[2])(pf);
+    DeleteFileW(lnk);
+    check(ok, "CoCreateInstance(CLSID_ShellLink): .lnk로 저장하고 다시 읽음");
+
     /* a completion port: a posted packet comes back as it went */
     HANDLE port = CreateIoCompletionPort((HANDLE)(LONG_PTR)-1, NULL, 0, 1);
     DWORD n = 0;

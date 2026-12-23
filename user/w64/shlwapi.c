@@ -174,6 +174,14 @@ WINAPI WCHAR *shlwapi_StrDupW(const WCHAR *s)
 
 WINAPI char *shlwapi_StrDupA(const char *s) { return strdup(s); }
 
+/* SHStrDup: the copy in CoTaskMemAlloc's memory (malloc here) */
+WINAPI LONG shlwapi_SHStrDupW(const WCHAR *s, WCHAR **out)
+{
+    if (!s || !out) return (LONG)0x80070057;        /* E_INVALIDARG */
+    *out = shlwapi_StrDupW(s);
+    return *out ? 0 : (LONG)0x8007000E;             /* E_OUTOFMEMORY */
+}
+
 WINAPI int shlwapi_StrToIntW(const WCHAR *s)
 {
     int sign = 1, v = 0;
@@ -634,3 +642,6 @@ WINAPI BOOL shlwapi_PathUnExpandEnvStringsW(const WCHAR *path, WCHAR *out, UINT 
     }
     return FALSE;
 }
+
+/* completion lists under edit boxes: none here, and the box works without */
+WINAPI LONG shlwapi_SHAutoComplete(HANDLE edit, DWORD flags) { return 0; }

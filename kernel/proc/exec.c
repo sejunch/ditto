@@ -1,7 +1,7 @@
 /*
  * exec.c: execve.  Loads ELF64 programs (static, static-PIE and dynamic
  * with a PT_INTERP loader), "#!" scripts, and Windows PE programs
- * (handed to /bin/winrun).
+ * (handed to /bin/winrun, with or without an execute bit).
  *
  * Load addresses are fixed rather than randomised: a PIE always lands at
  * 0x555555554000 and the dynamic loader at 0x7ffff7000000.  Record/replay
@@ -192,15 +192,39 @@ static int bprm_shebang(struct bprm *b, const char *interp, const char *arg, con
     return 0;
 }
 
-static int open_exec(const char *path, struct file **out)
+/* A Windows program: "MZ", then "PE\0\0" where the DOS header's e_lfanew
+ * points.  Only a real PE header counts, so an ordinary file that
+ * happens to start with "MZ" is not one. */
+static bool is_pe(struct file *f, const char *head, int64_t n)
+{
+    if (n < 64 || head[0] != 'M' || head[1] != 'Z') return false;
+    uint32_t lfanew;
+    char sig[4];
+    memcpy(&lfanew, head + 0x3c, 4);
+    return lfanew < 0x10000000 && file_read_at(f, sig, 4, lfanew) == 4 && !memcmp(sig, "PE\0\0", 4);
+}
+
+/* The program file.  A regular file without an execute bit is refused
+ * with EACCES, as on Linux, except a Windows program when pe_ok: one
+ * downloaded or copied from a Windows disk has no mode bits of its own,
+ * and Windows users start it by its name (docs/windows.md).  It can only
+ * be run by winrun, which reads it like any readable file, so the bit
+ * guards nothing there.  *pe_only says the file got in that way. */
+static int open_exec(const char *path, struct file **out, bool pe_ok, bool *pe_only)
 {
     struct file *f;
     int r = vfs_open(path, O_RDONLY | O_KEXEC, 0, &f);     /* execute permission, not read */
     if (r) return r;
     uint32_t mode = f->inode->mode;
+    if (pe_only) *pe_only = false;
     /* Linux: "the file or a script interpreter is not a regular file" is EACCES. */
     if ((mode & S_IFMT) != S_IFREG) { file_put(f); return -EACCES; }
-    if (!(mode & 0111)) { file_put(f); return -EACCES; }
+    if (!(mode & 0111)) {
+        char head[64];
+        int64_t n = pe_ok ? file_read_at(f, head, sizeof head, 0) : -1;
+        if (n < (int64_t)sizeof head || !is_pe(f, head, n)) { file_put(f); return -EACCES; }
+        *pe_only = true;
+    }
     *out = f;
     return 0;
 }
@@ -590,7 +614,8 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     char path[PATH_MAX];
     strlcpy(path, b->path, sizeof path);
     for (int depth = 0;; depth++) {
-        if ((r = open_exec(path, &exe->file))) goto out;
+        bool pe_only;
+        if ((r = open_exec(path, &exe->file, depth < SHEBANG_DEPTH, &pe_only))) goto out;
         char head[256];
         int64_t n = file_read_at(exe->file, head, sizeof head - 1, 0);
         if (n < 0) { r = (int)n; goto out; }
@@ -622,23 +647,17 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
             exe->file = NULL;
             continue;
         }
-        if (n >= 64 && head[0] == 'M' && head[1] == 'Z' && depth < SHEBANG_DEPTH &&
-            strcmp(path, WINRUN_PATH) != 0) {
+        if (depth < SHEBANG_DEPTH && strcmp(path, WINRUN_PATH) != 0 && is_pe(exe->file, head, n)) {
             /* A Windows program (PE): run it under winrun, as if it began
-             * with "#!/bin/winrun".  Only a real PE header counts, so an
-             * ordinary file that happens to start with "MZ" stays ENOEXEC. */
-            uint32_t lfanew;
-            char sig[4];
-            memcpy(&lfanew, head + 0x3c, 4);
-            if (lfanew < 0x10000000 && file_read_at(exe->file, sig, 4, lfanew) == 4 &&
-                !memcmp(sig, "PE\0\0", 4)) {
-                if ((r = bprm_shebang(b, WINRUN_PATH, NULL, path))) goto out;
-                strlcpy(path, WINRUN_PATH, sizeof path);
-                file_put(exe->file);
-                exe->file = NULL;
-                continue;
-            }
+             * with "#!/bin/winrun".  An ordinary file that happens to start
+             * with "MZ" stays ENOEXEC. */
+            if ((r = bprm_shebang(b, WINRUN_PATH, NULL, path))) goto out;
+            strlcpy(path, WINRUN_PATH, sizeof path);
+            file_put(exe->file);
+            exe->file = NULL;
+            continue;
         }
+        if (pe_only) { r = -EACCES; goto out; }  /* let in only to go to winrun */
         break;
     }
     if ((r = elf_read(exe))) goto out;
@@ -657,7 +676,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     if (has_interp) {
         interp = kzalloc(sizeof *interp);
         if (!interp) { r = -ENOMEM; goto out; }
-        if ((r = open_exec(b->interp, &interp->file))) goto out;
+        if ((r = open_exec(b->interp, &interp->file, false, NULL))) goto out;
         if ((r = elf_read(interp))) goto out;
         if (interp->eh.type != ET_DYN || interp->is32 != exe->is32) { r = -ELIBBAD; goto out; }
         char dummy[PATH_MAX];

@@ -13,6 +13,34 @@ $ ./app.exe 인자 "띄어 쓴 인자"
 넘깁니다(`#!/bin/winrun`으로 시작하는 스크립트처럼). 머리만 "MZ"로 시작하는
 평범한 파일은 윈도우 프로그램으로 여기지 않습니다.
 
+### 실행 비트 없이
+
+내려받은 `SteamSetup.exe`나 윈도우 디스크에서 복사한 프로그램에는 실행
+비트(`chmod +x`)가 없습니다. 윈도우에서처럼 그대로 실행됩니다.
+
+```sh
+$ ls -l SteamSetup.exe
+-rw-r--r-- 1 root root 2.3M SteamSetup.exe
+$ ./SteamSetup.exe            # chmod 없이
+```
+
+규칙은 커널의 `execve`(`kernel/proc/exec.c`의 `open_exec`)에 있어서 dsh,
+리눅스 셸, 파일 관리자, 어떤 프로그램이 부르든 같습니다.
+
+- 실행 비트가 없는 일반 파일은 리눅스처럼 `EACCES`("권한이 없습니다")입니다.
+  예외는 진짜 PE 머리(`MZ`, 그리고 `e_lfanew`가 가리키는 곳의 `PE\0\0`)가 있는
+  파일 하나뿐이고, 그 파일은 반드시 `/bin/winrun`으로 넘어갑니다. winrun은
+  그 파일을 다른 파일처럼 읽기만 하므로(`winrun 파일.exe`는 원래 비트 없이도
+  됨) 비트가 지켜 주던 것은 없습니다.
+- 스크립트(`#!`), ELF, "MZ"로만 시작하는 파일은 비트가 없으면 여전히 `EACCES`,
+  비트가 있으면 지금까지와 같습니다. `/bin/winrun` 자신은 비트가 있어야 합니다.
+- `access(X_OK)`는 그대로 사실(비트가 없음)을 말합니다. 그래서 `PATH`에서
+  이름으로 찾는 것(`dsh`의 명령 찾기, 탭 완성)은 비트가 있는 파일만 찾습니다.
+  비트 없는 `.exe`는 `./이름.exe`나 전체 경로로 실행합니다.
+- 파일 관리자는 이름이 아니라 머리로 윈도우 프로그램을 알아봅니다. PE 머리가
+  있으면 이름이나 비트와 상관없이 "실행"이고, DLL(`IMAGE_FILE_DLL`)은 실행하지
+  않으며, 이름만 `.exe`인 글자 파일은 편집기에서 엽니다.
+
 winrun은 Wine을 쓰지 않고, 윈도우의 DLL도 한 줄도 쓰지 않습니다. 프로그램이
 kernel32.dll, ntdll.dll, C 런타임 같은 시스템 DLL에서 가져다 쓰는 함수를
 Ditto가 직접 짠 함수(약 1,680개)로 이어 주고, 프로그램이 함께 가져온 DLL은
@@ -443,6 +471,47 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 왕복), `select`, 이름 풀이, 타이머, 소리 버퍼, 콘솔 입력 레코드를 55가지로
 확인합니다.
 
+## 32비트 프로그램
+
+NSIS·Inno Setup 설치기, Firefox 설치 파일의 바깥 프로그램, 스팀은 32비트(x86)
+프로그램입니다. winrun은 이것도 Wine 없이 돌립니다(`user/w64/pe32.c`). 64비트
+윈도우의 WoW64처럼, 프로그램은 4GiB 아래에 올라 32비트 호환 모드로 돌고, 시스템 DLL
+함수를 부르면 winrun의 64비트 함수로 넘어갑니다. 프로그램에게는 64비트 윈도우 위의
+32비트 프로그램이라고 알려 줍니다(`IsWow64Process`, `GetNativeSystemInfo`).
+
+```sh
+$ ./SteamSetup.exe                 # 실행 비트 없이, 커널이 winrun에게 넘김
+$ winrun --info32 setup.exe        # 가져오는 함수 중 32비트로 넘길 수 있는 것
+$ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
+```
+
+- **넘기는 법**: 함수마다 인자 하나에 글자 하나인 서명이 있습니다: `u`·`i`(32비트
+  값), `p`(포인터), `h`(핸들, 부호 확장), `m`(모듈), `s`(SECURITY_ATTRIBUTES),
+  `o`(포인터 크기 값을 써 주는 출력), `O`(OVERLAPPED), `q`(LARGE_INTEGER처럼 스택
+  두 칸을 쓰는 64비트 값). 64비트 결과는 edx:eax로 돌아갑니다. 포인터나 핸들이 든
+  구조체는 함수마다 32비트 배치로 바꿉니다: 프로세스·모듈 목록(Toolhelp),
+  `MEMORY_BASIC_INFORMATION`, 프로세서·메모리 정보, 절대형 보안 기술자, `fd_set`,
+  `hostent`, `addrinfo`, `WSADATA`, 아이콘 정보 등. 돌려주는 메모리(`FormatMessage`,
+  `CommandLineToArgvW`, `SHGetKnownFolderPath`, `StrDup`, UUID 글자)는 4GiB 아래에
+  만듭니다.
+- **32비트에서 다르게 만든 것**: SRW 잠금, 조건 변수, `INIT_ONCE`는 32비트에서 포인터
+  하나(4바이트)라서 따로 짰습니다. `InitOnceExecuteOnce`, `EnumWindows`처럼 프로그램의
+  함수를 부르는 것은 32비트 콜백으로 부릅니다.
+- **WoW64 파일 시스템 리디렉션**은 없습니다(System32가 하나뿐). 끄고 켜는 함수는
+  성공하고, `GetSystemWow64Directory`는 `C:\Windows\SysWOW64`라고 답합니다.
+- 서명이 없는 함수도 `GetProcAddress`로는 찾아집니다. UPX처럼 압축된 프로그램은 모든
+  가져오기를 그렇게 찾고 하나라도 없으면 그만두기 때문입니다. 그런 함수를 실제로
+  부르면 이름을 밝히고 멈춥니다.
+
+시험: `make check-pe32`가 `user/w64/test/pe32/t32api.c`(107가지)를 실행 비트 없는
+파일로 Ditto에 넣고 `./t32api.exe`로 돌립니다. 함수는 모두 NSIS의 System 플러그인처럼
+`GetProcAddress`로 찾습니다.
+
+아직 없는 것: 32비트 구조적 예외(SEH)와 C++ 예외를 던지는 일(`RaiseException`,
+`RtlUnwind`), 32비트 UCRT DLL(api-ms-win-crt-*)의 함수, 완료 포트와 스레드 풀·타이머 큐
+콜백, 대기 타이머의 APC 루틴, `WSAIoctl`과
+겹친 소켓 입출력.
+
 ## Ditto와 이어지는 곳
 
 - **경로**: 윈도우 프로그램에게 `/home/a`는 `C:\home\a`로 보입니다. 윈도우
@@ -477,7 +546,8 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
   프로그램은 됩니다).
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는
-  함수가 많지 않고, COM 개체를 만드는 `CoCreateInstance`는 등록된 클래스가 없습니다.
+  함수가 많지 않고, `CoCreateInstance`로 만들 수 있는 개체는 셸의 ShellLink(.lnk 바로
+  가기를 쓰고 읽음, `IShellLinkW`·`IShellLinkA`·`IPersistFile`) 하나뿐입니다.
   소켓은 IPv4 위주이고
   `WSAAsyncSelect`, 겹친 입출력(`WSARecv`의 overlapped)은 없습니다.
 - **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),
@@ -487,7 +557,7 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   파이프와 `DuplicateHandle`은 한 프로세스 안에서만 통합니다. 그래서 자식과
   파이프로 이야기하는 프로그램(Firefox의 여러 프로세스 등)은 한 프로세스로만
   돕니다.
-- **32비트(x86)와 ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다.
+- **ARM64 프로그램**: 실행하지 않고 그렇다고 말합니다. 32비트 프로그램은 위의 "32비트 프로그램"을 보세요.
 - **나중에 불러온 DLL의 TLS**: `LoadLibrary`로 불러온 DLL의 `__declspec(thread)`
   변수는 부른 스레드와 그 뒤에 생긴 스레드에만 있습니다(윈도우 Vista 이전처럼).
 - **FreeLibrary**: 횟수만 세고 메모리에서 내리지는 않습니다.
@@ -517,3 +587,6 @@ WINRUN_HEADLESS=1 WINRUN_FONT=build/ditto-16.font build/user/w64/winrun build/pe
 ```
 
 윈도우판 "빛 동굴"은 `make check-3d`가 리눅스판과 함께 시험합니다.
+
+32비트 프로그램은 `make check-pe32`(`tools/pe32test.c`)가 시험합니다. 호스트에서는
+`build/user/w64/winrun build/pe/pe32/t32api.exe`로 돌려 볼 수 있습니다.

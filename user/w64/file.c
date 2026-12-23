@@ -2179,6 +2179,28 @@ static DWORD same_path(const WCHAR *in, WCHAR *out, DWORD cap)
 WINAPI DWORD k32_GetShortPathNameW(const WCHAR *in, WCHAR *out, DWORD cap) { return same_path(in, out, cap); }
 WINAPI DWORD k32_GetLongPathNameW(const WCHAR *in, WCHAR *out, DWORD cap) { return same_path(in, out, cap); }
 
+/* the A forms: paths are already long and short at once here */
+static DWORD same_path_a(const char *in, char *out, DWORD cap)
+{
+    if (!in) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    DWORD n = (DWORD)strlen(in);
+    if (n + 1 > cap) return n + 1;
+    if (out != in) memmove(out, in, n + 1);
+    return n;
+}
+
+WINAPI DWORD k32_GetShortPathNameA(const char *in, char *out, DWORD cap) { return same_path_a(in, out, cap); }
+WINAPI DWORD k32_GetLongPathNameA(const char *in, char *out, DWORD cap) { return same_path_a(in, out, cap); }
+
+/* CreateDirectoryEx: no attributes to copy from the template (Ditto keeps none of Windows's) */
+WINAPI BOOL k32_CreateDirectoryExW(const WCHAR *templ, const WCHAR *name, void *sa)
+{
+    return k32_CreateDirectoryW(name, sa);
+}
+
 /* INI files, as UTF-8 text: [section] lines and key=value lines */
 static char *ini_read(const WCHAR *file)
 {

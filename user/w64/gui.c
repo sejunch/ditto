@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wctype.h>
 #include <string.h>
 #include <time.h>
 #include <sys/syscall.h>
@@ -5134,6 +5135,27 @@ WINAPI WCHAR *user32_CharUpperW(WCHAR *s)
     for (WCHAR *p = s; *p; p++) *p = wupper(*p);
     return s;
 }
+
+/* the A forms on UTF-8 text: ASCII letters change, the rest stays */
+static char *case_a(char *s, int up)
+{
+    if ((uintptr_t)s < 0x10000) {
+        int c = (int)(uintptr_t)s & 0xff;
+        if (up && c >= 'a' && c <= 'z') c -= 32;
+        if (!up && c >= 'A' && c <= 'Z') c += 32;
+        return (char *)(uintptr_t)c;
+    }
+    for (char *p = s; *p; p++) {
+        if (up && *p >= 'a' && *p <= 'z') *p -= 32;
+        if (!up && *p >= 'A' && *p <= 'Z') *p += 32;
+    }
+    return s;
+}
+
+WINAPI char *user32_CharUpperA(char *s) { return case_a(s, 1); }
+WINAPI char *user32_CharLowerA(char *s) { return case_a(s, 0); }
+WINAPI BOOL user32_IsCharAlphaW(WCHAR c) { return iswalpha(c) != 0; }
+WINAPI BOOL user32_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c) != 0; }
 
 WINAPI DWORD user32_CharUpperBuffW(WCHAR *s, DWORD n)
 {

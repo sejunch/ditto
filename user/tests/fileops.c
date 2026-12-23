@@ -195,9 +195,24 @@ T(telling_what_a_file_is)
     FILE *f = fopen(p, "w");
     fwrite("\x7f" "ELF\0\0\0", 1, 7, f);
     fclose(f);
+    /* Windows programs by their header: a program without an x bit, a DLL,
+     * and a text file that only has the name */
+    unsigned char pe[128] = "MZ";
+    pe[0x3c] = 0x40;
+    memcpy(pe + 0x40, "PE\0\0", 4);
+    fo_join(root, "Setup.EXE", p, sizeof p);
+    f = fopen(p, "w");
+    fwrite(pe, 1, sizeof pe, f);
+    fclose(f);
+    pe[0x40 + 23] = 0x20;                           /* IMAGE_FILE_DLL */
+    fo_join(root, "plugin.dll", p, sizeof p);
+    f = fopen(p, "w");
+    fwrite(pe, 1, sizeof pe, f);
+    fclose(f);
+    put("가짜.exe", "not a program\n");
     struct fentry *v;
     int n = fo_list(root, false, &v);
-    int kinds[6] = { 0 };
+    int kinds[9] = { 0 };
     for (int i = 0; i < n; i++) {
         fo_join(root, v[i].name, p, sizeof p);
         enum fo_kind k = fo_kind(p, &v[i]);
@@ -207,9 +222,12 @@ T(telling_what_a_file_is)
         if (!strcmp(v[i].name, "광선.han")) kinds[3] = k == FK_HAN;
         if (!strcmp(v[i].name, "실행")) kinds[4] = k == FK_EXEC;
         if (!strcmp(v[i].name, "이진")) kinds[5] = k == FK_OTHER;
+        if (!strcmp(v[i].name, "Setup.EXE")) kinds[6] = k == FK_EXEC;
+        if (!strcmp(v[i].name, "plugin.dll")) kinds[7] = k == FK_OTHER;
+        if (!strcmp(v[i].name, "가짜.exe")) kinds[8] = k == FK_TEXT;
     }
     free(v);
-    for (int i = 0; i < 6; i++) CHECK_EQ(kinds[i], 1);
+    for (int i = 0; i < 9; i++) CHECK_EQ(kinds[i], 1);
     char s[32];
     fo_size_text(512, s, sizeof s);
     CHECK(!strcmp(s, "512 바이트"));
