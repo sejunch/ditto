@@ -278,6 +278,7 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W sw32_IsOS(uint64_t id);
 static uint32_t W sh32_NoPropertyStore(uint64_t a, uint64_t b, uint64_t c, uint64_t out);
 static uint32_t W ver32_VerQueryValueW(uint64_t b, uint64_t s, uint64_t out, uint64_t len);
 static uint32_t W ver32_VerQueryValueA(uint64_t b, uint64_t s, uint64_t out, uint64_t len);
@@ -346,13 +347,6 @@ static uint32_t W k32_LoadLibraryExW(uint64_t name, uint64_t file, uint64_t flag
 static uint32_t W k32_LoadLibraryExA(uint64_t name, uint64_t file, uint64_t flags);
 static uint32_t W sh_ShellExecuteExW(uint64_t p);
 static uint32_t W u32_MessageBoxIndirectW(uint64_t p);
-static uint32_t W reg_open32(uint64_t key, uint64_t sub, uint64_t opt, uint64_t sam, uint64_t out);
-static uint32_t W reg_create32(uint64_t key, uint64_t sub, uint64_t r, uint64_t cls, uint64_t opt, uint64_t sam,
-                               uint64_t sa, uint64_t out, uint64_t disp);
-static uint32_t W reg_denied(void);
-static uint32_t W reg_not_found(void);
-static uint32_t W reg_no_more(void);
-static uint32_t W k32_true0(void);
 static uint32_t W adv_LookupPrivilegeValue(uint64_t sys, uint64_t name, uint64_t luid);
 static uint32_t W s_lstrcatW(uint64_t d, uint64_t a);
 static uint32_t W s_lstrcpyA(uint64_t d, uint64_t a);
@@ -427,6 +421,43 @@ static void command_line(void);
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
+    { "IsOS", "u", (void *)sw32_IsOS },
+    { "RegOpenKeyExW", "hpuuo", NULL },
+    { "RegOpenKeyExA", "hpuuo", NULL },
+    { "RegOpenKeyW", "hpo", NULL },
+    { "RegOpenKeyA", "hpo", NULL },
+    { "RegOpenCurrentUser", "uo", NULL },
+    { "RegCreateKeyExW", "hpupuusop", NULL },
+    { "RegCreateKeyExA", "hpupuusop", NULL },
+    { "RegCreateKeyW", "hpo", NULL },
+    { "RegCreateKeyA", "hpo", NULL },
+    { "RegCloseKey", "h", NULL },
+    { "RegFlushKey", "h", NULL },
+    { "RegSetValueExW", "hpuupu", NULL },
+    { "RegSetValueExA", "hpuupu", NULL },
+    { "RegSetKeyValueW", "hppupu", NULL },
+    { "RegQueryValueExW", "hppppp", NULL },
+    { "RegQueryValueExA", "hppppp", NULL },
+    { "RegQueryValueW", "hppp", NULL },
+    { "RegGetValueW", "hppuppp", NULL },
+    { "RegGetValueA", "hppuppp", NULL },
+    { "RegDeleteValueW", "hp", NULL },
+    { "RegDeleteValueA", "hp", NULL },
+    { "RegDeleteKeyW", "hp", NULL },
+    { "RegDeleteKeyA", "hp", NULL },
+    { "RegDeleteKeyExW", "hpuu", NULL },
+    { "RegDeleteKeyExA", "hpuu", NULL },
+    { "RegDeleteTreeW", "hp", NULL },
+    { "RegDeleteTreeA", "hp", NULL },
+    { "RegEnumKeyExW", "hupppppp", NULL },
+    { "RegEnumKeyExA", "hupppppp", NULL },
+    { "RegEnumKeyW", "hupu", NULL },
+    { "RegEnumKeyA", "hupu", NULL },
+    { "RegEnumValueW", "hupppppp", NULL },
+    { "RegEnumValueA", "hupppppp", NULL },
+    { "RegQueryInfoKeyW", "hppppppppppp", NULL },
+    { "RegQueryInfoKeyA", "hppppppppppp", NULL },
+    { "RegNotifyChangeKeyValue", "huuhu", NULL },
     { "InternetOpenW", "puppu", NULL },
     { "InternetOpenA", "puppu", NULL },
     { "InternetCloseHandle", "h", NULL },
@@ -664,19 +695,6 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "SetTextColor", "hu", NULL },
     { "GetWindowLongPtrW", "hi", NULL },
     /* the registry: winrun has none to read or write yet (every key is absent, writes refused) */
-    { "RegOpenKeyExW", "hpuup", (void *)reg_open32 },
-    { "RegOpenKeyExA", "hpuup", (void *)reg_open32 },
-    { "RegCreateKeyExW", "hpuppuspp", (void *)reg_create32 },
-    { "RegCreateKeyExA", "hpuppuspp", (void *)reg_create32 },
-    { "RegSetValueExW", "hpuupu", (void *)reg_denied },
-    { "RegSetValueExA", "hpuupu", (void *)reg_denied },
-    { "RegDeleteValueW", "hp", (void *)reg_not_found },
-    { "RegDeleteKeyW", "hp", (void *)reg_not_found },
-    { "RegEnumKeyW", "hupu", (void *)reg_no_more },
-    { "RegEnumValueW", "hupppppp", (void *)reg_no_more },
-    { "RegQueryValueExW", "hppppp", (void *)reg_not_found },
-    { "RegQueryValueExA", "hppppp", (void *)reg_not_found },
-    { "RegCloseKey", "h", (void *)k32_true0 },
     { "AdjustTokenPrivileges", "huppp" "p", (void *)k32_true1 },
     { "LookupPrivilegeValueW", "ppp", (void *)adv_LookupPrivilegeValue },
     { "SetFileSecurityW", "pup", (void *)k32_true1 },
@@ -1161,6 +1179,7 @@ static const char *by_ordinal(const char *dll, uint32_t ord)
     char b[64];
     w64_dll_base(dll, b, sizeof b);
     if (!strcmp(b, "comctl32")) return ord == 17 ? "InitCommonControls" : NULL;
+    if (!strcmp(b, "shlwapi")) return ord == 437 ? "IsOS" : NULL;
     if (strcmp(b, "oleaut32")) return NULL;
     switch (ord) {
     case 2: return "SysAllocString";
@@ -1265,6 +1284,11 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
                                          !strcmp(im->name, "GetFileAttributesW") || !strcmp(im->name, "CreateProcessW"))) {
         char *x = w2u((const WCHAR *)(uintptr_t)st[1], -1);
         fprintf(stderr, "[32]   \"%s\"\n", x ? x : "");
+        free(x);
+    }
+    if (w64_trace && !strcmp(im->name, "WriteFile") && st[2] > 0x10000 && st[3] > 4) {
+        char *x = w2u((const WCHAR *)(uintptr_t)st[2], st[3] / 2 > 60 ? 60 : st[3] / 2);
+        fprintf(stderr, "[32]   writes \"%s\"\n", x ? x : "");
         free(x);
     }
     if (w64_trace && (!strcmp(im->name, "lstrcmpiW") || !strcmp(im->name, "lstrcmpW")) && st[1] && st[2]) {
@@ -3230,23 +3254,6 @@ static uint32_t W s_CharPrevW(uint64_t start, uint64_t p)
     return (uint32_t)(uintptr_t)w;
 }
 
-static uint32_t W reg_open32(uint64_t key, uint64_t sub, uint64_t opt, uint64_t sam, uint64_t out)
-{
-    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
-    return 2;                                           /* ERROR_FILE_NOT_FOUND */
-}
-
-static uint32_t W reg_create32(uint64_t key, uint64_t sub, uint64_t r, uint64_t cls, uint64_t opt, uint64_t sam,
-                               uint64_t sa, uint64_t out, uint64_t disp)
-{
-    if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
-    return 5;                                           /* ERROR_ACCESS_DENIED */
-}
-
-static uint32_t W reg_denied(void) { return 5; }
-static uint32_t W reg_not_found(void) { return 2; }
-static uint32_t W reg_no_more(void) { return 259; }    /* ERROR_NO_MORE_ITEMS */
-static uint32_t W k32_true0(void) { return 0; }
 
 static uint32_t W adv_LookupPrivilegeValue(uint64_t sys, uint64_t name, uint64_t luid)
 {
@@ -4456,3 +4463,8 @@ static uint32_t W sh32_NoPropertyStore(uint64_t a, uint64_t b, uint64_t c, uint6
     if ((uint32_t)out) *(uint32_t *)(uintptr_t)(uint32_t)out = 0;
     return 0x80004001u;                                 /* E_NOTIMPL */
 }
+
+/* IsOS for a 32-bit program: as the 64-bit answer, and OS_WOW6432 (30)
+ * is true, a 32-bit program on 64-bit Windows */
+WINAPI BOOL shlwapi_IsOS(DWORD id);
+static uint32_t W sw32_IsOS(uint64_t id) { return (uint32_t)id == 30 ? 1 : (uint32_t)shlwapi_IsOS((DWORD)id); }

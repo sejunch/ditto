@@ -256,7 +256,7 @@ void w64_dll_base(const char *dll, char *out, size_t n);
 /* handles (handle.c) */
 enum h_kind {
     H_FREE, H_FILE, H_DIR_SEARCH, H_THREAD, H_PROCESS, H_MUTEX, H_EVENT, H_SEMAPHORE,
-    H_MAPPING, H_TIMER, H_MODULE, H_SNAPSHOT, H_JOB
+    H_MAPPING, H_TIMER, H_MODULE, H_SNAPSHOT, H_JOB, H_REGKEY
 };
 struct handle;
 HANDLE h_new(enum h_kind kind, void *obj, int fd);

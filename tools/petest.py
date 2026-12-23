@@ -148,6 +148,14 @@ def main():
                                 "/dynamicbase", "/out:" + os.path.join(root, "t32crt.exe"),
                                 os.path.join(b32, "t32crt.o"), os.path.join(b32, "k32.lib"),
                                 os.path.join(b32, "crt.lib")], check=True, capture_output=True)
+                subprocess.run(["llvm-dlltool", "-m", "i386", "-k", "-d", os.path.join(d32, "adv.def"),
+                                "-l", os.path.join(b32, "adv.lib")], check=True, capture_output=True)
+                subprocess.run(["clang", "--target=i686-pc-windows-msvc", "-O1", "-c", os.path.join(d32, "t32reg.c"),
+                                "-o", os.path.join(b32, "t32reg.o")], check=True, capture_output=True)
+                subprocess.run(["lld-link", "/nologo", "/entry:start@0", "/subsystem:console", "/nodefaultlib",
+                                "/dynamicbase", "/out:" + os.path.join(root, "t32reg.exe"),
+                                os.path.join(b32, "t32reg.o"), os.path.join(b32, "k32.lib"),
+                                os.path.join(b32, "adv.lib")], check=True, capture_output=True)
                 t32 = os.path.join(root, "t32.exe")
             except subprocess.CalledProcessError:
                 t32 = None
@@ -259,6 +267,11 @@ def main():
                     ok("32-bit C runtime: arguments, malloc below 4 GiB, heaps, _initterm, critical sections, threads, a callback (qsort)")
                 else:
                     fail(f"winrun t32crt.exe (status {st})", out)
+                out, st = vm.run("DITTO_REGISTRY=/tmp/t32reg winrun /mnt/t32reg.exe")
+                if st == 0 and out.strip() == "rwlgdf":
+                    ok("32-bit registry (make, write, read, list, delete a tree) and folder listing (. and .. first)")
+                else:
+                    fail(f"winrun t32reg.exe (status {st})", out)
                 out, st = vm.run("winrun /mnt/t32ret.exe")
                 if st == 7:
                     ok("a 32-bit program's entry returning ends it with that status")

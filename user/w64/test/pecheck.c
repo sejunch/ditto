@@ -497,7 +497,7 @@ static void check_system(void)
     HANDLE key = (HANDLE)1;
     long r = RegOpenKeyExA((HANDLE)(ULONG_PTR)0x80000002u, "SOFTWARE\\Ditto\\없는 키", 0, 0x20019, &key);
     check(r == 2, "없는 레지스트리 키는 ERROR_FILE_NOT_FOUND");
-    check(RegCloseKey(key) == 0, "RegCloseKey");
+    check(!key && RegCloseKey(key) == 6, "실패한 열기는 키를 주지 않고, 그 NULL은 닫을 수 없음 (ERROR_INVALID_HANDLE)");
 
     ULONG_PTR prov = 0;
     check(CryptAcquireContextA(&prov, NULL, NULL, 1, 0xF0000000u) && prov, "CryptAcquireContextA");

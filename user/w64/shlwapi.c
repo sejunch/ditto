@@ -583,3 +583,22 @@ WINAPI BOOL shlwapi_PathMatchSpecW(const WCHAR *name, const WCHAR *spec)
         spec = end + 1;
     }
 }
+
+/* ---- IsOS (shlwapi #437): what kind of Windows this is ----
+   Ditto answers as Windows 10 Pro, a workstation in no domain with fast
+   user switching; OS_WOW6432 is for 32-bit programs (pe32.c answers it). */
+WINAPI BOOL shlwapi_IsOS(DWORD id)
+{
+    switch (id) {
+    case 1:     /* OS_NT */
+    case 3:     /* OS_NT4ORGREATER */
+    case 7:     /* OS_WIN2000ORGREATER */
+    case 8:     /* OS_WIN2000PRO */
+    case 18:    /* OS_XPORGREATER */
+    case 20:    /* OS_PROFESSIONAL */
+    case 26:    /* OS_FASTUSERSWITCHING */
+    case 27:    /* OS_WELCOMELOGONUI */
+        return TRUE;
+    }
+    return FALSE;
+}

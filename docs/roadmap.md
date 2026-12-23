@@ -190,8 +190,10 @@ Ray-Tracing Support For VMs".
     구조로 바꿔 줍니다. **파이어폭스 윈도우 설치기(Firefox Setup.exe, 7zSD + NSIS)가 처음부터
     끝까지 설치합니다**: 압축 풀기, 요구 사항 검사, 설치 마법사, 플러그인 9개, 본 파일
     80개(363MB)를 C:\Program Files\Mozilla Firefox에, 설치 기록과 제거 정보까지(빌드
-    머신에서 약 7초). 아직 없는 것: 레지스트리(쓰기가 거절되어 설치 기록에 오류로 남음),
-    시작 메뉴 바로 가기를 Ditto 런처에 올리기, 설치 끝에 띄우는 64비트 firefox.exe
+    머신에서 약 7초). 레지스트리도 이제 진짜입니다: HKLM과 HKCU를 텍스트 파일 두 개
+    (C:\Windows\System32\config\ditto.reg, %USERPROFILE%\ntuser.reg)에 두고, 여러 프로세스가
+    잠금(flock)을 걸고 함께 읽고 씁니다. 설치기가 남기는 제거 정보와 파일 형식 연결이
+    그대로 남습니다. 아직 없는 것: 시작 메뉴 바로 가기를 Ditto 런처에 올리기, 설치 끝에 띄우는 64비트 firefox.exe
     (dbghelp.dll이 아직 없음).
   - 옛 16비트(DOS, Win16)는 마지막에 봅니다.
   - 그래픽: GDI → Direct3D 9/11 → 12. Direct3D는 Vulkan 위에 올립니다(DXVK 방식).

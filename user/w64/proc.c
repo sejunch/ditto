@@ -1413,34 +1413,6 @@ WINAPI BOOL advapi32_GetUserNameA(char *buf, DWORD *size)
     return TRUE;
 }
 
-/* The registry: Ditto keeps none, so every key reads as absent and
-   programs take their defaults, as on a freshly installed Windows. */
-WINAPI LONG advapi32_RegOpenKeyExA(HANDLE key, const char *sub, DWORD opt, DWORD sam, HANDLE *out)
-{
-    if (out) *out = NULL;
-    return ERROR_FILE_NOT_FOUND;
-}
-
-WINAPI LONG advapi32_RegOpenKeyExW(HANDLE key, const WCHAR *sub, DWORD opt, DWORD sam, HANDLE *out)
-{
-    if (out) *out = NULL;
-    return ERROR_FILE_NOT_FOUND;
-}
-
-WINAPI LONG advapi32_RegQueryValueExA(HANDLE key, const char *name, DWORD *res, DWORD *type, BYTE *data, DWORD *len)
-{
-    return ERROR_FILE_NOT_FOUND;
-}
-
-WINAPI LONG advapi32_RegQueryValueExW(HANDLE key, const WCHAR *name, DWORD *res, DWORD *type, BYTE *data, DWORD *len)
-{
-    return ERROR_FILE_NOT_FOUND;
-}
-
-WINAPI LONG advapi32_RegCloseKey(HANDLE key)
-{
-    return 0;
-}
 
 /* shell32: the folders programs keep their files in, from the
    environment winrun sets up (APPDATA and the rest) */

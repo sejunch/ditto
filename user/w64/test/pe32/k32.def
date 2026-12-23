@@ -23,3 +23,8 @@ GetSystemInfo@4
 WaitForSingleObject@8
 GetExitCodeThread@8
 CloseHandle@4
+FindFirstFileW@8
+FindNextFileW@8
+FindClose@4
+CreateDirectoryW@8
+CreateFileW@28
