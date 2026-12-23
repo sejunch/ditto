@@ -351,6 +351,9 @@ static void shots(const char *what)
     free(ppm);
 }
 
+/* QEMU goes with us, also when a step dies. */
+static void stop_vm(void) { if (vm.pid && !vm.ended) vm_close(&vm); }
+
 /* ---- the phases ---- */
 
 static void phase_idle(const char *title)
@@ -469,6 +472,7 @@ int main(int argc, char **argv)
     struct ditto_opts o = {.kernel = argv[1], .initrd = argv[2], .mem = "3072M", .drives = drives, .extra = extra,
                            .cpus = atoi(env_or("DITTO_CPUS", "4"))};
     if (!ditto_boot(&vm, &o)) die("Ditto did not boot");
+    atexit(stop_vm);
     if (getenv("FFBENCH_LOG") && (vm.log = fopen(getenv("FFBENCH_LOG"), "w"))) fwrite(vm.seen.data, 1, vm.seen.len, vm.log);
     mon_open(sock);
     printf("ffbench: QEMU TCG, %d CPUs, std VGA\n", o.cpus);
