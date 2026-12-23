@@ -73,6 +73,8 @@ char *lines_tail(const struct lines *l, size_t n);
 char *lines_head(const struct lines *l, size_t n);
 /* The last n non-blank lines, the same. */
 char *lines_tail_nonblank(const struct lines *l, size_t n);
+/* The last n lines of text that hold a (or b, when not NULL), \n between. */
+char *grep_tail_lines(const char *text, const char *a, const char *b, size_t n);
 
 /* The text of a screen dump, one line per row of cells (trailing blanks
    taken off; ? for a cell that is no glyph). */

@@ -72,7 +72,7 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest
+SCREEN_NAMES := screentest wintest vgputest drmtest
 TEST_NAMES := boottest linuxtest claudetest apttest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest $(SCREEN_NAMES)
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -716,12 +716,12 @@ check-screen: kernel $(DITTO_CPIO) $(TOOLS_DIR)/screentest
 	@timeout 300 $(TOOLS_DIR)/screentest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # The screen on a virtio GPU with no VGA (drivers/virtio_gpu.c).
-check-virtio-gpu: kernel $(DITTO_CPIO)
-	@timeout 300 python3 tools/vgputest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+check-virtio-gpu: kernel $(DITTO_CPIO) $(TOOLS_DIR)/vgputest
+	@timeout 300 $(TOOLS_DIR)/vgputest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # /dev/dri/card0 (kernel/drivers/drm.c) worked by kmstest, on standard VGA and on virtio-gpu.
-check-drm: kernel $(DITTO_CPIO)
-	@timeout 600 python3 tools/drmtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+check-drm: kernel $(DITTO_CPIO) $(TOOLS_DIR)/drmtest
+	@timeout 600 $(TOOLS_DIR)/drmtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # Windows programs on Ditto: user/w64/test/pecheck.exe, built here with
 # clang and lld-link for Windows (no Windows SDK or C library needed), and
@@ -893,7 +893,7 @@ check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU
-# monitor and check the screen dumps.  See tools/wintest.py.
+# monitor and check the screen dumps.  See tools/wintest.c.
 # Mozilla's Firefox draws a page on Ditto (FIREFOX=firefox-*.tar.xz).
 check-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 	@timeout 1800 python3 tools/firefoxtest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FIREFOX)
@@ -906,8 +906,8 @@ check-wayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs
 check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
 	@timeout 1800 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
-check-win: kernel $(DITTO_CPIO)
-	@timeout 400 python3 tools/wintest.py $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest
+	@timeout 400 $(TOOLS_DIR)/wintest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

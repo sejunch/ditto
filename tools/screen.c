@@ -730,3 +730,18 @@ void pointer_drag(struct machine *m, int x0, int y0, int x1, int y1)
 }
 
 bool desk_pixels(struct machine *m, struct image *im) { return machine_pixels(m, im, (size_t)WIN_W * WIN_H * 3); }
+
+char *grep_tail_lines(const char *text, const char *a, const char *b, size_t n)
+{
+    struct lines l = {0};
+    char *copy = xstrdup(text);
+    for (char *line = copy, *next; line; line = next) {
+        next = strpbrk(line, "\r\n");
+        if (next) *next++ = 0;
+        if (strstr(line, a) || (b && strstr(line, b))) lines_add(&l, line);
+    }
+    char *s = lines_tail(&l, n);
+    lines_free(&l);
+    free(copy);
+    return s;
+}
