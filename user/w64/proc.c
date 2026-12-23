@@ -2225,20 +2225,20 @@ WINAPI BOOL k32_IsProcessorFeaturePresent(DWORD f)
 {
     __builtin_cpu_init();
     switch (f) {
-    case 3: return __builtin_cpu_supports("mmx");
-    case 6: return __builtin_cpu_supports("sse");
-    case 10: return __builtin_cpu_supports("sse2");
+    case 3: return !!__builtin_cpu_supports("mmx");
+    case 6: return !!__builtin_cpu_supports("sse");
+    case 10: return !!__builtin_cpu_supports("sse2");
     case 12: return TRUE;       /* NX */
-    case 13: return __builtin_cpu_supports("sse3");
+    case 13: return !!__builtin_cpu_supports("sse3");
     case 14: return TRUE;       /* CMPXCHG16B */
     case 17: return TRUE;       /* XSAVE */
     case 23: return TRUE;       /* __fastfail */
-    case 36: return __builtin_cpu_supports("ssse3");
-    case 37: return __builtin_cpu_supports("sse4.1");
-    case 38: return __builtin_cpu_supports("sse4.2");
-    case 39: return __builtin_cpu_supports("avx");
-    case 40: return __builtin_cpu_supports("avx2");
-    case 41: return __builtin_cpu_supports("avx512f");
+    case 36: return !!__builtin_cpu_supports("ssse3");
+    case 37: return !!__builtin_cpu_supports("sse4.1");
+    case 38: return !!__builtin_cpu_supports("sse4.2");
+    case 39: return !!__builtin_cpu_supports("avx");
+    case 40: return !!__builtin_cpu_supports("avx2");
+    case 41: return !!__builtin_cpu_supports("avx512f");
     default: return FALSE;
     }
 }

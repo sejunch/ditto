@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <strings.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
@@ -275,6 +277,12 @@ static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
+static uint32_t W k32_IsWow64Process32(uint64_t h, uint64_t p);
+static uint32_t W k32_IsWow64Process2_32(uint64_t h, uint64_t proc, uint64_t native);
+static uint32_t W k32_GetNativeSystemInfo32(uint64_t p);
+static uint32_t W s_lstrcpyW(uint64_t d, uint64_t a);
+static uint32_t W k32_LoadLibraryExW(uint64_t name, uint64_t file, uint64_t flags);
+static uint32_t W k32_LoadLibraryExA(uint64_t name, uint64_t file, uint64_t flags);
 static uint32_t W sh_ShellExecuteExW(uint64_t p);
 static uint32_t W u32_MessageBoxIndirectW(uint64_t p);
 static uint32_t W reg_open32(uint64_t key, uint64_t sub, uint64_t opt, uint64_t sam, uint64_t out);
@@ -372,6 +380,11 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetFullPathNameW", "pupp", (void *)k32_GetFullPathNameW32 },
     { "GetFullPathNameA", "pupp", (void *)k32_GetFullPathNameA32 },
     { "SetErrorMode", "u", NULL },
+    { "IsProcessorFeaturePresent", "u", NULL },
+    { "IsWow64Process", "hp", (void *)k32_IsWow64Process32 },
+    { "IsWow64Process2", "hpp", (void *)k32_IsWow64Process2_32 },
+    { "VerifyVersionInfoW", "puuu", NULL },
+    { "VerSetConditionMask", "uuuu", NULL },
     { "ShellExecuteExW", "p", (void *)sh_ShellExecuteExW },
     { "MessageBoxIndirectW", "p", (void *)u32_MessageBoxIndirectW },
     { "LoadImageW", "mpuiiu", NULL },
@@ -408,6 +421,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetTempFileNameW", "ppup", NULL },
     { "GetTempFileNameA", "ppup", NULL },
     { "lstrcatW", "pp", (void *)s_lstrcatW },
+    { "lstrcpyW", "pp", (void *)s_lstrcpyW },
     { "lstrcpyA", "pp", (void *)s_lstrcpyA },
     { "lstrcmpiA", "pp", (void *)s_lstrcmpiA },
     { "MulDiv", "iii", (void *)s_MulDiv },
@@ -566,7 +580,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetCommandLineA", "", (void *)p32_GetCommandLineA },
     { "GetCommandLineW", "", (void *)p32_GetCommandLineW },
     { "GetSystemInfo", "p", (void *)k32_GetSystemInfo },
-    { "GetNativeSystemInfo", "p", (void *)k32_GetSystemInfo },
+    { "GetNativeSystemInfo", "p", (void *)k32_GetNativeSystemInfo32 },
     { "GlobalMemoryStatus", "p", (void *)k32_GlobalMemoryStatus },
     { "GetProcessAffinityMask", "hpp", (void *)k32_GetProcessAffinityMask },
     { "GetStartupInfoA", "p", (void *)k32_GetStartupInfoA },
@@ -658,7 +672,6 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "SetEnvironmentVariableW", "pp", NULL },
     { "ExpandEnvironmentStringsW", "ppu", NULL },
     { "lstrlenW", "p", NULL },
-    { "lstrcpyW", "pp", NULL },
     { "lstrcmpiW", "pp", NULL },
     { "CharUpperW", "p", NULL },
     { "MessageBoxA", "hppu", NULL },
@@ -973,6 +986,12 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
         default: a[k] = v; break;
         }
     }
+    if (w64_trace && (!strcmp(im->name, "lstrcmpiW") || !strcmp(im->name, "lstrcmpW")) && st[1] && st[2]) {
+        char *x = w2u((const WCHAR *)(uintptr_t)st[1], -1), *y = w2u((const WCHAR *)(uintptr_t)st[2], -1);
+        fprintf(stderr, "[32]   \"%s\" vs \"%s\"\n", x ? x : "", y ? y : "");
+        free(x);
+        free(y);
+    }
     if (w64_trace)
         fprintf(stderr, "[32] %s!%s(%x %x %x %x)\n", im->dll, im->name, n > 0 ? st[1] : 0, n > 1 ? st[2] : 0,
                 n > 2 ? st[3] : 0, n > 3 ? st[4] : 0);
@@ -981,6 +1000,13 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
         if (im->fn == (void *)k32_GetProcAddress || im->fn == (void *)k32_LoadLibraryA)
             fprintf(stderr, "[32]   %s -> %x\n", st[1 + (im->fn == (void *)k32_GetProcAddress)] >= 0x10000 ?
                     (const char *)(uintptr_t)st[1 + (im->fn == (void *)k32_GetProcAddress)] : "(번호)", (uint32_t)r);
+        else if ((im->fn == (void *)k32_LoadLibraryExW || im->fn == (void *)k32_LoadLibraryW ||
+                  im->fn == (void *)k32_GetModuleHandleW) && st[1]) {
+            char *u = w2u((const WCHAR *)(uintptr_t)st[1], -1);
+            fprintf(stderr, "[32]   %s -> %x\n", u ? u : "", (uint32_t)r);
+            free(u);
+        } else if ((im->fn == (void *)k32_GetModuleHandleA || im->fn == (void *)k32_LoadLibraryExA) && st[1])
+            fprintf(stderr, "[32]   %s -> %x\n", (const char *)(uintptr_t)st[1], (uint32_t)r);
         else
             fprintf(stderr, "[32]   -> %x\n", (uint32_t)r);
     }
@@ -1268,8 +1294,14 @@ static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
     return r;
 }
 
-int pe32_run(const char *path, const uint8_t *f, size_t fsize)
+/* Maps a PE32 image below 4 GiB (at its base, or elsewhere relocated): the image, or NULL with a message. */
+static uint8_t *map_image32(const char *path, const uint8_t *f, size_t fsize, uint32_t *size_out,
+                            const struct pe32_opt **o_out)
 {
+    if (fsize < 0x40 || *(const uint32_t *)(f + 0x3c) > fsize - 24) {
+        fprintf(stderr, "%s: PE32 이미지가 아닙니다\n", path);
+        return NULL;
+    }
     uint32_t pe = *(const uint32_t *)(f + 0x3c);
     const struct pe_file *fh = (const void *)(f + pe + 4);
     const struct pe32_opt *o = (const void *)(fh + 1);
@@ -1277,13 +1309,13 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     if ((const uint8_t *)o + sizeof *o > f + fsize || o->magic != 0x10b ||
         (const uint8_t *)(sec + fh->number_of_sections) > f + fsize || o->size_of_headers > fsize) {
         fprintf(stderr, "%s: PE32 이미지가 아닙니다\n", path);
-        return 1;
+        return NULL;
     }
     uint32_t size = (o->size_of_image + 0xfff) & ~0xfffu;
     uint8_t *img = map_low(o->image_base, size);
     if (!img) {
         fprintf(stderr, "%s: 4GiB 아래에 자리가 없습니다\n", path);
-        return 1;
+        return NULL;
     }
     memcpy(img, f, o->size_of_headers);
     for (int i = 0; i < fh->number_of_sections; i++) {
@@ -1293,18 +1325,33 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
         if (!in_image(size, s->virtual_address, n) || s->pointer_to_raw_data > fsize ||
             n > fsize - s->pointer_to_raw_data) {
             fprintf(stderr, "%s: 섹션 %d이 이미지나 파일 밖에 있습니다\n", path, i);
-            return 1;
+            munmap(img, size);
+            return NULL;
         }
         memcpy(img + s->virtual_address, f + s->pointer_to_raw_data, n);
     }
     uint32_t delta = (uint32_t)(uintptr_t)img - o->image_base;
     const struct pe_dirent nodir = { 0, 0 };
     const struct pe_dirent *dreloc = o->number_of_rva_and_sizes > 5 ? &o->dir[5] : &nodir;
-    const struct pe_dirent *dimp = o->number_of_rva_and_sizes > 1 ? &o->dir[1] : &nodir;
     if ((delta && !dreloc->size) || relocate32(img, size, dreloc, delta) < 0) {
         fprintf(stderr, "%s: 0x%x에 놓을 수 없고 재배치도 할 수 없습니다\n", path, o->image_base);
-        return 1;
+        munmap(img, size);
+        return NULL;
     }
+    mprotect(img, size, PROT_READ | PROT_WRITE | PROT_EXEC);
+    *size_out = size;
+    *o_out = (const struct pe32_opt *)(img + ((const uint8_t *)o - f));   /* the mapped copy */
+    return img;
+}
+
+int pe32_run(const char *path, const uint8_t *f, size_t fsize)
+{
+    uint32_t size;
+    const struct pe32_opt *o;
+    uint8_t *img = map_image32(path, f, fsize, &size, &o);
+    if (!img) return 1;
+    const struct pe_dirent nodir = { 0, 0 };
+    const struct pe_dirent *dimp = o->number_of_rva_and_sizes > 1 ? &o->dir[1] : &nodir;
     image32 = (uint32_t)(uintptr_t)img;
     exe_path = path;
     if (o->number_of_rva_and_sizes > 2 && in_image(size, o->dir[2].rva, o->dir[2].size)) {
@@ -1498,9 +1545,15 @@ static uint32_t mod_handle(const char *name, int load)
     return MOD_BASE + 0x10000u * (uint32_t)nmods++;
 }
 
+static uint32_t dll32_load(const char *name);
+static uint32_t dll32_find(const char *name);
+static uint32_t dll32_export(uint32_t base, const char *name, uint32_t ord);
+static const char *dll32_path(uint32_t base);
+
 static uint32_t load_library(const char *n)
 {
     uint32_t h = n ? mod_handle(n, 1) : 0;
+    if (!h && n) h = dll32_load(n);                 /* one of the program's own 32-bit DLLs */
     if (!h) set_error(126);                 /* ERROR_MOD_NOT_FOUND */
     return h;
 }
@@ -1508,6 +1561,7 @@ static uint32_t load_library(const char *n)
 static uint32_t module_handle(const char *n)
 {
     uint32_t h = mod_handle(n, 0);
+    if (!h) h = dll32_find(n);
     if (!h) {
         /* kernel32 and ntdll are loaded in every process */
         char base[64];
@@ -1530,6 +1584,11 @@ static uint32_t W k32_GetModuleHandleA(uint64_t name)
 static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
 {
     uint32_t m = (uint32_t)module, n = (uint32_t)name;
+    if (dll32_path(m)) {                                /* a real 32-bit DLL: its own exports */
+        uint32_t a = n < 0x10000 ? dll32_export(m, NULL, n) : dll32_export(m, str32(name), 0);
+        if (!a) set_error(127);
+        return a;
+    }
     uint32_t i = (m - MOD_BASE) / 0x10000u;
     if (n < 0x10000 && m >= MOD_BASE && !((m - MOD_BASE) % 0x10000u) && i < (uint32_t)nmods) {
         const char *on = by_ordinal(mods[i], n);
@@ -1722,7 +1781,7 @@ static uint32_t W k32_GetModuleHandleW(uint64_t name)
 
 static uint32_t W k32_FreeLibrary(uint64_t m)
 {
-    return 1;                               /* winrun's DLLs stay */
+    return 1;                               /* every DLL stays loaded */
 }
 
 static char *cmd_a;
@@ -2276,6 +2335,8 @@ static uint32_t W k32_FindNextStreamW(uint64_t h, uint64_t data)
 /* The program's own file, or where Windows keeps a system DLL. */
 static char *module_path(uint32_t m)
 {
+    const char *dp = m && m != image32 ? dll32_path(m) : NULL;
+    if (dp) return strdup(dp);
     if (!m || m == image32) {
         char real[4096];
         if (!realpath(exe_path, real)) snprintf(real, sizeof real, "%s", exe_path);
@@ -2909,6 +2970,11 @@ static uint32_t W u32_MessageBoxIndirectW(uint64_t p)
 {
     const uint32_t *m = (const uint32_t *)(uintptr_t)(uint32_t)p;
     if (!m) return 0;
+    if (w64_trace) {
+        char *t = m[3] ? w2u((const WCHAR *)(uintptr_t)m[3], -1) : NULL;
+        fprintf(stderr, "[32]   MessageBoxIndirectW cb=%u text=\"%s\"\n", m[0], t ? t : "(null)");
+        free(t);
+    }
     return (uint32_t)user32_MessageBoxW((HANDLE)(intptr_t)(int32_t)m[1], (const WCHAR *)(uintptr_t)m[3],
                                         (const WCHAR *)(uintptr_t)m[4], m[5] & 0xfffff);
 }
@@ -2980,4 +3046,234 @@ static uint32_t W sh_ShellExecuteExW(uint64_t p)
     else k32_CloseHandle((HANDLE)(uintptr_t)pi[0]);
     k32_CloseHandle((HANDLE)(uintptr_t)pi[1]);
     return 1;
+}
+
+/* ---- the program's own 32-bit DLLs (plugins and the like) ----
+ *
+ * Mapped below 4 GiB like the program, relocated, their imports bound
+ * (to winrun's functions through stubs, or to another of these DLLs),
+ * DllMain called once.  They stay loaded. */
+
+#define MAX_DLL32 64
+static struct dll32 {
+    char path[512];             /* as Windows names it */
+    char base[64];
+    uint8_t *img;
+    uint32_t size, exp_rva, exp_size;
+} dll32s[MAX_DLL32];
+static int ndll32;
+static pthread_mutex_t dll32_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct dll32 *dll32_of(uint32_t base)
+{
+    for (int i = 0; i < ndll32; i++)
+        if ((uint32_t)(uintptr_t)dll32s[i].img == base) return &dll32s[i];
+    return NULL;
+}
+
+static const char *dll32_path(uint32_t base)
+{
+    struct dll32 *d = base ? dll32_of(base) : NULL;
+    return d ? d->path : NULL;
+}
+
+static uint32_t dll32_find(const char *name)
+{
+    char b[64];
+    w64_dll_base(name, b, sizeof b);
+    for (int i = 0; i < ndll32; i++)
+        if (!strcmp(dll32s[i].base, b)) return (uint32_t)(uintptr_t)dll32s[i].img;
+    return 0;
+}
+
+static uint32_t dll32_export(uint32_t base, const char *name, uint32_t ord)
+{
+    struct dll32 *d = dll32_of(base);
+    if (!d || !d->exp_rva || d->exp_size < 40) return 0;
+    const uint8_t *img = d->img;
+    const uint32_t *e = (const uint32_t *)(img + d->exp_rva);
+    uint32_t obase = e[4], nfn = e[5], nnames = e[6], afn = e[7], anames = e[8], aords = e[9];
+    if (!in_image(d->size, afn, nfn * 4) || !in_image(d->size, anames, nnames * 4) ||
+        !in_image(d->size, aords, nnames * 2))
+        return 0;
+    uint32_t idx = ~0u;
+    if (name) {
+        for (uint32_t i = 0; i < nnames; i++) {
+            uint32_t r = ((const uint32_t *)(img + anames))[i];
+            if (in_image(d->size, r, 1) && !strcmp((const char *)(img + r), name)) {
+                idx = ((const uint16_t *)(img + aords))[i];
+                break;
+            }
+        }
+    } else if (ord >= obase)
+        idx = ord - obase;
+    if (idx >= nfn) return 0;
+    uint32_t rva = ((const uint32_t *)(img + afn))[idx];
+    if (!rva || (rva >= d->exp_rva && rva < d->exp_rva + d->exp_size)) return 0;   /* none, or forwarded */
+    return base + rva;
+}
+
+/* the file for a DLL's name: as given if it has a directory, else next to the program */
+static char *dll32_file(const char *name)
+{
+    char *u = NULL;
+    if (strchr(name, '\\') || strchr(name, '/') || strchr(name, ':')) u = win_to_unix(name);
+    else {
+        char *dir = strdup(exe_path ? exe_path : ".");
+        char *slash = dir ? strrchr(dir, '/') : NULL;
+        if (slash) *slash = 0;
+        size_t n = strlen(dir ? dir : ".") + strlen(name) + 8;
+        u = malloc(n);
+        if (u) snprintf(u, n, "%s/%s", slash ? dir : ".", name);
+        free(dir);
+    }
+    if (u && access(u, R_OK) && !strchr(name, '.')) {     /* "plugin" means plugin.dll */
+        size_t n = strlen(u) + 5;
+        char *v = malloc(n);
+        if (v) snprintf(v, n, "%s.dll", u);
+        free(u);
+        u = v;
+    }
+    return u;
+}
+
+static uint32_t dll32_load(const char *name)
+{
+    uint32_t have = dll32_find(name);
+    if (have) return have;
+    char *file = dll32_file(name);
+    int fd = file ? open(file, O_RDONLY | O_CLOEXEC) : -1;
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) < 0 || st.st_size < 0x200) {
+        if (fd >= 0) close(fd);
+        free(file);
+        set_error(126);
+        return 0;
+    }
+    uint8_t *f = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (f == MAP_FAILED) {
+        free(file);
+        set_error(126);
+        return 0;
+    }
+    uint32_t size;
+    const struct pe32_opt *o;
+    uint8_t *img = map_image32(file, f, (size_t)st.st_size, &size, &o);
+    munmap(f, (size_t)st.st_size);
+    if (!img) {
+        free(file);
+        set_error(193);                                 /* ERROR_BAD_EXE_FORMAT */
+        return 0;
+    }
+    pthread_mutex_lock(&dll32_lock);
+    if (ndll32 >= MAX_DLL32) {
+        pthread_mutex_unlock(&dll32_lock);
+        free(file);
+        set_error(8);
+        return 0;
+    }
+    struct dll32 *d = &dll32s[ndll32];
+    memset(d, 0, sizeof *d);
+    char *wp = unix_to_win(file);
+    snprintf(d->path, sizeof d->path, "%s", wp ? wp : name);
+    free(wp);
+    free(file);
+    w64_dll_base(name, d->base, sizeof d->base);
+    d->img = img;
+    d->size = size;
+    if (o->number_of_rva_and_sizes > 0 && in_image(size, o->dir[0].rva, o->dir[0].size)) {
+        d->exp_rva = o->dir[0].rva;
+        d->exp_size = o->dir[0].size;
+    }
+    ndll32++;                                           /* findable before DllMain, as on Windows */
+    pthread_mutex_unlock(&dll32_lock);
+    uint32_t base = (uint32_t)(uintptr_t)img;
+    /* its imports */
+    const struct pe_dirent *dimp = o->number_of_rva_and_sizes > 1 ? &o->dir[1] : NULL;
+    if (dimp && dimp->rva && in_image(size, dimp->rva, 20)) {
+        for (const struct pe_import *im = (const void *)(img + dimp->rva);
+             (const uint8_t *)(im + 1) <= img + size && (im->name || im->first_thunk); im++) {
+            if (!in_image(size, im->name, 1)) break;
+            const char *dll = (const char *)(img + im->name);
+            char b[64];
+            w64_dll_base(dll, b, sizeof b);
+            uint32_t own = w64_known_dll(b) ? 0 : dll32_load(dll);   /* another DLL of the program's */
+            uint32_t t = im->original_first_thunk ? im->original_first_thunk : im->first_thunk;
+            for (uint32_t k = 0; in_image(size, t, 4) && in_image(size, im->first_thunk + 4 * k, 4); t += 4, k++) {
+                uint32_t v = *(uint32_t *)(img + t);
+                if (!v) break;
+                uint32_t *slot = (uint32_t *)(img + im->first_thunk + 4 * k);
+                if (own) {
+                    *slot = v & 0x80000000u ? dll32_export(own, NULL, v & 0xffff)
+                                            : in_image(size, v + 2, 1) ? dll32_export(own, (const char *)(img + v + 2), 0) : 0;
+                    continue;
+                }
+                const char *fname = (v & 0x80000000u) ? by_ordinal(dll, v & 0xffff) :
+                                    in_image(size, v + 2, 1) ? (const char *)(img + v + 2) : NULL;
+                if (!fname) fname = "(번호)";
+                uint32_t nat = strcmp(fname, "(번호)") ? native_of(fname) : 0;
+                if (nat) {
+                    *slot = nat;
+                    continue;
+                }
+                pthread_mutex_lock(&imports_lock);
+                if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+                    pthread_mutex_unlock(&imports_lock);
+                    *slot = 0;
+                    continue;
+                }
+                int named = strcmp(fname, "(번호)") != 0;
+                imports[nimports] = (struct import32){ dll, fname, named ? fn_of(dll, fname) : NULL, sig_of(fname),
+                                                       is_cdecl(dll) || (sig_of(fname) && sig_of(fname)[0] == 'V') };
+                *slot = stub(nimports);
+                __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&imports_lock);
+            }
+        }
+    }
+    /* DllMain(instance, DLL_PROCESS_ATTACH, NULL) */
+    if (o->address_of_entry_point && cur_vars) {
+        uint32_t args[3] = { base, 1, 0 };
+        if (w64_trace) fprintf(stderr, "[32]   DllMain of %s\n", d->path);
+        if (!call32(base + o->address_of_entry_point, args, 3)) {
+            set_error(1114);                            /* ERROR_DLL_INIT_FAILED */
+            return 0;
+        }
+    }
+    return base;
+}
+
+static uint32_t W s_lstrcpyW(uint64_t d, uint64_t a)
+{
+    WCHAR *dst = (WCHAR *)(uintptr_t)(uint32_t)d;
+    const WCHAR *src = (const WCHAR *)(uintptr_t)(uint32_t)a;
+    if (!dst) return 0;
+    while (src && *src) *dst++ = *src++;
+    *dst = 0;
+    return (uint32_t)d;
+}
+
+/* A 32-bit program here runs as under WoW64 on 64-bit Windows: it is told so,
+ * and the native system is x64. */
+static uint32_t W k32_IsWow64Process32(uint64_t h, uint64_t p)
+{
+    if ((uint32_t)p) *(uint32_t *)(uintptr_t)(uint32_t)p = 1;
+    return 1;
+}
+
+static uint32_t W k32_IsWow64Process2_32(uint64_t h, uint64_t proc, uint64_t native)
+{
+    if ((uint32_t)proc) *(uint16_t *)(uintptr_t)(uint32_t)proc = 0x014c;      /* IMAGE_FILE_MACHINE_I386 */
+    if ((uint32_t)native) *(uint16_t *)(uintptr_t)(uint32_t)native = 0x8664;  /* IMAGE_FILE_MACHINE_AMD64 */
+    return 1;
+}
+
+static uint32_t W k32_GetNativeSystemInfo32(uint64_t p)
+{
+    k32_GetSystemInfo(p);
+    uint8_t *si = (uint8_t *)(uintptr_t)(uint32_t)p;
+    *(uint16_t *)si = 9;                                /* PROCESSOR_ARCHITECTURE_AMD64 */
+    *(uint32_t *)(si + 24) = 8664;                      /* PROCESSOR_AMD_X8664 */
+    return 0;
 }
