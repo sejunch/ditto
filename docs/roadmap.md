@@ -177,6 +177,28 @@ Ray-Tracing Support For VMs".
   (`/etc` 일부와 `/ditto`는 `/var/lib/ditto`에 남김), 디스크가 망가졌으면 이미지로 켜고 고치는 법을
   알립니다. 홈은 `/home/user` 하나(다운로드·문서·사진·음악·동영상·바탕화면), 창 시스템의 앱은
   그 사용자로, 셸은 fish입니다. `make check-root`, `make check-fish` ([filesystems.md](filesystems.md)).
+  *아치 저장소와 AUR (12월 23일, 마왕님 요청 "pkg가 aur도 보게 해줘"):* apt가 첫 출처로 남고, 없는 것은
+  아치 리눅스 저장소, 그래도 없으면 AUR에서 가져옵니다(`rootfs/lib/ditto/pkg-arch`). 아치 쪽은 기본
+  저장소의 파일과 섞이지 않게 같은 디스크의 숨긴 폴더 `.arch`에 따로 있는 루트이고, 그 프로그램은
+  다른 리눅스 프로그램처럼 사용자로 돌며(`linux 이름`이 어느 쪽에 있는지 찾아 줌, `linux --arch`) `/tmp`·
+  `/run`·`/home`을 첫 루트와 나눠 써서 Wayland·X 소켓과 내려받은 파일이 같습니다. 처음 한 번
+  `pkg setup-arch`(또는 apt에 없는 것을 깔 때 묻고)가 아치의 부트스트랩 묶음을 받아 그 서명을 gpgv와
+  아치 열쇠 묶음(기본 저장소의 archlinux-keyring)으로 확인하고, 풀고, `pacman-key --init`·`--populate`,
+  `pacman -Syu base-devel git jq`(꾸러미마다 서명 확인)를 합니다. 받기 약 150MB+250MB, 디스크 약 1.2GB.
+  `pkg search`는 세 곳을 출처 표시(`apt`, `아치`, `AUR`)와 함께 보이고, `pkg install`은 apt → 아치
+  (`pacman -S`) → AUR 순(`--apt`·`--arch`·`--aur`로 고정, `-y`는 묻지 않음), `pkg remove`·`update`·
+  `upgrade`·`list`·`show`가 세 곳을 다 다룹니다. AUR 꾸러미는 아무도 검사하지 않은 빌드 스크립트라서
+  yay처럼 투표·인기도·관리자·낡음 표시와 PKGBUILD·`.install`을 보여 주고 물은 뒤에만 빌드합니다. 의존성은
+  PKGBUILD를 실행하지 않고 AUR의 RPC(aurweb v5)로 풀고, 저장소 의존성은 pkg가 먼저 깔고, AUR 의존성은
+  순서대로 빌드하며, makepkg는 언제나 사용자로(관리자로는 절대 안 함) 돌고 결과는 `pacman -U`로 깝니다.
+  깐 프로그램의 `.desktop`은 시작 메뉴에 "(아치)"로 뜹니다. 이를 위해 커널에 System V 메시지 큐와
+  세마포어(SEM_UNDO 포함, `kernel/sys/sys_ipc.c`, `user/tests/sysvipc.c`)가 들어갔습니다: makepkg가 쓰는
+  fakeroot가 데몬과 이것으로 이야기합니다. 같이 고친 것: bash의 `<(...)`가 `/dev/fd/63`을 열 때 쓰는 쪽이 이미
+  끝났으면 영원히 기다리던 것(익명 파이프는 다시 열 때 상대를 기다리지 않음, `pipes.reopen_through_proc`),
+  bind 마운트의 한쪽에서 지운 이름이 다른 쪽 캐시에 남아 찾아지고 그 inode가 풀리지 않던 것(e2fsck "deleted
+  inode has zero dtime", `files.bind_views`). `make check-aur`가 이 컴퓨터에서 만든 아치 형식의 대역(서명한
+  부트스트랩 묶음, 서명한 pacman 저장소, aurweb RPC 답과 git 저장소)으로 모든 단계를 확인합니다. 빌드
+  환경에서는 archlinux.org에 닿지 않아(정책 403), 진짜 아치 루트와 진짜 AUR은 마왕님 노트북에서 처음 봅니다.
 
 ## 장기 목표: 지금까지 나온 리눅스·윈도우 프로그램 전부 (12월 22일 마왕님 결정)
 

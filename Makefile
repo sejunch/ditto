@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-fish fish-debs dist winrun check-claude check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -75,7 +75,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest fishtest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest linuxtest roottest claudetest apttest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
+TEST_NAMES := boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -676,7 +676,21 @@ check-root: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootf
 
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
 check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/apttest
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
 	@$(MAKE) -s fish-debs; timeout 2400 $(TOOLS_DIR)/apttest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+
+# pkg's Arch repositories and AUR (rootfs/lib/ditto/pkg-arch) against stand-ins served
+# from this machine (tools/aurtest.c).  AUR_DEBS: a folder with Debian's pacman,
+# makepkg, libalpm, fakeroot, bsdtar and zstd packages; by default they are
+# fetched once with apt-get download into build/aur-debs.
+AUR_DEB_NAMES := pacman-package-manager makepkg libalpm13t64 fakeroot libfakeroot libarchive-tools zstd
+AUR_DEBS ?= $(BUILD)/aur-debs
+check-aur: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/aurtest
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
+	@if [ ! -e $(AUR_DEBS)/.got ] && [ "$(AUR_DEBS)" = "$(BUILD)/aur-debs" ]; then \
+	    mkdir -p $(AUR_DEBS) && (cd $(AUR_DEBS) && apt-get download $(AUR_DEB_NAMES) > /dev/null 2>&1) && \
+	    touch $(AUR_DEBS)/.got || echo "check-aur: could not fetch $(AUR_DEB_NAMES)"; fi
+	@AUR_DEBS=$(abspath $(AUR_DEBS)) timeout 5400 $(TOOLS_DIR)/aurtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 
 # X programs through dwl and Xwayland (tools/xwltest.c).  XWAYLAND_DEBS names

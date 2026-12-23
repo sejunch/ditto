@@ -1,0 +1,565 @@
+/*
+ * aurtest: pkg's second and third sources, Arch Linux's repositories and
+ * the AUR (rootfs/lib/ditto/pkg-arch), in Ditto.
+ *
+ *   AUR_DEBS=DIR aurtest build/ditto.bin build/ditto-initramfs.cpio MBR LOADER
+ *
+ * The build machine cannot reach archlinux.org, so everything Arch is a
+ * stand-in served over HTTP from this machine, in Arch's own formats:
+ *
+ *   - the bootstrap tarball (root.x86_64/ inside, as Arch makes it) with a
+ *     detached signature, made with a throwaway key; its public half is
+ *     the "Arch keyring" pkg checks with gpgv, and the keyring the tarball
+ *     carries for pacman-key --populate (with its -trusted list)
+ *   - a pacman repository, ditto-test: signed .pkg.tar.xz packages and the
+ *     sync database (NAME-VERSION/desc entries, a gzipped tar)
+ *   - the AUR: aurweb RPC v5 answers (info and search, as JSON files at
+ *     the RPC's path-style addresses) and a git repository per package
+ *     base (served the dumb way: git update-server-info)
+ *
+ * The root in the tarball is not Arch's own (it cannot be fetched here)
+ * but this machine's: pacman 6, makepkg, libalpm, fakeroot, bsdtar and
+ * zstd from the DIR of Debian packages (AUR_DEBS; make check-aur fetches
+ * them with apt-get download), with bash, coreutils, git, curl, jq and
+ * gpg, put together by tools/mkrootfs.c --tree.  The same programs Arch
+ * runs, so the steps are the real ones: gpgv on the tarball, pacman-key
+ * --init and --populate, pacman checking each package's signature,
+ * makepkg as the user under fakeroot (System V message queues and
+ * semaphores, kernel/sys/sys_ipc.c), pacman -U.
+ *
+ * In Ditto: search before and after the Arch side exists, a tarball with
+ * a wrong signature refused, setup, an Arch repository package installed
+ * and run (by `linux NAME`, found in the Arch root), the AUR package's
+ * details and build files shown and a "no" building nothing, a "yes"
+ * building it and its AUR dependency (in order, as the user), repository
+ * build dependencies installed as dependencies, the install script run,
+ * -y without asking, launcher tiles, list, show, remove, and an unknown
+ * name refused.  e2fsck checks the partition after.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "vm.h"
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int nresults, npassed;
+static struct vm vm;
+static const char *tmp, *gnupg;
+static char *fpr;
+
+static void check(const char *name, bool ok, const char *detail)
+{
+    nresults++;
+    npassed += ok;
+    printf("    %s %s\n", ok ? "ok  " : "FAIL", name);
+    if (!ok && detail && *detail) print_last_lines("         | ", detail, 25);
+}
+
+static char *run(const char *cmd, double t, int *st)
+{
+    int s;
+    char *o = ditto_run(&vm, cmd, t, &s);
+    if (st) *st = s;
+    return o;
+}
+
+static void sh(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void sh(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    char *cmd;
+    if (vasprintf(&cmd, fmt, ap) < 0) die("vasprintf");
+    va_end(ap);
+    struct buf out = {0};
+    if (run_sh(cmd, &out)) die("failed: %s\n%s", cmd, out.data ? (char *)out.data : "");
+    buf_free(&out);
+    free(cmd);
+}
+
+static char *sh_out(const char *cmd)
+{
+    struct buf out = {0};
+    buf_reserve(&out, 0);
+    if (run_sh(cmd, &out)) die("failed: %s\n%s", cmd, (char *)out.data);
+    return (char *)out.data;
+}
+
+static void put(const char *dir, const char *name, const char *text, int mode)
+{
+    char *p = xasprintf("%s/%s", dir, name), *d = dir_of(p);
+    dirs_make(d);
+    write_file(p, text, strlen(text));
+    if (mode) chmod(p, mode);
+    free(p), free(d);
+}
+
+static char *file_sha256(const char *path)
+{
+    char *cmd = xasprintf("sha256sum '%s'", path), *o = sh_out(cmd);
+    o[64] = 0;
+    free(cmd);
+    return o;
+}
+
+static long long file_size(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st)) die_errno("%s", path);
+    return st.st_size;
+}
+
+/* A detached signature with the throwaway key. */
+static void sign(const char *file)
+{
+    sh("gpg --homedir '%s' --batch --yes --pinentry-mode loopback --passphrase '' -u %s "
+       "--detach-sign -o '%s.sig' '%s'", gnupg, fpr, file, file);
+}
+
+/* ---- the pacman repository ---- */
+
+struct pfile {
+    const char *path, *text;
+    int mode;
+};
+
+static struct buf dbnames;
+
+/* A package NAME 1.0-1 (any) with the files given, signed, and its entry
+   in the sync database's folder. */
+static void make_pkg(const char *repo, const char *dbdir, const char *name, const char *desc,
+                     const struct pfile *files, const char *depends)
+{
+    char *root = xasprintf("%s/pkgroot-%s", tmp, name);
+    long long size = 0;
+    for (const struct pfile *f = files; f->path; f++) {
+        put(root, f->path, f->text, f->mode);
+        size += (long long)strlen(f->text);
+    }
+    char *info = xasprintf("# Generated by aurtest\npkgname = %s\npkgbase = %s\npkgver = 1.0-1\npkgdesc = %s\n"
+                           "url = https://example.invalid/%s\nbuilddate = 1766000000\n"
+                           "packager = Ditto test <test@example.invalid>\nsize = %lld\narch = any\nlicense = MIT\n%s%s%s",
+                           name, name, desc, name, size, depends ? "depend = " : "", depends ? depends : "",
+                           depends ? "\n" : "");
+    put(root, ".PKGINFO", info, 0);
+    char *file = xasprintf("%s-1.0-1-any.pkg.tar.xz", name), *path = xasprintf("%s/%s", repo, file);
+    sh("tar --owner=0 --group=0 --numeric-owner -cJf '%s' -C '%s' .PKGINFO usr", path, root);
+    sign(path);
+    char *cmd = xasprintf("base64 -w0 '%s.sig'", path), *sig = sh_out(cmd);
+    char *ent = xasprintf("%s-1.0-1", name), *entdir = xasprintf("%s/%s", dbdir, ent);
+    char *d = xasprintf("%%FILENAME%%\n%s\n\n%%NAME%%\n%s\n\n%%BASE%%\n%s\n\n%%VERSION%%\n1.0-1\n\n"
+                        "%%DESC%%\n%s\n\n%%CSIZE%%\n%lld\n\n%%ISIZE%%\n%lld\n\n%%SHA256SUM%%\n%s\n\n"
+                        "%%PGPSIG%%\n%s\n\n%%URL%%\nhttps://example.invalid/%s\n\n%%LICENSE%%\nMIT\n\n"
+                        "%%ARCH%%\nany\n\n%%BUILDDATE%%\n1766000000\n\n%%PACKAGER%%\nDitto test <test@example.invalid>\n\n"
+                        "%s%s%s",
+                        file, name, name, desc, file_size(path), size, file_sha256(path), sig, name,
+                        depends ? "%DEPENDS%\n" : "", depends ? depends : "", depends ? "\n\n" : "");
+    put(entdir, "desc", d, 0);
+    buf_printf(&dbnames, " '%s'", ent);
+    remove_tree(root);
+}
+
+static void make_repo(const char *srv)
+{
+    char *repo = xasprintf("%s/ditto-test/os/x86_64", srv), *dbdir = xasprintf("%s/db", tmp);
+    dirs_make(repo);
+    dirs_make(dbdir);
+    buf_reserve(&dbnames, 0);
+    static const struct pfile base[] = {{"usr/share/ditto-arch-base/base.txt", "base of the Arch side\n", 0}, {0}};
+    make_pkg(repo, dbdir, "ditto-arch-base", "a package the Arch side starts with (test)", base, NULL);
+    static const struct pfile hello[] = {
+        {"usr/bin/ditto-arch-hello", "#!/bin/sh\necho \"hello from the Arch side, $(cat /usr/share/ditto-arch-base/base.txt)\"\n", 0755},
+        {"usr/share/applications/ditto-arch-hello.desktop",
+         "[Desktop Entry]\nType=Application\nName=Arch hello\nName[ko]=아치 인사\nExec=ditto-arch-hello\nTerminal=true\n", 0},
+        {0}};
+    make_pkg(repo, dbdir, "ditto-arch-hello", "a small program from an Arch repository (test)", hello, "ditto-arch-base");
+    static const struct pfile lib[] = {{"usr/share/ditto-arch-lib/lib.txt", "build-time data\n", 0}, {0}};
+    make_pkg(repo, dbdir, "ditto-arch-lib", "what an AUR package needs to build (test)", lib, NULL);
+    sh("tar --owner=0 --group=0 --numeric-owner -czf '%s/ditto-test.db' -C '%s'%s", repo, dbdir, (char *)dbnames.data);
+    remove_tree(dbdir);
+}
+
+/* ---- the AUR ---- */
+
+static void git_repo(const char *srv, const char *base, const struct pfile *files)
+{
+    char *src = xasprintf("%s/aur-src/%s", tmp, base);
+    for (const struct pfile *f = files; f->path; f++) put(src, f->path, f->text, f->mode);
+    sh("cd '%s' && git -c init.defaultBranch=master init -q && git add -A && "
+       "git -c user.name=Ditto -c user.email=test@example.invalid commit -q -m 'Initial import' && "
+       "git clone -q --bare . '%s/%s.git' && git -C '%s/%s.git' update-server-info",
+       src, srv, base, srv, base);
+}
+
+static const char GREET_SH[] = "#!/bin/sh\necho \"AUR greet @VERSION@, $(cat /usr/share/ditto-aur-base/base.txt)\"\n";
+static const char GREET_DESKTOP[] = "[Desktop Entry]\nType=Application\nName=AUR greet\nName[ko]=AUR 인사\n"
+                                    "Exec=ditto-aur-greet\nTerminal=false\n";
+
+static void make_aur(const char *srv)
+{
+    char *sh1 = sha256_hex(GREET_SH, strlen(GREET_SH)), *sh2 = sha256_hex(GREET_DESKTOP, strlen(GREET_DESKTOP));
+    char *pkgbuild = xasprintf(
+        "# Maintainer: ditto-tester\n"
+        "pkgname=ditto-aur-greet\npkgver=2.1\npkgrel=1\n"
+        "pkgdesc=\"A test AUR program for Ditto's pkg\"\narch=('any')\nurl=\"https://example.invalid/greet\"\n"
+        "license=('MIT')\ndepends=('ditto-aur-base>=1.0')\nmakedepends=('ditto-arch-lib')\n"
+        "install=greet.install\nsource=('greet.sh' 'ditto-aur-greet.desktop')\nsha256sums=('%s'\n            '%s')\n\n"
+        "build() {\n  # PKGBUILD-MARKER-7731: built as a user, with the repository's build data\n"
+        "  [ \"$(id -u)\" != 0 ]\n  test -e /usr/share/ditto-arch-lib/lib.txt\n"
+        "  sed \"s/@VERSION@/$pkgver/\" greet.sh > ditto-aur-greet\n}\n\n"
+        "package() {\n  install -Dm755 ditto-aur-greet \"$pkgdir/usr/bin/ditto-aur-greet\"\n"
+        "  install -Dm644 ditto-aur-greet.desktop \"$pkgdir/usr/share/applications/ditto-aur-greet.desktop\"\n}\n",
+        sh1, sh2);
+    char *srcinfo = xasprintf("pkgbase = ditto-aur-greet\n\tpkgdesc = A test AUR program for Ditto's pkg\n"
+                              "\tpkgver = 2.1\n\tpkgrel = 1\n\tinstall = greet.install\n\tarch = any\n"
+                              "\tlicense = MIT\n\tmakedepends = ditto-arch-lib\n\tdepends = ditto-aur-base>=1.0\n"
+                              "\tsource = greet.sh\n\tsource = ditto-aur-greet.desktop\n\tsha256sums = %s\n"
+                              "\tsha256sums = %s\n\npkgname = ditto-aur-greet\n", sh1, sh2);
+    const struct pfile greet[] = {
+        {"PKGBUILD", pkgbuild, 0},
+        {".SRCINFO", srcinfo, 0},
+        {"greet.install", "post_install() {\n  echo \"GREET-INSTALL-HOOK ran\"\n}\n", 0},
+        {"greet.sh", GREET_SH, 0},
+        {"ditto-aur-greet.desktop", GREET_DESKTOP, 0},
+        {0}};
+    git_repo(srv, "ditto-aur-greet", greet);
+    static const struct pfile base[] = {
+        {"PKGBUILD",
+         "pkgname=ditto-aur-base\npkgver=1.0\npkgrel=1\npkgdesc=\"A test AUR library for Ditto's pkg\"\n"
+         "arch=('any')\nlicense=('MIT')\nsource=('base.txt')\nsha256sums=('SKIP')\n\n"
+         "package() {\n  install -Dm644 base.txt \"$pkgdir/usr/share/ditto-aur-base/base.txt\"\n}\n", 0},
+        {".SRCINFO", "pkgbase = ditto-aur-base\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = any\n\tsource = base.txt\n"
+                     "\tsha256sums = SKIP\n\npkgname = ditto-aur-base\n", 0},
+        {"base.txt", "base from the AUR\n", 0},
+        {0}};
+    git_repo(srv, "ditto-aur-base", base);
+
+    /* aurweb RPC v5 answers */
+    static const char greet_basic[] =
+        "\"ID\":901,\"Name\":\"ditto-aur-greet\",\"PackageBaseID\":901,\"PackageBase\":\"ditto-aur-greet\","
+        "\"Version\":\"2.1-1\",\"Description\":\"A test AUR program for Ditto's pkg\","
+        "\"URL\":\"https://example.invalid/greet\",\"NumVotes\":42,\"Popularity\":1.25,\"OutOfDate\":null,"
+        "\"Maintainer\":\"ditto-tester\",\"Submitter\":\"ditto-tester\",\"FirstSubmitted\":1700000000,"
+        "\"LastModified\":1766000000,\"URLPath\":\"/cgit/aur.git/snapshot/ditto-aur-greet.tar.gz\"";
+    static const char base_basic[] =
+        "\"ID\":902,\"Name\":\"ditto-aur-base\",\"PackageBaseID\":902,\"PackageBase\":\"ditto-aur-base\","
+        "\"Version\":\"1.0-1\",\"Description\":\"A test AUR library for Ditto's pkg\",\"URL\":null,"
+        "\"NumVotes\":3,\"Popularity\":0.01,\"OutOfDate\":1760000000,\"Maintainer\":null,"
+        "\"Submitter\":\"ditto-tester\",\"FirstSubmitted\":1600000000,\"LastModified\":1700000000,"
+        "\"URLPath\":\"/cgit/aur.git/snapshot/ditto-aur-base.tar.gz\"";
+    char *rpc = xasprintf("%s/rpc/v5", srv);
+    char *g = xasprintf("{\"resultcount\":1,\"results\":[{%s,\"Depends\":[\"ditto-aur-base>=1.0\"],"
+                        "\"MakeDepends\":[\"ditto-arch-lib\"],\"License\":[\"MIT\"],\"Keywords\":[\"greeting\"]}],"
+                        "\"type\":\"multiinfo\",\"version\":5}\n", greet_basic);
+    put(rpc, "info/ditto-aur-greet", g, 0);
+    char *b = xasprintf("{\"resultcount\":1,\"results\":[{%s,\"License\":[\"MIT\"]}],\"type\":\"multiinfo\",\"version\":5}\n",
+                        base_basic);
+    put(rpc, "info/ditto-aur-base", b, 0);
+    put(rpc, "info/ditto-nothing", "{\"resultcount\":0,\"results\":[],\"type\":\"multiinfo\",\"version\":5}\n", 0);
+    char *s = xasprintf("{\"resultcount\":2,\"results\":[{%s},{%s}],\"type\":\"search\",\"version\":5}\n",
+                        base_basic, greet_basic);
+    put(rpc, "search/ditto", s, 0);
+}
+
+/* ---- the bootstrap tarball ---- */
+
+static const char PACMAN_CONF[] =
+    "# pacman.conf of the test's stand-in for Arch's bootstrap tarball\n"
+    "[options]\nHoldPkg = pacman glibc\nArchitecture = auto\nCheckSpace\nParallelDownloads = 5\n"
+    "SigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n\n"
+    "[ditto-test]\nInclude = /etc/pacman.d/mirrorlist\n";
+static const char MAKEPKG_CONF[] =
+    "DLAGENTS=('file::/usr/bin/curl -qgC - -o %o %u' 'http::/usr/bin/curl -qgb \"\" -fLC - --retry 3 -o %o %u'\n"
+    "          'https::/usr/bin/curl -qgb \"\" -fLC - --retry 3 -o %o %u')\n"
+    "VCSCLIENTS=('git::git')\nCARCH=\"x86_64\"\nCHOST=\"x86_64-pc-linux-gnu\"\n"
+    "CFLAGS=\"-O2 -pipe\"\nCXXFLAGS=\"$CFLAGS\"\nLDFLAGS=\"\"\n"
+    "BUILDENV=(!distcc !color !ccache check !sign)\n"
+    "OPTIONS=(!strip docs !libtool !staticlibs emptydirs !zipman purge !debug !lto)\n"
+    "INTEGRITY_CHECK=(sha256)\nSTRIP_BINARIES=\"--strip-all\"\nSTRIP_SHARED=\"--strip-unneeded\"\n"
+    "STRIP_STATIC=\"--strip-debug\"\nMAN_DIRS=({usr{,/local}{,/share},opt/*}/{man,info})\n"
+    "DOC_DIRS=({usr,opt/*}/{,local/}{,share/}{doc,gtk-doc})\nPURGE_TARGETS=(usr/{,share}/info/dir .packlist *.pod)\n"
+    "DBGSRCDIR=\"/usr/src/debug\"\nCOMPRESSZST=(zstd -c -z -q -)\nCOMPRESSGZ=(gzip -c -f -n)\n"
+    "COMPRESSXZ=(xz -c -z -)\nPKGEXT='.pkg.tar.zst'\nSRCEXT='.src.tar.gz'\n";
+
+static void make_bootstrap(const char *srv, const char *debs)
+{
+    char *top = xasprintf("%s/boot", tmp), *tree = xasprintf("%s/root.x86_64", top);
+    dirs_make(top);
+    struct argv a = {0};
+    argv_addf(&a, "%s/mkrootfs", env_or("DITTO_TOOLS", "build/host"));
+    argv_add(&a, tree);
+    argv_add(&a, "--tree");
+    argv_add(&a, "--only=bash,dash,coreutils,grep,sed,mawk,findutils,tar,gzip,xz-utils,diffutils,file,git,curl,"
+                 "jq,gpg,gpg-agent,gpgconf,util-linux,libc-bin");
+    char **names;
+    int n = dir_list(debs, &names);
+    int found = 0;
+    for (int i = 0; i < n; i++) {
+        if (!ends_with(names[i], ".deb")) continue;
+        argv_addf(&a, "--deb=%s/%s", debs, names[i]);
+        found++;
+    }
+    struct buf out = {0};
+    if (run_prog(argv_get(&a), &out, true)) die("mkrootfs --tree failed: %s", out.data);
+    printf("    %s", last_line((char *)out.data));
+    printf("\n");
+    /* what an Arch bootstrap root has that this one would lack */
+    put(tree, "etc/pacman.conf", PACMAN_CONF, 0);
+    put(tree, "etc/pacman.d/mirrorlist", "## Arch Linux repository mirrorlist (all commented out)\n#Server = https://example.invalid/$repo/os/$arch\n", 0);
+    put(tree, "etc/makepkg.conf", MAKEPKG_CONF, 0);
+    dirs_make(xasprintf("%s/var/lib/pacman/local", tree));
+    dirs_make(xasprintf("%s/var/cache/pacman/pkg", tree));
+    dirs_make(xasprintf("%s/var/log", tree));
+    put(tree, "var/lib/pacman/local/ALPM_DB_VERSION", "9\n", 0);
+    /* Debian picks fakeroot's flavour with update-alternatives: System V */
+    sh("ln -sf fakeroot-sysv '%s/usr/bin/fakeroot' && ln -sf faked-sysv '%s/usr/bin/faked'", tree, tree);
+    /* the keyring pacman-key --populate reads (pacman 6 from Debian looks
+       in /usr/share/keyrings; Arch's own in /usr/share/pacman/keyrings) */
+    char *trusted = xasprintf("%s:4:\n", fpr);
+    for (int i = 0; i < 2; i++) {
+        const char *kd = i ? "usr/share/pacman/keyrings" : "usr/share/keyrings";
+        char *d = xasprintf("%s/%s", tree, kd);
+        dirs_make(d);
+        sh("cp '%s/key.gpg' '%s/archlinux.gpg'", tmp, d);
+        put(d, "archlinux-trusted", trusted, 0);
+        put(d, "archlinux-revoked", "", 0);
+    }
+    char *iso = xasprintf("%s/iso/latest", srv), *tar = xasprintf("%s/archlinux-bootstrap-x86_64.tar.gz", iso);
+    dirs_make(iso);
+    sh("tar --numeric-owner -czf '%s' -C '%s' root.x86_64", tar, top);
+    sign(tar);
+    printf("    bootstrap tarball: %lld MB\n", file_size(tar) >> 20);
+    remove_tree(top);
+    /* one with a signature that is not its own */
+    char *bad = xasprintf("%s/iso/bad", srv);
+    dirs_make(bad);
+    put(bad, "archlinux-bootstrap-x86_64.tar.gz", "not the tarball the signature is for\n", 0);
+    sh("cp '%s.sig' '%s/archlinux-bootstrap-x86_64.tar.gz.sig'", tar, bad);
+    (void)found;
+}
+
+/* ---- a package for apt, so search shows all three sources ---- */
+
+static void make_apt(const char *srv)
+{
+    char *root = xasprintf("%s/debroot", tmp), *repo = xasprintf("%s/apt", srv);
+    put(root, "DEBIAN/control", "Package: ditto-apt-hi\nVersion: 1.0\nArchitecture: all\n"
+                                "Maintainer: Ditto <noreply@example.invalid>\nDescription: ditto test package from apt\n", 0);
+    put(root, "usr/bin/ditto-apt-hi", "#!/bin/sh\necho hi from apt\n", 0755);
+    dirs_make(repo);
+    char *deb = xasprintf("%s/ditto-apt-hi_1.0_all.deb", repo);
+    sh("dpkg-deb --root-owner-group -Zxz --build '%s' '%s' > /dev/null", root, deb);
+    char *packages = xasprintf("Package: ditto-apt-hi\nVersion: 1.0\nArchitecture: all\n"
+                               "Maintainer: Ditto <noreply@example.invalid>\n"
+                               "Filename: ./ditto-apt-hi_1.0_all.deb\nSize: %lld\nSHA256: %s\n"
+                               "Description: ditto test package from apt\n\n",
+                               file_size(deb), file_sha256(deb));
+    put(repo, "Packages", packages, 0);
+    char *release = xasprintf("Origin: ditto-test\nLabel: ditto-test\nSuite: stable\nCodename: stable\n"
+                              "Architectures: amd64 all\nDate: Tue, 22 Dec 2026 00:00:00 UTC\n"
+                              "SHA256:\n %s %zu Packages\n",
+                              sha256_hex(packages, strlen(packages)), strlen(packages));
+    put(repo, "Release", release, 0);
+    remove_tree(root);
+}
+
+static void kill_agent(void)
+{
+    if (!gnupg) return;
+    char *cmd = xasprintf("gpgconf --homedir '%s' --kill gpg-agent 2> /dev/null", gnupg);
+    run_sh(cmd, NULL);
+    free(cmd);
+}
+
+static void debugfs_w(const char *img, const char *cmd)
+{
+    char *argv[] = {"debugfs", "-w", "-R", (char *)cmd, (char *)img, NULL};
+    struct buf out = {0};
+    if (run_prog(argv, &out, true)) die("debugfs %s failed", cmd);
+    buf_free(&out);
+}
+
+static const char *const DEB_NAMES[] = {"pacman-package-manager", "makepkg", "libalpm13t64", "fakeroot",
+                                        "libfakeroot", "libarchive-tools", "zstd", NULL};
+
+int main(int argc, char **argv)
+{
+    tool_name = "aurtest";
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc < 5) die("usage: AUR_DEBS=DIR aurtest KERNEL INITRD MBR LOADER");
+    const char *kernel = argv[1], *initrd = argv[2], *mbr = argv[3], *loader = argv[4];
+    const char *tools = env_or("DITTO_TOOLS", "build/host");
+    const char *debs = getenv("AUR_DEBS");
+    static const char *const progs[] = {"dpkg-deb", "mkfs.ext4", "debugfs", "gpg", "git", "xz", "base64", NULL};
+    for (int i = 0; progs[i]; i++)
+        if (!have_prog(progs[i])) {
+            printf("aurtest: skipped (needs %s)\n", progs[i]);
+            return 0;
+        }
+    if (!debs || !*debs) {
+        printf("aurtest: skipped (AUR_DEBS names a folder with Debian's pacman packages)\n");
+        return 0;
+    }
+    for (int i = 0; DEB_NAMES[i]; i++) {
+        char *cmd = xasprintf("ls '%s'/%s_*.deb > /dev/null 2>&1", debs, DEB_NAMES[i]);
+        if (run_sh(cmd, NULL)) {
+            printf("aurtest: skipped (no %s package in %s)\n", DEB_NAMES[i], debs);
+            return 0;
+        }
+        free(cmd);
+    }
+    tmp = make_temp_dir("aurtest-");
+    char *srv = xasprintf("%s/srv", tmp);
+    dirs_make(srv);
+    char *g = xasprintf("%s/gnupg", tmp);
+    dirs_make(g);
+    chmod(g, 0700);
+    gnupg = g;
+    atexit(kill_agent);
+    sh("gpg --homedir '%s' --batch --pinentry-mode loopback --passphrase '' "
+       "--quick-gen-key 'Ditto test signing <test@example.invalid>' ed25519 sign never 2> /dev/null", gnupg);
+    {
+        char *cmd = xasprintf("gpg --homedir '%s' --with-colons --list-keys 2> /dev/null | sed -n 's/^fpr:*\\([0-9A-F]*\\):$/\\1/p' | head -n 1", gnupg);
+        fpr = rstrip(sh_out(cmd));
+        if (strlen(fpr) != 40) die("no key fingerprint: %s", fpr);
+        sh("gpg --homedir '%s' --export %s > '%s/key.gpg'", gnupg, fpr, tmp);
+    }
+    make_repo(srv);
+    make_aur(srv);
+    make_apt(srv);
+    make_bootstrap(srv, debs);
+    int port = http_serve_dir(srv, false);
+
+    char *img = xasprintf("%s/linux.img", tmp), *mkrootfs = xasprintf("%s/mkrootfs", tools);
+    {
+        char *mk[] = {mkrootfs, img, "3072", "--with=curl", NULL};
+        struct buf out = {0};
+        if (run_prog(mk, &out, true)) die("mkrootfs failed: %s", out.data);
+        debugfs_w(img, "mkdir /ditto");
+        char *x = xasprintf("write %s/tools/dist/x.sh /ditto/x.sh", src_dir());
+        debugfs_w(img, x);
+        char *k = xasprintf("write %s/key.gpg /usr/share/keyrings/ditto-test.gpg", tmp);
+        debugfs_w(img, k);
+    }
+    char *disk = xasprintf("%s/ditto.img", tmp), *mkdisk = xasprintf("%s/mkdisk", tools);
+    {
+        char *md[] = {mkdisk, "--mbr", (char *)mbr, "--loader", (char *)loader, "--kernel", (char *)kernel,
+                      "--initrd", (char *)initrd, "--data", img, "-o", disk, NULL};
+        struct buf o3 = {0};
+        if (run_prog(md, &o3, true)) die("mkdisk failed: %s", o3.data);
+        unlink(img);
+    }
+
+    const char *disks[] = {disk, NULL};
+    struct ditto_opts o = {.kernel = kernel, .initrd = initrd, .disks = disks, .mem = "2048M"};
+    if (!ditto_boot(&vm, &o)) {
+        remove_tree(tmp);
+        die("Ditto did not boot to a shell");
+    }
+    /* AURTEST_LOG=FILE: a copy of the console, to see where a step stands */
+    if (getenv("AURTEST_LOG")) vm.log = fopen(getenv("AURTEST_LOG"), "w");
+    int st;
+    char *r = run("sh /lib/ditto/linux-disk", 120, &st);
+    if (strcmp(last_line(r), "/.linux")) die("the Linux files were not found: %s", r);
+    char *c = xasprintf("rm -f /.linux/etc/apt/sources.list.d/ditto.sources; "
+                        "echo 'deb [trusted=yes] http://10.0.2.2:%d/apt ./' > /.linux/etc/apt/sources.list.d/test.list; "
+                        "printf 'ARCH_MIRROR=http://10.0.2.2:%d\\nARCH_BOOTSTRAP=http://10.0.2.2:%d/iso/bad/archlinux-bootstrap-x86_64.tar.gz\\n"
+                        "ARCH_KEYRING=/usr/share/keyrings/ditto-test.gpg\\nARCH_BASE_PKGS=ditto-arch-base\\nAUR_URL=http://10.0.2.2:%d\\n' "
+                        "> /.linux/ditto/arch.conf",
+                        port, port, port, port);
+    run(c, 60, NULL);
+
+    r = run("pkg search ditto", 600, &st);
+    check("search before the Arch side: apt's, and how to get the rest",
+          has(r, "apt   ditto-apt-hi - ditto test package from apt") && has(r, "pkg setup-arch"), r);
+    r = run("echo n | pkg install ditto-arch-hello; echo st=$?", 300, NULL);
+    check("a package apt lacks: offers to set up the Arch side; no is no",
+          has(r, "기본 저장소에 없는 것: ditto-arch-hello") && has(r, "깔까요? [Y/n]") && has(r, "st=1") &&
+              !has(r, "pacman"), r);
+    r = run("pkg setup-arch -y; echo st=$?; ls -a /.linux | grep -c '^.arch'", 600, NULL);
+    check("a tarball whose signature is not its own is refused",
+          has(r, "서명이 맞지 않습니다") && has(r, "st=1") && !strcmp(last_line(r), "0"), r);
+    r = run("sed -i 's#/iso/bad/#/iso/latest/#' /.linux/ditto/arch.conf; pkg setup-arch -y; echo st=$?", 3000, NULL);
+    check("setup: tarball checked, unpacked, pacman's keyring made, base packages installed",
+          has(r, "서명 확인: 아치 리눅스 열쇠") && has(r, "아치 리눅스 쪽이 준비됐습니다") && has(r, "st=0"), r);
+    r = run("linux --arch --root pacman -Q; linux --arch --root pacman-key --list-keys | grep -c 'Ditto test signing'; "
+            "linux --arch --root grep -c '^Server = http://10.0.2.2' /etc/pacman.d/mirrorlist; ls /.linux/var/cache/ditto-arch",
+            300, NULL);
+    check("the Arch side: the base package, the keyring holds the Arch key, the mirror set, the tarball gone",
+          has(r, "ditto-arch-base 1.0-1") && has(r, "\n1\n1") && !has(r, "bootstrap.tar"), r);
+    r = run("pkg search ditto", 600, &st);
+    check("search: each source's results, marked",
+          has(r, "apt   ditto-apt-hi") && has(r, "아치  ditto-arch-hello 1.0-1 - a small program from an Arch repository (test)") &&
+              has(r, "AUR   ditto-aur-greet 2.1-1 - A test AUR program for Ditto's pkg (투표 42)") &&
+              has(r, "AUR   ditto-aur-base 1.0-1") && has(r, "낡음"), r);
+    r = run("pkg install ditto-arch-hello; echo st=$?", 600, NULL);
+    check("an Arch repository package (its signature checked)",
+          has(r, "아치 저장소에서 깝니다: ditto-arch-hello") && has(r, "st=0") && !has(r, "error"), r);
+    r = run("linux ditto-arch-hello; linux --arch id -un; linux --arch sh -c 'echo from-arch > /tmp/shared-test'; cat /.linux/tmp/shared-test", 300, NULL);
+    check("it runs, found in the Arch root by name, as the user, sharing /tmp",
+          has(r, "hello from the Arch side, base of the Arch side") && has(r, "\nuser\n") && has(r, "from-arch"), r);
+    r = run("echo n | pkg install ditto-aur-greet; echo st=$?", 900, NULL);
+    check("AUR: the details, the PKGBUILD and .install shown, then asked; no builds nothing",
+          has(r, "==> AUR 꾸러미 ditto-aur-greet") && has(r, "투표 42, 인기도 1.25, 관리자 ditto-tester") &&
+              has(r, "PKGBUILD-MARKER-7731") && has(r, "---------------- greet.install") &&
+              has(r, "GREET-INSTALL-HOOK") && has(r, "아무도 검사하지 않은") &&
+              has(r, "ditto-aur-greet을(를) 빌드해 깔까요? [y/N]") && has(r, "그만둡니다") && has(r, "st=1") &&
+              !has(r, "makepkg"), r);
+    r = run("test -e /.linux/.arch/usr/bin/ditto-aur-greet || test -e /.linux/.arch/usr/share/ditto-arch-lib || echo none-there; "
+            "linux --arch --root pacman -Q ditto-aur-base 2>&1", 60, NULL);
+    check("and nothing was installed", has(r, "none-there") && has(r, "was not found"), r);
+    r = run("printf 'y\\ny\\n' | pkg install ditto-aur-greet; echo st=$?", 1800, NULL);
+    check("AUR: yes to both, its AUR dependency (unmaintained, flagged out of date) shown too, built and installed",
+          has(r, "==> AUR 꾸러미 ditto-aur-base") && has(r, "관리자가 없습니다") && has(r, "낡았다고 표시됨") &&
+              has(r, "==> ditto-aur-base 빌드") && has(r, "==> ditto-aur-greet 빌드") &&
+              strstr(r, "==> ditto-aur-base 빌드") < strstr(r, "==> ditto-aur-greet 빌드") &&
+              has(r, "GREET-INSTALL-HOOK ran") && has(r, "st=0"), r);
+    r = run("linux ditto-aur-greet; linux --arch --root pacman -Qqe | grep ditto; echo --; linux --arch --root pacman -Qqd | grep ditto; "
+            "stat -c %u /.linux/home/user/.cache/pkg-aur/ditto-aur-greet/ditto-aur-greet-2.1-1-any.pkg.tar.zst",
+            300, NULL);
+    check("it runs; asked-for explicit, the rest dependencies; built by the user (uid 1000)",
+          has(r, "AUR greet 2.1, base from the AUR") && has(r, "ditto-aur-greet\n") &&
+              has(r, "--\nditto-arch-lib\nditto-aur-base\n") && !strcmp(last_line(r), "1000"), r);
+    r = run("pkg list | grep ditto", 300, NULL);
+    check("pkg list: where each came from",
+          has(r, "아치  ditto-arch-hello 1.0-1") && has(r, "AUR   ditto-aur-greet 2.1-1") && has(r, "AUR   ditto-aur-base 1.0-1"), r);
+    r = run("dwin --apps", 120, NULL);
+    check("the start menu shows the Arch side's programs",
+          has(r, "아치 인사\t터미널: ditto-arch-hello (아치)") && has(r, "AUR 인사\t창: ditto-aur-greet (아치)"), r);
+    r = run("pkg show ditto-aur-greet", 300, NULL);
+    check("pkg show for an AUR package", has(r, "투표 42") && has(r, "빌드 의존: ditto-arch-lib"), r);
+    r = run("pkg remove ditto-aur-greet; echo st=$?; test -e /.linux/.arch/usr/bin/ditto-aur-greet || echo gone", 300, NULL);
+    check("pkg remove takes it out of the Arch side (and its AUR dependency, no longer needed)",
+          has(r, "st=0") && has(r, "removing ditto-aur-base") && has(r, "gone"), r);
+    r = run("pkg install -y ditto-aur-greet < /dev/null; echo st=$?; linux ditto-aur-greet", 1800, NULL);
+    check("-y builds without asking", !has(r, "[y/N]") && has(r, "st=0") && has(r, "AUR greet 2.1"), r);
+    r = run("pkg remove ditto-arch-hello ditto-aur-greet; echo st=$?; linux --arch --root pacman -Q ditto-arch-hello 2>&1", 300, NULL);
+    check("removing several", has(r, "st=0") && has(r, "was not found"), r);
+    r = run("pkg install ditto-nothing; echo st=$?", 300, NULL);
+    check("a name no source has", has(r, "ditto-nothing을(를) 어느 저장소에서도 찾지 못했습니다") && has(r, "st=1"), r);
+    r = run("pkg install ditto-apt-hi; linux ditto-apt-hi; pkg list | grep ditto-apt", 600, NULL);
+    check("apt still comes first", has(r, "hi from apt") && has(r, "apt   ditto-apt-hi 1.0"), r);
+
+    char *ps = run("ps; cat /proc/mounts", 60, NULL);
+    run("for m in home run tmp proc dev; do umount /.linux/.arch/$m; done; "
+        "for m in run tmp proc dev; do umount /.linux/$m; done; umount /.linux; sync", 120, NULL);
+    vm_close(&vm);
+
+    size_t dl;
+    uint8_t *d = read_file(disk, &dl);
+    uint32_t lba = get32(d + 446 + 16 + 8), n = get32(d + 446 + 16 + 12);
+    free(d);
+    sh("dd if='%s' of='%s' bs=512 skip=%u count=%u conv=sparse status=none", disk, img, lba, n);
+    struct buf fsck = {0};
+    char *e2[] = {"e2fsck", "-fn", img, NULL};
+    st = run_prog(e2, &fsck, ERR_NULL);
+    check("e2fsck -fn: clean", st == 0, xasprintf("%s\n%s", ps, (char *)fsck.data));
+    kill_agent();
+    remove_tree(tmp);
+    printf("aurtest: %d개 중 %d개 통과, %d개 실패\n", nresults, npassed, nresults - npassed);
+    return npassed == nresults ? 0 : 1;
+}

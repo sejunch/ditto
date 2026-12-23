@@ -264,6 +264,10 @@ static int fifo_open(struct inode *ino, struct file *f)
 {
     uint32_t acc = f->flags & O_ACCMODE;
     bool nonblock = f->flags & O_NONBLOCK;
+    /* An anonymous pipe reopened through /proc/<pid>/fd/N never waits for
+     * the other end, as on Linux: bash's <(...) opens /dev/fd/63 after its
+     * writer may already have finished. */
+    bool anon = pipefs && ino->sb == pipefs;
     mutex_lock(&fifo_lock);
     struct pipe *p = ino->pipe;
     if (!p) {
@@ -271,7 +275,7 @@ static int fifo_open(struct inode *ino, struct file *f)
         if (!p) { mutex_unlock(&fifo_lock); return -ENOMEM; }
         ino->pipe = p;
     }
-    if (acc == O_WRONLY && nonblock && !p->readers) {
+    if (acc == O_WRONLY && nonblock && !p->readers && !anon) {
         if (!p->writers) { ino->pipe = NULL; pipe_free(p); }
         mutex_unlock(&fifo_lock);
         return -ENXIO;
@@ -281,8 +285,8 @@ static int fifo_open(struct inode *ino, struct file *f)
     if (acc != O_WRONLY) p->r_opens++;
     if (acc != O_RDONLY) p->w_opens++;
     uint64_t r0 = p->r_opens, w0 = p->w_opens;
-    bool need_writer = acc == O_RDONLY && !p->writers && !nonblock;
-    bool need_reader = acc == O_WRONLY && !p->readers;
+    bool need_writer = acc == O_RDONLY && !p->writers && !nonblock && !anon;
+    bool need_reader = acc == O_WRONLY && !p->readers && !anon;
     mutex_unlock(&p->lock);
     mutex_unlock(&fifo_lock);
     wake_up(&p->open_wait);

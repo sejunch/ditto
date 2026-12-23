@@ -11,6 +11,7 @@
 #include <sys/uio.h>
 #include <sys/syscall.h>
 #include <poll.h>
+#include <sys/mount.h>
 
 /* The directory to work in: FILES_TEST_DIR, so the disk test can run
  * these cases on DittoFS too, or /tmp/files-test. */
@@ -343,9 +344,44 @@ T(copy_file_range_copies)
     close(a); close(b); close(c); close(p[0]); close(p[1]);
 }
 
+/* A bind mount is another view of the same files: a name removed or
+ * renamed through one view is gone from the other too (and can be made
+ * again there). */
+T(bind_views)
+{
+    struct stat st;
+    mkdir("/tmp/bv", 0755);
+    mkdir("/tmp/bv/a", 0755);
+    mkdir("/tmp/bv/b", 0755);
+    CHECK_EQ(mount("/tmp/bv/a", "/tmp/bv/b", "none", MS_BIND, NULL), 0);
+    CHECK_EQ(mkdir("/tmp/bv/a/d", 0755), 0);
+    CHECK_EQ(mkdir("/tmp/bv/a/d/e", 0755), 0);
+    CHECK_EQ(stat("/tmp/bv/b/d/e", &st), 0);
+    CHECK_EQ(rmdir("/tmp/bv/b/d/e"), 0);
+    CHECK_EQ(rmdir("/tmp/bv/b/d"), 0);
+    CHECK_ERR(stat("/tmp/bv/a/d", &st), ENOENT);
+    CHECK_EQ(mkdir("/tmp/bv/a/d", 0755), 0);
+    /* the other way, and a rename */
+    int fd = open("/tmp/bv/b/d/f", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK_EQ(stat("/tmp/bv/a/d/f", &st), 0);
+    CHECK_EQ(rename("/tmp/bv/a/d/f", "/tmp/bv/a/d/g"), 0);
+    CHECK_ERR(stat("/tmp/bv/b/d/f", &st), ENOENT);
+    CHECK_EQ(stat("/tmp/bv/b/d/g", &st), 0);
+    CHECK_EQ(unlink("/tmp/bv/a/d/g"), 0);
+    CHECK_ERR(stat("/tmp/bv/b/d/g", &st), ENOENT);
+    CHECK_EQ(rmdir("/tmp/bv/a/d"), 0);
+    CHECK_EQ(umount("/tmp/bv/b"), 0);
+    /* the bind let go of its source: it can be removed */
+    CHECK_EQ(rmdir("/tmp/bv/a"), 0);
+    CHECK_EQ(rmdir("/tmp/bv/b"), 0);
+    CHECK_EQ(rmdir("/tmp/bv"), 0);
+}
+
 T_MAIN("files",
        TCASE(setup), TCASE(create_read_write), TCASE(append_and_trunc),
        TCASE(readv_writev), TCASE(excl_and_errors), TCASE(directories),
        TCASE(rename_and_link), TCASE(symlinks), TCASE(dup_and_fcntl),
        TCASE(cwd_and_dotdot), TCASE(chmod_and_umask), TCASE(dev_null_and_zero),
-       TCASE(sendfile_copies), TCASE(copy_file_range_copies))
+       TCASE(sendfile_copies), TCASE(copy_file_range_copies), TCASE(bind_views))

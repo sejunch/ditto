@@ -328,8 +328,41 @@ T(shell_style_pipeline)
     CHECK_EQ(strcmp(buf, "DITTO OS"), 0);
 }
 
+/* bash's <(...): the reader opens /dev/fd/N after the writer may have
+ * finished; an anonymous pipe's open never waits for the other end. */
+T(reopen_through_proc)
+{
+    int p[2];
+    CHECK_EQ(pipe(p), 0);
+    CHECK_EQ(write(p[1], "x\n", 2), 2);
+    close(p[1]);
+    char path[64], buf[8];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", p[0]);
+    alarm(5);
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK_EQ(read(fd, buf, sizeof buf), 2);
+    CHECK_EQ(read(fd, buf, sizeof buf), 0);
+    alarm(0);
+    close(fd);
+    close(p[0]);
+    /* and the write end with no reader left: opens, then EPIPE */
+    CHECK_EQ(pipe(p), 0);
+    close(p[0]);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", p[1]);
+    signal(SIGPIPE, SIG_IGN);
+    alarm(5);
+    fd = open(path, O_WRONLY);
+    CHECK(fd >= 0);
+    CHECK_ERR(write(fd, "x", 1), EPIPE);
+    alarm(0);
+    signal(SIGPIPE, SIG_DFL);
+    close(fd);
+    close(p[1]);
+}
+
 T_MAIN("pipes",
        TCASE(basic_pipe), TCASE(pipe_between_processes), TCASE(small_writes_are_atomic),
        TCASE(sigpipe_and_epipe), TCASE(nonblocking), TCASE(poll_on_pipes),
        TCASE(select_on_pipes), TCASE(ppoll_with_signal_mask), TCASE(fifo),
-       TCASE(shell_style_pipeline))
+       TCASE(shell_style_pipeline), TCASE(reopen_through_proc))

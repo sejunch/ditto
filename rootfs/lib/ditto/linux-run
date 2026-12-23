@@ -13,6 +13,11 @@
 # serves with Xwayland once an X program connects.  --gui starts the
 # program in the background with its output in /tmp/NAME-UID.log, for
 # programs that open windows.
+#
+# --arch runs a program of the Arch root, /.arch (rootfs/lib/ditto/pkg-arch:
+# Arch repository and AUR packages), chrooted there with its own /usr/lib;
+# without it, a command / does not have but the Arch root does runs there
+# too.
 if ! sh /lib/ditto/linux-disk > /dev/null; then
     echo "linux: 리눅스 프로그램 파일이 없습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
     exit 1
@@ -21,14 +26,31 @@ me=$(id -u)
 [ "$me" = 0 ] && sh /lib/ditto/linux-enter /
 root=
 gui=
+arch=
 while [ $# -gt 0 ]; do
     case "$1" in
     --root) root=1; shift ;;
+    --arch) arch=1; shift ;;
     --gui) gui=1; shift ;;
     *) break ;;
     esac
 done
 [ $# -gt 0 ] || set -- /bin/bash
+# A command only the Arch root has (by name, on the usual PATH).
+A=/.arch
+if [ -z "$arch" ] && [ -e "$A/ditto/arch-1" ]; then
+    case "$1" in
+    */*) ;;
+    *)
+        here=
+        there=
+        for d in /usr/local/bin /usr/bin /bin /usr/local/sbin /usr/sbin /sbin; do
+            [ -x "$d/$1" ] && here=1
+            [ -x "$A$d/$1" ] && there=1
+        done
+        [ -z "$here" ] && [ -n "$there" ] && arch=1 ;;
+    esac
+fi
 # Who runs it: RUN (a command prefix that becomes them), and their name and home.
 RUN=
 if [ -n "$root" ]; then
@@ -56,6 +78,14 @@ WHO="HOME=$H USER=$U LOGNAME=$U"
 ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin"
 ENV="$ENV LANG=${LANG:-ko_KR.UTF-8} TERM=${TERM:-linux} SHELL=/bin/bash"
 [ -n "$TZ" ] && ENV="$ENV TZ=$TZ"
+# The Arch root: its mounts made (as root), then the program chrooted
+# there as the same user.
+if [ -n "$arch" ]; then
+    if [ "$me" = 0 ]; then sh /lib/ditto/pkg-arch enter / || exit 1
+    else /usr/bin/sudo -n /bin/sh /lib/ditto/pkg-arch enter / || exit 1; fi
+    if [ "$me" = 0 ]; then RUN="/usr/lib/ditto/bin/chroot --user=$U $A"
+    else RUN="/usr/bin/sudo -n /usr/lib/ditto/bin/chroot --user=$U $A"; fi
+fi
 DISP=
 if [ -S /tmp/dwin.sock ]; then
     # The window system is up: Wayland through dwl, X through dwl's Xwayland.

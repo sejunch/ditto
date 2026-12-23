@@ -235,6 +235,7 @@ struct mount {
     struct deck_node node;
     char source[64];
     bool bind;                      /* MS_BIND: another view of a mounted file system */
+    struct dentry *src;             /* bind: the directory it shows, in the tree it was bound from */
 };
 
 struct dentry {

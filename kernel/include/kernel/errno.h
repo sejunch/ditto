@@ -45,6 +45,7 @@
 #define ELOOP 40
 #define ELIBBAD 80
 #define ENOMSG 42
+#define EIDRM 43
 #define ENODATA 61
 #define ETIME 62
 #define EPROTO 71
