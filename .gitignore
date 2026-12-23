@@ -14,3 +14,5 @@ build-dld/
 .env
 *.pem
 *.key
+# fish reads its defaults from a folder named conf.d
+!rootfs/etc/fish/conf.d
