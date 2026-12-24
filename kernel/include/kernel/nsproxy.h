@@ -48,13 +48,14 @@ struct ipc_ns {
 };
 
 /* A network namespace other than the first has only a loopback device of
- * its own (kernel/net): none of the machine's interfaces. */
+ * its own (kernel/net/core.c): none of the machine's interfaces.  Its
+ * sockets hold references too. */
+struct netif;
 struct net_ns {
     int refs;
     struct user_ns *user_ns;
     uint64_t ino;
-    bool lo_up;                     /* RTM_NEWLINK set lo up */
-    bool lo_addr;                   /* RTM_NEWADDR gave it 127.0.0.1/8 */
+    struct netif *lo;               /* NULL for the first */
 };
 
 struct cgroup_ns {

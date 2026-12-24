@@ -77,6 +77,7 @@ struct unix_sock {
     int err;
     struct deck_node node;          /* all sockets, for lookup and /proc/net/unix */
     uint64_t inode_no;
+    struct net_ns *netns;           /* abstract names are its network namespace's (a reference) */
 };
 
 struct umsg {
@@ -128,6 +129,8 @@ static struct unix_sock *us_alloc(int type)
     deck_node_init(&u->aq_node);
     wait_queue_init(&u->wq);
     u->inode_no = next_ino++;
+    u->netns = net_current();
+    netns_sock_get(u->netns);
     deck_push_back(&unix_socks, &u->node);
     return u;
 }
@@ -150,6 +153,7 @@ static void us_put(struct unix_sock *u, struct deck *graveyard)
     deck_remove(&unix_socks, &u->node);
     deck_splice_back(graveyard, &u->rcvq);
     if (u->path) dput(u->path);
+    netns_sock_put(u->netns);
     kfree(u);
 }
 
@@ -183,11 +187,14 @@ static int addr_parse(const void *addr, int len, char *path, bool *abstract, int
     return 0;
 }
 
-static struct unix_sock *find_abstract(const struct sockaddr_un_k *sa, int len, int type)
+/* The socket bound to an abstract name in network namespace ns (as on
+ * Linux, a sandbox with a network of its own sees none of the abstract
+ * names outside: X's, D-Bus's). */
+static struct unix_sock *find_abstract(struct net_ns *ns, const struct sockaddr_un_k *sa, int len, int type)
 {
     for (struct deck_node *n = unix_socks.head.next; n != &unix_socks.head; n = n->next) {
         struct unix_sock *u = us_of(n);
-        if (u->addrlen == len && !u->path && u->type == type && u->state != US_CLOSED &&
+        if (u->netns == ns && u->addrlen == len && !u->path && u->type == type && u->state != US_CLOSED &&
             !memcmp(u->addr.sun_path, sa->sun_path, (size_t)(len - 2)))
             return u;
     }
@@ -210,7 +217,7 @@ static struct unix_sock *find_ino(struct inode *ino, int type, bool *wrong_type)
 }
 
 /* The socket bound at an address; -ECONNREFUSED, -ENOENT, -EPROTOTYPE. */
-static int lookup_addr(const void *addr, int len, int type, struct unix_sock **out)
+static int lookup_addr(struct net_ns *ns, const void *addr, int len, int type, struct unix_sock **out)
 {
     char path[UNIX_PATH_MAX + 1];
     bool abstract;
@@ -218,7 +225,7 @@ static int lookup_addr(const void *addr, int len, int type, struct unix_sock **o
     int r = addr_parse(addr, len, path, &abstract, &nl);
     if (r) return r;
     if (abstract) {
-        struct unix_sock *u = find_abstract(addr, len, type);
+        struct unix_sock *u = find_abstract(ns, addr, len, type);
         if (!u) return -ECONNREFUSED;
         *out = u;
         return 0;
@@ -255,7 +262,7 @@ static int unix_autobind(struct unix_sock *u)
         sa.sun_family = AF_UNIX;
         snprintf(sa.sun_path + 1, 6, "%05x", (unsigned)(get_random_u64() & 0xFFFFF));
         int len = 2 + 6;
-        if (find_abstract(&sa, len, u->type)) continue;
+        if (find_abstract(u->netns, &sa, len, u->type)) continue;
         u->addr = sa;
         u->addrlen = len;
         return 0;
@@ -281,7 +288,7 @@ static int unix_bind(struct socket *s, const void *addr, int len)
     if (abstract) {
         mutex_lock(&unix_lock);
         if (u->addrlen) r = -EINVAL;
-        else if (find_abstract(addr, len, u->type)) r = -EADDRINUSE;
+        else if (find_abstract(u->netns, addr, len, u->type)) r = -EADDRINUSE;
         else {
             memcpy(&u->addr, addr, (size_t)len);
             u->addrlen = len;
@@ -407,7 +414,7 @@ static int dgram_connect(struct unix_sock *u, const void *addr, int len)
         goto out;
     }
     struct unix_sock *t;
-    if ((r = lookup_addr(addr, len, SOCK_DGRAM, &t))) goto out;
+    if ((r = lookup_addr(u->netns, addr, len, SOCK_DGRAM, &t))) goto out;
     drop_peer(u, &g);
     u->peer = t;
     t->refs++;
@@ -429,7 +436,7 @@ static int unix_connect(struct socket *s, const void *addr, int len, bool nonblo
         if (u->state == US_CONNECTED) { r = -EISCONN; break; }
         if (u->state != US_UNCONN) { r = -EINVAL; break; }
         struct unix_sock *l;
-        if ((r = lookup_addr(addr, len, u->type, &l))) break;
+        if ((r = lookup_addr(u->netns, addr, len, u->type, &l))) break;
         if (u->state != US_UNCONN) continue;    /* raced while unlocked */
         if (l->state != US_LISTEN) { r = -ECONNREFUSED; break; }
         if ((int)deck_count(&l->acceptq) > l->backlog) {
@@ -752,7 +759,7 @@ static int64_t record_send(struct socket *s, struct unix_sock *u, struct kmsg *m
             t = u->peer;
             if (t->state == US_CLOSED || t->rd_shut) { r = -EPIPE; break; }
         } else if (m->namelen) {
-            if ((r = lookup_addr(m->name, m->namelen, SOCK_DGRAM, &t))) break;
+            if ((r = lookup_addr(u->netns, m->name, m->namelen, SOCK_DGRAM, &t))) break;
         } else {
             if (!u->peer) { r = u->state == US_CONNECTED ? -ECONNREFUSED : -ENOTCONN; break; }
             t = u->peer;
@@ -1123,9 +1130,10 @@ void unix_describe(struct sbuf *s)
 {
     sb_printf(s, "Num       RefCount Protocol Flags    Type St Inode Path\n");
     mutex_lock(&unix_lock);
+    struct net_ns *ns = net_current();
     for (struct deck_node *n = unix_socks.head.next; n != &unix_socks.head; n = n->next) {
         struct unix_sock *u = us_of(n);
-        if (u->state == US_CLOSED) continue;
+        if (u->state == US_CLOSED || u->netns != ns) continue;
         int st = u->state == US_CONNECTED ? 3 : 1;
         uint32_t flags = u->state == US_LISTEN ? 0x10000 : 0;
         sb_printf(s, "%016lx: %08X %08X %08X %04X %02X %5lu", (unsigned long)(uintptr_t)u,

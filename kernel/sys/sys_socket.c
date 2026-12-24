@@ -196,6 +196,7 @@ static int socket_new(int family, int type, int protocol, struct socket **out)
     switch (family) {
     case AF_INET: r = inet_create(s, t, protocol); break;
     case AF_UNIX: r = unix_create(s, t, protocol); break;
+    case AF_NETLINK: r = netlink_create(s, t, protocol); break;
     default: r = -EAFNOSUPPORT; break;
     }
     if (r) {
@@ -867,9 +868,14 @@ static int64_t route_ioctl(uint32_t cmd, uint64_t arg)
     return route_add(dst, mask, gw, dev);
 }
 
+/* The interfaces are those of the caller's network namespace: in one of
+ * its own, only that namespace's loopback (see net.h). */
 int64_t net_ioctl(uint32_t cmd, uint64_t arg)
 {
+    struct net_ns *ns = net_current();
     if (cmd == SIOCADDRT || cmd == SIOCDELRT) {
+        /* a namespace of its own has its loopback's route and no other */
+        if (ns) return net_admin() ? -ENETUNREACH : -EPERM;
         mutex_lock(&net_lock);
         int64_t r = route_ioctl(cmd, arg);
         mutex_unlock(&net_lock);
@@ -880,7 +886,8 @@ int64_t net_ioctl(uint32_t cmd, uint64_t arg)
         if (vfs_copy_in(&ic, (void *)arg, sizeof ic, true)) return -EFAULT;
         struct conf_walk w = { ic.buf, ic.len, 0, false };
         mutex_lock(&net_lock);
-        netif_foreach(conf_one, &w);
+        if (ns) conf_one(netns_lo(ns), &w);
+        else netif_foreach(conf_one, &w);
         mutex_unlock(&net_lock);
         if (w.fault) return -EFAULT;
         ic.len = w.used;
@@ -892,7 +899,7 @@ int64_t net_ioctl(uint32_t cmd, uint64_t arg)
     ifr.name[15] = 0;
     mutex_lock(&net_lock);
     int64_t r = 0;
-    struct netif *dev = cmd == SIOCGIFNAME ? netif_by_index(ifr.ivalue) : netif_by_name(ifr.name);
+    struct netif *dev = cmd == SIOCGIFNAME ? netif_by_index_ns(ns, ifr.ivalue) : netif_by_name_ns(ns, ifr.name);
     if (!dev) {
         r = -ENODEV;
         goto out;
@@ -929,6 +936,14 @@ int64_t net_ioctl(uint32_t cmd, uint64_t arg)
         }
         case SIOCSIFADDR:
             if ((r = sin_get(&ifr.addr, &ip))) break;
+            if (dev->netns) {
+                /* a namespace's loopback: 127.0.0.0/8 or nothing, no routes */
+                if (ip && (ip >> 24) != 127) { r = -EINVAL; break; }
+                dev->addr = ip;
+                dev->netmask = ip ? 0xFF000000 : 0;
+                dev->broadcast = 0;
+                break;
+            }
             if (!dev->netmask || !ip) {
                 /* the classful default, as Linux picks one */
                 uint32_t m = !ip ? 0 : (ip >> 31) == 0 ? 0xFF000000 : (ip >> 30) == 2 ? 0xFFFF0000 : 0xFFFFFF00;
@@ -940,10 +955,12 @@ int64_t net_ioctl(uint32_t cmd, uint64_t arg)
         case SIOCSIFNETMASK:
             if ((r = sin_get(&ifr.addr, &ip))) break;
             if (!valid_mask(ip)) { r = -EINVAL; break; }
+            if (dev->netns) { dev->netmask = ip; break; }
             netif_set_addr(dev, dev->addr, ip);
             break;
         case SIOCSIFBRDADDR:
             if ((r = sin_get(&ifr.addr, &ip))) break;
+            if (dev->netns) { r = -EINVAL; break; }
             dev->broadcast = ip;
             break;
         case SIOCSIFMTU:

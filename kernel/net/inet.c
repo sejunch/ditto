@@ -10,7 +10,20 @@
 #include <lib/string.h>
 #include "inet.h"
 
+static int inet_create_type(struct socket *s, int type, int protocol);
+
+/* Every AF_INET socket lives in the network namespace it was made in. */
 int inet_create(struct socket *s, int type, int protocol)
+{
+    int r = inet_create_type(s, type, protocol);
+    if (r) return r;
+    struct inet_sock *is = s->sk;
+    is->ipo.netns = net_current();
+    netns_sock_get(is->ipo.netns);
+    return 0;
+}
+
+static int inet_create_type(struct socket *s, int type, int protocol)
 {
     switch (type) {
     case SOCK_STREAM:
@@ -31,11 +44,11 @@ int inet_create(struct socket *s, int type, int protocol)
 
 /* ---- ports ---- */
 
-bool inet_port_free(struct deck *list, uint32_t laddr, uint16_t port, bool reuse)
+bool inet_port_free(struct deck *list, struct net_ns *ns, uint32_t laddr, uint16_t port, bool reuse)
 {
     for (struct deck_node *n = list->head.next; n != &list->head; n = n->next) {
         struct inet_sock *o = inet_of(n);
-        if (!o->bound || o->lport != port) continue;
+        if (!o->bound || o->lport != port || o->ipo.netns != ns) continue;
         if (o->laddr && laddr && o->laddr != laddr) continue;
         if (reuse && o->sock && o->sock->reuseaddr) continue;
         return false;
@@ -43,14 +56,14 @@ bool inet_port_free(struct deck *list, uint32_t laddr, uint16_t port, bool reuse
     return true;
 }
 
-uint16_t inet_ephemeral(struct deck *list, uint32_t laddr)
+uint16_t inet_ephemeral(struct deck *list, struct net_ns *ns, uint32_t laddr)
 {
     /* Linux's range: 32768-60999, starting at a random place. */
     uint32_t span = 60999 - 32768 + 1;
     uint32_t start = (uint32_t)(get_random_u64() % span);
     for (uint32_t i = 0; i < span; i++) {
         uint16_t p = (uint16_t)(32768 + (start + i) % span);
-        if (inet_port_free(list, laddr, p, false)) return p;
+        if (inet_port_free(list, ns, laddr, p, false)) return p;
     }
     return 0;
 }
@@ -115,7 +128,7 @@ int inet_setsockopt_common(struct socket *s, struct inet_sock *is, int level, in
             memcpy(name_buf, val, (size_t)n);
             name_buf[n] = 0;
             if (!name_buf[0]) { is->ipo.dev = NULL; return 0; }
-            struct netif *d = netif_by_name(name_buf);
+            struct netif *d = netif_by_name_ns(is->ipo.netns, name_buf);
             if (!d) return -ENODEV;
             is->ipo.dev = d;
             return 0;

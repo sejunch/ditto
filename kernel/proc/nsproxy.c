@@ -28,6 +28,7 @@
 #include <kernel/nsproxy.h>
 #include <kernel/anon.h>
 #include <kernel/errno.h>
+#include <kernel/net.h>
 #include <kernel/pidns.h>
 #include <kernel/printk.h>
 #include <kernel/proc.h>
@@ -44,8 +45,7 @@
 struct uts_ns init_uts_ns = { .refs = 1, .user_ns = &init_user_ns, .hostname = "ditto",
                               .domainname = "(none)", .ino = 0xEFFFFFFEu };
 struct ipc_ns init_ipc_ns = { .refs = 1, .user_ns = &init_user_ns, .ino = 0xEFFFFFFFu };
-struct net_ns init_net_ns = { .refs = 1, .user_ns = &init_user_ns, .ino = 0xF0000000u, .lo_up = true,
-                              .lo_addr = true };
+struct net_ns init_net_ns = { .refs = 1, .user_ns = &init_user_ns, .ino = 0xF0000000u };
 struct cgroup_ns init_cgroup_ns = { .refs = 1, .user_ns = &init_user_ns, .ino = 0xEFFFFFFBu };
 struct nsproxy init_nsproxy = { .refs = 1, .uts = &init_uts_ns, .ipc = &init_ipc_ns, .mnt = NULL,
                                 .pid_for_children = &init_pid_ns, .net = &init_net_ns,
@@ -79,8 +79,19 @@ static void net_put(struct net_ns *n)
 {
     if (n && n != &init_net_ns && __atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         userns_put(n->user_ns);
-        kfree(n);
+        n->user_ns = NULL;
+        netns_net_free(n);              /* its loopback, and itself, once no packet names them */
     }
+}
+
+/* Sockets keep their namespace (kernel/net). */
+void netns_sock_get(struct net_ns *ns) { if (ns && ns != &init_net_ns) NS_GET(ns); }
+void netns_sock_put(struct net_ns *ns) { net_put(ns); }
+
+struct net_ns *net_current(void)
+{
+    struct net_ns *n = current ? current_net_ns() : &init_net_ns;
+    return n == &init_net_ns ? NULL : n;
 }
 
 static void cgroup_put(struct cgroup_ns *c)
@@ -168,6 +179,11 @@ static int ns_copy(uint64_t flags, struct nsproxy *old, struct user_ns *user, st
         struct net_ns *n = new_ns(sizeof *n, user);
         if (!n) goto fail;
         n->ino = ns_alloc_ino();
+        if (netns_net_init(n)) {
+            userns_put(n->user_ns);
+            kfree(n);
+            goto fail;
+        }
         p->net = n;
     } else {
         NS_GET(old->net);

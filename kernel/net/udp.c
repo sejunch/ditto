@@ -63,6 +63,7 @@ static void dgram_release(struct socket *s)
     deck_remove(list_of(is), &is->node);
     dgram_purge(is);
     mutex_unlock(&net_lock);
+    netns_sock_put(is->ipo.netns);
     kfree(is);
 }
 
@@ -71,13 +72,14 @@ static void dgram_release(struct socket *s)
 static int dgram_bind_locked(struct inet_sock *is, uint32_t addr, uint16_t port)
 {
     if (is->bound) return -EINVAL;
-    if (addr && addr != INADDR_BROADCAST && !ip_is_local(addr)) return -EADDRNOTAVAIL;
+    struct net_ns *ns = is->ipo.netns;
+    if (addr && (addr != INADDR_BROADCAST || ns) && !netns_addr_local(ns, addr)) return -EADDRNOTAVAIL;
     struct deck *list = list_of(is);
     if (!is->raw) {
         if (port) {
-            if (!inet_port_free(list, addr, port, is->sock && is->sock->reuseaddr)) return -EADDRINUSE;
+            if (!inet_port_free(list, ns, addr, port, is->sock && is->sock->reuseaddr)) return -EADDRINUSE;
         } else {
-            port = inet_ephemeral(list, addr);
+            port = inet_ephemeral(list, ns, addr);
             if (!port) return -EADDRINUSE;
         }
     }
@@ -118,7 +120,7 @@ static int dgram_connect(struct socket *s, const void *addr, int len, bool nonbl
     mutex_lock(&net_lock);
     if (ip == INADDR_ANY) ip = INADDR_LOOPBACK;
     if (ip == INADDR_BROADCAST && !is->ipo.broadcast) { r = -EACCES; goto out; }
-    uint32_t src = ip == INADDR_BROADCAST ? 0 : route_source(ip);
+    uint32_t src = ip == INADDR_BROADCAST ? 0 : is->ipo.netns ? ip_source(ip, &is->ipo) : route_source(ip);
     if (!src && ip != INADDR_BROADCAST) { r = -ENETUNREACH; goto out; }
     if (!is->bound && (r = dgram_bind_locked(is, 0, 0))) goto out;
     if (!is->laddr) is->laddr = src;
@@ -293,11 +295,13 @@ void udp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
     if (get_be16(u + 6) &&
         csum_fold(csum_add(csum_pseudo(src, dst, IPPROTO_UDP, ulen), u, ulen)) != 0) goto drop;
     nb_pull(nb, UDP_HLEN);
+    struct net_ns *ns = nb->dev ? nb->dev->netns : NULL;
     bool bcast = dst == INADDR_BROADCAST || (nb->dev && nb->dev->broadcast == dst);
     if (bcast) {
         bool any = false;
         for (struct deck_node *n = udp_socks.head.next; n != &udp_socks.head; n = n->next) {
             struct inet_sock *is = inet_of(n);
+            if (is->ipo.netns != ns) continue;
             if (!is->bound || is->lport != dport || (is->laddr && is->laddr != dst)) continue;
             if (is->ipo.dev && is->ipo.dev != nb->dev) continue;
             struct netbuf *c = nb_clone(nb);
@@ -312,6 +316,7 @@ void udp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
     int best_score = -1;
     for (struct deck_node *n = udp_socks.head.next; n != &udp_socks.head; n = n->next) {
         struct inet_sock *is = inet_of(n);
+        if (is->ipo.netns != ns) continue;
         int sc = udp_score(is, src, sport, dst, dport);
         if (is->ipo.dev && is->ipo.dev != nb->dev && nb->dev != loopback_dev) continue;
         if (sc > best_score) { best = is; best_score = sc; }
@@ -325,10 +330,11 @@ drop:
     nb_free(nb);
 }
 
-void udp_icmp_error(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err)
+void udp_icmp_error(struct net_ns *ns, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err)
 {
     for (struct deck_node *n = udp_socks.head.next; n != &udp_socks.head; n = n->next) {
         struct inet_sock *is = inet_of(n);
+        if (is->ipo.netns != ns) continue;
         /* Linux reports these only on connected sockets. */
         if (is->lport == sport && is->connected && is->raddr == dst && is->rport == dport &&
             (!is->laddr || is->laddr == src)) {
@@ -395,9 +401,10 @@ out:
 void ping_input(struct netbuf *nb, uint32_t src, uint32_t dst)
 {
     uint16_t id = get_be16(nb->data + 4);
+    struct net_ns *ns = nb->dev ? nb->dev->netns : NULL;
     for (struct deck_node *n = ping_socks.head.next; n != &ping_socks.head; n = n->next) {
         struct inet_sock *is = inet_of(n);
-        if (is->bound && is->lport == id && (!is->laddr || is->laddr == dst)) {
+        if (is->ipo.netns == ns && is->bound && is->lport == id && (!is->laddr || is->laddr == dst)) {
             dgram_queue(is, nb, src, 0);
             return;
         }
@@ -446,9 +453,10 @@ out:
 void raw_input(struct netbuf *nb, uint8_t proto, uint32_t src, uint32_t dst)
 {
     if (deck_empty(&raw_socks)) return;
+    struct net_ns *ns = nb->dev ? nb->dev->netns : NULL;
     for (struct deck_node *n = raw_socks.head.next; n != &raw_socks.head; n = n->next) {
         struct inet_sock *is = inet_of(n);
-        if (is->proto != proto || (is->laddr && is->laddr != dst)) continue;
+        if (is->ipo.netns != ns || is->proto != proto || (is->laddr && is->laddr != dst)) continue;
         if (is->connected && is->raddr != src) continue;
         struct netbuf *c = nb_clone(nb);
         if (c) dgram_queue(is, c, src, 0);
@@ -461,7 +469,7 @@ static int raw_bind(struct socket *s, const void *addr, int len)
     uint16_t port;
     int r = inet_addr_in(addr, len, &ip, &port);
     if (r) return r;
-    if (ip && !ip_is_local(ip)) return -EADDRNOTAVAIL;
+    if (ip && !netns_addr_local(isk(s)->ipo.netns, ip)) return -EADDRNOTAVAIL;
     mutex_lock(&net_lock);
     isk(s)->laddr = ip;
     isk(s)->bound = true;
@@ -493,8 +501,10 @@ void udp_describe(struct sbuf *s)
     sb_printf(s, "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     mutex_lock(&net_lock);
     int i = 0;
+    struct net_ns *ns = net_current();
     for (struct deck_node *n = udp_socks.head.next; n != &udp_socks.head; n = n->next, i++) {
         struct inet_sock *is = inet_of(n);
+        if (is->ipo.netns != ns) continue;
         sb_printf(s, "%5d: %08X:%04X %08X:%04X %02X %08X:%08X 00:00000000 00000000     0        0 0 2 0000000000000000 0\n",
                   i, htonl(is->laddr), is->lport, htonl(is->raddr), is->rport, is->connected ? 1 : 7,
                   0, is->rcvq_bytes);
