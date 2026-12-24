@@ -10,6 +10,7 @@
 | `ditto-usb.img.xz` | 같은 디스크를 USB 메모리에 쓰는 압축 이미지 (Rufus, balenaEtcher) |
 | `ditto.img` | (리눅스 프로그램 없는 꾸러미에만) 작은 디스크 이미지 |
 | `ditto.bin`, `ditto-initramfs.cpio` | 커널과 램디스크. QEMU의 `-kernel`이나 GRUB으로 켤 때 |
+| `ditto-update.img` | 새 Ditto(커널, 램디스크, 부트로더)를 쓰던 `ditto.qcow2`에 넣는 업데이트 파일 (아래 "업데이트") |
 | `quake.qcow2`, `q3.qcow2` | (있으면) 게임 디스크: GLQuake, Quake III 엔진 + OpenArena. 압축된 QEMU 디스크라 그대로 붙습니다 |
 | `버전.txt` | 어느 커밋으로 만들었는지 |
 
@@ -48,6 +49,33 @@ QEMU 창이 Ditto의 화면입니다. 부트로더가 3초 기다렸다가 켜�
 마우스: `run.sh`·`run.bat`은 가상 USB 태블릿을 붙여 켜므로 마우스가 QEMU 창에
 잡히지 않고 그대로 드나듭니다. `TABLET=0`으로 켜면 PS/2 마우스만 남고, 그때는 창을
 누르면 마우스가 잡히며 Ctrl+Alt+G(맥은 Ctrl+Option+G)로 뺍니다.
+
+### 업데이트: 쓰던 디스크에 새 Ditto 넣기
+
+새 꾸러미를 받았을 때 `ditto.qcow2`를 새것으로 바꾸면 깐 프로그램과 파일이 사라집니다.
+대신 쓰던 폴더에 새 꾸러미의 **`ditto-update.img`, `ditto.bin`, `ditto-initramfs.cpio`,
+`run.sh`** 네 개만 덮어 쓰고(`ditto.qcow2`는 그대로) 한 번
+
+```sh
+sh run.sh update
+```
+
+를 합니다. 새 커널로 한 번 켜져서 디스크의 부트 메뉴에 새 Ditto를 넣고 꺼집니다.
+그다음부터는 그냥 `sh run.sh`로 새 Ditto가 켜집니다(`KERNEL=1`은 필요 없습니다).
+부트로더가 메뉴를 보여 줍니다.
+
+```
+  1. Ditto 2026-12-24 abc1234   (default)
+  2. Ditto (before the update)
+```
+
+새것이 잘 안 되면 켤 때 **2**를 누르면 전 것으로 켜집니다. 업데이트 중에 꺼져도
+디스크는 전처럼 켜지고, `sh run.sh update`를 다시 하면 됩니다. 옛 디스크의 1번
+파티션은 커널 하나만 들어가는 크기라, 처음 한 번은 `qemu-img`로 디스크 끝에 256 MiB를
+붙여 거기에 부트 파티션 4를 만듭니다(루트 파일 시스템은 그대로). 디스크 안에서는
+`ditto update --list`가 메뉴를, `sudo ditto update 파일`이 USB나 내려받은
+`ditto-update.img`로 같은 일을 합니다. 실제 PC(USB나 디스크에 쓴 Ditto)도 같습니다.
+자세한 것은 [booting.md](booting.md).
 
 ## 3. 먼저 해 볼 것
 

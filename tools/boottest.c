@@ -109,11 +109,11 @@ int main(int argc, char **argv)
             vm_write(&vm, p, 1);
             sleep_s(0.03);
         }
-        vm_check("efi_reads_files", vm_wait_re(&vm, "INITRD\\.CPI \\.\\.\\. [0-9]+ KiB", 60, NULL), NULL);
+        vm_check("efi_reads_the_menu_entry", vm_wait_re(&vm, "Loading entry 1 \\(Ditto\\): the kernel \\.\\.\\. [0-9]+ KiB, the initramfs \\.\\.\\. [0-9]+ KiB", 60, NULL), NULL);
         bool copy = !strcmp(env_or("UEFI_COPY", ""), "1");
         vm_check("efi_kernel_place", vm_wait_str(&vm, copy ? "Starting Ditto (the kernel moves" : "Starting Ditto:", 30), NULL);
         /* the kernel gets our line, and where the ACPI tables are */
-        vm_check("efi_cmdline", vm_wait_re(&vm, "command line \"console=ttyS0 hello=uefi acpi_rsdp=0x[0-9a-f]+\"", 60, NULL),
+        vm_check("efi_cmdline", vm_wait_re(&vm, "command line \"console=ttyS0 hello=uefi ditto.boot=1 acpi_rsdp=0x[0-9a-f]+\"", 60, NULL),
               NULL);
         vm_check("efi_memory_map", vm_wait_re(&vm, "pmm: [0-9]+ MiB free", 30, NULL), NULL);
         vm_check("efi_acpi", vm_wait_re(&vm, "acpi: rev [0-9]", 30, NULL), NULL);
@@ -131,7 +131,7 @@ int main(int argc, char **argv)
         vm_check("loader_loads", vm_wait_str(&vm, "Starting Ditto", 60), NULL);
         /* It asks the VESA BIOS for a graphics screen (1024x768 by default) ... */
         vm_check("loader_vesa_mode", vm_wait_str(&vm, "Screen: 1024x768, 32 bits a pixel", 10), NULL);
-        vm_check("loader_cmdline", vm_wait_str(&vm, "command line \"console=ttyS0 hello=disk\"", 30), NULL);
+        vm_check("loader_cmdline", vm_wait_str(&vm, "command line \"console=ttyS0 hello=disk ditto.boot=1\"", 30), NULL);
         /* ... and the kernel's console takes that screen as it is. */
         vm_check("kernel_uses_loader_screen", vm_wait_str(&vm, "1024x768, 32비트 (부트 로더 VESA)", 90), NULL);
     }

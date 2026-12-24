@@ -37,6 +37,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "bootfmt.h"
+
 /* ---- the parts of UEFI this uses ---- */
 
 typedef uint64_t efi_status;
@@ -97,7 +99,8 @@ struct boot_services {
     efi_status (EFIAPI *set_watchdog_timer)(uint64_t timeout, uint64_t code, uint64_t size, char16 *data);
     void *connect_controller, *disconnect_controller;
     void *open_protocol, *close_protocol, *open_protocol_information;
-    void *protocols_per_handle, *locate_handle_buffer;
+    void *protocols_per_handle;
+    efi_status (EFIAPI *locate_handle_buffer)(int type, const efi_guid *, void *key, uint64_t *n, efi_handle **buf);
     efi_status (EFIAPI *locate_protocol)(const efi_guid *, void *registration, void **);
 };
 
@@ -165,11 +168,28 @@ struct gop {
 };
 enum { PIXEL_RGBX, PIXEL_BGRX, PIXEL_MASK, PIXEL_BLT_ONLY };
 
+struct block_media {
+    uint32_t media_id;
+    uint8_t removable, present, logical_partition, read_only, write_caching;
+    uint32_t block_size, io_align;
+    uint64_t last_block;
+};
+struct block_io {
+    uint64_t revision;
+    struct block_media *media;
+    void *reset;
+    efi_status (EFIAPI *read_blocks)(struct block_io *, uint32_t media_id, uint64_t lba, uint64_t size, void *buf);
+    void *write_blocks, *flush_blocks;
+};
+struct device_path { uint8_t type, subtype, len[2]; };
+
 static const efi_guid LOADED_IMAGE_GUID = { 0x5B1B31A1, 0x9562, 0x11d2, { 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } };
 static const efi_guid SIMPLE_FS_GUID = { 0x964e5b22, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
 static const efi_guid GOP_GUID = { 0x9042a9de, 0x23dc, 0x4a38, { 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a } };
 static const efi_guid ACPI2_GUID = { 0x8868e871, 0xe4f1, 0x11d3, { 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81 } };
 static const efi_guid ACPI1_GUID = { 0xeb9d2d30, 0x2d88, 0x11d3, { 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d } };
+static const efi_guid BLOCK_IO_GUID = { 0x964e5b21, 0x6459, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
+static const efi_guid DEVICE_PATH_GUID = { 0x09576e91, 0x6d3f, 0x11d2, { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
 
 /* ---- Multiboot, as the kernel reads it (kernel/include/kernel/multiboot.h) ---- */
 
@@ -388,19 +408,187 @@ static void read_config(void)
     }
 }
 
-/* Wait up to timeout seconds; E edits the line, any other key boots. */
+/* ---- the boot menu on the disk (boot/bootfmt.h) ----
+ * The BIOS loader's header: sector 0 names the loader copy in use, whose
+ * header lists the kernels with where they lie on the disk.  Read through
+ * the firmware's block access to the whole disk the EFI partition is on,
+ * so that `ditto update` changes what both loaders boot with one write.
+ * Without it (a disk from before, or a firmware that will not tell)
+ * the files in \DITTO\ are booted, as before. */
+
+struct menu_entry {
+    uint64_t kernel_lba, initrd_lba;
+    uint32_t kernel_bytes, load, bss_end, entry, initrd_bytes, kernel_crc, initrd_crc, serial;
+    char name[DITTO_E_NAME_MAX];
+    char cmdline[DITTO_E_CMDLINE_MAX];
+};
+static struct block_io *disk;
+static struct menu_entry menu[DITTO_MAX_ENTRIES];
+static int n_menu, chosen = -1;
+
+static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+
+static uint32_t crc32(const uint8_t *p, uint64_t n)
+{
+    static uint32_t table[256];
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    uint32_t c = ~0u;
+    while (n--) c = table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+
+static uint64_t path_len(const struct device_path *p)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t n = 0;
+    for (int i = 0; i < 64; i++) {
+        const struct device_path *d = (const struct device_path *)(b + n);
+        uint16_t l = (uint16_t)(d->len[0] | d->len[1] << 8);
+        if (d->type == 0x7F && d->subtype == 0xFF) return n;
+        if (l < 4) return 0;
+        n += l;
+    }
+    return 0;
+}
+
+/* The whole disk that holds the partition: the block device whose path
+ * is the partition's up to its hard-drive node. */
+static struct block_io *parent_disk(efi_handle part)
+{
+    struct device_path *pp;
+    if (EFI_ERROR(BS->handle_protocol(part, &DEVICE_PATH_GUID, (void **)&pp))) return NULL;
+    const uint8_t *b = (const uint8_t *)pp;
+    uint64_t prefix = 0, total = path_len(pp);
+    for (uint64_t n = 0; n < total;) {
+        const struct device_path *d = (const struct device_path *)(b + n);
+        if (d->type == 4 && d->subtype == 1) {
+            prefix = n;
+            break;
+        }
+        n += (uint16_t)(d->len[0] | d->len[1] << 8);
+    }
+    if (!prefix) return NULL;
+    efi_handle *hs;
+    uint64_t nh;
+    if (EFI_ERROR(BS->locate_handle_buffer(2 /* by protocol */, &BLOCK_IO_GUID, NULL, &nh, &hs))) return NULL;
+    struct block_io *found = NULL;
+    for (uint64_t i = 0; i < nh && !found; i++) {
+        struct block_io *bio;
+        struct device_path *dp;
+        if (EFI_ERROR(BS->handle_protocol(hs[i], &BLOCK_IO_GUID, (void **)&bio))) continue;
+        if (bio->media->logical_partition || !bio->media->present || bio->media->block_size != DITTO_SECTOR) continue;
+        if (EFI_ERROR(BS->handle_protocol(hs[i], &DEVICE_PATH_GUID, (void **)&dp))) continue;
+        if (path_len(dp) != prefix) continue;
+        const uint8_t *q = (const uint8_t *)dp;
+        bool same = true;
+        for (uint64_t k = 0; k < prefix && same; k++) same = q[k] == b[k];
+        if (same) found = bio;
+    }
+    BS->free_pool(hs);
+    return found;
+}
+
+/* `bytes` from sector `lba` into buf (whole sectors, a mebibyte at a time). */
+static bool disk_read(uint64_t lba, uint64_t bytes, void *buf)
+{
+    uint64_t n = (bytes + DITTO_SECTOR - 1) / DITTO_SECTOR * DITTO_SECTOR;
+    for (uint64_t off = 0; off < n;) {
+        uint64_t step = n - off > (1u << 20) ? 1u << 20 : n - off;
+        if (EFI_ERROR(disk->read_blocks(disk, disk->media->media_id, lba + off / DITTO_SECTOR, step, (uint8_t *)buf + off)))
+            return false;
+        off += step;
+    }
+    return true;
+}
+
+static bool read_menu(efi_handle part)
+{
+    if (!(disk = parent_disk(part))) return false;
+    uint8_t *b = low_pages(DITTO_LOADER_SECTORS * DITTO_SECTOR);
+    if (!b || !disk_read(0, DITTO_SECTOR, b)) return false;
+    if (b[510] != 0x55 || b[511] != 0xAA || !starts((const char *)b + DITTO_MBR_MAGIC, "DTMB")) return false;
+    uint64_t lba = rd64(b + DITTO_MBR_LOADER_LBA);
+    if (lba != DITTO_LOADER_A && lba != DITTO_LOADER_B) return false;
+    if (!disk_read(lba, DITTO_LOADER_SECTORS * DITTO_SECTOR, b)) return false;
+    if (!starts((const char *)b + DITTO_HDR_MAGIC, "DTOLDR02")) return false;
+    uint32_t n = rd32(b + DITTO_HDR_COUNT), def = rd32(b + DITTO_HDR_DEFAULT);
+    if (n > DITTO_MAX_ENTRIES) n = DITTO_MAX_ENTRIES;
+    if (def >= n) def = 0;
+    timeout = (int)rd32(b + DITTO_HDR_TIMEOUT);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = b + DITTO_HDR_ENTRIES + i * DITTO_ENTRY_SIZE;
+        struct menu_entry *m = &menu[i];
+        m->kernel_lba = rd64(e + DITTO_E_KERNEL_LBA);
+        m->kernel_bytes = rd32(e + DITTO_E_KERNEL_BYTES);
+        m->load = rd32(e + DITTO_E_LOAD_ADDR);
+        m->bss_end = rd32(e + DITTO_E_BSS_END);
+        m->entry = rd32(e + DITTO_E_ENTRY);
+        m->initrd_lba = rd64(e + DITTO_E_INITRD_LBA);
+        m->initrd_bytes = rd32(e + DITTO_E_INITRD_BYTES);
+        m->kernel_crc = rd32(e + DITTO_E_KERNEL_CRC);
+        m->initrd_crc = rd32(e + DITTO_E_INITRD_CRC);
+        m->serial = rd32(e + DITTO_E_SERIAL);
+        memcpy(m->name, e + DITTO_E_NAME, DITTO_E_NAME_MAX);
+        m->name[DITTO_E_NAME_MAX - 1] = 0;
+        memcpy(m->cmdline, e + DITTO_E_CMDLINE, DITTO_E_CMDLINE_MAX);
+        m->cmdline[DITTO_E_CMDLINE_MAX - 1] = 0;
+    }
+    n_menu = (int)n;
+    if (!n_menu) return false;
+    chosen = (int)def;
+    return true;
+}
+
+static void choose_entry(int i)
+{
+    chosen = i;
+    size_t k = slen(menu[i].cmdline);
+    memcpy(cmdline, menu[i].cmdline, k + 1);
+}
+
+/* Wait up to timeout seconds; E edits the line, a digit boots that kernel
+ * of the menu, any other key boots. */
 static void maybe_edit(void)
 {
     struct input_key k;
     bool edit = false;
+    if (n_menu) {
+        choose_entry(chosen);
+        for (int i = 0; i < n_menu; i++) {
+            char num[4] = { ' ', ' ', (char)('1' + i), 0 };
+            print(num);
+            print(". ");
+            print(menu[i].name);
+            if (i == chosen) print("   (default)");
+            print("\n");
+        }
+    }
     for (int t = timeout * 100; t > 0; t--) {
         if (t % 100 == 0) {
-            print("\rPress E to edit the command line, Enter to boot: ");
+            if (n_menu > 1) {
+                char last[2] = { (char)('0' + n_menu), 0 };
+                print("\rPress 1-");
+                print(last);
+                print(" to choose, E to edit the command line, Enter to boot: ");
+            } else {
+                print("\rPress E to edit the command line, Enter to boot: ");
+            }
             print_u((uint64_t)t / 100);
             print(" ");
         }
         if (ST->con_in->read_key(ST->con_in, &k) == EFI_SUCCESS) {
             edit = k.ch == 'e' || k.ch == 'E';
+            if (k.ch >= '1' && k.ch < '1' + n_menu) {
+                choose_entry(k.ch - '1');
+                print("\nBooting entry ");
+                print_u((uint64_t)chosen + 1);
+            }
             break;
         }
         BS->stall(10000);
@@ -658,36 +846,99 @@ efi_status EFIAPI efi_main(efi_handle image, struct system_table *st)
     if (EFI_ERROR(s)) { fail("cannot open the boot partition", s); return s; }
 
     read_config();
+    bool have_menu = read_menu(li->device);
     maybe_edit();
 
-    /* the kernel's header first, so its place is ours before any buffer */
-    static uint8_t head[8192];
-    uint64_t hsize = sizeof head;
     struct kernel k;
-    if (!read_head(u"\\DITTO\\DITTO.BIN", head, &hsize)) { fail("\\DITTO\\DITTO.BIN is missing", 0); return 1; }
-    if (!parse_kernel(head, hsize, &k)) { fail("DITTO.BIN has no Multiboot header Ditto's loaders know", 0); return 1; }
-    uint64_t at = k.load & ~0xFFFull;
-    uint64_t end = (k.bss_end > k.load_end ? k.bss_end : k.load_end);
-    uint64_t pages = (end - at + 4095) / 4096;
-    bool later = k.load_end && !claim(at, pages);
+    uint8_t *kfile = NULL;
+    void *initrd = NULL;
+    uint64_t ksize = 0, isize = 0, at = 0, end = 0, pages = 0;
+    bool later = false, claimed = false;
+
+    /* the chosen kernel of the disk's menu; if its bytes are damaged, the
+       others in turn, and last the files in \DITTO\ */
+    for (int tries = 0; have_menu && tries < n_menu && !kfile; tries++) {
+        int i = (chosen + tries) % n_menu;
+        const struct menu_entry *m = &menu[i];
+        if (tries) choose_entry(i);
+        print("Loading entry ");
+        print_u((uint64_t)i + 1);
+        print(" (");
+        print(m->name);
+        print("): the kernel ... ");
+        k.load = m->load;
+        k.load_end = m->load + m->kernel_bytes;
+        k.bss_end = m->bss_end > k.load_end ? m->bss_end : k.load_end;
+        k.entry = m->entry;
+        k.start = 0;
+        if (!claimed) {
+            at = k.load & ~0xFFFull;
+            end = k.bss_end;
+            pages = (end - at + 4095) / 4096;
+            later = !claim(at, pages);
+            claimed = true;
+        } else if ((k.load & ~0xFFFull) != at || k.bss_end > end) {
+            at = k.load & ~0xFFFull;
+            end = k.bss_end;
+            pages = (end - at + 4095) / 4096;
+            later = true;
+        }
+        uint8_t *kb = low_pages(m->kernel_bytes + DITTO_SECTOR);
+        uint8_t *ib = m->initrd_bytes ? low_pages(m->initrd_bytes + DITTO_SECTOR) : NULL;
+        if (!kb || (m->initrd_bytes && !ib)) { fail("out of memory", 0); return 1; }
+        if (!disk_read(m->kernel_lba, m->kernel_bytes, kb) || crc32(kb, m->kernel_bytes) != m->kernel_crc) {
+            print("damaged (its CRC-32 does not match)\n");
+            continue;
+        }
+        print_u(m->kernel_bytes / 1024);
+        print(" KiB, the initramfs ... ");
+        if (ib && (!disk_read(m->initrd_lba, m->initrd_bytes, ib) || crc32(ib, m->initrd_bytes) != m->initrd_crc)) {
+            print("damaged (its CRC-32 does not match)\n");
+            continue;
+        }
+        print_u(m->initrd_bytes / 1024);
+        print(" KiB\n");
+        kfile = kb;
+        ksize = m->kernel_bytes;
+        initrd = ib;
+        isize = m->initrd_bytes;
+        char b[32] = " ditto.boot=";
+        fmt_u(b + 12, m->serial, 10);
+        append(b);
+    }
+
+    if (!kfile) {
+        if (have_menu) print("No kernel of the disk's menu could be read; booting \\DITTO\\ instead\n");
+        /* the kernel's header first, so its place is ours before any buffer */
+        static uint8_t head[8192];
+        uint64_t hsize = sizeof head;
+        if (!read_head(u"\\DITTO\\DITTO.BIN", head, &hsize)) { fail("\\DITTO\\DITTO.BIN is missing", 0); return 1; }
+        if (!parse_kernel(head, hsize, &k)) { fail("DITTO.BIN has no Multiboot header Ditto's loaders know", 0); return 1; }
+        if (!claimed) {
+            at = k.load & ~0xFFFull;
+            end = (k.bss_end > k.load_end ? k.bss_end : k.load_end);
+            pages = (end - at + 4095) / 4096;
+            later = k.load_end && !claim(at, pages);
+        } else {
+            later = true;
+        }
+        print("Loading \\DITTO\\DITTO.BIN ... ");
+        kfile = read_file(u"\\DITTO\\DITTO.BIN", &ksize);
+        if (!kfile) { fail("\\DITTO\\DITTO.BIN is unreadable", 0); return 1; }
+        print_u(ksize / 1024);
+        print(" KiB\nLoading \\DITTO\\INITRD.CPI ... ");
+        initrd = read_file(u"\\DITTO\\INITRD.CPI", &isize);
+        if (!initrd) { fail("\\DITTO\\INITRD.CPI is missing", 0); return 1; }
+        print_u(isize / 1024);
+        print(" KiB\n");
+        if (!k.load_end) k.load_end = k.load + (uint32_t)(ksize - k.start);
+        if (k.bss_end < k.load_end) k.bss_end = k.load_end;
+        if (k.start + (k.load_end - k.load) > ksize) { fail("DITTO.BIN is shorter than its header says", 0); return 1; }
+        if (k.bss_end > end) { fail("DITTO.BIN has no end address in its header", 0); return 1; }
+    }
 #ifdef EFI_TEST_COPY
     later = true;   /* the copy on the way out, for the test (make check-boot-uefi) */
 #endif
-
-    uint64_t ksize, isize;
-    print("Loading \\DITTO\\DITTO.BIN ... ");
-    uint8_t *kfile = read_file(u"\\DITTO\\DITTO.BIN", &ksize);
-    if (!kfile) { fail("\\DITTO\\DITTO.BIN is unreadable", 0); return 1; }
-    print_u(ksize / 1024);
-    print(" KiB\nLoading \\DITTO\\INITRD.CPI ... ");
-    void *initrd = read_file(u"\\DITTO\\INITRD.CPI", &isize);
-    if (!initrd) { fail("\\DITTO\\INITRD.CPI is missing", 0); return 1; }
-    print_u(isize / 1024);
-    print(" KiB\n");
-    if (!k.load_end) k.load_end = k.load + (uint32_t)(ksize - k.start);
-    if (k.bss_end < k.load_end) k.bss_end = k.load_end;
-    if (k.start + (k.load_end - k.load) > ksize) { fail("DITTO.BIN is shorter than its header says", 0); return 1; }
-    if (k.bss_end > end) { fail("DITTO.BIN has no end address in its header", 0); return 1; }
 
     /* the ACPI tables: there is no BIOS area for the kernel to search */
     void *rsdp = NULL;

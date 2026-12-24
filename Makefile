@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-pam check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-pam check-update update-image update-disk check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -69,13 +69,14 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lm $(if $(filter glsltest,$(notdir $@)),-ldl)
-$(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h
+$(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h boot/bootfmt.h
+$(TOOLS_DIR)/mkupdate: user/tls/sha2.c user/tls/crypto.h boot/bootfmt.h
 $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest pamtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
+TEST_NAMES := boottest pamtest updatetest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -541,6 +542,12 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
+# ditto (ditto update): SHA-256 from the TLS code, the disk layout from boot/.
+$(BUILD)/user/sbin/ditto: user/sbin/ditto.c boot/bootfmt.h $(BUILD)/user/tls/sha2.o $(USER_LIB_H)
+	@mkdir -p $(dir $@)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< $(BUILD)/user/tls/sha2.o -o $@
+
 # sudo is set-user-id root in the image (mkcpio keeps the mode; every
 # entry is root's): user/sbin/sudo.c.
 $(BUILD)/user/sbin/sudo: user/sbin/sudo.c
@@ -811,11 +818,11 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(BUILD)/user/sbin/sudo $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(BUILD)/user/sbin/sudo $(BUILD)/user/sbin/ditto $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
 	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
-	    sbin/init=$(BUILD)/user/sbin/init bin/sudo=$(BUILD)/user/sbin/sudo bin/dsh=$(DSH) bin/sh@dsh \
+	    sbin/init=$(BUILD)/user/sbin/init bin/sudo=$(BUILD)/user/sbin/sudo bin/ditto=$(BUILD)/user/sbin/ditto bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
 	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) bin/winrun=$(WINRUN) $(MUSL_CPIO) $(HAN_CPIO)
@@ -1149,7 +1156,7 @@ DISK_IMG    := $(BUILD)/ditto.img
 DISK_CMDLINE ?=
 DISK_TIMEOUT ?= 3
 
-$(BUILD)/boot/%.o: boot/%.S
+$(BUILD)/boot/%.o: boot/%.S boot/bootfmt.h
 	@mkdir -p $(dir $@)
 	@echo "  AS16     $<"
 	@$(CC) --target=i386-unknown-none -c $< -o $@
@@ -1176,12 +1183,12 @@ $(BUILD)/boot/efitramp.obj: boot/efitramp.S
 	@echo "  AS       $<"
 	@$(EFI_CC) --target=x86_64-pc-windows-msvc -c $< -o $@
 
-$(BUILD)/boot/efi.obj: boot/efi.c
+$(BUILD)/boot/efi.obj: boot/efi.c boot/bootfmt.h
 	@mkdir -p $(dir $@)
 	@echo "  CC EFI   $<"
 	@$(EFI_CC) $(EFI_CFLAGS) -c $< -o $@
 
-$(BUILD)/boot/efi-copy.obj: boot/efi.c
+$(BUILD)/boot/efi-copy.obj: boot/efi.c boot/bootfmt.h
 	@mkdir -p $(dir $@)
 	@$(EFI_CC) $(EFI_CFLAGS) -DEFI_TEST_COPY -c $< -o $@
 
@@ -1201,11 +1208,32 @@ $(DISK_IMG): $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/ditto.bin $(DITTO_CPIO) $(TOOLS
 	    --initrd $(DITTO_CPIO) --cmdline "$(DISK_CMDLINE)" --timeout $(DISK_TIMEOUT) \
 	    $(if $(HAVE_EFI),--efi $(BOOT_EFI)) -o $@
 
+# An update file, build/ditto-update.img: the kernel, the initramfs and the
+# boot loaders with their SHA-256 (tools/mkupdate.c), what `ditto update`
+# puts on an installed disk (user/sbin/ditto.c, docs/booting.md).
+UPDATE_IMG   := $(BUILD)/ditto-update.img
+UPDATE_LABEL ?= Ditto $(shell date +%Y-%m-%d) $(shell git -c safe.directory='*' log -1 --format=%h 2>/dev/null)
+update-image: $(UPDATE_IMG)
+$(UPDATE_IMG): $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkupdate $(if $(HAVE_EFI),$(BOOT_EFI))
+	@$(TOOLS_DIR)/mkupdate --kernel $(BUILD)/ditto.bin --initrd $(DITTO_CPIO) --mbr $(BOOT_MBR) \
+	    --loader $(BOOT_LOADER) $(if $(HAVE_EFI),--efi $(BOOT_EFI)) --label "$(UPDATE_LABEL)" -o $@
+
+# Update a Ditto disk in place with this build, so that it boots the new
+# kernel from its own boot menu (no KERNEL=1): make update-disk
+# DISK=dist/ditto.qcow2.  QEMU starts the new kernel once with the update
+# file as a second disk (tools/dist/run.sh update, without a window).
+update-disk: $(UPDATE_IMG) kernel $(DITTO_CPIO)
+	@test -n "$(DISK)" || { echo "make update-disk DISK=경로/ditto.qcow2"; exit 2; }
+	@HEADLESS=1 DISK="$(abspath $(DISK))" UPDATE_IMG="$(abspath $(UPDATE_IMG))" \
+	    KERNEL_BIN="$(abspath $(BUILD)/ditto.bin)" KERNEL_INITRD="$(abspath $(DITTO_CPIO))" \
+	    QEMU="$(QEMU)" sh tools/dist/run.sh update
+
 # A folder to boot Ditto from without building it (docs/quickstart.md):
 # the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
-dist: kernel $(DITTO_CPIO) $(DISK_IMG) $(TOOLS_DIR)/mkdisk $(if $(LINUX),$(TOOLS_DIR)/mkrootfs)
+dist: kernel $(DITTO_CPIO) $(DISK_IMG) $(TOOLS_DIR)/mkdisk $(UPDATE_IMG) $(if $(LINUX),$(TOOLS_DIR)/mkrootfs)
 	@$(if $(LINUX),$(MAKE) -s fish-debs)
 	@TOOLS=$(TOOLS_DIR) sh tools/mkdist.sh dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
+	    --update $(UPDATE_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
 	    $(if $(Q3_GAME),--q3 $(Q3_OUT) $(Q3_GAME)) \
 	    $(if $(LINUX),--linux --boot $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(if $(FIREFOX),--firefox $(FIREFOX)))
@@ -1218,6 +1246,31 @@ run-disk: $(DISK_IMG)
 # the command line in the loader's editor over the serial line.
 check-boot-disk: $(DISK_IMG) $(TOOLS_DIR)/boottest
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" $(TOOLS_DIR)/boottest --disk $(DISK_IMG)
+
+# ditto update (tools/updatetest.c): a disk from before the boot menu, made
+# with the boot loaders and mkdisk of commit $(V1_REV) (taken from git into
+# build/v1), moved to the menu, both loaders, power cuts mid-update.
+V1_REV := 8301419
+V1_DIR := $(BUILD)/v1
+$(V1_DIR)/.built:
+	@mkdir -p $(V1_DIR)
+	@echo "  GIT      $(V1_REV): the boot loaders and mkdisk before the boot menu"
+	@for f in boot/mbr.S boot/loader.S boot/efi.c tools/mkdisk.c; do \
+	    git -c safe.directory='*' show $(V1_REV):$$f > $(V1_DIR)/$$(basename $$f) || exit 1; done
+	@$(CC) --target=i386-unknown-none -c $(V1_DIR)/mbr.S -o $(V1_DIR)/mbr.o
+	@$(LD) -m elf_i386 --image-base=0 -Ttext=0x7C00 -e _start --oformat=binary $(V1_DIR)/mbr.o -o $(V1_DIR)/mbr.bin
+	@$(CC) --target=i386-unknown-none -c $(V1_DIR)/loader.S -o $(V1_DIR)/loader.o
+	@$(LD) -m elf_i386 -T boot/boot.ld --oformat=binary $(V1_DIR)/loader.o -o $(V1_DIR)/loader.bin
+	@$(HOST_CC) $(HOST_CFLAGS) -Itools $(V1_DIR)/mkdisk.c tools/fat32.c tools/tool.c -o $(V1_DIR)/mkdisk -lm
+	@if [ -n "$(HAVE_EFI)" ]; then $(EFI_CC) $(EFI_CFLAGS) -c $(V1_DIR)/efi.c -o $(V1_DIR)/efi.obj && \
+	    $(EFI_LINK) /nologo /subsystem:efi_application /entry:efi_main /nodefaultlib \
+	    /out:$(V1_DIR)/BOOTX64.EFI $(V1_DIR)/efi.obj $(BUILD)/boot/efitramp.obj; fi
+	@touch $@
+
+check-update: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/updatetest
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI) $(BUILD)/boot/efitramp.obj) $(V1_DIR)/.built > /dev/null
+	@OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/updatetest $(BUILD)/ditto.bin \
+	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(V1_DIR)
 
 # The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
 # machines: q35 with the kernel put in place by the loader, and the older
