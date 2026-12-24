@@ -1873,6 +1873,8 @@ __asm__(".text\n"
         ".globl vcr___intrinsic_setjmpex\n"
         "vcr___intrinsic_setjmp:\n"
         "vcr___intrinsic_setjmpex:\n"
+        ".globl crt___intrinsic_setjmpex\n"  /* api-ms-win-crt-private's */
+        "crt___intrinsic_setjmpex:\n"
         "    mov %rdx, 0(%rcx)\n"
         "    mov %rbx, 8(%rcx)\n"
         "    lea 8(%rsp), %rax\n"

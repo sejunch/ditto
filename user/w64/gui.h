@@ -69,6 +69,8 @@ void gui_unlock(void);
 int gui_window_target(HANDLE hwnd, int whole, gsurf *s, int *ox, int *oy, RECT *clip);
 /* Pixels of `hwnd`'s top-level picture changed in r (picture coordinates). */
 void gui_damage(HANDLE hwnd, RECT r);
+/* Show the damage of every top-level window now (vulkan.c presents from any thread). */
+void gui_flush(void);
 /* The screen's size, as programs see it. */
 void gui_screen_size(int *w, int *h);
 

@@ -20,8 +20,13 @@
 
 #include "w64.h"
 
-/* a recursive mutex, statically initialised (musl keeps the type in the first word) */
+/* a recursive mutex, statically initialised (musl keeps the type in the
+   first word; glibc has an initialiser of its own, for winrun-vk) */
+#ifdef __GLIBC__
+#define CRT_RECURSIVE_MUTEX PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
+#else
 #define CRT_RECURSIVE_MUTEX { { { PTHREAD_MUTEX_RECURSIVE } } }
+#endif
 
 /* marks a variable the table of exports lists (tools/w64exports.c) */
 #define W64_DATA

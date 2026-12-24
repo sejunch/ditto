@@ -762,6 +762,9 @@ static void flush_damage(void)
     gui_unlock();
 }
 
+/* for vulkan.c: what a swapchain drew, shown now */
+void gui_flush(void) { flush_damage(); }
+
 /* ---- queues ---- */
 
 #define MAX_TIMERS 64

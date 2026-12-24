@@ -425,7 +425,8 @@ static void screen_runs(const char *kernel, const char *initrd, const char *exe,
     double end = now() + 60;
     while (now() < end && access(m.serial, F_OK)) sleep_s(0.2);
     sleep_s(8);
-    machine_type(&m, "DWIN_DEBUG=/dev/ttyS0 DCAVE_LOG=/dev/ttyS0 dwin\n");
+    /* root, so that the games may write their log to the serial port */
+    machine_type(&m, "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 DCAVE_LOG=/dev/ttyS0 dwin\n");
     sleep_s(6);
     struct image desk;
     desk_pixels(&m, &desk);

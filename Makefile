@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: vulkan-debs check-vulkan check-dxvk check-root check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
+TOOL_NAMES := vkgen gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -74,7 +74,7 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
+SCREEN_NAMES := vktest screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
 TEST_NAMES := boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -580,6 +580,36 @@ $(WINRUN): $(W64_OBJS) $(TLS_OBJS) $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gf
 
 winrun: $(WINRUN)
 
+# winrun-linux: the same winrun built against this machine's C library
+# (glibc, as the Linux programs on Ditto's root disk use it), so that it can
+# load Linux libraries: vulkan-1.dll passes Vulkan to the Linux loader
+# (user/w64/vulkan.c).  The plain winrun hands a program that draws with
+# Vulkan or Direct3D to it before the program starts; it lives in
+# /lib/ditto and runs where the root disk brings glibc.
+WINRUN_LINUX := $(BUILD)/user/w64/winrun-linux
+W64L_DIR     := $(BUILD)/user/w64/linux
+W64L_SRCS    := $(W64_SRCS) $(TLS_SRCS) user/win/dwin.c user/win/gfx.c
+W64L_OBJS    := $(addprefix $(W64L_DIR)/,$(notdir $(W64L_SRCS:.c=.o)))
+W64L_CFLAGS  := -std=gnu11 -D_GNU_SOURCE -O2 -g -fPIE -Wall -Wextra $(WERROR) -Wno-unused-parameter -Wno-sign-compare \
+	-Iuser/lib -Ikernel/include/uapi -I$(BUILD)/user/w64 -Iuser/win
+$(W64L_DIR)/exports.o: $(BUILD)/user/w64/exports.inc
+$(W64L_DIR)/%.o: user/w64/%.c $(W64_H)
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(W64L_CFLAGS) -c $< -o $@
+$(W64L_DIR)/%.o: user/tls/%.c
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(W64L_CFLAGS) -c $< -o $@
+$(W64L_DIR)/%.o: user/win/%.c $(wildcard user/win/*.h)
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(W64L_CFLAGS) -c $< -o $@
+$(WINRUN_LINUX): $(W64L_OBJS)
+	$(call msg,HOSTLD,$@)
+	$(Q)$(HOST_CC) -pie $^ -ldl -lpthread -lm -o $@
+winrun-linux: $(WINRUN_LINUX)
+
 # DittoFS tools (user/fs): mkfs.dittofs and fsck.dittofs, built for Ditto
 # and for the build machine from the same source and the kernel's
 # on-disk format header.
@@ -749,6 +779,44 @@ $(XCLIENT): tools/x11/xclient.c
 	$(Q)gcc -O2 -Wall -static $< -o $@
 check-xwayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/xwltest $(XCLIENT)
 	@timeout 1200 $(TOOLS_DIR)/xwltest $(BUILD)/ditto.bin $(DITTO_CPIO) $(XCLIENT)
+
+# Vulkan drawn by the CPU (Mesa's lavapipe) on the root disk: vulkaninfo,
+# and vkcube through dwl (Wayland) and Xwayland (XCB), with how fast it
+# draws (tools/vktest.c), and a Windows program drawing with Vulkan
+# through winrun's vulkan-1.dll (vkcheck.exe, when clang and lld-link are
+# here).  VULKAN_DEBS: Ubuntu's mesa-vulkan-drivers,
+# vulkan-tools, xwayland and libxcvt0 (the build host does not have
+# them); by default they are fetched once with apt-get download into
+# build/vulkan-debs.  Without them the test is skipped.
+VULKAN_DEB_NAMES := mesa-vulkan-drivers vulkan-tools xwayland libxcvt0
+VULKAN_DEBS_DIR ?= $(BUILD)/vulkan-debs
+vulkan-debs:
+	@if [ -z "$(VULKAN_DEBS)" ] && [ ! -e $(VULKAN_DEBS_DIR)/.got ]; then \
+	    mkdir -p $(VULKAN_DEBS_DIR) && (cd $(VULKAN_DEBS_DIR) && apt-get download $(VULKAN_DEB_NAMES) > /dev/null 2>&1) && \
+	    touch $(VULKAN_DEBS_DIR)/.got || echo "vulkan-debs: could not fetch $(VULKAN_DEB_NAMES)"; fi
+VULKAN_DEBS_GOT = d="$(VULKAN_DEBS)"; [ -n "$$d" ] || d="$$(ls $(abspath $(VULKAN_DEBS_DIR))/*.deb 2>/dev/null | tr "\n" " ")"
+check-vulkan: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vulkan-debs
+	@$(VULKAN_DEBS_GOT); \
+	    $(if $(HAVE_PE),$(MAKE) --no-print-directory $(PE_VKCHECK) && )\
+	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) $(if $(HAVE_PE),$(PE_VKCHECK))
+
+# Direct3D 11 by DXVK (the x64 d3d11.dll and dxgi.dll of its release,
+# beside d3dcheck.exe) on winrun's vulkan-1.dll, on check-vulkan's root
+# disk (tools/vktest.c --windows-only).  DXVK_DIR: the folder of those
+# DLLs; by default DXVK's release is fetched once into build/dxvk.  DXVK
+# (zlib licence) is only used by this test, not put in Ditto's images.
+DXVK_VERSION ?= 2.7.1
+DXVK_DIR ?= $(BUILD)/dxvk/dxvk-$(DXVK_VERSION)/x64
+check-dxvk: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vulkan-debs
+	@if [ ! -e $(DXVK_DIR)/d3d11.dll ] && [ ! -e $(BUILD)/dxvk/.tried ]; then \
+	    mkdir -p $(BUILD)/dxvk && touch $(BUILD)/dxvk/.tried && \
+	    curl -sSfL -o $(BUILD)/dxvk/dxvk.tar.gz \
+	        https://github.com/doitsujin/dxvk/releases/download/v$(DXVK_VERSION)/dxvk-$(DXVK_VERSION).tar.gz && \
+	    tar xzf $(BUILD)/dxvk/dxvk.tar.gz -C $(BUILD)/dxvk || echo "check-dxvk: could not fetch DXVK $(DXVK_VERSION)"; fi
+	@if [ -z "$(HAVE_PE)" ] || [ ! -e $(DXVK_DIR)/d3d11.dll ]; then echo "check-dxvk: skipped (needs clang, lld-link and DXVK)"; \
+	else $(VULKAN_DEBS_GOT); $(MAKE) --no-print-directory $(PE_D3DCHECK) && \
+	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) \
+	        d3dcheck=$(PE_D3DCHECK) dxvk=$(abspath $(DXVK_DIR)) --windows-only; fi
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
 # applet.  Optional; without it those cases are skipped.  It is used only
@@ -802,14 +870,15 @@ $(BUILD)/test-initramfs.cpio: $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(USER_TESTS) 
 
 # The Ditto image: init, the shell, Ditto's commands and /etc.  This is
 # what `make run` boots, and nothing in it comes from anywhere else.
-$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(BUILD)/user/sbin/init $(BUILD)/user/sbin/sudo $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
+$(DITTO_CPIO): $(WIN_BINS) $(IMAGE_EXES) $(WINRUN) $(WINRUN_LINUX) $(BUILD)/user/sbin/init $(BUILD)/user/sbin/sudo $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLINK) $(HAN_FILES) $(ROOTFS_FILES) LICENSE $(CA_BUNDLE) $(FONT) fonts/README.md fonts/COPYING.GPL-2 $(TOOLS_DIR)/mkcpio
 	$(call msg,CPIO,$@)
 	$(Q)$(TOOLS_DIR)/mkcpio $@ sbin/ bin/ etc/ root/ tmp/ mnt/ $(FONT_CPIO) $(CA_CPIO) \
 	    $(ROOTFS_DIRS) $(foreach f,$(ROOTFS_FILES),$(patsubst rootfs/%,%,$(f))=$(f)) \
 	    sbin/init=$(BUILD)/user/sbin/init bin/sudo=$(BUILD)/user/sbin/sudo bin/dsh=$(DSH) bin/sh@dsh \
 	    $(foreach t,$(DFS_TOOLS),sbin/$(t)=$(BUILD)/user/sbin/$(t)) \
 	    bin/ditto-cmd=$(DCMD) $(foreach c,$(DCMD_NAMES),'bin/$(c)@ditto-cmd') bin/ditto-rr=$(DRR) \
-	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) bin/winrun=$(WINRUN) $(MUSL_CPIO) $(HAN_CPIO)
+	    bin/das=$(DAS) bin/dld=$(DLD) bin/ditto-link=$(DLINK) $(WIN_CPIO) bin/winrun=$(WINRUN) $(MUSL_CPIO) $(HAN_CPIO) \
+	    lib/ditto/winrun-linux=$(WINRUN_LINUX)
 
 image: $(DITTO_CPIO)
 
@@ -967,6 +1036,33 @@ $(PE_DIR)/glcheck.obj: user/w64/test/glcheck.c $(wildcard user/w64/test/inc/*.h 
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_GLCHECK): $(PE_DIR)/glcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib \
 	    $(PE_DIR)/gdi32.lib $(PE_DIR)/opengl32.lib $(PE_DIR)/glu32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# vkcheck.exe: Vulkan through vulkan-1.dll (user/w64/vulkan.c) into a
+# window, with Khronos' headers in user/w64/inc (tools/vktest.c runs it)
+PE_VKCHECK := $(PE_DIR)/vkcheck.exe
+$(PE_DIR)/vkcheck.obj: user/w64/test/vkcheck.c $(wildcard user/w64/test/inc/*.h user/w64/inc/vulkan/*.h) \
+	    user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_VKCHECK): $(PE_DIR)/vkcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/vulkan-1.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# d3dcheck.exe: Direct3D 11 through DXVK's d3d11.dll and dxgi.dll (put
+# beside it) on vulkan-1.dll (tools/vktest.c runs it for check-dxvk)
+PE_D3DCHECK := $(PE_DIR)/d3dcheck.exe
+$(PE_DIR)/d3dcheck.obj: user/w64/test/d3dcheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_D3DCHECK): $(PE_DIR)/d3dcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/d3d11.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 

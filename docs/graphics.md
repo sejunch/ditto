@@ -162,14 +162,166 @@ KVM에서는 복사와 섞기가 열 배 넘게 빨라져 dwl·dwin의 몫은 �
 것이라(더 빨리 돌 뿐) 가만히 있는 Firefox가 CPU를 먹던 것은 KVM에서도
 없어집니다. 남은 느림은 대부분 Firefox가 CPU로 그리는 몫(소프트웨어 WebRender)입니다.
 
+## Vulkan과 Direct3D
+
+요즘 게임은 Vulkan이나 Direct3D 11/12로 그립니다. Ditto는 그 길을 **소프트웨어로
+끝까지** 먼저 깔았습니다. 지금은 CPU가 그리는 Mesa의 lavapipe가 맨 아래에 있고,
+GPU 드라이버가 생기면 그 맨 아래 한 층만 바뀝니다. 위의 층(로더, winrun의
+vulkan-1.dll, DXVK, 게임)은 그대로입니다.
+
+```
+ 리눅스 프로그램                 윈도우 프로그램 (.exe)
+ (vkcube, 나중에 Proton의 게임)  Direct3D 11 게임 ─ d3d11.dll·dxgi.dll (DXVK, 프로그램 폴더)
+         │                       Vulkan 게임 ──────┐        │
+         │                                         vulkan-1.dll (winrun, user/w64/vulkan.c)
+         │                                         │  ms_abi→System V, 창 표면, 스왑체인
+ ────────┴─────────── libvulkan.so.1 (Khronos 로더, 우분투 libvulkan1) ──────────────
+            ICD(드라이버): 지금  lavapipe  libvulkan_lvp.so (CPU, LLVM으로 셰이더 컴파일)
+                           나중  NVIDIA    libGLX_nvidia.so (사용자가 받음) + 커널 모듈
+                                 RADV      libvulkan_radeon.so (Mesa) + amdgpu
+                                 NVK       libvulkan_nouveau.so (Mesa) + nouveau
+                                 Venus     libvulkan_virtio.so (Mesa) + virtio-gpu (QEMU 시험용)
+```
+
+```
+root@ditto:~# vulkaninfo --summary          # GPU0: llvmpipe, PHYSICAL_DEVICE_TYPE_CPU
+root@ditto:~# vkcube-wayland                # dwl에 Wayland 창으로 (VK_KHR_wayland_surface)
+root@ditto:~# vkcube                        # Xwayland로 (VK_KHR_xcb_surface)
+root@ditto:~# cd 게임 폴더 && ./game.exe     # d3d11.dll·dxgi.dll(DXVK)을 옆에 두면 Direct3D 11
+```
+
+패키지는 우분투 것을 그대로 씁니다: `pkg install mesa-vulkan-drivers vulkan-tools`
+(lavapipe, RADV, NVK, Venus 드라이버가 한 꾸러미에 같이 들어 있습니다).
+
+### 리눅스 프로그램: Wayland와 XCB
+
+Mesa의 창 연결(WSI)은 lavapipe가 그린 그림을 공유 메모리(`wl_shm`)에 담아 dwl에
+넘기고, X 프로그램에는 Xwayland가 같은 일을 합니다. 그래서 커널이나 dwl에 새로
+넣을 것이 없었습니다. lavapipe는 메모리와 스레드만 쓰고 `/dev/dri`도 열지 않습니다.
+
+### 윈도우 프로그램: winrun의 vulkan-1.dll
+
+Wine의 winevulkan과 같은 방식입니다. 윈도우 프로그램의 Vulkan 호출을 리눅스 쪽
+로더에 그대로 넘깁니다.
+
+- **호출 규약:** x86-64에서는 윈도우와 리눅스의 Vulkan 구조체 배치가 같아서
+  구조체는 고치지 않고, 함수 호출 규약(ms_abi와 System V)만 바꿉니다.
+  `tools/vkgen.c`가 Khronos 헤더(`user/w64/inc/vulkan`)의 모든 명령에 대해 WINAPI
+  함수를 만들고(`vkthunk.c`, 명령 624개 가운데 589개), C 컴파일러가 규약을 바꿉니다. 함수는
+  그 객체의 `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr`로 찾아 인스턴스·장치마다
+  표에 둡니다.
+- **바꿔 끼우는 것:** 할당자(`VkAllocationCallbacks`, 윈도우 함수라 NULL로),
+  디버그 콜백(System V 함수가 프로그램의 WINAPI 함수를 부름), 확장 목록(리눅스 창
+  확장과 파일 디스크립터 확장은 숨기고 `VK_KHR_win32_surface`를 보임).
+- **창과 스왑체인:** winrun의 창은 dwin 창이라 Wayland 표면이 없습니다. 그래서
+  `VK_KHR_win32_surface`와 `VK_KHR_swapchain`은 vulkan-1.dll이 직접 합니다.
+  스왑체인 그림은 드라이버의 보통 이미지이고, `vkQueuePresentKHR`이 그것을 GPU에서
+  CPU가 읽는 버퍼로 복사한 뒤 창의 그림에 옮깁니다. 드라이버는 창 시스템을 전혀
+  몰라도 되므로, GPU 드라이버가 와도 같은 길이 됩니다(그때 복사는 GPU가 시스템
+  메모리로 쓰는 것, 두 GPU 사이 PRIME과 같은 꼴).
+- **winrun-linux:** 보통 winrun은 musl로 정적 링크한 프로그램이라 glibc로 된 리눅스
+  라이브러리(로더, 드라이버)를 불러올 수 없습니다. 그래서 같은 소스를 glibc로도
+  빌드해 `/lib/ditto/winrun-linux`에 둡니다. 프로그램(또는 그것이 부르는 DLL)이
+  vulkan-1, d3d11, dxgi, d3d9, d3d12 같은 DLL을 가져다 쓰거나 프로그램 폴더에 그런
+  DLL(DXVK의 것)이 있으면, winrun은 프로그램 코드가 한 줄도 돌기 전에 같은 인자로 winrun-linux를 실행합니다. 리눅스의 동적
+  로더가 없는 곳(디스크 루트 없이 켠 Ditto)에서는 그대로 winrun이 돌고 Vulkan은
+  `VK_ERROR_INITIALIZATION_FAILED`입니다. `WINRUN_LINUX=0`이면 바꾸지 않습니다.
+  `WINRUN_VULKAN_DEBUG=1`은 숨긴 확장, 만든 스왑체인 같은 것을 알려 줍니다.
+
+### Direct3D 11: DXVK
+
+DXVK(zlib 허가)의 공식 릴리스에 든 x64 `d3d11.dll`과 `dxgi.dll`을 프로그램 옆에
+두면, winrun은 다른 DLL처럼 그것을 불러오고 DXVK는 winrun의 vulkan-1.dll 위에서
+Direct3D 11을 Vulkan으로 바꿔 그립니다. DXVK 2.7.1을 고치지 않고 씁니다. DXVK가
+부르는데 Ditto에 없던 함수 다섯(`AllocateLocallyUniqueId`,
+`SetProcessAffinityMask`, `DeviceIoControl`, api-ms-win-crt의
+`__intrinsic_setjmpex`, `RtlDllShutdownInProgress`)을 채웠습니다. DXVK는 Ditto
+이미지에 넣지 않습니다(시험이 받아 씁니다).
+
+### 속도 (TCG, CPU 1개)
+
+QEMU TCG(하드웨어 가속 없음)에서 CPU 하나로 잰 값입니다(`make check-vulkan`,
+`make check-dxvk`; 다른 일로 바쁜 호스트라 돌릴 때마다 조금씩 다릅니다).
+
+| 무엇 | 크기 | 초당 |
+|---|---|---|
+| vkcube-wayland (dwl) | 500×500 | 13.7~15.4장 |
+| vkcube (XCB, Xwayland) | 500×500 | 24.5~28.8장 |
+| vkcheck.exe (vulkan-1.dll, 삼각형) | 320×240 | 109~147장 |
+| d3dcheck.exe (DXVK, 삼각형과 텍스처 사각형) | 320×240 | 17.9장 |
+
+처음 한 번은 LLVM이 셰이더를 컴파일하느라(그리고 QEMU가 그 LLVM을 번역하느라)
+vkcube 첫 장까지 30초 남짓, 그 뒤 몇십 초는 한 장에 몇 초씩 걸립니다. Mesa가
+컴파일한 셰이더를 `~/.cache/mesa_shader_cache`에 두므로 두 번째부터는 곧 뜹니다.
+같은 호스트에서 lavapipe는 vkcheck를 초당 수천 장 그리므로, 이 숫자는 대부분
+TCG의 몫입니다.
+
+### 실제 게임에 아직 필요한 것
+
+- **GPU 드라이버:** 아래 계획. lavapipe는 Vulkan 1.4를 다 하지만 레이 트레이싱이
+  없고, CPU라 게임에는 느립니다.
+- **32비트 vulkan-1.dll:** 32비트 프로그램은 포인터 크기가 달라 구조체를 하나하나
+  64비트 꼴로 옮겨야 합니다(winevulkan이 vk.xml에서 만드는 변환). 아직 없습니다.
+  Portal with RTX는 RTX Remix 브리지가 32비트 게임과 64비트 렌더러를 나눠
+  돌리므로 64비트 길이 먼저 쓰입니다.
+- **나중에 불러오는 DLL:** 가져오기 표에도 폴더에도 없이 `LoadLibrary("vulkan-1.dll")`로
+  나중에 부르는 프로그램(volk을 쓰는 Vulkan 게임)은 winrun-linux로 바꿀 때를 놓칩니다.
+  디스크 루트에서는 창 프로그램을 늘 winrun-linux로 돌리는 것이 다음 걸음입니다.
+- **Direct3D 12**(vkd3d-proton), **Direct3D 9**(DXVK의 d3d9.dll, 32비트 게임이 많음).
+- **DXGI 화면:** 전체 화면 전환, 모니터 모드 목록, 수직 동기(지금 스왑체인은 기다림
+  없이 바로 보임), HDR.
+- **NVIDIA 기능:** DLSS·Reflex는 dxvk-nvapi(`nvapi64.dll`)와 드라이버의
+  `nvngx.dll`이 필요합니다.
+- 그 밖에 XInput 게임패드, XAudio2, 스팀 클라이언트(CEF, 32비트), 안티치트.
+
+### GPU 드라이버 계획: 같은 로더 아래에
+
+목표 PC(RTX 4060 노트북용 + Ryzen 7 Zen 4의 Radeon 780M)에서 같은 로더 아래에
+드라이버를 끼웁니다. 로더는 `/usr/share/vulkan/icd.d/*.json`에 적힌 드라이버를 모두
+찾고 프로그램이 고르므로, 위의 층(vkcube, vulkan-1.dll, DXVK)은 그대로입니다.
+[roadmap.md](roadmap.md)의 단계와 같은 길입니다.
+
+1. **리눅스 커널 함수 흉내 층**(모든 GPU 드라이버의 바탕): 리눅스 드라이버가
+   부르는 PCI(BAR 매핑, MSI-X), DMA 주소와 IOMMU, 인터럽트, 대기열과 타이머,
+   `request_firmware`, 메모리 할당과 페이지 고정을 Ditto 커널에 흉내 내고 드라이버
+   소스를 그대로 올립니다(FreeBSD의 linuxkpi와 같은 방식).
+2. **NVIDIA(길 A, RTX 4060):** NVIDIA open-gpu-kernel-modules(nvidia, nvidia-modeset,
+   nvidia-uvm, nvidia-drm)를 그 층 위에 올리고 GSP 펌웨어
+   (`/lib/firmware/nvidia/버전/gsp_*.bin`)를 읽게 합니다. 장치 파일은
+   `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`, `/dev/dri/card*`입니다.
+   사용자 쪽(Vulkan ICD `nvidia_icd.json`, `libGLX_nvidia.so`, `libnvidia-*.so`)은
+   다시 나눠 줄 수 없어서 Ditto 이미지에 넣지 않습니다. 사용자가 NVIDIA에서 커널
+   모듈과 **같은 버전**을 받아 설치합니다. ICD가 생기면 로더가 찾아 lavapipe 옆에
+   NVIDIA GPU가 나타나고, 레이 트레이싱 확장(VK_KHR_ray_tracing_pipeline 등)과
+   DLSS가 그 드라이버에서 옵니다.
+3. **AMD(Radeon 780M, RDNA 3):** 리눅스 amdgpu를 같은 층에 올리면
+   `/dev/dri/renderD*`에 Mesa RADV(`libvulkan_radeon.so`, 이미 같은 꾸러미에 있음)가
+   붙습니다. amdgpu의 화면 엔진(DC, DCN 3.1.4)은 노트북 화면에 내보내는 일도 하므로,
+   RTX가 그린 그림을 GPU 간 DMA로 넘겨 받는 PRIME 길도 여기서 생깁니다.
+4. **NVK(길 B, 완전 공개):** nouveau 커널 DRM(GSP)과 Mesa NVK(`libvulkan_nouveau.so`,
+   역시 같은 꾸러미). NVK의 레이 트레이싱이 완성되면 NVIDIA 비공개 드라이버 없이도
+   됩니다.
+5. **Venus(자동 시험용):** 개발 환경에는 GPU가 없어서, QEMU virtio-gpu의 Venus
+   (호스트 GPU를 쓰는 Vulkan)를 Ditto의 virtio-gpu DRM 위에 올려 GPU 드라이버가
+   쓰는 커널 기능을 시험합니다(Mesa `libvulkan_virtio.so`).
+
+GPU 드라이버가 lavapipe에는 필요 없던 커널 기능을 씁니다. 차례로 넣을 것들:
+DRM 렌더 노드와 GEM, dma-buf 파일 디스크립터와 그 mmap(쓰기 결합 메모리),
+`drm_syncobj`(Vulkan의 타임라인 세마포어)와 sync_file, `poll`/eventfd로 펜스 기다리기,
+유닉스 소켓으로 파일 디스크립터 넘기기(이미 됨), NVIDIA UVM이 쓰는 큰 주소 공간
+예약. 창 쪽에서는 dwl에 `zwp_linux_dmabuf_v1`과 명시적 동기화
+(`wp_linux_drm_syncobj_v1`)를 넣어 GPU가 그린 버퍼를 CPU 복사 없이 받고, Xwayland의
+DRI3도 그 위에서 됩니다. winrun의 스왑체인도 그때 dma-buf로 dwin에 넘기도록
+바꿉니다. 지금의 CPU 복사 길은 그대로 남아 lavapipe와 시험에 쓰입니다.
+
 ## 한계
 
 - r3d는 한 코어로만 그립니다. (윈도우 프로그램의 OpenGL은 여러 코어로 나눠
   그립니다, [windows.md](windows.md).)
 - 그림자 맵, 법선 맵, 픽셀 단위 빛은 없습니다. 빛은 꼭짓점마다 계산합니다.
-- 그래픽 카드를 쓰지 않습니다. 윈도우 프로그램의 OpenGL 1.1~1.5는 CPU로 그려
-  주지만(아래 OpenGL판), Vulkan, DirectX, 셰이더(OpenGL 2.0 이상)는 없어서
-  셰이더를 쓰는 요즘 3D 게임은 돌지 않습니다.
+- 그래픽 카드를 아직 쓰지 않습니다. 윈도우 프로그램의 OpenGL 1.1~1.5는 CPU로 그려
+  주고(아래 OpenGL판), Vulkan과 Direct3D 11은 CPU 드라이버 lavapipe로 그립니다(위).
+  셰이더를 쓰는 OpenGL(2.0 이상)은 없습니다.
 
 ## 윈도우판
 
@@ -228,6 +380,19 @@ make check-3d
    앱 런처의 "동굴 OpenGL"이 창으로 열려 걷고 지도를 보이고 Esc로
    끝나는지.
 
+Vulkan과 Direct3D는 따로 시험합니다(우분투의 Vulkan 꾸러미를 담은 루트 디스크로 부팅):
+
+```sh
+make check-vulkan    # vulkaninfo, vkcube(Wayland, XCB)의 화면과 속도, vkcheck.exe
+make check-dxvk      # DXVK 릴리스를 받아 d3dcheck.exe
+```
+
+`vkcheck.exe`는 Vulkan으로 64×64 그림에 삼각형을 그려 읽어 보고(꼭짓점의 색, 섞인
+가운데) 창에 240장을 보입니다. `d3dcheck.exe`는 Direct3D 11로 같은 삼각형과 2×2
+텍스처 사각형을 그려 읽어 보고 창에 240장을 보입니다. 셰이더는 HLSL 컴파일러 없이
+DXBC 바이트코드로 직접 적었습니다. 두 시험 모두 화면 덤프에서 창 안의 삼각형을
+확인합니다.
+
 ## 소스
 
 ```
@@ -240,4 +405,9 @@ user/3d/dcave.c        Ditto(dwin)판 바깥 부분
 user/3d/dcave_win.c    윈도우(Win32)판 바깥 부분
 user/3d/dcave_gl.c     윈도우 OpenGL판 바깥 부분 (그리기 백엔드)
 tools/g3dtest.c        make check-3d
+tools/vkgen.c          Vulkan 명령마다 윈도우→리눅스 호출 만들기 (user/w64/vkthunk.c)
+tools/vktest.c         make check-vulkan, make check-dxvk
+user/w64/vulkan.c      winrun의 vulkan-1.dll (로더에 넘기기, 창 표면, 스왑체인)
+user/w64/inc/vulkan/   Khronos의 Vulkan 헤더 (Apache-2.0)
+user/w64/test/vkcheck.c, d3dcheck.c  윈도우 Vulkan·Direct3D 11 시험 프로그램
 ```

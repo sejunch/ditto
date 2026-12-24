@@ -670,10 +670,13 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
 
 솔직하게 적습니다.
 
-- **DirectX, Vulkan, OpenGL 2.0 이상**: 없습니다. OpenGL은 1.1 전체와
+- **Direct3D 9·10·12, 32비트 Vulkan, GPU**: Vulkan(64비트)은 winrun의
+  vulkan-1.dll이 리눅스 쪽 Vulkan 로더에 넘기고, Direct3D 11은 DXVK의
+  d3d11.dll·dxgi.dll을 프로그램 옆에 두면 그 위에서 됩니다
+  ([graphics.md](graphics.md)의 "Vulkan과 Direct3D"). 다만 아직 그래픽 카드
+  드라이버가 없어 CPU(Mesa의 lavapipe)가 그립니다. OpenGL은 1.1 전체와
   1.2~1.5를 CPU로 그립니다(위). 색 번호 모드와 셰이더(2.0의 GLSL, ARB 어셈블리
-  셰이더)는 아직 없어서 셰이더를 쓰는 요즘 게임은 시작하지 못합니다. 그래픽 카드
-  가속도 없어서 빠르지 않습니다.
+  셰이더)는 아직 없습니다.
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
@@ -724,6 +727,12 @@ WINRUN_HEADLESS=1 WINRUN_FONT=build/ditto-16.font build/user/w64/winrun build/pe
 ```
 
 윈도우판 "빛 동굴"은 `make check-3d`가 리눅스판과 함께 시험합니다.
+
+`vkcheck.exe`(Vulkan, `user/w64/test/vkcheck.c`)는 `make check-vulkan`이,
+`d3dcheck.exe`(DXVK의 Direct3D 11, `user/w64/test/d3dcheck.c`)는 `make check-dxvk`가
+Vulkan 드라이버가 있는 루트 디스크에서 시험합니다. 호스트에서도 Vulkan 로더와
+lavapipe가 있으면 `build/user/w64/winrun-linux build/pe/vkcheck.exe`로 돌려 볼 수
+있습니다.
 
 32비트 프로그램은 `make check-pe32`(`tools/pe32test.c`)가 시험합니다. 호스트에서는
 `build/user/w64/winrun build/pe/pe32/t32api.exe`로 돌려 볼 수 있습니다.
