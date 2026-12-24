@@ -2502,6 +2502,7 @@ static const char *sig_of(const char *name)
 {
     const char *c = crt32_sig(name);                   /* the C runtime's (crt32.c) first */
     if (c) return c;
+    if ((c = gio32_sig(name, NULL))) return c;           /* game sound and input (gameio32.c) */
     if (name[0] == 'v' && name[1] == 'k') {
         const char *s = vk32_sig(name);
         if (s) return s;
@@ -2513,6 +2514,7 @@ static const char *sig_of(const char *name)
 static int done_here(const char *name)
 {
     if (crt32_native(name, 0)) return 1;
+    if (gio32_sig(name, NULL)) return 1;
     if (crt32_sig(name)) return crt32_fn(NULL, name) != NULL;
     int i = sig_at(name);
     return (i >= 0 && sigs[i].fn) || native_of(name) || !strcmp(name, "_initterm") || !strcmp(name, "_EH_prolog") ||
@@ -2526,6 +2528,8 @@ static void *fn_of(const char *dll, const char *name)
     char base[64];
     w64_dll_base(dll, base, sizeof base);
     if (!strcmp(base, "vulkan-1")) return vk32_fn(name);
+    void *g;
+    if (gio32_sig(name, &g) && g) return g;     /* else winrun's 64-bit one, as for sigs */
     if (crt32_sig(name)) return crt32_fn(dll, name);
     int i = sig_at(name);
     if (i >= 0 && sigs[i].fn) return sigs[i].fn;
@@ -4064,6 +4068,7 @@ static void build_seh32(uint32_t stub)
     static const uint8_t tp[] = {
         0x53, 0x56, 0x8b, 0x5c, 0x24, 0x0c,                 /* push ebx; push esi; mov ebx,[esp+12] */
         0x89, 0xe6,                                         /* mov esi,esp */
+        0xff, 0x73, 0x18, 0xff, 0x73, 0x14,                 /* push [ebx+24]; push [ebx+20] */
         0xff, 0x73, 0x10, 0xff, 0x73, 0x0c,                 /* push [ebx+16]; push [ebx+12] */
         0xff, 0x73, 0x08, 0xff, 0x73, 0x04,                 /* push [ebx+8]; push [ebx+4] */
         0xff, 0x13,                                         /* call [ebx] */
@@ -4365,7 +4370,7 @@ WINAPI DWORD k32_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE thread, ULONG
 WINAPI BOOL k32_SetWaitableTimer(HANDLE h, const int64_t *due, LONG period, void *fn, void *arg, BOOL resume);
 void w64_tp_on_free(void *o, void (*fn)(void *ctx));
 
-/* Runs 32-bit fn with n (at most 4) arguments on this thread and returns
+/* Runs 32-bit fn with n (at most 6) arguments on this thread and returns
  * its eax.  inst: a callback's instance, whose cell below 4 GiB replaces
  * args[0]. */
 static uint32_t run32_here(uint32_t fn, const uint32_t *args, int n, void *inst)
@@ -4376,12 +4381,12 @@ static uint32_t run32_here(uint32_t fn, const uint32_t *args, int n, void *inst)
         pool_tb = pool_stk ? thread_block(pool_stk, stack_reserve, &pool_mem) : NULL;
         if (!pool_tb) w64_die("32비트 콜백에 쓸 메모리가 없습니다", "no memory for a 32-bit callback");
     }
-    uint32_t *blk = (uint32_t *)(pool_stk + stack_reserve - 64);    /* fn, a0..a3, the instance */
+    uint32_t *blk = (uint32_t *)(pool_stk + stack_reserve - 64);    /* fn, a0..a5, the instance */
     blk[0] = fn;
-    for (int i = 0; i < 4; i++) blk[1 + i] = i < n ? args[i] : 0;
+    for (int i = 0; i < 6; i++) blk[1 + i] = i < n ? args[i] : 0;
     if (inst) {
-        memcpy(blk + 5, &inst, 8);
-        blk[1] = p32a(blk + 5);
+        memcpy(blk + 7, &inst, 8);
+        blk[1] = p32a(blk + 7);
     }
     uint32_t *top = blk - 4;
     top[0] = p32a(low + LOW_TEXIT);
@@ -9549,3 +9554,9 @@ void pe32_widen(const void *fmt, int wide, const uint32_t *ap, uint64_t *out, in
 {
     widen32(fmt, wide, ap, out, max);
 }
+
+/* for the game sound and input layer (gameio32.c, pe32.h): callbacks from
+ * any thread, and 32-bit stubs for COM methods */
+uint32_t pe32_run32(uint32_t fn, const uint32_t *args, int n) { return run32_here(fn, args, n > 6 ? 6 : n, NULL); }
+
+uint32_t pe32_stub(const char *name, const char *sig, void *fn) { return stub_for(name, sig, fn); }
