@@ -253,6 +253,11 @@ struct w64_export {
 void *w64_lookup(const char *dll, const char *name);
 void *w64_missing_stub(const char *dll, const char *name);
 int w64_known_dll(const char *dll);
+/* vulkan.c: for a DLL that needs the Linux libraries (Vulkan, Direct3D), the
+   plain winrun starts winrun-linux in its place, before the program runs */
+void w64_linux_switch(const char *key);
+/* the same when one of those DLLs is in the folder of the program at path */
+void w64_linux_switch_dir(const char *path);
 void w64_dll_base(const char *dll, char *out, size_t n);
 /* dlls.c: the functions of the DLLs listed there by hand, in any order */
 extern const struct w64_export w64_more_exports[];

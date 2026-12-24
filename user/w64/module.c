@@ -351,10 +351,14 @@ static void note_missing(const char *key, const char *name, const struct pe_imag
 /* a function a module imports from dll.  delay: a delay-loaded import,
  * which Windows binds only when it is first called, so a DLL that isn't
  * there stops the program then and not at the start. */
+static int loading_main;        /* binding the program's own imports: none of its code has run */
+
 static void *resolve(const char *dll, const char *name, struct pe_image *for_im, int delay)
 {
     char key[64];
     w64_dll_base(dll, key, sizeof key);
+    /* Vulkan and Direct3D need the Linux libraries: winrun-linux (vulkan.c) */
+    if (loading_main) w64_linux_switch(key);
     if (w64_known_dll(key)) {
         void *fn = w64_lookup(key, name);
         if (fn) return fn;
@@ -678,7 +682,12 @@ void w64_load_main(const char *path)
     w64_opt = im->opt;
     add_module(im);
     give_tls_slot(im);
-    if (bind_imports(im)) w64_die("%s", "%s", why);
+    /* DXVK's DLLs beside it: it may load them later (LoadLibrary) */
+    w64_linux_switch_dir(path);
+    loading_main = 1;
+    int bad = bind_imports(im);
+    loading_main = 0;
+    if (bad) w64_die("%s", "%s", why);
     if (missing_count && getenv("WINRUN_VERBOSE"))
         dprintf(2, "winrun: %d imported functions aren't in Ditto yet (they stop the program if called): %s\n",
                 missing_count, missing_list);
@@ -747,12 +756,14 @@ void w64_thread_detach(struct teb *t)
 }
 
 /* ExitProcess: DLL_PROCESS_DETACH, last loaded first */
+static int detaching;
+
 void w64_process_detach(void)
 {
-    static int done;
+    int done = __atomic_load_n(&detaching, __ATOMIC_ACQUIRE);
     if (!process_started || done) return;
     loader_lock();
-    done = 1;
+    __atomic_store_n(&detaching, 1, __ATOMIC_RELEASE);
     for (int i = ninit; i-- > 0;)
         if (init_order[i]->attached) {
             init_order[i]->attached = 0;
@@ -760,6 +771,12 @@ void w64_process_detach(void)
         }
     notify(&w64_image, 0, (void *)1);
     loader_unlock();
+}
+
+/* Whether the process is ending: DLLs (DXVK's) leave their threads alone then. */
+WINAPI BYTE nt_RtlDllShutdownInProgress(void)
+{
+    return __atomic_load_n(&detaching, __ATOMIC_ACQUIRE);
 }
 
 /* LoadLibrary: load it and what it needs, then tell the new ones */

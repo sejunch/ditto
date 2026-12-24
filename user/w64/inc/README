@@ -1,0 +1,24 @@
+The Vulkan API headers, as the Khronos Group publishes them
+(Vulkan-Headers 1.3.275, taken unchanged from Ubuntu 24.04's
+libvulkan-dev 1.3.275.0-1build1):
+
+  vulkan/vk_platform.h, vulkan/vulkan_core.h, vulkan/vulkan_win32.h
+  vulkan/vk_video/*.h           (vulkan_core.h includes them; one folder
+                                lower than the Khronos layout, so that
+                                no -I is needed)
+
+Copyright 2015-2024 The Khronos Group Inc., under the Apache License 2.0
+(LICENSE.Apache-2.0 here; SPDX-License-Identifier: Apache-2.0 in each
+file).  They are not Ditto's own code.
+
+They are used in three places:
+
+  - user/w64/vulkan.c, winrun's vulkan-1.dll, for the structures it reads
+    and writes (the Linux and the Windows layouts are the same on x86-64);
+  - tools/vkgen.c reads vulkan_core.h and writes user/w64/vkthunk.c, the
+    calls that pass each command from a Windows program to the Linux
+    Vulkan loader (run it again after updating the headers:
+    make build/host/vkgen && build/host/vkgen user/w64/inc/vulkan/vulkan_core.h user/w64,
+    which writes vkthunk.c and vkcmds.h);
+  - the Windows test programs (user/w64/test/vkcheck.c) build against
+    them with vulkan_win32.h.

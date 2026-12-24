@@ -84,6 +84,10 @@ Ditto를 가상 머신이 아닌 실제 PC에 설치해, 실제 NVIDIA RTX 그�
 3. **화면 출력:** RTX가 그린 Ditto의 창 시스템 화면을 처음엔 펌웨어 화면 버퍼로
    복사해 내보내고, 나중에 AMD 화면 드라이버와 GPU 간 전송으로 바꿉니다.
 4. **Vulkan:** NVIDIA 사용자 쪽 드라이버로 vkcube 같은 시험 프로그램을 돌립니다.
+   *소프트웨어 길 (12월 24일):* Vulkan 로더와 Mesa lavapipe(CPU)로 vkcube가 dwl(Wayland)과
+   Xwayland(XCB)에서 돌고, 윈도우 프로그램은 winrun의 vulkan-1.dll로, Direct3D 11은 DXVK로
+   그립니다(`make check-vulkan`, `make check-dxvk`). GPU 드라이버는 그 아래에 ICD로 끼우면
+   됩니다([graphics.md](graphics.md)의 "Vulkan과 Direct3D").
 5. **32비트 호환, 스팀, Proton:** 스팀 클라이언트를 띄우고 DRM 없는 무료 게임부터
    돌립니다.
 6. **Portal with RTX 60프레임:** 마왕님 PC에서 측정합니다.

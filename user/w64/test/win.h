@@ -13,8 +13,15 @@ typedef unsigned char BYTE;
 typedef unsigned short WORD;
 typedef unsigned int DWORD, UINT, ULONG;
 typedef int BOOL, LONG, INT;
-typedef long long LONGLONG, LONG_PTR;
-typedef unsigned long long ULONGLONG, ULONG_PTR, SIZE_T, DWORD64;
+typedef long long LONGLONG;
+typedef unsigned long long ULONGLONG, DWORD64;
+#ifdef _WIN64
+typedef long long LONG_PTR;
+typedef unsigned long long ULONG_PTR, SIZE_T;
+#else
+typedef long LONG_PTR;     /* 32-bit programs (vkcheck.c built for i686) */
+typedef unsigned long ULONG_PTR, SIZE_T;
+#endif
 typedef void *HANDLE, *HMODULE, *PVOID, *LPVOID;
 typedef unsigned short WCHAR;
 typedef const WCHAR *LPCWSTR;

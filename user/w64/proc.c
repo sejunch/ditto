@@ -1572,6 +1572,28 @@ WINAPI BOOL k32_GetProcessAffinityMask(HANDLE h, uint64_t *proc, uint64_t *sys)
     return TRUE;
 }
 
+/* Kept to: the program runs on every processor (DXVK pins none, a few games do). */
+WINAPI BOOL k32_SetProcessAffinityMask(HANDLE h, uint64_t mask)
+{
+    return mask != 0;
+}
+
+/* A number unique while the system runs (a LUID; DXVK names its adapter by one). */
+WINAPI BOOL advapi32_AllocateLocallyUniqueId(uint64_t *luid)
+{
+    static uint64_t next = 0x1000;
+    *luid = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+    return TRUE;
+}
+
+/* No driver takes requests from programs here. */
+WINAPI BOOL k32_DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD nin, void *out, DWORD nout, DWORD *got, void *ov)
+{
+    if (got) *got = 0;
+    set_error(1);                       /* ERROR_INVALID_FUNCTION */
+    return FALSE;
+}
+
 struct os_version {
     DWORD size, major, minor, build, platform;
     WCHAR csd[128];

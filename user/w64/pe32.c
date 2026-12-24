@@ -232,7 +232,9 @@ int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose)
  * pointer-sized value the function writes (widened in, narrowed back), O
  * an OVERLAPPED (widened in; Internal and InternalHigh narrowed back), q a
  * 64-bit value by value (two stack slots: LARGE_INTEGER, ULONGLONG), and V
- * alone for varargs (the arguments' address).  The result goes back in
+ * alone for varargs (the arguments' address).  R and a number (vulkan32.c's
+ * Vulkan commands): the function gets the arguments' address and converts
+ * them itself; the number is how many 4-byte slots stdcall pops.  The result goes back in
  * eax, its high half in edx (for the functions that return 64 bits). */
 #define W __attribute__((ms_abi))
 static uint32_t W k32_LoadLibraryA(uint64_t name);
@@ -681,6 +683,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "__stdio_common_vswprintf", "qpuppp", (void *)u32_common_vswprintf },
     { "__stdio_common_vswprintf_s", "qpuppp", (void *)u32_common_vswprintf_s },
     { "printf", "V", (void *)u32_printf },
+    { "puts", "p", NULL },
     { "wprintf", "V", (void *)u32_wprintf },
     { "fprintf", "V", (void *)u32_fprintf },
     { "fwprintf", "V", (void *)u32_fwprintf },
@@ -2306,7 +2309,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "SHAutoComplete", "hu", NULL },
 };
 
-#define MAX_IMPORTS 2048
+#define MAX_IMPORTS 4096
 struct import32 { const char *dll, *name; void *fn; const char *sig; int cdecl; };
 static struct import32 imports[MAX_IMPORTS];
 static int nimports;
@@ -2488,8 +2491,17 @@ static int sig_at(const char *name)
     return -1;
 }
 
+/* vulkan32.c: vulkan-1.dll for 32-bit code, its functions called with the
+ * arguments' address ("R" and the number of 4-byte slots) */
+void *vk32_fn(const char *name);
+const char *vk32_sig(const char *name);
+
 static const char *sig_of(const char *name)
 {
+    if (name[0] == 'v' && name[1] == 'k') {
+        const char *s = vk32_sig(name);
+        if (s) return s;
+    }
     int i = sig_at(name);
     return i < 0 ? NULL : sigs[i].sig;
 }
@@ -2505,6 +2517,9 @@ static int done_here(const char *name)
 /* The function a 32-bit import calls: this file's own, or winrun's. */
 static void *fn_of(const char *dll, const char *name)
 {
+    char base[64];
+    w64_dll_base(dll, base, sizeof base);
+    if (!strcmp(base, "vulkan-1")) return vk32_fn(name);
     int i = sig_at(name);
     if (i >= 0 && sigs[i].fn) return sigs[i].fn;
     return w64_export_fn(dll, name);
@@ -2516,6 +2531,8 @@ typedef uint64_t (__attribute__((ms_abi)) *fn12)(uint64_t, uint64_t, uint64_t, u
 
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars);
 static __thread uint8_t *cur_vars;   /* the calling thread's variables, for callbacks */
+static uint32_t lazy_import(struct import32 *im);
+static int beside(const char *dll);
 
 /* The callbacks (call32) going on in this thread, innermost last.  A
  * 32-bit exception handler may never return to its callback: it goes on
@@ -2551,6 +2568,14 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
     if (idx >= (uint32_t)__atomic_load_n(&nimports, __ATOMIC_ACQUIRE)) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
     struct import32 *im = &imports[idx];
+    if (im->sig && im->sig[0] == 'L') {                /* a DLL beside the program: load it now, then into it */
+        uint32_t to = lazy_import(im);
+        cur_vars = outer_vars;
+        *(uint32_t *)(vars + V_CUR) = outer_cur;
+        *(uint32_t *)(vars + V_ESP) = (uint32_t)esp32;         /* the call as it was made: its return address on top */
+        *(uint32_t *)(vars + V_BACK) = to;
+        return;
+    }
     if (!im->fn || !im->sig) {
         fprintf(stderr, "winrun: 32비트 프로그램이 %s!%s를 불렀는데, %s\n", im->dll, im->name,
                 im->fn ? "32비트로 넘기는 법을 아직 모릅니다" : "winrun에 없는 함수입니다");
@@ -2566,6 +2591,11 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     if (im->sig[0] == 'V') {                            /* varargs: the argument list itself */
         a[0] = (uint64_t)(uintptr_t)(st + 1);
         n = 0;
+    }
+    int raw = im->sig[0] == 'R';                       /* vulkan32.c: the arguments' address, and their slots */
+    if (raw) {
+        n = 0;
+        slot = atoi(im->sig + 1);
     }
     for (int k = 0; k < n && k < 14; k++) {
         uint32_t v = st[1 + slot++];
@@ -2617,7 +2647,8 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     if (w64_trace)
         fprintf(stderr, "[32] %s!%s(%x %x %x %x)\n", im->dll, im->name, n > 0 ? st[1] : 0, n > 1 ? st[2] : 0,
                 n > 2 ? st[3] : 0, n > 3 ? st[4] : 0);
-    uint64_t r = ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    uint64_t r = raw ? ((uint64_t (*)(const uint32_t *))im->fn)(st + 1) :
+        ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
     for (int k = 0; k < nout; k++) *out32[k] = (uint32_t)out64[k];
     if (ov32) {
         ov32[0] = (uint32_t)ov64.internal;
@@ -3840,6 +3871,16 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
         fprintf(stderr, "winrun: 32비트 호출 층에 쓸 4GiB 아래 메모리가 없습니다\n");
         return 1;
     }
+    /* Vulkan and Direct3D need the Linux libraries: winrun-linux (vulkan.c),
+     * for a program that imports them or has those DLLs beside it */
+    w64_linux_switch_dir(path);
+    if (dimp->rva && in_image(size, dimp->rva, 20))
+        for (const struct pe_import *im = (const void *)(img + dimp->rva);
+             (const uint8_t *)(im + 1) <= img + size && (im->name || im->first_thunk) && in_image(size, im->name, 1); im++) {
+            char base[64];
+            w64_dll_base((const char *)(img + im->name), base, sizeof base);
+            w64_linux_switch(base);
+        }
     /* bind: every import's slot gets its stub */
     if (dimp->rva && in_image(size, dimp->rva, 20)) {
         for (const struct pe_import *im = (const void *)(img + dimp->rva);
@@ -3869,6 +3910,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
                 }
                 imports[nimports] = (struct import32){ dll, name, (v & 0x80000000u) ? NULL : fn_of(dll, name),
                                                        sig_of(name), is_cdecl(dll) || (sig_of(name) && sig_of(name)[0] == 'V') };
+                if (!imports[nimports].fn && !(v & 0x80000000u) && beside(dll)) imports[nimports].sig = "L";
                 *(uint32_t *)(img + im->first_thunk + 4 * k) = (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * nimports);
                 nimports++;
             }
@@ -4540,6 +4582,12 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
     __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);   /* the entry first, then the count */
     pthread_mutex_unlock(&imports_lock);
     return at;
+}
+
+/* vulkan32.c: vkGetInstanceProcAddr's answer, a stub for vulkan-1.dll's name */
+uint32_t pe32_vk_stub(const char *name)
+{
+    return k32_GetProcAddress(mod_handle("vulkan-1", 1), (uint64_t)(uintptr_t)name);
 }
 
 static int prot_of(uint32_t p)
@@ -6606,6 +6654,30 @@ static char *dll32_file(const char *name)
         u = v;
     }
     return u;
+}
+
+/* whether the DLL is one of the program's own, in its folder */
+static int beside(const char *dll)
+{
+    char *f = dll32_file(dll);
+    int ok = f && !access(f, R_OK);
+    free(f);
+    return ok;
+}
+
+/* The program's import from one of its own DLLs, bound at its first call
+ * (signature "L"): the DLL is loaded then and its DllMain run, which calls
+ * into 32-bit code and so waits until the program runs, and the call goes
+ * on into the DLL's function. */
+static uint32_t lazy_import(struct import32 *im)
+{
+    uint32_t base = dll32_load(im->dll);
+    uint32_t to = base ? dll32_export(base, im->name, 0) : 0;
+    if (!to) {
+        fprintf(stderr, "winrun: 32비트 프로그램의 %s에서 %s를 찾지 못했습니다\n", im->dll, im->name);
+        exit(127);
+    }
+    return to;
 }
 
 static uint32_t dll32_load(const char *name)
