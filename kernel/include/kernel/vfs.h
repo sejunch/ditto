@@ -127,6 +127,24 @@ struct super;
 struct poll_table;
 struct epitem;
 struct inotify_mark;
+struct cred;
+
+/* What setattr changes (ATTR_*), as Linux's struct iattr. */
+#define ATTR_MODE      (1 << 0)
+#define ATTR_UID       (1 << 1)
+#define ATTR_GID       (1 << 2)
+#define ATTR_SIZE      (1 << 3)
+#define ATTR_ATIME     (1 << 4)
+#define ATTR_MTIME     (1 << 5)
+#define ATTR_ATIME_NOW (1 << 7)
+#define ATTR_MTIME_NOW (1 << 8)
+struct iattr {
+    uint32_t valid;
+    uint32_t mode, uid, gid;
+    uint64_t size;
+    int64_t atime, mtime;
+    uint32_t atime_ns, mtime_ns;
+};
 
 struct inode_ops {
     /* Find `name` in dir; return a new inode reference or NULL/-errno via *err. */
@@ -146,6 +164,17 @@ struct inode_ops {
     struct dentry *(*get_link)(struct inode *ino, struct dentry *self, int *err);
     int (*truncate)(struct inode *ino, uint64_t size);
     int (*sync_inode)(struct inode *ino);   /* write metadata back */
+    /* File systems whose names and attributes can change behind the
+     * kernel's back (FUSE): is the cached name d in dir still right?  1
+     * yes, 0 no (it is looked up again), or -errno. */
+    int (*revalidate)(struct inode *dir, struct dentry *d);
+    /* Bring the attributes up to date before they are shown (stat). */
+    int (*getattr)(struct inode *ino);
+    /* Change attributes on the file system itself (chmod, chown, utimes):
+     * the caller has checked who may; the inode is not changed first. */
+    int (*setattr)(struct inode *ino, const struct iattr *a);
+    /* Its own permission check in place of the mode bits (FUSE). */
+    int (*permission)(struct inode *ino, int mask, const struct cred *c);
 };
 
 struct page;
@@ -174,6 +203,8 @@ struct file_ops {
      * struct page and is never freed through a mapping.  Files without
      * this hook only allow private or read-only shared mappings. */
     int (*map_page)(struct file *f, uint64_t off, bool write, struct map_frame *out);
+    /* writev hands the whole vector to one write (/dev/fuse: one message). */
+    bool message_writes;
 };
 
 struct inode {
@@ -209,6 +240,10 @@ struct super_ops {
     /* mount -o remount,ro / rw: a disk file system marks itself cleanly
      * unmounted (ro) or in use again (rw).  Optional; 0 or an error. */
     int (*remount)(struct super *sb, bool readonly);
+    /* Options of its own for /proc/mounts, after "ro"/"rw" (",user_id=1000"). */
+    void (*show_options)(struct super *sb, char *buf, size_t len);
+    /* Its last mount is gone (lazy: detached, users may remain). */
+    void (*umounted)(struct super *sb, bool lazy);
 };
 
 struct super {
@@ -224,6 +259,8 @@ struct super {
     bool exact_blocks;              /* inode->blocks is right even when 0 (no estimate from size) */
     bool fold_case;                 /* names match without regard to ASCII case (FAT) */
     bool no_owners;                 /* no owners kept (FAT): everyone gets the owner's bits */
+    bool nosuid, nodev, noexec;     /* MS_NOSUID, MS_NODEV, MS_NOEXEC */
+    bool remote_perms;              /* the file system decides who may (FUSE without default_permissions) */
     spinlock_t inodes_lock;
     struct deck inodes;
 };
@@ -247,6 +284,7 @@ struct dentry {
     struct mount *mounted;          /* a file system is mounted on this dentry */
     struct mount *mnt_root;         /* this dentry is the root of that mount */
     bool dead;                      /* its name was removed (unlink, rmdir, rename over) */
+    uint64_t d_time;                /* monotonic ns when the name was last found good (revalidate) */
     int refs;
 };
 
@@ -342,6 +380,8 @@ const struct cred *caller_cred(void);      /* NULL for the kernel's own work */
 bool cred_in_group(const struct cred *c, uint32_t gid);
 /* 0 or -EACCES: may c (the caller, for inode_permission) do mask to ino? */
 int inode_permission_cred(const struct cred *c, struct inode *ino, int mask);
+/* The mode-bit check alone (what inode_permission does without a hook). */
+int generic_permission(const struct cred *c, struct inode *ino, int mask);
 int inode_permission(struct inode *ino, int mask);
 bool fs_capable(void);                      /* fsuid 0: root's file powers */
 bool capable(void);                         /* euid 0: root's other powers */
@@ -352,6 +392,17 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
               const void *data);
 int vfs_umount(const char *target, int flags);
 int vfs_pivot_root(const char *new_root, const char *put_old);
+/* Lazily unmount every mount of sb (a FUSE daemon that went away). */
+void vfs_detach_super(struct super *sb);
+/* Give dir a cached child name -> ino (FUSE readdirplus); takes over the
+ * reference to ino.  Nothing happens when the name is cached already. */
+void vfs_prime_child(struct dentry *dir, const char *name, struct inode *ino);
+/* A file system that waits for someone else (FUSE) lets go of the tree's
+ * lock while it waits: true when it was held (and is now released). */
+bool vfs_ns_unlock_if_held(void);
+void vfs_ns_relock(bool was_held);
+/* stat: bring the attributes up to date (getattr) and fill st. */
+int vfs_getattr(struct inode *ino, struct linux_stat *st);
 
 int64_t vfs_read(struct file *f, void *buf, uint64_t len, bool user);
 int64_t vfs_write(struct file *f, const void *buf, uint64_t len, bool user);
@@ -374,6 +425,7 @@ struct fs_type {
     const char *name;
     int (*mount)(const char *source, const void *data, uint32_t flags, struct super **out);   /* flags: MS_* */
     bool needs_device;              /* backed by a block device ("nodev" otherwise) */
+    bool subtypes;                  /* "name.sub" mounts it too (fuse.sshfs) */
     struct deck_node node;
 };
 void fs_register(struct fs_type *t);

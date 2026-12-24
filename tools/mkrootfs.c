@@ -1133,9 +1133,11 @@ int main(int argc, char **argv)
     struct strlist debs = {0};
     for (int i = 1; i < argc; i++)
         if (starts_with(argv[i], "--deb=")) list_add(&debs, argv[i] + 6);
-    const char *fish = getenv("FISH_DEBS");
-    if (fish) {
-        char *copy = xstrdup(fish), *save = NULL;
+    static const char *const deb_envs[] = {"FISH_DEBS", "FUSE_DEBS"};
+    for (int k = 0; k < 2; k++) {
+        const char *env = getenv(deb_envs[k]);
+        if (!env) continue;
+        char *copy = xstrdup(env), *save = NULL;
         for (char *t = strtok_r(copy, " ", &save); t; t = strtok_r(NULL, " ", &save))
             if (is_file(t)) list_add(&debs, t);
         free(copy);
@@ -1161,6 +1163,11 @@ int main(int argc, char **argv)
         }
         printf("mkrootfs: %s unpacked\n", deb);
     }
+    /* What fuse3's maintainer script does: fusermount3 is set-user-id root
+       (users mount FUSE file systems, AppImages among them, through it). */
+    char *fm = dest("/usr/bin/fusermount3");
+    if (is_file(fm) && chmod(fm, 04755)) die_errno("chmod %s", fm);
+    free(fm);
     /* Every shared library a program or library here loads. */
     for (size_t i = 0; i < copied_list.n; i++)
         if (is_file(copied_list.v[i]) && is_elf(copied_list.v[i])) list_add(&todo, copied_list.v[i]);
@@ -1241,6 +1248,11 @@ int main(int argc, char **argv)
         symlink_or_die(fixed[i][1], p);
         free(p);
     }
+    /* /etc/mtab is the kernel's list, as on Linux (fusermount reads it) */
+    char *mtab = dest("/etc/mtab");
+    unlink_if_there(mtab);
+    symlink_or_die("../proc/self/mounts", mtab);
+    free(mtab);
     char *lt = dest("/etc/localtime");
     unlink_if_there(lt);
     symlink_or_die("/usr/share/zoneinfo/Asia/Seoul", lt);

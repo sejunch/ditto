@@ -35,6 +35,13 @@ bool cred_in_group(const struct cred *c, uint32_t gid)
 int inode_permission_cred(const struct cred *c, struct inode *ino, int mask)
 {
     if (!c || !ino) return 0;
+    if (ino->iops && ino->iops->permission) return ino->iops->permission(ino, mask, c);
+    return generic_permission(c, ino, mask);
+}
+
+int generic_permission(const struct cred *c, struct inode *ino, int mask)
+{
+    if (!c || !ino) return 0;
     mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
     uint32_t mode = ino->mode;
     if (c->fsuid == 0) {
@@ -69,7 +76,7 @@ bool owner_or_capable(struct inode *ino)
 {
     const struct cred *c = caller_cred();
     if (!c || c->fsuid == 0) return true;
-    if (ino->sb && ino->sb->no_owners) return true;
+    if (ino->sb && (ino->sb->no_owners || ino->sb->remote_perms)) return true;
     return c->fsuid == ino->uid;
 }
 
@@ -82,6 +89,6 @@ int may_delete(struct inode *dir, struct inode *victim)
     const struct cred *c = caller_cred();
     if (!c || c->fsuid == 0 || !(dir->mode & S_ISVTX)) return 0;
     if (c->fsuid == dir->uid || (victim && c->fsuid == victim->uid)) return 0;
-    if (dir->sb && dir->sb->no_owners) return 0;
+    if (dir->sb && (dir->sb->no_owners || dir->sb->remote_perms)) return 0;
     return -EPERM;
 }

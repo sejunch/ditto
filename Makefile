@@ -40,11 +40,11 @@ KERNEL_CFLAGS := --target=x86_64-unknown-elf -std=c11 -ffreestanding -nostdlib \
 KERNEL_ASFLAGS := --target=x86_64-unknown-elf -Ikernel/include -MMD -MP -g
 
 KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
-	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/ext4/*.c kernel/fs/fat/*.c kernel/fs/iso9660/*.c kernel/fs/exfat/*.c kernel/fs/ntfs/*.c kernel/fs/proc/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
+	kernel/lib/*.c kernel/test/*.c kernel/arch/x86_64/*.c kernel/fs/*.c kernel/fs/dittofs/*.c kernel/fs/ext4/*.c kernel/fs/fat/*.c kernel/fs/iso9660/*.c kernel/fs/exfat/*.c kernel/fs/ntfs/*.c kernel/fs/proc/*.c kernel/fs/fuse/*.c kernel/net/*.c kernel/proc/*.c kernel/rr/*.c kernel/sys/*.c))
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-settings check-fish fish-debs fuse-debs check-fuse dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
+TOOL_NAMES := gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -75,7 +75,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
+TEST_NAMES := fusetest boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -707,7 +707,34 @@ fish-debs:
 	    if [ ! -s "$$f" ]; then curl -fsS -o "$$f.part" "$(FISH_URL)/$$(basename $$f)" && \
 	        echo "$$1  $$f.part" | sha256sum -c --quiet - && mv "$$f.part" "$$f" || \
 	        { rm -f "$$f.part"; echo "fish-debs: $$(basename $$f)를 받지 못했습니다 (fish 없이 시험합니다)"; }; fi; shift; done
+	@$(MAKE) -s fuse-debs
 export FISH_DEBS := $(abspath $(FISH_DEBS))
+
+# FUSE, for AppImages: Ubuntu's fuse3 (fusermount3, set-user-id root, through
+# which users mount), libfuse3 and libfuse2 (AppImages made with the old
+# runtime load libfuse.so.2), fetched with fish (the same checks) and put on
+# the test and dist disks by mkrootfs (FUSE_DEBS).  squashfuse and its
+# library are for check-fuse only (SQUASHFUSE_DEBS).
+UBUNTU_POOL  := http://archive.ubuntu.com/ubuntu/pool
+FUSE_FILES   := main/f/fuse3/fuse3_3.14.0-5build1_amd64.deb main/f/fuse3/libfuse3-3_3.14.0-5build1_amd64.deb \
+                universe/f/fuse/libfuse2t64_2.9.9-8.1build1_amd64.deb
+FUSE_SHA256  := 1e5580eeb72e830f0b242254b2438669a94c9912abf1e2f188b2992f188cc995 \
+                3042159c6d7d4dcb3df9d49cd21e49ecb57f4ba8c4153a72102f512a4fc534a2 \
+                42919b326576c6c5cde85f4748092351c13b1b365c8793adb926b9c11cd5b22d
+SQFUSE_FILES := universe/s/squashfuse/squashfuse_0.5.0-2build1_amd64.deb \
+                universe/s/squashfuse/libsquashfuse0_0.5.0-2build1_amd64.deb
+SQFUSE_SHA256 := 5c423daf90b9821c9dcc214ea9fcf130e5727040d5de7bb728493dc6e4ea7a70 \
+                 19594e096e5772165df1ecb4382f63c1b267cf14703c15ee02011b503d0715b3
+FUSE_DEBS    := $(addprefix $(BUILD)/debs/,$(notdir $(FUSE_FILES)))
+SQUASHFUSE_DEBS := $(addprefix $(BUILD)/debs/,$(notdir $(SQFUSE_FILES)))
+fuse-debs:
+	@mkdir -p $(BUILD)/debs; set -- $(FUSE_SHA256) $(SQFUSE_SHA256); for p in $(FUSE_FILES) $(SQFUSE_FILES); do \
+	    f=$(BUILD)/debs/$$(basename $$p); \
+	    if [ ! -s "$$f" ]; then curl -fsS -o "$$f.part" "$(UBUNTU_POOL)/$$p" && \
+	        echo "$$1  $$f.part" | sha256sum -c --quiet - && mv "$$f.part" "$$f" || \
+	        { rm -f "$$f.part"; echo "fuse-debs: $$(basename $$f)를 받지 못했습니다 (FUSE 없이 시험합니다)"; }; fi; shift; done
+export FUSE_DEBS := $(abspath $(FUSE_DEBS))
+export SQUASHFUSE_DEBS := $(abspath $(SQUASHFUSE_DEBS))
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
 check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
@@ -1099,6 +1126,12 @@ check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest
 
 # fish in Ditto's terminal, on a disk root that has it (tools/fishtest.c):
 # Hangul, a wide character edited in the middle, autosuggestions, Tab.
+# FUSE as a desktop user uses it: fusermount3, squashfuse, mounts going away
+# with their daemon (tools/fusetest.c; the kernel side is user/tests/fuse.c).
+check-fuse: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/mksqfs $(TOOLS_DIR)/fusetest $(BUILD)/user/test/fuse
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
+	@$(MAKE) -s fish-debs; timeout 1800 $(TOOLS_DIR)/fusetest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/user/test/fuse
+
 check-fish: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fishtest
 	@$(MAKE) -s fish-debs; timeout 900 $(TOOLS_DIR)/fishtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(FONT_SRC)
 

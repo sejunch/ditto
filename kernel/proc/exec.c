@@ -227,6 +227,8 @@ static int open_exec(const char *path, struct file **out, bool pe_ok, bool *pe_o
         return 0;
     }
     if (r) return r;
+    /* a noexec mount runs nothing (MS_NOEXEC) */
+    if (f->inode->sb && f->inode->sb->noexec) { file_put(f); return -EACCES; }
     uint32_t mode = f->inode->mode;
     /* Linux: "the file or a script interpreter is not a regular file" is EACCES. */
     if ((mode & S_IFMT) != S_IFREG) { file_put(f); return -EACCES; }
@@ -678,9 +680,10 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     b->euid = cr->euid;
     b->egid = cr->egid;
     uint32_t xmode = exe->file->inode->mode;
-    bool traced = t->group->ptraced;
-    if ((xmode & S_ISUID) && !traced) b->euid = exe->file->inode->uid;
-    if ((xmode & S_ISGID) && (xmode & 0010) && !traced) b->egid = exe->file->inode->gid;
+    /* nor from a nosuid mount (a user's FUSE file system) */
+    bool no_setid = t->group->ptraced || (exe->file->inode->sb && exe->file->inode->sb->nosuid);
+    if ((xmode & S_ISUID) && !no_setid) b->euid = exe->file->inode->uid;
+    if ((xmode & S_ISGID) && (xmode & 0010) && !no_setid) b->egid = exe->file->inode->gid;
     b->secure = b->euid != cr->uid || b->egid != cr->gid;
     int has_interp = elf_interp(exe, b->interp);
     if (has_interp < 0) { r = has_interp; goto out; }

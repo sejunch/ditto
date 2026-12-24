@@ -59,6 +59,8 @@ static void mount_initial_filesystems(void)
 {
     vfs_init();
     devfs_init();
+    extern void fuse_register(void);
+    fuse_register();                /* FUSE, /dev/fuse and fusectl */
     futex_init();
     vfs_mkdir_at(vfs_root(), "/tmp", 01777);
     vfs_mount("tmpfs", "/tmp", "tmpfs", 0, NULL);

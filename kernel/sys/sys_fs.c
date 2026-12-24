@@ -123,6 +123,23 @@ static int64_t do_rw_vec(int fd, const struct iovec_k *uiov, int cnt, int64_t of
     }
     struct file *f = fd_get(fd);
     if (!f) { kfree(iov); return -EBADF; }
+    if (write && off < 0 && f->fops && f->fops->message_writes) {
+        /* One message, as it came (/dev/fuse: a header and its reply). */
+        for (int i = 0; i < cnt; i++) total += (int64_t)iov[i].len;
+        if (total > (1 << 21)) { file_put(f); kfree(iov); return -EINVAL; }
+        char *k = total ? kmalloc((size_t)total) : NULL;
+        if (total && !k) { file_put(f); kfree(iov); return -ENOMEM; }
+        int64_t at = 0;
+        for (int i = 0; i < cnt && r == 0; i++) {
+            if (copy_from_user(k + at, (const void *)iov[i].base, iov[i].len)) r = -EFAULT;
+            at += (int64_t)iov[i].len;
+        }
+        if (r == 0) r = vfs_write(f, k, (uint64_t)total, false);
+        kfree(k);
+        file_put(f);
+        kfree(iov);
+        return r;
+    }
     for (int i = 0; i < cnt; i++) {
         if (!iov[i].len) continue;
         void *b = (void *)iov[i].base;
@@ -259,8 +276,9 @@ int64_t sys_newfstatat(int dirfd, const char *upath, struct linux_stat *ust, int
     int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
     if (how < 0) return how;
     struct linux_stat st;
-    vfs_fill_stat(ino, &st);
+    int gr = vfs_getattr(ino, &st);
     stat_release(d, ino, how);
+    if (gr) return gr;
     return copy_to_user(ust, &st, sizeof st) ? -EFAULT : 0;
 }
 
@@ -272,8 +290,9 @@ int64_t sys_fstat(int fd, struct linux_stat *ust)
     struct file *f = fd_get(fd);
     if (!f) return -EBADF;
     struct linux_stat st;
-    vfs_fill_stat(f->inode, &st);
+    int gr = vfs_getattr(f->inode, &st);
     file_put(f);
+    if (gr) return gr;
     return copy_to_user(ust, &st, sizeof st) ? -EFAULT : 0;
 }
 
@@ -297,8 +316,9 @@ int64_t sys_statx(int dirfd, const char *upath, int flags, uint32_t mask, struct
     int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
     if (how < 0) return how;
     struct linux_stat st;
-    vfs_fill_stat(ino, &st);
+    int gr = vfs_getattr(ino, &st);
     stat_release(d, ino, how);
+    if (gr) return gr;
     struct statx_k x;
     memset(&x, 0, sizeof x);
     x.mask = 0x7FF;                 /* STATX_BASIC_STATS */
@@ -769,7 +789,13 @@ static int set_mode(struct inode *ino, uint32_t mode)
      * whose group the caller is not in is dropped, as on Linux. */
     if (!owner_or_capable(ino)) return -EPERM;
     const struct cred *c = caller_cred();
-    if (c && c->fsuid != 0 && !S_ISDIR(ino->mode) && !cred_in_group(c, ino->gid)) mode &= ~(uint32_t)S_ISGID;
+    if (c && c->fsuid != 0 && !S_ISDIR(ino->mode) && !cred_in_group(c, ino->gid) &&
+        !(ino->sb && ino->sb->remote_perms))
+        mode &= ~(uint32_t)S_ISGID;
+    if (ino->iops && ino->iops->setattr) {
+        struct iattr a = { .valid = ATTR_MODE, .mode = (ino->mode & S_IFMT) | (mode & 07777) };
+        return ino->iops->setattr(ino, &a);
+    }
     mutex_lock(&ino->lock);
     ino->mode = (ino->mode & S_IFMT) | (mode & 07777);
     mutex_unlock(&ino->lock);
@@ -823,10 +849,15 @@ static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
      * its own.  A new owner or group takes set-user-id and set-group-id
      * off a file, as on Linux. */
     const struct cred *c = caller_cred();
-    if (c && c->fsuid != 0 && !(ino->sb && ino->sb->no_owners)) {
+    if (c && c->fsuid != 0 && !(ino->sb && (ino->sb->no_owners || ino->sb->remote_perms))) {
         if (uid != (uint32_t)-1 && uid != ino->uid) return -EPERM;
         if (c->fsuid != ino->uid && (uid != (uint32_t)-1 || gid != (uint32_t)-1)) return -EPERM;
         if (gid != (uint32_t)-1 && gid != ino->gid && !cred_in_group(c, gid)) return -EPERM;
+    }
+    if (ino->iops && ino->iops->setattr) {
+        struct iattr a = { .valid = (uid != (uint32_t)-1 ? ATTR_UID : 0) | (gid != (uint32_t)-1 ? ATTR_GID : 0),
+                           .uid = uid, .gid = gid };
+        return a.valid ? ino->iops->setattr(ino, &a) : 0;
     }
     mutex_lock(&ino->lock);
     bool changed = (uid != (uint32_t)-1 && uid != ino->uid) || (gid != (uint32_t)-1 && gid != ino->gid);
@@ -915,6 +946,20 @@ static int64_t do_utimens(int dirfd, const char *upath, struct timespec_k *tsin,
         int pr = to_now ? inode_permission(ino, MAY_WRITE) : -EPERM;
         if (pr) { stat_release(d, ino, how); return pr; }
     }
+    if (ino->iops && ino->iops->setattr) {
+        struct iattr a = { 0 };
+        for (int i = 0; i < 2; i++) {
+            if (ts[i].nsec == UTIME_OMIT) continue;
+            bool now_ = !tsin || tsin[i].nsec == UTIME_NOW;
+            a.valid |= i ? (ATTR_MTIME | (now_ ? ATTR_MTIME_NOW : 0)) : (ATTR_ATIME | (now_ ? ATTR_ATIME_NOW : 0));
+            if (i) { a.mtime = ts[i].sec; a.mtime_ns = (uint32_t)ts[i].nsec; }
+            else { a.atime = ts[i].sec; a.atime_ns = (uint32_t)ts[i].nsec; }
+        }
+        int r = a.valid ? ino->iops->setattr(ino, &a) : 0;
+        if (r == 0) attrib_changed(d, ino);
+        stat_release(d, ino, how);
+        return r;
+    }
     mutex_lock(&ino->lock);
     if (ts[0].nsec != UTIME_OMIT) { ino->atime = ts[0].sec; ino->atime_ns = (uint32_t)ts[0].nsec; }
     if (ts[1].nsec != UTIME_OMIT) { ino->mtime = ts[1].sec; ino->mtime_ns = (uint32_t)ts[1].nsec; }
@@ -993,6 +1038,15 @@ static int fill_statfs(struct super *sb, struct statfs_k *s)
     if (!strcmp(sb->type, "tmpfs") || !strcmp(sb->type, "devtmpfs")) s->type = 0x01021994;
     else if (!strcmp(sb->type, "ramfs")) s->type = 0x858458f6;
     else if (!strcmp(sb->type, "proc")) s->type = 0x9fa0;
+    /* Linux's magic numbers: fusermount mounts only over the ones it knows. */
+    else if (!strcmp(sb->type, "ext4") || !strcmp(sb->type, "ext3") || !strcmp(sb->type, "ext2")) s->type = 0xEF53;
+    else if (!strncmp(sb->type, "fuse", 4)) s->type = 0x65735546;
+    else if (!strcmp(sb->type, "vfat") || !strcmp(sb->type, "fat")) s->type = 0x4d44;
+    else if (!strcmp(sb->type, "exfat")) s->type = 0x2011BAB0;
+    else if (!strcmp(sb->type, "ntfs") || !strcmp(sb->type, "ntfs3")) s->type = 0x7366746e;
+    else if (!strcmp(sb->type, "iso9660")) s->type = 0x9660;
+    else if (!strcmp(sb->type, "fusectl")) s->type = 0x65735543;
+    else if (!strcmp(sb->type, "dittofs")) s->type = 0x01021994;   /* none of its own that tools know: as tmpfs */
     s->bsize = s->frsize = bsize;
     s->blocks = blocks;
     s->bfree = s->bavail = bfree;
@@ -1046,9 +1100,19 @@ int64_t sys_mount(const char *usource, const char *utarget, const char *utype, u
     }
     char *target = user_path_alloc(utarget, false);
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);
-    int r = vfs_mount(src, target, type, (uint32_t)flags, NULL);
+    /* The options, a string for most file systems (fuse: fd=,rootmode=...). */
+    char *opts = NULL;
+    if (data) {
+        opts = kzalloc(4096);
+        if (!opts) { kfree(target); return -ENOMEM; }
+        long n = strncpy_from_user(opts, data, 4096);
+        if (n < 0) { kfree(opts); kfree(target); return n; }
+        opts[4095] = 0;
+    }
+    int r = vfs_mount(src, target, type, (uint32_t)flags, opts);
+    kfree(opts);
     kfree(target);
-    (void)data;
+
     return r;
 }
 
@@ -1068,7 +1132,10 @@ int64_t sys_pivot_root(const char *unew, const char *uold)
 int64_t sys_umount2(const char *utarget, int flags)
 {
     if (current->group->cred.euid != 0) return -EPERM;
-    if (flags & ~3) return -EINVAL;
+    /* MNT_FORCE 1, MNT_DETACH 2, MNT_EXPIRE 4, UMOUNT_NOFOLLOW 8 (fusermount) */
+    if (flags & ~0xF) return -EINVAL;
+    if (flags & 4) return (flags & 3) ? -EINVAL : -EAGAIN;
+    flags &= 3;
     char *target = user_path_alloc(utarget, false);
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);
     int r = vfs_umount(target, flags);

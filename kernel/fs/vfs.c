@@ -139,6 +139,7 @@ static struct dentry *d_alloc(struct dentry *parent, const char *name, struct in
     deck_init(&d->children);
     deck_node_init(&d->sibling);
     d->refs = 2;
+    d->d_time = clock_monotonic_ns();
     if (parent) {
         d->parent = dget(parent);
         deck_push_back(&parent->children, &d->sibling);
@@ -195,18 +196,46 @@ struct dentry *d_alloc_transient(struct dentry *parent, const char *name, struct
     return d;
 }
 
+static void d_prune(struct dentry *d);
+
 static int d_lookup(struct dentry *dir, const char *name, struct dentry **out)
 {
     struct inode *di = dir->inode;
     bool cache = !(di->sb && di->sb->no_dcache);
     if (cache) {
         struct dentry *c = d_find(dir, name);
-        if (c) { *out = dget(c); return 0; }
+        if (c && di->iops && di->iops->revalidate && !c->mounted && c->inode) {
+            /* The file system may have changed it (FUSE); asking may let
+             * go of ns_lock for a while, so the names are looked at again. */
+            dget(c);
+            int v = di->iops->revalidate(di, c);
+            if (v < 0) { dput(c); return v; }
+            if (v == 0 && !c->mounted && !c->mnt_root) {
+                c->dead = true;
+                d_prune(c);
+                d_unlink(c);
+            }
+            dput(c);
+            c = d_find(dir, name);
+            if (c && v > 0) { *out = dget(c); return 0; }
+            if (c && c->mounted) { *out = dget(c); return 0; }
+            /* gone, or replaced: look it up anew below */
+            if (c && !c->mounted && !c->mnt_root) { c->dead = true; d_prune(c); d_unlink(c); }
+        } else if (c) {
+            *out = dget(c);
+            return 0;
+        }
     }
     if (!di->iops || !di->iops->lookup) return -ENOENT;
     int err = -ENOENT;
     struct inode *ino = di->iops->lookup(di, name, &err);
     if (!ino) return err;
+    if (cache) {
+        /* Another lookup of the same name may have finished while this
+         * one waited (FUSE lets go of ns_lock): keep the first. */
+        struct dentry *c = d_find(dir, name);
+        if (c) { inode_put(ino); *out = dget(c); return 0; }
+    }
     struct dentry *c = cache ? d_alloc(dir, name, ino) : d_alloc_transient(dir, name, ino);
     if (!c) { inode_put(ino); return -ENOMEM; }
     *out = c;
@@ -214,6 +243,18 @@ static int d_lookup(struct dentry *dir, const char *name, struct dentry **out)
 }
 
 struct dentry *vfs_root(void) { return root_dentry; }
+
+bool vfs_ns_unlock_if_held(void)
+{
+    if (!current || ns_lock.owner != current) return false;
+    mutex_unlock(&ns_lock);
+    return true;
+}
+
+void vfs_ns_relock(bool was_held)
+{
+    if (was_held) mutex_lock(&ns_lock);
+}
 
 static struct dentry *proc_root(void)
 {
@@ -437,6 +478,17 @@ static void set_new_owner(struct inode *di, struct inode *ni)
     if (S_ISDIR(ni->mode) && (di->mode & S_ISGID) && !(ni->mode & S_ISGID)) ni->mode |= S_ISGID;
 }
 
+/* A name just made in dir (create, mkdir, link): its dentry, for the
+ * caller.  The tree's lock may have been let go while the file system
+ * worked (FUSE), so another may have put the name there meanwhile. */
+static struct dentry *d_add_new(struct dentry *dir, const char *name, struct inode *ino)
+{
+    struct dentry *c = d_find(dir, name);
+    if (c && c->inode == ino) { inode_put(ino); return dget(c); }
+    if (c && !c->mounted && !c->mnt_root) { c->dead = true; d_prune(c); d_unlink(c); }
+    return d_alloc(dir, name, ino);
+}
+
 static bool sb_readonly(struct dentry *d) { return d->inode->sb && d->inode->sb->readonly; }
 
 int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t mode,
@@ -476,7 +528,7 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
             if (r) { dput(dir); goto out; }
             set_new_owner(di, ni);
             inode_touch(di, true, true);
-            d = d_alloc(dir, name, ni);
+            d = d_add_new(dir, name, ni);
             dput(dir);
             if (!d) { r = -ENOMEM; goto out; }
             fsnotify_dir(di, IN_CREATE, 0, name);
@@ -495,6 +547,11 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
 
     struct inode *ino = d->inode;
     if ((flags & O_NOFOLLOW) && S_ISLNK(ino->mode) && !(flags & O_PATH)) { r = -ELOOP; goto fail; }
+    /* A device node on a nodev mount (a user's FUSE file system) opens nothing. */
+    if ((S_ISCHR(ino->mode) || S_ISBLK(ino->mode)) && ino->sb && ino->sb->nodev && !(flags & O_PATH)) {
+        r = -EACCES;
+        goto fail;
+    }
     if ((flags & O_DIRECTORY) && !S_ISDIR(ino->mode)) { r = -ENOTDIR; goto fail; }
     uint32_t acc = flags & O_ACCMODE;
     if (S_ISDIR(ino->mode) && (acc != O_RDONLY || (flags & O_TRUNC)) && !(flags & O_PATH)) {
@@ -567,7 +624,7 @@ static int make_node(struct dentry *base, const char *path, uint32_t mode, uint6
     if (r) goto put;
     if (!kernel) set_new_owner(di, ni);
     inode_touch(di, true, true);
-    struct dentry *nd = d_alloc(dir, name, ni);
+    struct dentry *nd = d_add_new(dir, name, ni);
     if (nd) dput(nd);
     else r = -ENOMEM;
     if (nd) fsnotify_dir(di, IN_CREATE | (S_ISDIR(ni->mode) ? IN_ISDIR : 0), 0, name);
@@ -744,7 +801,7 @@ int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
     r = di->iops && di->iops->link ? di->iops->link(di, name, src->inode) : -EPERM;
     if (r == 0) {
         inode_touch(src->inode, false, true);
-        struct dentry *nd = d_alloc(dir, name, inode_get(src->inode));
+        struct dentry *nd = d_add_new(dir, name, inode_get(src->inode));
         if (nd) dput(nd);
         fsnotify_inode(src->inode, IN_ATTRIB);
         fsnotify_dir(di, IN_CREATE, 0, name);
@@ -808,15 +865,26 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
         ? oi->iops->rename(oi, oname, ndir->inode, nname, dst ? dst->inode : NULL) : -EPERM;
     if (r == 0) {
         if (dst) { dst->dead = true; d_unlink(dst); }
-        /* Move the dentry: unlink from the old parent, relink under the new. */
-        deck_remove(&odir->children, &src->sibling);
-        uint64_t nf = spin_lock_irqsave(&dentry_name_lock);
-        strlcpy(src->name, nname, sizeof src->name);
-        struct dentry *oldp = src->parent;
-        src->parent = dget(ndir);
-        spin_unlock_irqrestore(&dentry_name_lock, nf);
-        deck_push_back(&ndir->children, &src->sibling);
-        dput(oldp);
+        /* Another name for the new place may have been cached while a
+         * FUSE daemon worked (ns_lock let go): it is stale now. */
+        struct dentry *other = d_find(ndir, nname);
+        if (other && other != src && !other->mounted && !other->mnt_root) {
+            other->dead = true;
+            d_prune(other);
+            d_unlink(other);
+        }
+        /* Move the dentry: unlink from the old parent, relink under the new
+         * (unless it went meanwhile). */
+        if (deck_node_linked(&src->sibling) && src->parent == odir) {
+            deck_remove(&odir->children, &src->sibling);
+            uint64_t nf = spin_lock_irqsave(&dentry_name_lock);
+            strlcpy(src->name, nname, sizeof src->name);
+            struct dentry *oldp = src->parent;
+            src->parent = dget(ndir);
+            spin_unlock_irqrestore(&dentry_name_lock, nf);
+            deck_push_back(&ndir->children, &src->sibling);
+            dput(oldp);
+        }
         inode_touch(oi, true, true);
         d_forget_elsewhere(odir, oname);
         d_forget_elsewhere(ndir, nname);
@@ -896,6 +964,16 @@ void vfs_fill_stat(struct inode *ino, struct linux_stat *st)
     st->st_ctime_nsec = ino->ctime_ns;
 }
 
+int vfs_getattr(struct inode *ino, struct linux_stat *st)
+{
+    if (ino->iops && ino->iops->getattr) {
+        int r = ino->iops->getattr(ino);
+        if (r) return r;
+    }
+    vfs_fill_stat(ino, st);
+    return 0;
+}
+
 /* ---- mounting ---- */
 
 void fs_register(struct fs_type *t)
@@ -917,6 +995,8 @@ static struct fs_type *fs_find(const char *name)
     deck_for_each(pos, tmp, &fs_types) {
         struct fs_type *t = deck_entry(pos, struct fs_type, node);
         if (strcmp(t->name, name) == 0) return t;
+        size_t n = strlen(t->name);
+        if (t->subtypes && strncmp(t->name, name, n) == 0 && name[n] == '.' && name[n + 1]) return t;
     }
     return NULL;
 }
@@ -1017,6 +1097,13 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
     int r = t->mount(source, data, flags, &sb);
     if (r) { dput(mp); return r; }
     if (flags & 1) sb->readonly = true;         /* MS_RDONLY */
+    if (flags & 2) sb->nosuid = true;           /* MS_NOSUID */
+    if (flags & 4) sb->nodev = true;            /* MS_NODEV */
+    if (flags & 8) sb->noexec = true;           /* MS_NOEXEC */
+    if (t->subtypes && strcmp(fstype, t->name)) {
+        char *ty = kstrdup(fstype);           /* "fuse.sshfs" in /proc/mounts */
+        if (ty) sb->type = ty;
+    }
 
     struct mount *m = kzalloc(sizeof *m);
     if (!m) {
@@ -1199,10 +1286,45 @@ int vfs_umount(const char *target, int flags)
     /* Watches on a file system that goes away end with IN_UNMOUNT (and
      * let go of its inodes before it shuts down). */
     if (!shared && !(flags & 2)) fsnotify_umount(sb);
+    if (!shared && sb->ops && sb->ops->umounted) sb->ops->umounted(sb, flags & 2);
     if (shared) { if (sb->ops && sb->ops->sync) sb->ops->sync(sb); }
     else if (!(flags & 2) && sb->ops && sb->ops->put_super) sb->ops->put_super(sb);
     else if (sb->ops && sb->ops->sync) sb->ops->sync(sb);
     return 0;
+}
+
+/* Every mount of sb comes off, as umount -l would (its users keep what they
+ * hold).  For a FUSE file system whose daemon went away. */
+void vfs_detach_super(struct super *sb)
+{
+    mutex_lock(&ns_lock);
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mounts) {
+        struct mount *m = deck_entry(pos, struct mount, node);
+        if (m->sb != sb || m->root == root_dentry) continue;
+        if (m->mountpoint && m->mountpoint->mounted == m) m->mountpoint->mounted = NULL;
+        deck_remove(&mounts, &m->node);
+        if (m->src) { dput(m->src); m->src = NULL; }
+    }
+    mutex_unlock(&ns_lock);
+}
+
+void vfs_prime_child(struct dentry *dir, const char *name, struct inode *ino)
+{
+    if (!dir || !dir->inode || (dir->inode->sb && dir->inode->sb->no_dcache) || !name[0] ||
+        !strcmp(name, ".") || !strcmp(name, "..") || strchr(name, '/')) {
+        inode_put(ino);
+        return;
+    }
+    mutex_lock(&ns_lock);
+    if (dir->dead || d_find(dir, name)) {
+        inode_put(ino);
+    } else {
+        struct dentry *d = d_alloc(dir, name, ino);
+        if (d) dput(d);
+        else inode_put(ino);
+    }
+    mutex_unlock(&ns_lock);
 }
 
 void vfs_sync_all(void)
@@ -1219,6 +1341,22 @@ void vfs_sync_all(void)
     for (int i = 0; i < n; i++) list[i]->ops->sync(list[i]);
 }
 
+/* /proc/mounts writes a blank, tab, newline or backslash in a name as
+ * \ooo (getmntent reads it back). */
+static void mount_escape(const char *s, char *out, size_t len)
+{
+    size_t n = 0;
+    for (; *s && n + 5 < len; s++) {
+        if (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\\') {
+            snprintf(out + n, len - n, "\\%03o", (unsigned char)*s);
+            n += 4;
+        } else {
+            out[n++] = *s;
+        }
+    }
+    out[n] = 0;
+}
+
 size_t vfs_describe_mounts(char *buf, size_t len)
 {
     size_t n = 0;
@@ -1230,8 +1368,18 @@ size_t vfs_describe_mounts(char *buf, size_t len)
         mutex_unlock(&ns_lock);
         if (vfs_path_of(m->mountpoint, path, sizeof path) < 0) strlcpy(path, "?", sizeof path);
         mutex_lock(&ns_lock);
-        int k = snprintf(buf + n, n < len ? len - n : 0, "%s %s %s %s 0 0\n", m->source, path,
-                         m->sb->type, m->sb->readonly ? "ro" : "rw");
+        char opts[192];
+        snprintf(opts, sizeof opts, "%s%s%s%s", m->sb->readonly ? "ro" : "rw", m->sb->nosuid ? ",nosuid" : "",
+                 m->sb->nodev ? ",nodev" : "", m->sb->noexec ? ",noexec" : "");
+        if (m->sb->ops && m->sb->ops->show_options) {
+            size_t ol = strlen(opts);
+            m->sb->ops->show_options(m->sb, opts + ol, sizeof opts - ol);
+        }
+        char esrc[260], epath[1028];
+        mount_escape(m->source, esrc, sizeof esrc);
+        mount_escape(path, epath, sizeof epath);
+        int k = snprintf(buf + n, n < len ? len - n : 0, "%s %s %s %s 0 0\n", esrc, epath,
+                         m->sb->type, opts);
         if (k > 0) n += (size_t)k;
     }
     mutex_unlock(&ns_lock);

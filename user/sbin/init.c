@@ -405,6 +405,21 @@ static void prepare_run(void)
             fclose(f);
         }
     }
+    /* FUSE (AppImages): its control files where Linux has them,
+     * /sys/fs/fuse/connections (a small tmpfs holds /sys's folders), and
+     * /etc/mtab, which fusermount reads, as the kernel's list of mounts. */
+    struct stat rs, ss;
+    mkdir("/sys", 0555);
+    if (stat("/", &rs) == 0 && stat("/sys", &ss) == 0 && rs.st_dev == ss.st_dev)
+        if (mount("sys", "/sys", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0) chmod("/sys", 0555);
+    mkdir("/sys/fs", 0755);
+    mkdir("/sys/fs/fuse", 0755);
+    mkdir("/sys/fs/fuse/connections", 0755);
+    if (mount("fusectl", "/sys/fs/fuse/connections", "fusectl", 0, NULL) < 0) {}
+    if (access("/etc", W_OK) == 0) {
+        struct stat ms;
+        if (lstat("/etc/mtab", &ms) < 0 && symlink("../proc/self/mounts", "/etc/mtab") < 0) {}
+    }
 }
 
 static void tell_root(void)
