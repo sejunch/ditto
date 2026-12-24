@@ -10,6 +10,7 @@
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
 #include <kernel/inotify.h>
+#include <kernel/landlock.h>
 #include <kernel/printk.h>
 #include <kernel/proc.h>
 #include <kernel/sched.h>
@@ -481,6 +482,7 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
         } else if (r == -ENOENT) {
             if (sb_readonly(dir)) { dput(dir); r = -EROFS; goto out; }
             struct inode *di = dir->inode, *ni;
+            if ((r = landlock_check_make(dir, S_IFREG))) { dput(dir); goto out; }
             r = inode_permission(di, MAY_WRITE | MAY_EXEC);
             if (r) { dput(dir); goto out; }
             if (!di->iops || !di->iops->create) { dput(dir); r = -EPERM; goto out; }
@@ -531,6 +533,8 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
         r = inode_permission(ino, mask);
         if (r) goto fail;
     }
+    /* Landlock: what the open mode reads or writes (a file just made too) */
+    if (!(flags & O_PATH) && (r = landlock_check_open(d, flags))) goto fail;
     flags &= ~O_KEXEC;
     mutex_unlock(&ns_lock);
 
@@ -577,6 +581,7 @@ static int make_node(struct dentry *base, const char *path, uint32_t mode, uint6
     }
     if (sb_readonly(dir)) { r = -EROFS; goto put; }
     struct inode *di = dir->inode, *ni = NULL;
+    if (!kernel && (r = landlock_check_make(dir, link_target ? S_IFLNK : mode))) goto put;
     if (!kernel && (r = inode_permission(di, MAY_WRITE | MAY_EXEC))) goto put;
     uint32_t um = use_umask && current && current->fs ? current->fs->umask : 0;
     if (link_target) {
@@ -751,6 +756,7 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
     struct inode *vi = victim->inode, *di = dir->inode;
     if (is_mountpoint_or_root(victim)) { r = -EBUSY; goto put; }
     if (sb_readonly(dir)) { r = -EROFS; goto put; }
+    if ((r = landlock_check_remove(dir, want_dir))) goto put;
     if ((r = may_delete(di, vi))) goto put;
     if (want_dir) {
         if (!S_ISDIR(vi->mode)) { r = -ENOTDIR; goto put; }
@@ -797,6 +803,7 @@ int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
     struct dentry *ex;
     if (d_lookup(dir, name, &ex) == 0) { dput(ex); r = -EEXIST; goto put_dir; }
     struct inode *di = dir->inode;
+    if ((r = landlock_check_link(src, dir))) goto put_dir;
     if ((r = inode_permission(di, MAY_WRITE | MAY_EXEC))) goto put_dir;
     r = di->iops && di->iops->link ? di->iops->link(di, name, src->inode) : -EPERM;
     if (r == 0) {
@@ -839,7 +846,10 @@ int vfs_rename_at(struct dentry *obase, const char *opath, struct dentry *nbase,
     if (odir->inode->sb != ndir->inode->sb || tree_root(odir) != tree_root(ndir)) { r = -EXDEV; goto put_src; }
     if (sb_readonly(odir)) { r = -EROFS; goto put_src; }
     if (S_ISDIR(src->inode->mode) && is_ancestor(src, ndir)) { r = -EINVAL; goto put_src; }
-    if (d_lookup(ndir, nname, &dst) == 0) {
+    if (d_lookup(ndir, nname, &dst) != 0) dst = NULL;
+    /* Landlock once both names are found, as Linux's security_path_rename */
+    if ((r = landlock_check_rename(odir, src, ndir, dst))) goto put_dst;
+    if (dst) {
         if (dst == src) {
             /* The same name, or (FAT, exFAT) another case of it: then
              * the file system changes how the name is written. */

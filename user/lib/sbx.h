@@ -166,4 +166,42 @@ static inline long sbx_read_file(const char *path, char *buf, size_t len)
     return n;
 }
 
+
+/* ---- Landlock (ABI 1) ---- */
+#define NR_landlock_create_ruleset 444
+#define NR_landlock_add_rule 445
+#define NR_landlock_restrict_self 446
+#define LANDLOCK_CREATE_RULESET_VERSION (1u << 0)
+#define LANDLOCK_RULE_PATH_BENEATH 1
+#define LANDLOCK_ACCESS_FS_EXECUTE (1ull << 0)
+#define LANDLOCK_ACCESS_FS_WRITE_FILE (1ull << 1)
+#define LANDLOCK_ACCESS_FS_READ_FILE (1ull << 2)
+#define LANDLOCK_ACCESS_FS_READ_DIR (1ull << 3)
+#define LANDLOCK_ACCESS_FS_REMOVE_DIR (1ull << 4)
+#define LANDLOCK_ACCESS_FS_REMOVE_FILE (1ull << 5)
+#define LANDLOCK_ACCESS_FS_MAKE_CHAR (1ull << 6)
+#define LANDLOCK_ACCESS_FS_MAKE_DIR (1ull << 7)
+#define LANDLOCK_ACCESS_FS_MAKE_REG (1ull << 8)
+#define LANDLOCK_ACCESS_FS_MAKE_SOCK (1ull << 9)
+#define LANDLOCK_ACCESS_FS_MAKE_FIFO (1ull << 10)
+#define LANDLOCK_ACCESS_FS_MAKE_BLOCK (1ull << 11)
+#define LANDLOCK_ACCESS_FS_MAKE_SYM (1ull << 12)
+#define LANDLOCK_ACCESS_FS_REFER (1ull << 13)   /* ABI 2 */
+struct landlock_ruleset_attr { uint64_t handled_access_fs; };
+struct landlock_path_beneath_attr { uint64_t allowed_access; int32_t parent_fd; } __attribute__((packed));
+
+static inline long sbx_ll_create(const void *attr, size_t size, uint32_t flags)
+{
+    return syscall(NR_landlock_create_ruleset, attr, size, flags);
+}
+
+static inline long sbx_ll_add(int fd, int type, const void *attr, uint32_t flags)
+{
+    return syscall(NR_landlock_add_rule, fd, type, attr, flags);
+}
+
+static inline long sbx_ll_restrict(int fd, uint32_t flags)
+{
+    return syscall(NR_landlock_restrict_self, fd, flags);
+}
 #endif

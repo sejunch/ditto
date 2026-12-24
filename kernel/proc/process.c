@@ -11,6 +11,7 @@
 #include <kernel/power.h>
 #include <kernel/sched.h>
 #include <kernel/seccomp.h>
+#include <kernel/landlock.h>
 #include <kernel/nsproxy.h>
 #include <kernel/pidns.h>
 
@@ -286,6 +287,7 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
 
     /* An i386 program's CLONE_SETTLS names a TLS descriptor, not a base. */
     seccomp_fork(t, cur);
+    landlock_fork(t, cur);
     memcpy(t->tls, cur->tls, sizeof t->tls);
     bool settls32 = (flags & CLONE_SETTLS) && cur->mm->ia32;
     if (settls32 && (err = ia32_clone_tls(t, tls)) < 0) goto fail;
@@ -504,6 +506,7 @@ __noreturn void do_exit(int status)
     t->nsproxy = NULL;
     task_unlock(t);
     nsproxy_put(nsp);
+    landlock_exit(t);
 
 
     struct tgroup *g = t->group;

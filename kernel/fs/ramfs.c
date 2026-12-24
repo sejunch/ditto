@@ -527,7 +527,10 @@ struct file *ramfs_memfd(const char *name, uint32_t flags)
     mutex_lock(&memfd_lock);
     if (!memfd_sb) {
         struct super *sb = super_new("memfd");
-        if (sb) sb->ops = &ramfs_sops;
+        if (sb) {
+            sb->ops = &ramfs_sops;
+            sb->internal = true;
+        }
         memfd_sb = sb;
     }
     mutex_unlock(&memfd_lock);

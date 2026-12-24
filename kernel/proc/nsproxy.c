@@ -453,6 +453,7 @@ struct inode *ns_inode(struct task *t, enum ns_type type, int *err)
         if (!nsfs_sb) { *err = -ENOMEM; return NULL; }
         nsfs_sb->ops = &nsfs_sops;
         nsfs_sb->free_unused = true;
+        nsfs_sb->internal = true;
     }
     struct nsfile *nf = kzalloc(sizeof *nf);
     if (!nf) { *err = -ENOMEM; return NULL; }

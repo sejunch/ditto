@@ -17,6 +17,7 @@
  */
 #include <kernel/proc.h>
 #include <kernel/errno.h>
+#include <kernel/landlock.h>
 #include <kernel/printk.h>
 #include <kernel/random.h>
 #include <kernel/rr.h>
@@ -217,9 +218,10 @@ static int open_exec(const char *path, struct file **out, bool pe_ok, bool *pe_o
     struct file *f;
     int r = vfs_open(path, O_RDONLY | O_KEXEC, 0, &f);     /* execute permission, not read */
     if (pe_only) *pe_only = false;
-    if (r == -EACCES && pe_ok) {
+    if (r == -EACCES && pe_ok && !landlock_restricted()) {
         /* no execute permission: still a Windows program if it is one and
-         * can be read (winrun reads it), never anything else */
+         * can be read (winrun reads it), never anything else; never in a
+         * Landlock domain, whose EXECUTE this would get round */
         if (vfs_open(path, O_RDONLY, 0, &f)) return -EACCES;
         char head[64];
         int64_t n = (f->inode->mode & S_IFMT) == S_IFREG ? file_read_at(f, head, sizeof head, 0) : -1;

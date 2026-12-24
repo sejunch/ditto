@@ -226,6 +226,7 @@ struct super {
     bool no_owners;                 /* no owners kept (FAT): everyone gets the owner's bits */
     struct user_ns *user_ns;        /* mounted by a user namespace's root (tmpfs): its owner; NULL: the first */
     bool nodev;                     /* device nodes on it never open (mounted from a user namespace) */
+    bool internal;                  /* never mounted (pipes, sockets, nameless files, nsfs): outside every hierarchy */
     spinlock_t inodes_lock;
     struct deck inodes;
 };

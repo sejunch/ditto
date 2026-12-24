@@ -9,6 +9,7 @@
  */
 #include "procfs.h"
 
+#include <kernel/landlock.h>
 #include <kernel/nsproxy.h>
 #include <kernel/pidns.h>
 #include <kernel/userns.h>
@@ -231,8 +232,10 @@ void proc_task_name(struct task *t, char out[TASK_NAME_LEN])
 bool proc_may_inspect(struct task *t)
 {
     struct tgroup *me = current->group;
-    if (!me || me->cred.euid == 0) return true;
     if (t->tgid == current->tgid) return true;
+    /* Landlock: not a process outside the caller's domain, root or not */
+    if (!landlock_may_ptrace(current, t)) return false;
+    if (!me || me->cred.euid == 0) return true;
     struct tgroup *g = proc_task_group(t);
     if (!g) return false;            /* kernel threads and the dead */
     const struct cred *a = &me->cred, *b = &g->cred;

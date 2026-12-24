@@ -119,6 +119,7 @@ struct task {
     int seccomp_mode;               /* SECCOMP_MODE_* */
     struct seccomp_filter *seccomp_filter;  /* newest filter of the chain (counted) */
     bool no_new_privs;              /* prctl(PR_SET_NO_NEW_PRIVS): execve never gains privileges */
+    struct landlock_domain *landlock;   /* Landlock layers (kernel/proc/landlock.c, counted); NULL: none */
 
     /* -- namespaces (kernel/proc/nsproxy.c, pidns.c) -- */
     struct nsproxy *nsproxy;        /* NULL: the first of each */

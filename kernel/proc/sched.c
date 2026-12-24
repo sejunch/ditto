@@ -28,6 +28,7 @@
 #include <kernel/ptrace.h>
 #include <kernel/sched.h>
 #include <kernel/seccomp.h>
+#include <kernel/landlock.h>
 #include <kernel/nsproxy.h>
 #include <kernel/pidns.h>
 
@@ -133,6 +134,7 @@ void put_task(struct task *t)
     if (t->kstack) vfree(t->kstack);
     if (t->fpu) kfree(t->fpu);
     seccomp_release(t);
+    if (t->landlock) landlock_exit(t);     /* a clone that failed: exit let go of it otherwise */
     kfree(t);
 }
 

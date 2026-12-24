@@ -167,8 +167,8 @@ ImageMagick)는 Ditto와 한 나무에 있습니다(`/usr/bin`, `/usr/lib`). 이
 **Firefox.** 디스크에 Firefox가 들어 있으면(`make dist LINUX=1
 FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 터미널의
 `firefox 주소`로 켭니다. 처음 켜면 Mozilla의 "Firefox 사용을 환영합니다" 화면이
-나오는데, 이용 약관과 데이터 수집에 동의할지는 직접 고르시면 됩니다. Ditto에 아직 seccomp가
-없어 Firefox의 보안 샌드박스는 꺼져 있고, 주소창 아래에 그 안내가 뜹니다.
+나오는데, 이용 약관과 데이터 수집에 동의할지는 직접 고르시면 됩니다. Firefox의 보안
+샌드박스(seccomp 필터, 사용자 이름공간)는 리눅스에서처럼 켜져 있습니다.
 
 **프로그램 받아 깔기.** `pkg install 이름`이 리눅스 프로그램을 받아 디스크에 깔고(필요한
 것도 함께), `linux 이름`이 그것을 실행합니다. `pkg search 낱말`, `pkg remove 이름`,

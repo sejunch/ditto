@@ -407,7 +407,7 @@ static void firefox_phase(const char *tar)
         "        firefox*|\"Web Content\"|\"Isolated Web Co\"|WebExtensions|\"RDD Process\"|\"Socket Process\"|\"Utility Process\")\n"
         "            s=$(sed -n 's/^Seccomp:[[:space:]]*//p' $p/status)\n"
         "            u=$(readlink $p/ns/user)\n"
-        "            echo \"sandbox: [$c] seccomp=$s user=$u\" ;;\n"
+        "            echo \"sandbox: ${p#/proc/} [$c] seccomp=$s user=$u\" ;;\n"
         "        esac\n"
         "    done\n"
         "done\n";
@@ -416,15 +416,25 @@ static void firefox_phase(const char *tar)
     char *pw = xasprintf("write %s /ditto/sbx.sh", probef);
     debugfs_w(img, pw);
     free(pw), free(probef);
+    /* What dwin starts, on the disk rather than typed (a dropped key would
+     * lose a line): Firefox through wl.sh, dwl's log and the probe for the
+     * serial line. */
+    static const char start[] =
+        "#!/bin/sh\n"
+        "sh /mnt/ditto/wl.sh firefox\n"
+        "while sleep 3; do cat /mnt/tmp/dwl.log > /dev/ttyS0; done &\n"
+        "chroot /mnt /bin/sh /ditto/sbx.sh > /dev/ttyS0\n";
+    char *startf = xasprintf("%s/ff.sh", tmp);
+    write_file(startf, start, strlen(start));
+    char *sw = xasprintf("write %s /ditto/ff.sh", startf);
+    debugfs_w(img, sw);
+    debugfs_w(img, "sif /ditto/ff.sh mode 0100755");
+    free(sw), free(startf);
     const char *disks[] = {img, NULL};
     machine_start(&m, kernel, initrd, tmp, &(struct machine_opts){.mem = "3072M", .disks = disks});
     struct lines l = machine_wait_for(&m, glyphs, pred_prefix, PROMPT, 60);
     lines_free(&l);
-    static const char *const lines[] = {"mount /dev/vda /mnt", "echo '#!/bin/sh' > /tmp/b.sh",
-                                        "echo 'sh /mnt/ditto/wl.sh firefox' >> /tmp/b.sh",
-                                        "echo 'while sleep 3; do cat /mnt/tmp/dwl.log > /dev/ttyS0; done &' >> /tmp/b.sh",
-                                        "echo 'chroot /mnt /bin/sh /ditto/sbx.sh > /dev/ttyS0' >> /tmp/b.sh",
-                                        "chmod +x /tmp/b.sh", "DWIN_USER=root dwin -e /tmp/b.sh"};
+    static const char *const lines[] = {"mount /dev/vda /mnt", "DWIN_USER=root dwin -e /mnt/ditto/ff.sh"};
     type_lines(lines, sizeof lines / sizeof lines[0], 1);
     double end = now() + 420;
     int w = 0, h = 0, n = 0;
@@ -437,20 +447,37 @@ static void firefox_phase(const char *tar)
     n = firefox_sizes(&w, &h, &all);
     check("firefox_window_fits_the_screen", n && w <= WIN_W && h <= WIN_H - 44, (char *)all.data);
     buf_free(&all);
-    /* Its sandbox is on: the content processes run under a seccomp filter
-     * (Ditto no longer starts Firefox with MOZ_DISABLE_*_SANDBOX). */
+    /* Its sandbox is on: the processes Firefox starts run under a seccomp
+     * filter (Ditto no longer starts Firefox with MOZ_DISABLE_*_SANDBOX).
+     * Each is judged by its last sighting; one seen only once may have been
+     * caught starting, before its filter, and is not judged. */
     char *s = serial();
-    bool content = false, filtered = true;
-    for (char *p = s; (p = strstr(p, "sandbox: [")); p++) {
-        char *e = strchr(p, '\n');
-        bool child = strncmp(p + 10, "firefox", 7) != 0;
-        if (!child) continue;
-        content = true;
-        char *sc = strstr(p, "seccomp=");
-        if (!sc || (e && sc > e) || sc[8] != '2') filtered = false;
+    enum { MAXP = 64 };
+    int pids[MAXP], seen[MAXP], np = 0;
+    bool last_ok[MAXP];
+    for (char *p = s; (p = strstr(p, "sandbox: ")); p++) {
+        int pid;
+        char name[32];
+        if (sscanf(p + 9, "%d [%31[^]]]", &pid, name) != 2 || !strncmp(name, "firefox", 7)) continue;
+        char *e = strchr(p, '\n'), *sc = strstr(p, "seccomp=");
+        bool ok = sc && (!e || sc < e) && sc[8] == '2';
+        int i = 0;
+        while (i < np && pids[i] != pid) i++;
+        if (i == np) {
+            if (np == MAXP) continue;
+            pids[np] = pid, seen[np] = 0, np++;
+        }
+        seen[i]++;
+        last_ok[i] = ok;
     }
-    d = serial_tail(12, NULL, NULL);
-    check("firefox_content_processes_are_sandboxed", content && filtered, d);
+    int judged = 0, unfiltered = 0;
+    for (int i = 0; i < np; i++) {
+        if (seen[i] < 2) continue;
+        judged++;
+        if (!last_ok[i]) unfiltered++;
+    }
+    d = serial_tail(12, "sandbox: ", NULL);
+    check("firefox_content_processes_are_sandboxed", judged > 0 && unfiltered == 0, d);
     free(d);
     free(s);
 

@@ -5,6 +5,7 @@
  */
 #include "sys.h"
 #include <kernel/nsproxy.h>
+#include <kernel/landlock.h>
 #include <kernel/inotify.h>
 #include <kernel/pipe.h>
 #include <kernel/time.h>
@@ -1070,6 +1071,8 @@ static int mount_args(const char *src, const char *utarget, const char *utype, u
 int64_t sys_mount(const char *usource, const char *utarget, const char *utype, uint64_t flags,
                   const void *data)
 {
+    /* not from inside a Landlock domain (it could move its rules' directories) */
+    if (landlock_check_mount()) return -EPERM;
     /* A bind's or a move's source is a path (of any length); other
      * mounts' is only a name, kept for /proc/mounts. */
     char *src;
@@ -1121,6 +1124,7 @@ static int mount_args(const char *src, const char *utarget, const char *utype, u
 
 int64_t sys_pivot_root(const char *unew, const char *uold)
 {
+    if (landlock_check_mount()) return -EPERM;
     if (!ns_capable(mntns_user_ns(task_nsproxy(current)->mnt), CAP_SYS_ADMIN)) return -EPERM;
     char *nr = user_path_alloc(unew, false);
     if (IS_ERR_VALUE(nr)) return PTR_ERR(nr);
@@ -1134,6 +1138,7 @@ int64_t sys_pivot_root(const char *unew, const char *uold)
 
 int64_t sys_umount2(const char *utarget, int flags)
 {
+    if (landlock_check_mount()) return -EPERM;
     if (!ns_capable(mntns_user_ns(task_nsproxy(current)->mnt), CAP_SYS_ADMIN)) return -EPERM;
     if (flags & ~(1 | 2 | 8)) return -EINVAL;           /* MNT_FORCE, MNT_DETACH, UMOUNT_NOFOLLOW */
 
