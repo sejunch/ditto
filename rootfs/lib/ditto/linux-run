@@ -98,8 +98,6 @@ if [ -S /tmp/dwin.sock ]; then
         done
     fi
     DISP="WAYLAND_DISPLAY=/tmp/wayland-0 DISPLAY=:0 GDK_BACKEND=wayland,x11 MOZ_ENABLE_WAYLAND=1 QT_QPA_PLATFORM=wayland;xcb"
-    # Firefox's sandboxes need what Ditto does not have yet
-    DISP="$DISP MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1"
 fi
 # In the folder it was started from, when that user may go there.
 DIR=$(pwd)

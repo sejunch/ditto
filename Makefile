@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-pam check-update update-image update-disk check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-pam check-sandbox bwrap-deb check-update update-image update-disk check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -76,7 +76,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest pamtest updatetest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
+TEST_NAMES := boottest pamtest updatetest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -715,6 +715,22 @@ fish-debs:
 	        echo "$$1  $$f.part" | sha256sum -c --quiet - && mv "$$f.part" "$$f" || \
 	        { rm -f "$$f.part"; echo "fish-debs: $$(basename $$f)를 받지 못했습니다 (fish 없이 시험합니다)"; }; fi; shift; done
 export FISH_DEBS := $(abspath $(FISH_DEBS))
+
+# The sandboxes of real programs (tools/sbxtest.c): Ubuntu's bubblewrap,
+# unmodified, run by the user on the one tree (every namespace, a read-only
+# /, a /dev and /proc of its own), and with FIREFOX=firefox.tar.xz Firefox
+# headless with its sandboxes on.  The package is fetched once (the build
+# host need not have it); without it the test is skipped.
+BWRAP_DEB    := $(BUILD)/debs/bubblewrap_0.9.0-1ubuntu0.3_amd64.deb
+BWRAP_URL    := http://archive.ubuntu.com/ubuntu/pool/main/b/bubblewrap
+BWRAP_SHA256 := 2461f1beee9cb04c8942739fe1a2b37e7b7c2a3d518f0779dc75f9245baa3094
+bwrap-deb:
+	@mkdir -p $(BUILD)/debs; f=$(BWRAP_DEB); if [ ! -s "$$f" ]; then \
+	    curl -fsS -o "$$f.part" "$(BWRAP_URL)/$$(basename $$f)" && \
+	    echo "$(BWRAP_SHA256)  $$f.part" | sha256sum -c --quiet - && mv "$$f.part" "$$f" || \
+	    { rm -f "$$f.part"; echo "bwrap-deb: $$(basename $$f)를 받지 못했습니다"; }; fi
+check-sandbox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/sbxtest
+	@$(MAKE) -s bwrap-deb; timeout 2400 $(TOOLS_DIR)/sbxtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BWRAP_DEB) $(FIREFOX)
 
 # Unmodified Ubuntu programs (python3, gcc, git, perl, vim, ...) from an ext4 disk, in a chroot.
 check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest

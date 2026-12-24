@@ -642,14 +642,17 @@ static int64_t unix_wait(struct socket *s, struct unix_sock *on, bool nonblock, 
 {
     (void)rd;
     if (nonblock) return -EAGAIN;
-    /* Wake on any change to `on`; the caller re-checks under the lock. */
+    /* Wake on any change to `on` (shutdown(SHUT_RD) of it by another thread
+     * too: Firefox stops its sandbox reporter so); the caller re-checks under
+     * the lock. */
     uint64_t gen_bytes = on->rcv_bytes;
     size_t gen_count = deck_count(&on->rcvq);
-    bool gen_shut = on->rcv_shut, gen_closed = on->state == US_CLOSED;
+    bool gen_shut = on->rcv_shut, gen_rd_shut = on->rd_shut, gen_closed = on->state == US_CLOSED;
     struct unix_sock *gen_peer = on->peer;
     mutex_unlock(&unix_lock);
 #define CHANGED (on->rcv_bytes != gen_bytes || deck_count(&on->rcvq) != gen_count || \
-                 on->rcv_shut != gen_shut || (on->state == US_CLOSED) != gen_closed || on->peer != gen_peer)
+                 on->rcv_shut != gen_shut || on->rd_shut != gen_rd_shut || (on->state == US_CLOSED) != gen_closed || \
+                 on->peer != gen_peer)
     int64_t r;
     if (!tmo) r = wait_event_interruptible(&on->wq, CHANGED);
     else {

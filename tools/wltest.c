@@ -347,7 +347,9 @@ static void gtk_phase(void)
     int before = entry_ink();
     pointer_click(&m, GWIN[0] + GWIN[2] / 2, GWIN[1] + 92, 1);
     machine_type(&m, "hello");
-    ok = wait_ink_above(before + 40, 20);
+    /* "hello" adds 34 to 50 dark pixels, by where GTK's blinking caret is
+     * when the entry is looked at; the caret alone adds fewer than 25 */
+    ok = wait_ink_above(before + 25, 20);
     checkf("typing_into_a_gtk_entry", ok, "%d\n%d", before, entry_ink());
     int latin = entry_ink();
     machine_press(&m, "alt_r");
@@ -394,13 +396,34 @@ static void firefox_phase(const char *tar)
     debugfs_w(img, "mkdir /ditto");
     debugfs_w(img, wl);
     free(wl);
+    /* Every few seconds, how Firefox's processes are confined: seccomp
+     * mode (2: a filter) and whether they are in a user namespace of their
+     * own, for the serial line. */
+    static const char probe[] =
+        "while sleep 4; do\n"
+        "    for p in /proc/[0-9]*; do\n"
+        "        c=$(cat $p/comm 2>/dev/null) || continue\n"
+        "        case \"$c\" in\n"
+        "        firefox*|\"Web Content\"|\"Isolated Web Co\"|WebExtensions|\"RDD Process\"|\"Socket Process\"|\"Utility Process\")\n"
+        "            s=$(sed -n 's/^Seccomp:[[:space:]]*//p' $p/status)\n"
+        "            u=$(readlink $p/ns/user)\n"
+        "            echo \"sandbox: [$c] seccomp=$s user=$u\" ;;\n"
+        "        esac\n"
+        "    done\n"
+        "done\n";
+    char *probef = xasprintf("%s/sbx.sh", tmp);
+    write_file(probef, probe, strlen(probe));
+    char *pw = xasprintf("write %s /ditto/sbx.sh", probef);
+    debugfs_w(img, pw);
+    free(pw), free(probef);
     const char *disks[] = {img, NULL};
     machine_start(&m, kernel, initrd, tmp, &(struct machine_opts){.mem = "3072M", .disks = disks});
     struct lines l = machine_wait_for(&m, glyphs, pred_prefix, PROMPT, 60);
     lines_free(&l);
     static const char *const lines[] = {"mount /dev/vda /mnt", "echo '#!/bin/sh' > /tmp/b.sh",
                                         "echo 'sh /mnt/ditto/wl.sh firefox' >> /tmp/b.sh",
-                                        "echo 'while sleep 3; do cat /mnt/tmp/dwl.log > /dev/ttyS0; done' >> /tmp/b.sh",
+                                        "echo 'while sleep 3; do cat /mnt/tmp/dwl.log > /dev/ttyS0; done &' >> /tmp/b.sh",
+                                        "echo 'chroot /mnt /bin/sh /ditto/sbx.sh > /dev/ttyS0' >> /tmp/b.sh",
                                         "chmod +x /tmp/b.sh", "DWIN_USER=root dwin -e /tmp/b.sh"};
     type_lines(lines, sizeof lines / sizeof lines[0], 1);
     double end = now() + 420;
@@ -414,6 +437,23 @@ static void firefox_phase(const char *tar)
     n = firefox_sizes(&w, &h, &all);
     check("firefox_window_fits_the_screen", n && w <= WIN_W && h <= WIN_H - 44, (char *)all.data);
     buf_free(&all);
+    /* Its sandbox is on: the content processes run under a seccomp filter
+     * (Ditto no longer starts Firefox with MOZ_DISABLE_*_SANDBOX). */
+    char *s = serial();
+    bool content = false, filtered = true;
+    for (char *p = s; (p = strstr(p, "sandbox: [")); p++) {
+        char *e = strchr(p, '\n');
+        bool child = strncmp(p + 10, "firefox", 7) != 0;
+        if (!child) continue;
+        content = true;
+        char *sc = strstr(p, "seccomp=");
+        if (!sc || (e && sc > e) || sc[8] != '2') filtered = false;
+    }
+    d = serial_tail(12, NULL, NULL);
+    check("firefox_content_processes_are_sandboxed", content && filtered, d);
+    free(d);
+    free(s);
+
     machine_cmdf(&m, "screendump %s/build/wltest-firefox.ppm", src_dir());
     machine_stop(&m);
     remove_tree(tmp);
