@@ -1631,7 +1631,8 @@ static bool proc_fully_visible(struct mnt_ns *ns, uint32_t flags)
 static bool userns_mountable(const char *type)
 {
     return !strcmp(type, "tmpfs") || !strcmp(type, "ramfs") || !strcmp(type, "proc") ||
-           !strcmp(type, "devpts");
+           !strcmp(type, "devpts") ||
+           !strcmp(type, "fuse") || !strncmp(type, "fuse.", 5);   /* ids in the namespace's terms (fs/fuse) */
 }
 
 int vfs_mount(const char *source, const char *target, const char *fstype, uint32_t flags,

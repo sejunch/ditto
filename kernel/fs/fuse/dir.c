@@ -12,6 +12,7 @@
 #include <kernel/sched.h>
 #include <kernel/slab.h>
 #include <kernel/time.h>
+#include <kernel/userns.h>
 #include <lib/string.h>
 
 uint32_t fuse_umask(void)
@@ -295,8 +296,17 @@ static int fuse_setattr(struct inode *ino, const struct iattr *a)
 {
     struct fuse_setattr_in in = { 0 };
     if (a->valid & ATTR_MODE) { in.valid |= FATTR_MODE; in.mode = a->mode; }
-    if (a->valid & ATTR_UID) { in.valid |= FATTR_UID; in.uid = a->uid; }
-    if (a->valid & ATTR_GID) { in.valid |= FATTR_GID; in.gid = a->gid; }
+    /* chown: the ids as the daemon knows them (the mounter's namespace) */
+    if (a->valid & ATTR_UID) {
+        in.valid |= FATTR_UID;
+        in.uid = from_kuid(FC(ino)->user_ns, a->uid);
+        if (in.uid == INVALID_ID) return -EINVAL;
+    }
+    if (a->valid & ATTR_GID) {
+        in.valid |= FATTR_GID;
+        in.gid = from_kgid(FC(ino)->user_ns, a->gid);
+        if (in.gid == INVALID_ID) return -EINVAL;
+    }
     if (a->valid & ATTR_SIZE) { in.valid |= FATTR_SIZE; in.size = a->size; fuse_cache_drop(FI(ino)); }
     if (a->valid & ATTR_ATIME) {
         in.valid |= FATTR_ATIME | ((a->valid & ATTR_ATIME_NOW) ? FATTR_ATIME_NOW : 0);

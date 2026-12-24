@@ -1255,6 +1255,83 @@ static int ll_child(void *arg)
     return 0;
 }
 
+/* A user namespace's root mounts FUSE in a mount namespace of its own, as
+ * rootless containers do (Linux 4.18): the options' ids and those between
+ * the kernel and the daemon are the namespace's ("0 1000 1": its 0 is uid
+ * 1000), device nodes on it do not open, an id the namespace does not map
+ * is refused, and nobody outside can get in. */
+static int userns_child(int to_parent, int from_parent)
+{
+    if (setgroups(0, NULL) || setgid(1000) || setuid(1000)) return 9;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 10;
+    if (sbx_write_file("/proc/self/setgroups", "deny\n") < 0 || sbx_write_file("/proc/self/uid_map", "0 1000 1\n") < 0 ||
+        sbx_write_file("/proc/self/gid_map", "0 1000 1\n") < 0)
+        return 11;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 12;
+    struct mnt m;
+    if (!do_mount(&m, "/tmp/fuse-w", 0, NULL, false)) return 13;      /* user_id=0,group_id=0: uid 1000 */
+    struct stat s;
+    if (stat("/tmp/fuse-w", &s) || s.st_uid != 0 || s.st_gid != 0) return 14;
+    if (stat("/tmp/fuse-w/hello", &s) || s.st_uid != 0 || s.st_size != 13) return 15;
+    size_t n;
+    char *t = slurp("/tmp/fuse-w/hello", &n);
+    bool ok = t && n == 13 && !memcmp(t, "Hello, FUSE!\n", 13);
+    free(t);
+    if (!ok) return 16;
+    /* the daemon is told the namespace's ids: it makes the file as 0 */
+    int fd = open("/tmp/fuse-w/mine", O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0 || write(fd, "ns\n", 3) != 3) return 17;
+    close(fd);
+    if (stat("/tmp/fuse-w/mine", &s) || s.st_uid != 0 || s.st_gid != 0) return 18;
+    if (stat_of("/tmp/fuse-w", "creates") != 1) return 19;
+    errno = 0;
+    if (open("/tmp/fuse-w/null", O_RDONLY) >= 0 || errno != EACCES) return 20;     /* no devices */
+    char *mt = slurp("/proc/mounts", NULL);
+    ok = mt && strstr(mt, "/tmp/fuse-w fuse.ditto-test ") && strstr(mt, "user_id=0,group_id=0");
+    free(mt);
+    if (!ok) return 21;
+    /* an id the namespace has no name for */
+    int dev = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    mkdir("/tmp/fuse-x", 0755);
+    char o[96];
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=5,group_id=0", dev);
+    errno = 0;
+    if (dev < 0 || mount("x", "/tmp/fuse-x", "fuse", 0, o) == 0 || errno != EINVAL) return 22;
+    close(dev);
+    rmdir("/tmp/fuse-x");
+    char c = 'u';
+    if (write(to_parent, &c, 1) != 1 || read(from_parent, &c, 1) != 1) return 23;
+    stop(&m);
+    if (mounted("/tmp/fuse-w")) return 24;
+    return 0;
+}
+
+T(in_a_user_namespace)
+{
+    int up[2], down[2];
+    CHECK_EQ(pipe(up), 0);
+    CHECK_EQ(pipe(down), 0);
+    pid_t c = fork();
+    if (c == 0) {
+        close(up[0]), close(down[1]);
+        _exit(userns_child(up[1], down[0]));
+    }
+    close(up[1]), close(down[0]);
+    char ch = 0;
+    bool reached = read(up[0], &ch, 1) == 1;
+    if (reached) {
+        /* out here, in the first namespaces, the mount is not even seen */
+        CHECK(!mounted("/tmp/fuse-w"));
+        CHECK_EQ(write(down[1], &ch, 1), 1);
+    }
+    int st2 = -1;
+    waitpid(c, &st2, 0);
+    CHECK_EQ(WIFEXITED(st2) ? WEXITSTATUS(st2) : 200 + WTERMSIG(st2), 0);
+    close(up[0]), close(down[1]);
+    rmdir("/tmp/fuse-w");
+    errno = 0;
+}
+
 T(with_landlock_rules)
 {
     struct mnt m;
@@ -1326,7 +1403,7 @@ int main(int argc, char **argv)
         TCASE(release_waits_for_flush), TCASE(a_slow_daemon_holds_up_only_its_users),
         TCASE(nosuid_nodev), TCASE(who_may_use_it), TCASE(abort_through_fusectl), TCASE(the_daemon_dies),
         TCASE(umount_tells_the_daemon), TCASE(lazy_umount_waits_for_open_files),
-        TCASE(in_a_mount_namespace), TCASE(with_landlock_rules),
+        TCASE(in_a_mount_namespace), TCASE(in_a_user_namespace), TCASE(with_landlock_rules),
     };
     return t_run("fuse", cases, (int)(sizeof cases / sizeof cases[0]));
 }

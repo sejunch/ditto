@@ -261,7 +261,11 @@ Node의 `fs.watch`(libuv), Claude Code, GNU `tail -F` 같은 프로그램이 파
 - 마운트 이름공간(샌드박스): 바깥에서 붙인 것은 새 이름공간에서도 그대로 쓰이고, 안에서 붙인
   것은 그 안에만 있으며, 데몬이 죽으면 그 마운트는 모든 이름공간에서 떨어집니다. Landlock
   규칙 아래에서는 규칙이 허락한 만큼만 읽고 쓰며, 붙이거나 뗄 수는 없습니다.
-- 시험: `make test T=fuse`(커널 쪽: 프로토콜을 직접 말하는 데몬, 이름공간, Landlock),
+- 사용자 이름공간(루트 없는 컨테이너): 그 안의 루트가 자기 마운트 이름공간에 FUSE를 붙일 수
+  있습니다(리눅스 4.18과 같음). user_id=·group_id=와 데몬이 받고 주는 번호는 그 이름공간의
+  번호이고, 그 이름공간에 없는 번호는 거절하며, 장치 파일은 열리지 않습니다. allow_other도 그
+  이름공간과 그 아래에만 열어 줍니다.
+- 시험: `make test T=fuse`(커널 쪽: 프로토콜을 직접 말하는 데몬, 마운트·사용자 이름공간, Landlock),
   `make check-fuse`(fusermount3, allow_other, squashfuse, 죽은 데몬, 네트워크 없이 sftp-server와
   잇는 sshfs로 쓰기·이름 바꾸기·권한·git 커밋, 멈춘 데몬을 기다리는 프로그램도 SIGKILL로 끝남,
   나중에 떼기).
@@ -269,8 +273,7 @@ Node의 `fs.watch`(libuv), Claude Code, GNU `tail -F` 같은 프로그램이 파
 ## 아직 없는 것
 
 UDF(블루레이), Btrfs, XFS, APFS, HFS+, NTFS와 ISO 쓰기. FUSE의 splice, 쓰기 캐시
-(writeback), 파일 잠금(GETLK/SETLK: 잠금은 커널 안에서만), 확장 속성, POLL, ioctl, 사용자
-이름공간 안에서 FUSE 붙이기(리눅스 4.18부터 됨).
+(writeback), 파일 잠금(GETLK/SETLK: 잠금은 커널 안에서만), 확장 속성, POLL, ioctl.
 
 ---
 
@@ -305,12 +308,15 @@ and OPEN for daemons without it.  A RELEASE goes only once its FLUSH is answered
 as Linux orders them (libfuse serves requests on several threads; sshfs
 freed a handle in RELEASE while FLUSH still waited on it), and answers that
 come after their caller was killed are given back (FORGET, RELEASE).  Mounts work in mount namespaces and
-under Landlock (which forbids mounting there).  tmpfs mounts are
+under Landlock (which forbids mounting there), and a user namespace's root
+mounts in a mount namespace of its own, as on Linux 4.18: user_id=,
+group_id= and the ids to and from the daemon are that namespace's,
+unmapped ones are refused, devices do not open, and allow_other reaches
+only that namespace and those below it.  tmpfs mounts are
 "tmpfs" in /proc/mounts and statfs (fusermount refuses to mount over
 ramfs).  `make test T=fuse`, `make check-fuse` (with sshfs over
 sftp-server on a pipe, and a stopped daemon's users killed).  Not yet: splice,
-writeback caching, locks (local only), xattrs, POLL, ioctl, FUSE mounts
-from inside a user namespace.
+writeback caching, locks (local only), xattrs, POLL, ioctl.
 
 File change notification: Linux's inotify, generated in the VFS so every file
 system has it, with Linux's event order and rules (rename cookies, IN_IGNORED,

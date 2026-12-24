@@ -27,6 +27,7 @@
 #include <kernel/signal.h>
 #include <kernel/slab.h>
 #include <kernel/uaccess.h>
+#include <kernel/userns.h>
 #include <lib/string.h>
 
 #define MISC_MAJOR 10
@@ -57,6 +58,7 @@ struct fuse_conn *fuse_conn_new(void)
     fc->max_read = FUSE_MAX_IO;
     fc->max_background = 12;
     fc->congestion_threshold = 9;
+    fc->user_ns = &init_user_ns;      /* fuse_mount() sets the mounter's */
     deck_node_init(&fc->list_node);
     spin_lock(&fuse_conns_lock);
     deck_push_back(&fuse_conns, &fc->list_node);
@@ -75,6 +77,7 @@ void fuse_conn_put(struct fuse_conn *fc)
     spin_lock(&fuse_conns_lock);
     if (deck_node_linked(&fc->list_node)) deck_remove(&fuse_conns, &fc->list_node);
     spin_unlock(&fuse_conns_lock);
+    userns_put(fc->user_ns);
     kfree(fc);
 }
 
@@ -166,8 +169,15 @@ static int queue_req(struct fuse_req *req)
         finish_wait(&fc->init_wq);
     }
     const struct cred *c = caller_cred();
-    req->ih.uid = c ? c->fsuid : 0;
-    req->ih.gid = c ? c->fsgid : 0;
+    /* the ids in the mounter's namespace, as the daemon knows them; a
+     * caller it cannot name gets EOVERFLOW (Linux), but for what goes in
+     * the background (RELEASE, FORGET...), which goes anyway */
+    struct user_ns *uns = fc->user_ns;
+    uint32_t ku = c ? c->fsuid : 0, kg = c ? c->fsgid : 0;
+    uint32_t uid = from_kuid(uns, ku), gid = from_kgid(uns, kg);
+    if ((uid == INVALID_ID || gid == INVALID_ID) && !req->background) return -EOVERFLOW;
+    req->ih.uid = uid == INVALID_ID ? from_kuid_munged(uns, ku) : uid;
+    req->ih.gid = gid == INVALID_ID ? from_kgid_munged(uns, kg) : gid;
     req->ih.pid = current && current->group ? (uint32_t)current->tid : 0;
     req->ih.len = (uint32_t)sizeof req->ih + req->in_len;
     spin_lock(&fc->lock);

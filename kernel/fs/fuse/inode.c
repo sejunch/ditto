@@ -4,8 +4,10 @@
  * mount(2) with type "fuse" (or "fuse.NAME") takes Linux's options: fd= of
  * an open /dev/fuse, rootmode=, user_id=, group_id=, and optionally
  * default_permissions, allow_other, allow_root, max_read= and blksize=.
- * Only root mounts (fusermount, set-user-id root, does it for users and
- * forces nosuid and nodev, as on Linux).
+ * Root mounts (fusermount, set-user-id root, does it for users and forces
+ * nosuid and nodev, as on Linux), and so does a user namespace's root in a
+ * mount namespace of its own: ids are then that namespace's, both in the
+ * options and between the kernel and the daemon.
  *
  * An inode stands for a node id the daemon gave in a LOOKUP (or CREATE,
  * MKDIR, readdirplus...) answer; it counts those answers (nlookup) and
@@ -23,6 +25,7 @@
 #include <kernel/sched.h>
 #include <kernel/slab.h>
 #include <kernel/time.h>
+#include <kernel/userns.h>
 #include <lib/format.h>
 #include <lib/string.h>
 
@@ -37,7 +40,11 @@ uint64_t fuse_expiry(uint64_t sec, uint32_t nsec)
 
 bool fuse_allowed(struct fuse_conn *fc, const struct cred *c)
 {
-    if (!c || fc->allow_other) return true;
+    if (!c) return true;
+    /* allow_other lets in everyone in the mounter's user namespace and
+     * those below it, never those above (Linux) */
+    if (fc->allow_other)
+        return userns_is_below(c->user_ns ? c->user_ns : &init_user_ns, fc->user_ns);
     if (fc->allow_root && c->euid == 0) return true;
     /* Linux: only the user who mounted it, with every id of its own */
     return c->uid == fc->user_id && c->euid == fc->user_id && c->suid == fc->user_id &&
@@ -85,8 +92,10 @@ void fuse_apply_attr(struct inode *ino, const struct fuse_attr *a, uint64_t attr
     ino->ino = a->ino ? a->ino : fi->nodeid;
     ino->mode = (ino->mode & S_IFMT) | (a->mode & 07777);
     ino->nlink = a->nlink;
-    ino->uid = a->uid;
-    ino->gid = a->gid;
+    /* the daemon's ids are the mounter's namespace's (unmapped: INVALID_ID,
+     * shown as the overflow id) */
+    ino->uid = make_kuid(fi->fc->user_ns, a->uid);
+    ino->gid = make_kgid(fi->fc->user_ns, a->gid);
     ino->rdev = a->rdev;
     ino->size = a->size;
     ino->blocks = a->blocks;
@@ -280,7 +289,8 @@ static void fuse_umounted(struct super *sb, bool lazy)
 static void fuse_show_options(struct super *sb, char *buf, size_t len)
 {
     struct fuse_conn *fc = sb->priv;
-    int n = snprintf(buf, len, ",user_id=%u,group_id=%u%s%s%s", fc->user_id, fc->group_id,
+    int n = snprintf(buf, len, ",user_id=%u,group_id=%u%s%s%s", from_kuid_munged(fc->user_ns, fc->user_id),
+                     from_kgid_munged(fc->user_ns, fc->group_id),
                      fc->default_permissions ? ",default_permissions" : "", fc->allow_other ? ",allow_other" : "",
                      fc->allow_root ? ",allow_root" : "");
     if (n > 0 && (size_t)n < len && fc->max_read != FUSE_MAX_IO)
@@ -318,8 +328,15 @@ static int parse_options(struct fuse_conn *fc, const char *data, int *fd)
         bool num_ok = eq && *val && !*end;
         if (!strcmp(opt, "fd") && num_ok) { *fd = (int)v; have_fd = true; }
         else if (!strcmp(opt, "rootmode") && num_ok) { fc->rootmode = (uint32_t)v; have_mode = true; }
-        else if (!strcmp(opt, "user_id") && num_ok) { fc->user_id = (uint32_t)v; have_uid = true; }
-        else if (!strcmp(opt, "group_id") && num_ok) { fc->group_id = (uint32_t)v; have_gid = true; }
+        else if (!strcmp(opt, "user_id") && num_ok) {
+            fc->user_id = make_kuid(fc->user_ns, (uint32_t)v);    /* the mounter's namespace's id */
+            if (fc->user_id == INVALID_ID) return -EINVAL;
+            have_uid = true;
+        } else if (!strcmp(opt, "group_id") && num_ok) {
+            fc->group_id = make_kgid(fc->user_ns, (uint32_t)v);
+            if (fc->group_id == INVALID_ID) return -EINVAL;
+            have_gid = true;
+        }
         else if (!strcmp(opt, "default_permissions") && !eq) fc->default_permissions = true;
         else if (!strcmp(opt, "allow_other") && !eq) fc->allow_other = true;
         else if (!strcmp(opt, "allow_root") && !eq) fc->allow_root = true;
@@ -340,6 +357,9 @@ static int fuse_mount(const char *source, const void *data, uint32_t flags, stru
     struct fuse_conn *fc = fuse_conn_new();
     if (!fc) return -ENOMEM;
     int fd = -1;
+    /* ids in the options and to and from the daemon are the mounter's
+     * namespace's; a user namespace's root may mount one (vfs_mount) */
+    fc->user_ns = userns_get(current_user_ns());
     int r = parse_options(fc, data, &fd);
     if (r) { fuse_conn_put(fc); return r; }
     struct super *sb = super_new("fuse");
@@ -355,8 +375,8 @@ static int fuse_mount(const char *source, const void *data, uint32_t flags, stru
     ra.ino = FUSE_ROOT_ID;
     ra.mode = fc->rootmode;
     ra.nlink = 1;
-    ra.uid = fc->user_id;
-    ra.gid = fc->group_id;
+    ra.uid = from_kuid(fc->user_ns, fc->user_id);     /* fuse_iget maps them back */
+    ra.gid = from_kgid(fc->user_ns, fc->group_id);
     struct inode *root = fuse_iget(fc, FUSE_ROOT_ID, 0, &ra, 0);
     if (!root) { fuse_conn_put(fc); kfree(sb); return -ENOMEM; }
     FI(root)->nlookup = 0;      /* the root is never forgotten */

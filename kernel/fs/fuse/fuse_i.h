@@ -76,7 +76,8 @@ struct fuse_conn {
     bool no_open, no_opendir, no_flush, no_interrupt, no_lseek, no_fsync, no_fsyncdir;
     bool no_mknod, no_create, no_link, no_rename, readdirplus, auto_inval;
     /* mount options */
-    uint32_t user_id, group_id, rootmode, blksize;
+    uint32_t user_id, group_id, rootmode, blksize;  /* user_id, group_id: kernel ids */
+    struct user_ns *user_ns;        /* the mounter's: ids to and from the daemon are in it (counted) */
     bool allow_other, allow_root, default_permissions;
     uint32_t max_background, congestion_threshold;
     struct super *sb;
