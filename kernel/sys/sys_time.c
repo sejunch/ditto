@@ -122,7 +122,7 @@ int64_t sys_time(int64_t *ut)
 /* Only root steps the wall clock; the monotonic clocks never move. */
 static int64_t set_realtime(int64_t sec, int64_t nsec)
 {
-    if (!capable()) return -EPERM;
+    if (!capable_cap(CAP_SYS_TIME)) return -EPERM;
     if (nsec < 0 || nsec >= (int64_t)NSEC_PER_SEC || sec < 0) return -EINVAL;
     clock_set_realtime(sec, nsec);
     return 0;

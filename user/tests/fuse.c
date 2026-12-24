@@ -15,7 +15,8 @@
  * who may use a mount (allow_other); mount(2) refused to users; aborting
  * through fusectl; the daemon dying; umount and lazy umount telling the
  * daemon (its read() fails with ENODEV); a second descriptor by
- * FUSE_DEV_IOC_CLONE.
+ * FUSE_DEV_IOC_CLONE; mounts in a mount namespace of their own and seen
+ * from one; a Landlock sandbox reading beneath its rule.
  *
  *   fuse                         run the cases (as root)
  *   fuse --serve-fusermount DIR [OPTIONS]  mount DIR through fusermount3 (as
@@ -24,17 +25,20 @@
  * SPDX-License-Identifier: MIT
  */
 #include "t.h"
+#include "sbx.h"
 
 #include <dirent.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/fuse.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -644,7 +648,7 @@ T(tree)
     CHECK_EQ(sf.f_blocks, 1000);
     CHECK_EQ(sf.f_bavail, 500);
     t = slurp("/proc/mounts", NULL);
-    CHECK(t && strstr(t, "ditto-test /tmp/fuse-a fuse.ditto-test rw,user_id=0,group_id=0 0 0"));
+    CHECK(t && strstr(t, "ditto-test /tmp/fuse-a fuse.ditto-test rw,relatime,user_id=0,group_id=0 0 0"));
     free(t);
     CHECK_EQ(stat_of("/tmp/fuse-a", "inits"), 1);
     stop(&m);
@@ -875,7 +879,7 @@ T(nosuid_nodev)
     CHECK_EQ(open_null("/tmp/fuse-h/null"), 0);
     CHECK_EQ(open_null("/tmp/fuse-i/null"), 1);
     char *t = slurp("/proc/mounts", NULL);
-    CHECK(t && strstr(t, "/tmp/fuse-i fuse.ditto-test rw,nosuid,nodev,user_id=0,group_id=0,allow_other"));
+    CHECK(t && strstr(t, "/tmp/fuse-i fuse.ditto-test rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other"));
     free(t);
     stop(&a);
     stop(&b);
@@ -1010,6 +1014,119 @@ T(lazy_umount_waits_for_open_files)
     errno = 0;
 }
 
+/* A mount namespace (unshare -m, as sandboxes start): the mounts from
+ * outside are there and work; one made inside is the namespace's own; a
+ * daemon that dies takes its mount away in every namespace that has it. */
+static int ns_child(pid_t outer, int to_parent, int from_parent)
+{
+    if (unshare(CLONE_NEWNS)) return 10;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 11;
+    struct stat s;
+    if (stat("/tmp/fuse-p/hello", &s) || s.st_size != 13) return 12;
+    struct mnt q;
+    if (!do_mount(&q, "/tmp/fuse-q", 0, NULL, false)) return 13;
+    size_t n;
+    char *t = slurp("/tmp/fuse-q/hello", &n);
+    bool ok = t && n == 13;
+    free(t);
+    if (!ok) return 14;
+    char c = 'm';
+    if (write(to_parent, &c, 1) != 1 || read(from_parent, &c, 1) != 1) return 15;
+    kill(q.daemon, SIGKILL);
+    if (daemon_exit(&q, 2) != 100 + SIGKILL) return 16;
+    if (mounted("/tmp/fuse-q")) return 17;
+    /* the outer daemon dies too: its copy here goes as well */
+    kill(outer, SIGKILL);
+    for (int i = 0; i < 100 && mounted("/tmp/fuse-p"); i++) msleep(20);
+    if (mounted("/tmp/fuse-p")) return 18;
+    return 0;
+}
+
+T(in_a_mount_namespace)
+{
+    struct mnt p;
+    CHECK(do_mount(&p, "/tmp/fuse-p", 0, NULL, false));
+    mkdir("/tmp/fuse-q", 0755);
+    int up[2], down[2];
+    CHECK_EQ(pipe(up), 0);
+    CHECK_EQ(pipe(down), 0);
+    pid_t c = fork();
+    if (c == 0) {
+        close(up[0]), close(down[1]);
+        _exit(ns_child(p.daemon, up[1], down[0]));
+    }
+    close(up[1]), close(down[0]);
+    char ch = 0;
+    CHECK_EQ(read(up[0], &ch, 1), 1);
+    /* the namespace's own mount is not seen out here */
+    CHECK(!mounted("/tmp/fuse-q"));
+    struct stat s;
+    CHECK_ERR(stat("/tmp/fuse-q/hello", &s), ENOENT);
+    CHECK_EQ(write(down[1], &ch, 1), 1);
+    int st2 = -1;
+    waitpid(c, &st2, 0);
+    CHECK_EQ(WIFEXITED(st2) ? WEXITSTATUS(st2) : 200 + WTERMSIG(st2), 0);
+    CHECK_EQ(daemon_exit(&p, 2), 100 + SIGKILL);
+    CHECK(!mounted("/tmp/fuse-p"));
+    close(up[0]), close(down[1]);
+    rmdir("/tmp/fuse-p");
+    rmdir("/tmp/fuse-q");
+    errno = 0;
+}
+
+/* Landlock: a sandboxed program reads a FUSE file system beneath a rule
+ * that lets it, is refused what the rule does not give, and may not mount
+ * or unmount. */
+static int ll_child(void *arg)
+{
+    (void)arg;
+    struct landlock_ruleset_attr a = { LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
+                                       LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG };
+    int rs = (int)sbx_ll_create(&a, sizeof a, 0);
+    if (rs < 0) return 10;
+    int fd = open("/tmp/fuse-r", O_PATH | O_CLOEXEC);
+    struct landlock_path_beneath_attr r = { LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR, fd };
+    if (fd < 0 || sbx_ll_add(rs, LANDLOCK_RULE_PATH_BENEATH, &r, 0)) return 11;
+    close(fd);
+    int dev = open("/dev/fuse", O_RDWR | O_CLOEXEC);     /* for a mount it will try */
+    if (dev < 0) return 13;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || sbx_ll_restrict(rs, 0)) return 12;
+    close(rs);
+    size_t n;
+    char *t = slurp("/tmp/fuse-r/dir/inner", &n);
+    bool ok = t && n == 6 && !memcmp(t, "inner\n", 6);
+    free(t);
+    if (!ok) return 1;                              /* reading beneath the rule */
+    DIR *d = opendir("/tmp/fuse-r");
+    if (!d) return 2;
+    closedir(d);
+    errno = 0;
+    if (open("/tmp/fuse-r/new", O_WRONLY | O_CREAT, 0644) >= 0 || errno != EACCES) return 3;
+    if (open("/tmp/fuse-r/hello", O_WRONLY) >= 0 || errno != EACCES) return 4;
+    DIR *top = opendir("/");                        /* outside the rule */
+    if (top) { closedir(top); return 5; }
+    if (errno != EACCES) return 5;
+    char o[96];
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0", dev);
+    if (mount("x", "/tmp/fuse-r/dir", "fuse", 0, o) == 0 || errno != EPERM) return 6;
+    close(dev);
+    if (umount2("/tmp/fuse-r", MNT_DETACH) == 0 || errno != EPERM) return 7;
+    return 0;
+}
+
+T(with_landlock_rules)
+{
+    struct mnt m;
+    CHECK(do_mount(&m, "/tmp/fuse-r", 0, NULL, false));
+    pid_t c = fork();
+    if (c == 0) _exit(ll_child(NULL));
+    int st2 = -1;
+    waitpid(c, &st2, 0);
+    CHECK_EQ(WIFEXITED(st2) ? WEXITSTATUS(st2) : 200 + WTERMSIG(st2), 0);
+    CHECK(mounted("/tmp/fuse-r"));                 /* the sandbox could not take it away */
+    stop(&m);
+}
+
 /* ---- serving through fusermount3, as a user (tools/fusetest.c) ---- */
 
 static int fusermount_open(const char *dir, const char *extra)
@@ -1066,6 +1183,7 @@ int main(int argc, char **argv)
         TCASE(signal_interrupts), TCASE(sigkill_ends_a_hung_wait), TCASE(a_slow_daemon_holds_up_only_its_users),
         TCASE(nosuid_nodev), TCASE(who_may_use_it), TCASE(abort_through_fusectl), TCASE(the_daemon_dies),
         TCASE(umount_tells_the_daemon), TCASE(lazy_umount_waits_for_open_files),
+        TCASE(in_a_mount_namespace), TCASE(with_landlock_rules),
     };
     return t_run("fuse", cases, (int)(sizeof cases / sizeof cases[0]));
 }

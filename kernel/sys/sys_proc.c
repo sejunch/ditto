@@ -12,6 +12,10 @@
 #include <kernel/random.h>
 #include <kernel/time.h>
 #include <kernel/slab.h>
+#include <kernel/seccomp.h>
+#include <kernel/userns.h>
+#include <kernel/nsproxy.h>
+#include <kernel/pidns.h>
 #include <arch/cpu.h>
 #include <arch/percpu.h>
 #include <lib/string.h>
@@ -71,85 +75,163 @@ int64_t sys_wait4(int pid, int *status, int options, void *rusage)
 
 /* ---- ids ---- */
 
-int64_t sys_getpid(void) { return current->tgid; }
-int64_t sys_gettid(void) { return current->tid; }
+/* pids are numbers of the caller's pid namespace (kernel/proc/pidns.c) */
+int64_t sys_getpid(void) { return task_tgid_vnr(current); }
+int64_t sys_gettid(void) { return task_pid_vnr(current); }
 
 int64_t sys_getppid(void)
 {
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
     struct task *leader = current->group->leader;
-    int r = leader && leader->parent ? leader->parent->tgid : 0;
+    /* 0 for a parent outside the caller's pid namespace (Linux) */
+    int r = leader && leader->parent ? task_tgid_vnr(leader->parent) : 0;
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
 }
 
 static struct cred *cred(void) { return &current->group->cred; }
 
-int64_t sys_getuid(void) { return cred()->uid; }
-int64_t sys_geteuid(void) { return cred()->euid; }
-int64_t sys_getgid(void) { return cred()->gid; }
-int64_t sys_getegid(void) { return cred()->egid; }
+/* Ids cross the system-call boundary in the caller's user namespace
+ * (kernel/proc/userns.c); credentials keep kernel ids. */
+static struct user_ns *uns(void) { return current_user_ns(); }
 
-/* Everyone starts as root; dropping privileges works as on Linux, but
- * nothing checks permissions yet, so it is bookkeeping only. */
+int64_t sys_getuid(void) { return from_kuid_munged(uns(), cred()->uid); }
+int64_t sys_geteuid(void) { return from_kuid_munged(uns(), cred()->euid); }
+int64_t sys_getgid(void) { return from_kgid_munged(uns(), cred()->gid); }
+int64_t sys_getegid(void) { return from_kgid_munged(uns(), cred()->egid); }
+
+#define NOID ((uint32_t)-1)
+
+/* Linux's rules: with CAP_SETUID (CAP_SETGID) in the caller's namespace
+ * any mapped id; without, only the real, effective or saved one.  The
+ * file system id follows the effective one, and capabilities follow the
+ * uids (cred_fixup_setuid). */
 int64_t sys_setresuid(uint32_t r, uint32_t e, uint32_t s)
 {
     struct cred *c = cred();
-    if (c->euid != 0) {
-        uint32_t ok[3] = { c->uid, c->euid, c->suid };
-        uint32_t want[3] = { r, e, s };
+    struct user_ns *ns = uns();
+    uint32_t want[3] = { r, e, s }, k[3];
+    for (int i = 0; i < 3; i++) {
+        k[i] = make_kuid(ns, want[i]);
+        if (want[i] != NOID && k[i] == INVALID_ID) return -EINVAL;
+    }
+    if (!ns_capable(ns, CAP_SETUID)) {
         for (int i = 0; i < 3; i++) {
-            if (want[i] == (uint32_t)-1) continue;
-            if (want[i] != ok[0] && want[i] != ok[1] && want[i] != ok[2]) return -EPERM;
+            if (want[i] == NOID) continue;
+            if (k[i] != c->uid && k[i] != c->euid && k[i] != c->suid) return -EPERM;
         }
     }
-    if (r != (uint32_t)-1) c->uid = r;
-    if (e != (uint32_t)-1) c->euid = c->fsuid = e;
-    if (s != (uint32_t)-1) c->suid = s;
+    struct cred old = *c;
+    if (r != NOID) c->uid = k[0];
+    if (e != NOID) c->euid = k[1];
+    if (s != NOID) c->suid = k[2];
+    c->fsuid = c->euid;
+    cred_fixup_setuid(&old, c);
     return 0;
 }
 
 int64_t sys_setresgid(uint32_t r, uint32_t e, uint32_t s)
 {
     struct cred *c = cred();
-    if (c->euid != 0) {
-        uint32_t ok[3] = { c->gid, c->egid, c->sgid };
-        uint32_t want[3] = { r, e, s };
+    struct user_ns *ns = uns();
+    uint32_t want[3] = { r, e, s }, k[3];
+    for (int i = 0; i < 3; i++) {
+        k[i] = make_kgid(ns, want[i]);
+        if (want[i] != NOID && k[i] == INVALID_ID) return -EINVAL;
+    }
+    if (!ns_capable(ns, CAP_SETGID)) {
         for (int i = 0; i < 3; i++) {
-            if (want[i] == (uint32_t)-1) continue;
-            if (want[i] != ok[0] && want[i] != ok[1] && want[i] != ok[2]) return -EPERM;
+            if (want[i] == NOID) continue;
+            if (k[i] != c->gid && k[i] != c->egid && k[i] != c->sgid) return -EPERM;
         }
     }
-    if (r != (uint32_t)-1) c->gid = r;
-    if (e != (uint32_t)-1) c->egid = c->fsgid = e;
-    if (s != (uint32_t)-1) c->sgid = s;
+    if (r != NOID) c->gid = k[0];
+    if (e != NOID) c->egid = k[1];
+    if (s != NOID) c->sgid = k[2];
+    c->fsgid = c->egid;
     return 0;
 }
 
 int64_t sys_setuid(uint32_t u)
 {
-    return cred()->euid == 0 ? sys_setresuid(u, u, u) : sys_setresuid((uint32_t)-1, u, (uint32_t)-1);
+    struct cred *c = cred();
+    uint32_t k = make_kuid(uns(), u);
+    if (k == INVALID_ID) return -EINVAL;
+    struct cred old = *c;
+    if (ns_capable(uns(), CAP_SETUID)) {
+        c->uid = c->suid = k;
+    } else if (k != c->uid && k != c->suid) {
+        return -EPERM;
+    }
+    c->euid = c->fsuid = k;
+    cred_fixup_setuid(&old, c);
+    return 0;
 }
 
 int64_t sys_setgid(uint32_t g)
 {
-    return cred()->euid == 0 ? sys_setresgid(g, g, g) : sys_setresgid((uint32_t)-1, g, (uint32_t)-1);
+    struct cred *c = cred();
+    uint32_t k = make_kgid(uns(), g);
+    if (k == INVALID_ID) return -EINVAL;
+    if (ns_capable(uns(), CAP_SETGID)) {
+        c->gid = c->sgid = k;
+    } else if (k != c->gid && k != c->sgid) {
+        return -EPERM;
+    }
+    c->egid = c->fsgid = k;
+    return 0;
 }
 
-int64_t sys_setreuid(uint32_t r, uint32_t e) { return sys_setresuid(r, e, (uint32_t)-1); }
-int64_t sys_setregid(uint32_t r, uint32_t e) { return sys_setresgid(r, e, (uint32_t)-1); }
+int64_t sys_setreuid(uint32_t r, uint32_t e)
+{
+    struct cred *c = cred();
+    struct user_ns *ns = uns();
+    uint32_t kr = make_kuid(ns, r), ke = make_kuid(ns, e);
+    if ((r != NOID && kr == INVALID_ID) || (e != NOID && ke == INVALID_ID)) return -EINVAL;
+    bool cap = ns_capable(ns, CAP_SETUID);
+    if (r != NOID && kr != c->uid && kr != c->euid && !cap) return -EPERM;
+    if (e != NOID && ke != c->uid && ke != c->euid && ke != c->suid && !cap) return -EPERM;
+    struct cred old = *c;
+    if (r != NOID) c->uid = kr;
+    if (e != NOID) c->euid = ke;
+    if (r != NOID || (e != NOID && ke != old.uid)) c->suid = c->euid;
+    c->fsuid = c->euid;
+    cred_fixup_setuid(&old, c);
+    return 0;
+}
+
+int64_t sys_setregid(uint32_t r, uint32_t e)
+{
+    struct cred *c = cred();
+    struct user_ns *ns = uns();
+    uint32_t kr = make_kgid(ns, r), ke = make_kgid(ns, e);
+    if ((r != NOID && kr == INVALID_ID) || (e != NOID && ke == INVALID_ID)) return -EINVAL;
+    bool cap = ns_capable(ns, CAP_SETGID);
+    if (r != NOID && kr != c->gid && kr != c->egid && !cap) return -EPERM;
+    if (e != NOID && ke != c->gid && ke != c->egid && ke != c->sgid && !cap) return -EPERM;
+    uint32_t oldgid = c->gid;
+    if (r != NOID) c->gid = kr;
+    if (e != NOID) c->egid = ke;
+    if (r != NOID || (e != NOID && ke != oldgid)) c->sgid = c->egid;
+    c->fsgid = c->egid;
+    return 0;
+}
 
 int64_t sys_getresuid(uint32_t *r, uint32_t *e, uint32_t *s)
 {
     struct cred *c = cred();
-    if (put_user(c->uid, r) || put_user(c->euid, e) || put_user(c->suid, s)) return -EFAULT;
+    struct user_ns *ns = uns();
+    if (put_user(from_kuid_munged(ns, c->uid), r) || put_user(from_kuid_munged(ns, c->euid), e) ||
+        put_user(from_kuid_munged(ns, c->suid), s)) return -EFAULT;
     return 0;
 }
 
 int64_t sys_getresgid(uint32_t *r, uint32_t *e, uint32_t *s)
 {
     struct cred *c = cred();
-    if (put_user(c->gid, r) || put_user(c->egid, e) || put_user(c->sgid, s)) return -EFAULT;
+    struct user_ns *ns = uns();
+    if (put_user(from_kgid_munged(ns, c->gid), r) || put_user(from_kgid_munged(ns, c->egid), e) ||
+        put_user(from_kgid_munged(ns, c->sgid), s)) return -EFAULT;
     return 0;
 }
 
@@ -159,37 +241,75 @@ int64_t sys_getgroups(int size, uint32_t *list)
     if (size < 0) return -EINVAL;
     if (size == 0) return c->ngroups;
     if (size < c->ngroups) return -EINVAL;
-    if (copy_to_user(list, c->groups, (size_t)c->ngroups * 4)) return -EFAULT;
+    uint32_t g[16];
+    for (int i = 0; i < c->ngroups && i < 16; i++) g[i] = from_kgid_munged(uns(), c->groups[i]);
+    if (copy_to_user(list, g, (size_t)c->ngroups * 4)) return -EFAULT;
     return c->ngroups;
 }
 
+/* setgroups needs CAP_SETGID, and in a user namespace a gid_map written
+ * while setgroups was still allowed (/proc/PID/setgroups). */
 int64_t sys_setgroups(int size, const uint32_t *list)
 {
     struct cred *c = cred();
-    if (c->euid != 0) return -EPERM;
+    struct user_ns *ns = uns();
+    if (!ns_capable(ns, CAP_SETGID) || !userns_may_setgroups(ns)) return -EPERM;
     if (size < 0 || size > 16) return -EINVAL;
     uint32_t g[16];
     if (copy_from_user(g, list, (size_t)size * 4)) return -EFAULT;
+    for (int i = 0; i < size; i++) {
+        g[i] = make_kgid(ns, g[i]);
+        if (g[i] == INVALID_ID) return -EINVAL;
+    }
     memcpy(c->groups, g, (size_t)size * 4);
     c->ngroups = size;
     return 0;
 }
 
-int64_t sys_setfsuid(uint32_t u) { uint32_t o = cred()->fsuid; if (u != (uint32_t)-1) cred()->fsuid = u; return o; }
-int64_t sys_setfsgid(uint32_t g) { uint32_t o = cred()->fsgid; if (g != (uint32_t)-1) cred()->fsgid = g; return o; }
+/* setfsuid returns the old id whether or not it changed anything. */
+int64_t sys_setfsuid(uint32_t u)
+{
+    struct cred *c = cred();
+    uint32_t o = from_kuid_munged(uns(), c->fsuid);
+    uint32_t k = make_kuid(uns(), u);
+    if (k == INVALID_ID) return o;
+    if (k == c->uid || k == c->euid || k == c->suid || k == c->fsuid || ns_capable(uns(), CAP_SETUID)) {
+        if (k != c->fsuid) {
+            struct cred old = *c;
+            c->fsuid = k;
+            cred_fixup_setfsuid(&old, c);
+        }
+    }
+    return o;
+}
+
+int64_t sys_setfsgid(uint32_t g)
+{
+    struct cred *c = cred();
+    uint32_t o = from_kgid_munged(uns(), c->fsgid);
+    uint32_t k = make_kgid(uns(), g);
+    if (k == INVALID_ID) return o;
+    if (k == c->gid || k == c->egid || k == c->sgid || k == c->fsgid || ns_capable(uns(), CAP_SETGID))
+        c->fsgid = k;
+    return o;
+}
 
 /* ---- process groups and sessions ---- */
 
 int64_t sys_setpgid(int pid, int pgid)
 {
     struct task *me = current->group->leader;
-    if (pid == 0) pid = me->tgid;
+    if (pid == 0) pid = task_tgid_vnr(me);
     if (pgid == 0) pgid = pid;
     if (pgid < 0) return -EINVAL;
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
     int r = 0;
-    struct task *t = task_by_tid(pid);
-    if (!t || !t->group || t->tgid != pid) { r = -ESRCH; goto out; }
+    struct task *t = task_by_vpid(pid);
+    if (!t || !t->group || task_tgid_vnr(t) != pid) { r = -ESRCH; goto out; }
+    /* from here on, the kernel's numbers */
+    pgid = pgid == pid ? t->tgid : pid_global_of_vnr(pgid);
+    pid = t->tgid;
+    if (pgid < 0) { r = -EPERM; goto out; }
     t = t->group->leader;
     if (t != me && t->parent != me) { r = -ESRCH; goto out; }
     if (t->group->sid != me->group->sid) { r = -EPERM; goto out; }
@@ -203,14 +323,15 @@ out:
 
 int64_t sys_getpgid(int pid)
 {
-    if (pid == 0) return current->group->pgid;
+    if (pid == 0) return pid_vnr_of_global(current->group->pgid);
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
-    int r = proc_pgid(pid);
+    int g = pid_global_of_vnr(pid);
+    int r = g < 0 ? -ESRCH : proc_pgid(g);
     spin_unlock_irqrestore(&tasklist_lock, f);
-    return r;
+    return r < 0 ? r : pid_vnr_of_global(r);
 }
 
-int64_t sys_getpgrp(void) { return current->group->pgid; }
+int64_t sys_getpgrp(void) { return pid_vnr_of_global(current->group->pgid); }
 
 int64_t sys_setsid(void)
 {
@@ -222,7 +343,7 @@ int64_t sys_setsid(void)
     else {
         g->sid = g->pgid = pid;
         g->tty = NULL;
-        r = pid;
+        r = task_tgid_vnr(current);
     }
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
@@ -230,10 +351,10 @@ int64_t sys_setsid(void)
 
 int64_t sys_getsid(int pid)
 {
-    if (pid == 0) return current->group->sid;
+    if (pid == 0) return pid_vnr_of_global(current->group->sid);
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
-    struct task *t = task_by_tid(pid);
-    int r = t && t->group ? t->group->sid : -ESRCH;
+    struct task *t = task_by_vpid(pid);
+    int r = t && t->group ? pid_vnr_of_global(t->group->sid) : -ESRCH;
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
 }
@@ -245,8 +366,17 @@ static void user_siginfo(struct ksiginfo *info, int sig, int code)
     memset(info, 0, sizeof *info);
     info->si_signo = sig;
     info->si_code = code;
-    info->kill.pid = current->tgid;
-    info->kill.uid = current->group->cred.uid;
+    info->kill.pid = task_tgid_vnr(current);
+    info->kill.uid = from_kuid_munged(current_user_ns(), current->group->cred.uid);
+}
+
+/* The sender as the receiver's namespaces name it (Linux translates
+ * si_pid and si_uid for the target). */
+static void siginfo_for(struct ksiginfo *info, struct task *t)
+{
+    info->kill.pid = task_tgid_nr_ns(current, task_pidns(t));
+    struct user_ns *uns = t->group && t->group->cred.user_ns ? t->group->cred.user_ns : &init_user_ns;
+    info->kill.uid = from_kuid_munged(uns, current->group->cred.uid);
 }
 
 struct kill_all { int sig, sent, self; const struct ksiginfo *info; };
@@ -256,6 +386,9 @@ static void kill_one(struct task *t, void *arg)
     struct kill_all *k = arg;
     if (!t->group || !task_is_leader(t) || t->tgid == 1 || t->tgid == k->self) return;
     if (t->state == TASK_ZOMBIE || t->state == TASK_DEAD) return;
+    /* only what the caller's pid namespace sees, and not its init */
+    struct pid_ns *ns = task_pidns(current);
+    if (ns != &init_pid_ns && (!task_pid_nr_ns(t, ns) || ns->reaper == t)) return;
     if (!may_signal(t, k->sig)) return;
     if (k->sig == 0 || send_signal_group(t, k->sig, k->info) == 0) k->sent++;
 }
@@ -267,8 +400,9 @@ int64_t sys_kill(int pid, int sig)
     user_siginfo(&info, sig, SI_USER);
     if (pid > 0) {
         uint64_t f = spin_lock_irqsave(&tasklist_lock);
-        struct task *t = task_by_tid(pid);
+        struct task *t = task_by_vpid(pid);
         int r;
+        if (t) siginfo_for(&info, t);
         if (!t || !t->group || t->state == TASK_DEAD) r = -ESRCH;
         else if (!may_signal(t, sig)) r = -EPERM;
         else if (sig == 0) r = 0;
@@ -281,7 +415,8 @@ int64_t sys_kill(int pid, int sig)
         for_each_task(kill_one, &k);
         return k.sent ? 0 : -ESRCH;
     }
-    int pgid = pid == 0 ? current->group->pgid : -pid;
+    int pgid = pid == 0 ? current->group->pgid : pid_global_of_vnr(-pid);
+    if (pgid < 0) return -ESRCH;
     if (sig == 0) return pgrp_exists_in_session(pgid, 0) ? 0 : -ESRCH;
     return kill_pgrp(pgid, sig, &info);
 }
@@ -292,7 +427,8 @@ static int queueinfo_from_user(int target, int sig, const struct ksiginfo *uinfo
 {
     if (sig < 0 || sig > NSIG) return -EINVAL;
     if (copy_from_user(info, uinfo, sizeof *info)) return -EFAULT;
-    if ((info->si_code >= 0 || info->si_code == SI_TKILL) && target != current->tgid) return -EPERM;
+    if ((info->si_code >= 0 || info->si_code == SI_TKILL) && target != task_tgid_vnr(current)) return -EPERM;
+
     info->si_signo = sig;
     return 0;
 }
@@ -303,7 +439,7 @@ int64_t sys_rt_sigqueueinfo(int tgid, int sig, const struct ksiginfo *uinfo)
     int r = queueinfo_from_user(tgid, sig, uinfo, &info);
     if (r) return r;
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
-    struct task *t = task_by_tid(tgid);
+    struct task *t = task_by_vpid(tgid);
     if (!t || !t->group || t->state == TASK_DEAD) r = -ESRCH;
     else if (!may_signal(t, sig)) r = -EPERM;
     else r = sig ? send_signal_group(t, sig, &info) : 0;
@@ -318,18 +454,17 @@ int64_t sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const struct ksiginfo 
     int r = queueinfo_from_user(tgid, sig, uinfo, &info);
     if (r) return r;
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
-    struct task *t = task_by_tid(tid);
-    if (!t || !t->group || t->state == TASK_DEAD || t->tgid != tgid) r = -ESRCH;
+    struct task *t = task_by_vpid(tid);
+    if (!t || !t->group || t->state == TASK_DEAD || task_tgid_vnr(t) != tgid) r = -ESRCH;
     else if (!may_signal(t, sig)) r = -EPERM;
     else r = sig ? send_signal_task(t, sig, &info) : 0;
+
     spin_unlock_irqrestore(&tasklist_lock, f);
     return r;
 }
 
 /* ---- capabilities ----
- * Ditto has users but no fine-grained privileges: root holds every
- * capability and other users none, which is what programs that ask
- * (ping, systemd tools, scripting languages' os modules) expect to see. */
+ * Linux's capability sets (kernel/proc/userns.c keeps the rules). */
 
 #define CAP_V1 0x19980330
 #define CAP_V2 0x20071026
@@ -337,49 +472,65 @@ int64_t sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const struct ksiginfo 
 struct cap_header { uint32_t version; int32_t pid; };
 struct cap_data { uint32_t effective, permitted, inheritable; };
 
+static int cap_words(struct cap_header *uhdr, struct cap_header *h)
+{
+    if (copy_from_user(h, uhdr, sizeof *h)) return -EFAULT;
+    if (h->version == CAP_V1) return 1;
+    if (h->version == CAP_V2 || h->version == CAP_V3) return 2;
+    h->version = CAP_V3;
+    return copy_to_user(uhdr, h, sizeof *h) ? -EFAULT : -EINVAL;
+}
+
 int64_t sys_capget(struct cap_header *uhdr, struct cap_data *udata)
 {
     struct cap_header h;
-    if (copy_from_user(&h, uhdr, sizeof h)) return -EFAULT;
-    int words = h.version == CAP_V1 ? 1 : h.version == CAP_V2 || h.version == CAP_V3 ? 2 : 0;
-    if (!words) {
-        h.version = CAP_V3;
-        return copy_to_user(uhdr, &h, sizeof h) ? -EFAULT : -EINVAL;
-    }
+    int words = cap_words(uhdr, &h);
+    if (words < 0) return words;
     if (h.pid < 0) return -EINVAL;
-    uint32_t uid = current->group->cred.euid;
-    if (h.pid && h.pid != current->tgid) {
+    struct cred c = current->group->cred;
+    if (h.pid && h.pid != sys_getpid()) {
         uint64_t f = spin_lock_irqsave(&tasklist_lock);
-        struct task *t = task_by_tid(h.pid);
+        struct task *t = task_by_vpid(h.pid);
         bool found = t && t->group && t->state != TASK_DEAD;
-        if (found) uid = t->group->cred.euid;
+        if (found) c = t->group->cred;
         spin_unlock_irqrestore(&tasklist_lock, f);
         if (!found) return -ESRCH;
     }
     if (!udata) return 0;
-    struct cap_data d[2];
-    memset(d, 0, sizeof d);
-    if (uid == 0) {
-        d[0].effective = d[0].permitted = 0xffffffff;
-        d[1].effective = d[1].permitted = 0x1ff;      /* capabilities 32..40 */
-    }
+    struct cap_data d[2] = {
+        { (uint32_t)c.cap_effective, (uint32_t)c.cap_permitted, (uint32_t)c.cap_inheritable },
+        { (uint32_t)(c.cap_effective >> 32), (uint32_t)(c.cap_permitted >> 32), (uint32_t)(c.cap_inheritable >> 32) },
+    };
     return copy_to_user(udata, d, (size_t)words * sizeof d[0]) ? -EFAULT : 0;
 }
 
+/* Linux's cap_capset: the new permitted set within the old one, effective
+ * within the new permitted, inheritable within the old inheritable and
+ * permitted (bounding set with CAP_SETPCAP).  Only one's own. */
 int64_t sys_capset(struct cap_header *uhdr, const struct cap_data *udata)
 {
     struct cap_header h;
-    if (copy_from_user(&h, uhdr, sizeof h)) return -EFAULT;
-    if (h.version != CAP_V1 && h.version != CAP_V2 && h.version != CAP_V3) {
-        h.version = CAP_V3;
-        return copy_to_user(uhdr, &h, sizeof h) ? -EFAULT : -EINVAL;
-    }
-    if (h.pid && h.pid != current->tgid) return -EPERM;
+    int words = cap_words(uhdr, &h);
+    if (words < 0) return words;
+    if (h.pid && h.pid != sys_getpid()) return -EPERM;
     struct cap_data d[2];
-    if (copy_from_user(d, udata, (h.version == CAP_V1 ? 1 : 2) * sizeof d[0])) return -EFAULT;
-    /* Dropping capabilities is allowed (and changes nothing here);
-     * gaining them needs root. */
-    if (current->group->cred.euid != 0 && (d[0].effective | d[0].permitted)) return -EPERM;
+    memset(d, 0, sizeof d);
+    if (copy_from_user(d, udata, (size_t)words * sizeof d[0])) return -EFAULT;
+    uint64_t eff = d[0].effective | (uint64_t)d[1].effective << 32;
+    uint64_t prm = d[0].permitted | (uint64_t)d[1].permitted << 32;
+    uint64_t inh = d[0].inheritable | (uint64_t)d[1].inheritable << 32;
+    eff &= CAP_FULL_SET;
+    prm &= CAP_FULL_SET;
+    inh &= CAP_FULL_SET;
+    struct cred *c = cred();
+    if ((inh & ~(c->cap_inheritable | c->cap_permitted)) && !ns_capable(uns(), CAP_SETPCAP)) return -EPERM;
+    if (inh & ~(c->cap_inheritable | c->cap_bset)) return -EPERM;
+    if (prm & ~c->cap_permitted) return -EPERM;
+    if (eff & ~prm) return -EPERM;
+    c->cap_effective = eff;
+    c->cap_permitted = prm;
+    c->cap_inheritable = inh;
+    c->cap_ambient &= prm & inh;
     return 0;
 }
 
@@ -399,9 +550,10 @@ int64_t sys_tgkill(int tgid, int tid, int sig)
     struct ksiginfo info;
     user_siginfo(&info, sig, SI_TKILL);
     uint64_t f = spin_lock_irqsave(&tasklist_lock);
-    struct task *t = task_by_tid(tid);
+    struct task *t = task_by_vpid(tid);
     int r;
-    if (!t || !t->group || t->state == TASK_DEAD || (tgid > 0 && t->tgid != tgid)) r = -ESRCH;
+    if (t) siginfo_for(&info, t);
+    if (!t || !t->group || t->state == TASK_DEAD || (tgid > 0 && task_tgid_vnr(t) != tgid)) r = -ESRCH;
     else if (!may_signal(t, sig)) r = -EPERM;
     else r = sig ? send_signal_task(t, sig, &info) : 0;
     spin_unlock_irqrestore(&tasklist_lock, f);
@@ -565,13 +717,13 @@ int64_t sys_sigaltstack(const struct stack_k *uss, struct stack_k *uoss)
 int64_t sys_prlimit64(int pid, int res, const struct rlimit64 *unew, struct rlimit64 *uold)
 {
     if (res < 0 || res >= RLIM_NLIMITS) return -EINVAL;
-    if (pid != 0 && pid != current->tgid) return -EPERM;     /* only our own, for now */
+    if (pid != 0 && pid != task_tgid_vnr(current)) return -EPERM;     /* only our own, for now */
     struct tgroup *g = current->group;
     struct rlimit64 nw;
     if (unew) {
         if (copy_from_user(&nw, unew, sizeof nw)) return -EFAULT;
         if (nw.cur > nw.max) return -EINVAL;
-        if (nw.max > g->rlim[res].max && g->cred.euid != 0) return -EPERM;
+        if (nw.max > g->rlim[res].max && !capable_cap(CAP_SYS_RESOURCE)) return -EPERM;
         if (res == RLIMIT_NOFILE && nw.max > FD_MAX) return -EPERM;
     }
     struct rlimit64 old = g->rlim[res];
@@ -675,7 +827,7 @@ int64_t sys_arch_prctl(int code, uint64_t addr)
 int64_t sys_set_tid_address(uint64_t tidptr)
 {
     current->clear_child_tid = tidptr;
-    return current->tid;
+    return task_pid_vnr(current);
 }
 
 int64_t sys_set_robust_list(uint64_t head, uint64_t len)
@@ -698,10 +850,11 @@ int64_t sys_get_robust_list(int tid, uint64_t *head_out, uint64_t *len_out)
         head = current->robust_list;
     } else {
         uint64_t f = spin_lock_irqsave(&tasklist_lock);
-        struct task *t = task_by_tid(tid);
+        struct task *t = task_by_vpid(tid);
+
         if (!t) { spin_unlock_irqrestore(&tasklist_lock, f); return -ESRCH; }
         bool same_group = t->group && t->group == current->group;
-        if (!same_group && current->group->cred.euid != 0) {
+        if (!same_group && !capable_cap(CAP_SYS_PTRACE)) {
             spin_unlock_irqrestore(&tasklist_lock, f);
             return -EPERM;
         }
@@ -718,10 +871,79 @@ int64_t sys_get_robust_list(int tid, uint64_t *head_out, uint64_t *len_out)
 #define PR_GET_PDEATHSIG 2
 #define PR_GET_DUMPABLE 3
 #define PR_SET_DUMPABLE 4
+#define PR_GET_KEEPCAPS 7
+#define PR_SET_KEEPCAPS 8
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
+#define PR_GET_SECCOMP 21
+#define PR_SET_SECCOMP 22
+#define PR_CAPBSET_READ 23
+#define PR_CAPBSET_DROP 24
+#define PR_GET_SECUREBITS 27
+#define PR_SET_SECUREBITS 28
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
 #define PR_SET_NO_NEW_PRIVS 38
 #define PR_GET_NO_NEW_PRIVS 39
+#define PR_CAP_AMBIENT 47
+#define PR_CAP_AMBIENT_IS_SET 1
+#define PR_CAP_AMBIENT_RAISE 2
+#define PR_CAP_AMBIENT_LOWER 3
+#define PR_CAP_AMBIENT_CLEAR_ALL 4
+
+/* The lock bits guard the bits below them (Linux's SECURE_ALL_LOCKS). */
+#define SECURE_ALL_LOCKS (SECBIT_NOROOT_LOCKED | SECBIT_NO_SETUID_FIXUP_LOCKED | \
+                          SECBIT_KEEP_CAPS_LOCKED | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED)
+#define SECURE_ALL_BITS (SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE)
+
+static int64_t prctl_caps(int op, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    struct cred *c = cred();
+    switch (op) {
+    case PR_GET_KEEPCAPS: return (c->securebits & SECBIT_KEEP_CAPS) != 0;
+    case PR_SET_KEEPCAPS:
+        if (a2 > 1 || a3 || a4 || a5) return -EINVAL;
+        if (c->securebits & SECBIT_KEEP_CAPS_LOCKED) return -EPERM;
+        if (a2) c->securebits |= SECBIT_KEEP_CAPS;
+        else c->securebits &= ~SECBIT_KEEP_CAPS;
+        return 0;
+    case PR_CAPBSET_READ:
+        if (a2 > CAP_LAST_CAP) return -EINVAL;
+        return (c->cap_bset >> a2) & 1;
+    case PR_CAPBSET_DROP:
+        if (!ns_capable(uns(), CAP_SETPCAP)) return -EPERM;
+        if (a2 > CAP_LAST_CAP) return -EINVAL;
+        c->cap_bset &= ~CAP_BIT(a2);
+        return 0;
+    case PR_GET_SECUREBITS: return c->securebits;
+    case PR_SET_SECUREBITS: {
+        uint32_t old = c->securebits;
+        if ((((old & SECURE_ALL_LOCKS) >> 1) & (old ^ a2)) || (old & SECURE_ALL_LOCKS & ~a2) ||
+            (a2 & ~(uint64_t)(SECURE_ALL_LOCKS | SECURE_ALL_BITS)) || !ns_capable(uns(), CAP_SETPCAP))
+            return -EPERM;
+        c->securebits = (uint32_t)a2;
+        return 0;
+    }
+    case PR_CAP_AMBIENT:
+        if (a2 == PR_CAP_AMBIENT_CLEAR_ALL) {
+            if (a3 || a4 || a5) return -EINVAL;
+            c->cap_ambient = 0;
+            return 0;
+        }
+        if (a3 > CAP_LAST_CAP || a4 || a5) return -EINVAL;
+        if (a2 == PR_CAP_AMBIENT_IS_SET) return (c->cap_ambient >> a3) & 1;
+        if (a2 == PR_CAP_AMBIENT_LOWER) { c->cap_ambient &= ~CAP_BIT(a3); return 0; }
+        if (a2 == PR_CAP_AMBIENT_RAISE) {
+            if (!(c->cap_permitted & CAP_BIT(a3)) || !(c->cap_inheritable & CAP_BIT(a3)) ||
+                (c->securebits & SECBIT_NO_CAP_AMBIENT_RAISE))
+                return -EPERM;
+            c->cap_ambient |= CAP_BIT(a3);
+            return 0;
+        }
+        return -EINVAL;
+    }
+    return -EINVAL;
+}
 
 int64_t sys_prctl(int op, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -748,10 +970,28 @@ int64_t sys_prctl(int op, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
         t->pdeath_signal = (int)a2;
         return 0;
     case PR_GET_PDEATHSIG: return put_user(t->pdeath_signal, (int *)a2) ? -EFAULT : 0;
-    case PR_GET_DUMPABLE: return 1;
-    case PR_SET_DUMPABLE: return a2 <= 1 ? 0 : -EINVAL;
-    case PR_SET_NO_NEW_PRIVS: return a2 == 1 ? 0 : -EINVAL;
-    case PR_GET_NO_NEW_PRIVS: return 1;
+    case PR_GET_DUMPABLE: return !t->group->undumpable;
+    case PR_SET_DUMPABLE:
+        if (a2 > 1) return -EINVAL;
+        t->group->undumpable = a2 == 0;
+        return 0;
+    /* no_new_privs is for good: execve never gives what the thread lacks. */
+    case PR_SET_NO_NEW_PRIVS:
+        if (a2 != 1 || a3 || a4 || a5) return -EINVAL;
+        t->no_new_privs = true;
+        return 0;
+    case PR_GET_NO_NEW_PRIVS:
+        if (a2 || a3 || a4 || a5) return -EINVAL;
+        return t->no_new_privs;
+    case PR_GET_SECCOMP: return seccomp_prctl_get();
+    case PR_SET_SECCOMP: return seccomp_prctl_set(a2, a3);
+    case PR_SET_CHILD_SUBREAPER:
+        t->group->subreaper = a2 != 0;
+        return 0;
+    case PR_GET_CHILD_SUBREAPER: return put_user((int)t->group->subreaper, (int *)a2) ? -EFAULT : 0;
+    case PR_GET_KEEPCAPS: case PR_SET_KEEPCAPS: case PR_CAPBSET_READ: case PR_CAPBSET_DROP:
+    case PR_GET_SECUREBITS: case PR_SET_SECUREBITS: case PR_CAP_AMBIENT:
+        return prctl_caps(op, a2, a3, a4, a5);
     default: return -EINVAL;
     }
 }
@@ -767,7 +1007,7 @@ int64_t sys_sched_yield(void)
 int64_t sys_sched_getaffinity(int pid, uint64_t len, uint64_t *umask)
 {
     if (len < 8 || (len & 7)) return -EINVAL;
-    struct task *t = pid ? get_task_by_tid(pid) : get_task(current);
+    struct task *t = pid ? get_task_by_vpid(pid) : get_task(current);
     if (!t) return -ESRCH;
     uint64_t mask = sched_get_affinity(t);
     put_task(t);
@@ -783,7 +1023,7 @@ int64_t sys_sched_setaffinity(int pid, uint64_t len, const uint64_t *umask)
     if (copy_from_user(&mask, umask, len < 8 ? len : 8)) return -EFAULT;
     uint64_t all = cpu_count >= 64 ? ~0ULL : (1ULL << cpu_count) - 1;
     if (!(mask & all)) return -EINVAL;
-    struct task *t = pid ? get_task_by_tid(pid) : get_task(current);
+    struct task *t = pid ? get_task_by_vpid(pid) : get_task(current);
     if (!t) return -ESRCH;
     sched_set_affinity(t, mask);
     put_task(t);
@@ -822,8 +1062,7 @@ int64_t sys_getcpu(uint32_t *cpu, uint32_t *node, void *unused)
 
 /* ---- the system ---- */
 
-static char hostname[UTS_LEN + 1] = "ditto";
-static char domainname[UTS_LEN + 1] = "(none)";
+/* The names belong to the caller's UTS namespace (nsproxy.c). */
 static spinlock_t uts_lock = SPINLOCK_INIT("uts");
 
 static void uts_copy(char *out, const char *src)
@@ -840,17 +1079,18 @@ static void uts_store(char *dst, const char *k)
     spin_unlock_irqrestore(&uts_lock, f);
 }
 
-void uts_get_hostname(char out[UTS_LEN + 1]) { uts_copy(out, hostname); }
-void uts_get_domainname(char out[UTS_LEN + 1]) { uts_copy(out, domainname); }
+void uts_get_hostname(char out[UTS_LEN + 1]) { uts_copy(out, current_uts_ns()->hostname); }
+void uts_get_domainname(char out[UTS_LEN + 1]) { uts_copy(out, current_uts_ns()->domainname); }
 
 int uts_set_name(bool domain, const char *k, size_t len)
 {
-    if (cred()->euid != 0) return -EPERM;
+    if (!ns_capable(current_uts_user_ns(), CAP_SYS_ADMIN)) return -EPERM;
     if (len > UTS_LEN) return -EINVAL;
     char tmp[UTS_LEN + 1];
     memcpy(tmp, k, len);
     tmp[len] = 0;
-    uts_store(domain ? domainname : hostname, tmp);
+    struct uts_ns *u = current_uts_ns();
+    uts_store(domain ? u->domainname : u->hostname, tmp);
     return 0;
 }
 
@@ -873,7 +1113,7 @@ int64_t sys_uname(struct utsname_k *ubuf)
 
 static int64_t set_name(bool domain, const char *usrc, int len)
 {
-    if (current->group->cred.euid != 0) return -EPERM;
+    if (!ns_capable(current_uts_user_ns(), CAP_SYS_ADMIN)) return -EPERM;
     if (len < 0 || len > UTS_LEN) return -EINVAL;
     char k[UTS_LEN + 1];
     if (copy_from_user(k, usrc, (size_t)len)) return -EFAULT;
@@ -940,7 +1180,7 @@ int64_t sys_personality(uint32_t p) { return 0; }   /* PER_LINUX, the only one *
 
 int64_t sys_reboot(int magic1, int magic2, uint32_t cmd, void *arg)
 {
-    if (cred()->euid != 0) return -EPERM;
+    if (!capable_cap(CAP_SYS_BOOT)) return -EPERM;
     if (magic1 != (int)0xfee1dead) return -EINVAL;
     /* Ditto writes the disks out before the power goes, whoever forgot to. */
     if (cmd == 0x01234567 || cmd == 0x4321FEDC || cmd == 0xCDEF0123) {
@@ -968,7 +1208,7 @@ int64_t sys_syslog(int type, char *ubuf, int len)
     case 0: case 1: case 6: case 7: case 8: return 0;   /* open, close, console level */
     case 9: return 0;                                   /* SIZE_UNREAD */
     case 10: return LOG_BUF_SIZE;                       /* SIZE_BUFFER */
-    case 5: return cred()->euid == 0 ? 0 : -EPERM;      /* CLEAR: kept, as on a read-only ring */
+    case 5: return capable_cap(CAP_SYSLOG) ? 0 : -EPERM;      /* CLEAR: kept, as on a read-only ring */
     case 2: case 3: case 4: {
         if (len < 0) return -EINVAL;
         if (len == 0) return 0;

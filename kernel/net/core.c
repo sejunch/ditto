@@ -14,6 +14,7 @@
  */
 #include <kernel/errno.h>
 #include <kernel/net.h>
+#include <kernel/nsproxy.h>
 #include <kernel/printk.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
@@ -254,11 +255,95 @@ static struct netif lo = {
     .ops = &lo_ops,
 };
 
+/* ---- network namespaces (see net.h) ---- */
+
+struct netif *netns_lo(struct net_ns *ns) { return ns ? ns->lo : NULL; }
+
+bool netns_addr_local(struct net_ns *ns, uint32_t addr)
+{
+    if (!ns) return ip_is_local(addr);
+    struct netif *l = ns->lo;
+    return (addr >> 24) == 127 && l->addr && (l->flags & IFF_UP);
+}
+
+struct netif *netif_by_name_ns(struct net_ns *ns, const char *name)
+{
+    if (!ns) return netif_by_name(name);
+    return !strcmp(name, "lo") ? ns->lo : NULL;
+}
+
+struct netif *netif_by_index_ns(struct net_ns *ns, int index)
+{
+    if (!ns) return netif_by_index(index);
+    return index == 1 ? ns->lo : NULL;
+}
+
+int netns_net_init(struct net_ns *ns)
+{
+    struct netif *l = kzalloc(sizeof *l);
+    if (!l) return -ENOMEM;
+    strlcpy(l->name, "lo", sizeof l->name);
+    l->index = 1;
+    l->flags = IFF_LOOPBACK;            /* down, no address, as Linux makes it */
+    l->mtu = 65536;
+    l->ops = &lo_ops;
+    l->netns = ns;
+    deck_node_init(&l->node);
+    ns->lo = l;
+    return 0;
+}
+
+/* Namespaces whose last reference went: netd frees them between packets,
+ * after dropping whatever of theirs is still queued (net_rx). */
+static spinlock_t dead_lock = SPINLOCK_INIT("netns dead");
+static struct net_ns *dead[64];
+static int ndead;
+static struct wait_queue netd_wq;
+
+void netns_net_free(struct net_ns *ns)
+{
+    uint64_t f = spin_lock_irqsave(&dead_lock);
+    if (ndead < (int)(sizeof dead / sizeof dead[0])) {
+        dead[ndead++] = ns;
+    }
+    spin_unlock_irqrestore(&dead_lock, f);
+    /* (more than that at once: kept, a loopback's worth of memory each) */
+    wake_up(&netd_wq);
+}
+
 /* ---- the receive queue and netd ---- */
 
 static spinlock_t rxq_lock = SPINLOCK_INIT("net rx");
 static struct deck rxq = DECK_INIT(rxq);
 static struct wait_queue netd_wq = WAIT_QUEUE_INIT(netd_wq);
+
+/* netd, between packets: free the namespaces that went, and any packet
+ * still queued on their loopbacks. */
+static void reap_dead_netns(void)
+{
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&dead_lock);
+        struct net_ns *ns = ndead ? dead[--ndead] : NULL;
+        spin_unlock_irqrestore(&dead_lock, f);
+        if (!ns) return;
+        struct deck gone = DECK_INIT(gone);
+        f = spin_lock_irqsave(&rxq_lock);
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &rxq) {
+            struct netbuf *nb = nb_of(pos);
+            if (nb->dev == ns->lo) {
+                deck_remove(&rxq, pos);
+                deck_push_back(&gone, pos);
+            }
+        }
+        spin_unlock_irqrestore(&rxq_lock, f);
+        struct netbuf *nb;
+        while ((nb = nb_of(deck_pop_front(&gone)))) nb_free(nb);
+        kfree(ns->lo);
+        kfree(ns);
+    }
+}
+
 static volatile bool timers_due;
 #define RXQ_MAX 512
 
@@ -314,6 +399,7 @@ static void netd(void *arg)
     uint64_t next_timer = net_now_ms() + TIMER_PERIOD_MS;
     bool armed = true;
     for (;;) {
+        reap_dead_netns();
         struct netbuf *nb;
         int batch = 0;
         while (batch < 64 && (nb = rx_take())) {
@@ -335,7 +421,7 @@ static void netd(void *arg)
         if (batch == 64) continue;
         /* Sleep until a frame comes, or the next timer if one is armed. */
         prepare_to_wait(&netd_wq, TASK_SLEEPING);
-        if (deck_empty(&rxq) && !timers_due) {
+        if (deck_empty(&rxq) && !timers_due && !__atomic_load_n(&ndead, __ATOMIC_RELAXED)) {
             if (armed) {
                 uint64_t ms = next_timer > net_now_ms() ? next_timer - net_now_ms() : 0;
                 if (ms) schedule_timeout(ms_to_ticks(ms));
@@ -400,14 +486,17 @@ void netif_describe(struct sbuf *s)
 {
     sb_printf(s, "Inter-|   Receive                                                |  Transmit\n"
                  " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
+    struct net_ns *ns = net_current();          /* the reader's network */
     mutex_lock(&net_lock);
-    netif_foreach(dev_line, s);
+    if (ns) dev_line(ns->lo, s);
+    else netif_foreach(dev_line, s);
     mutex_unlock(&net_lock);
 }
 
 void route_describe(struct sbuf *s)
 {
     sb_printf(s, "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+    if (net_current()) return;                  /* a namespace of its own: no such routes */
     mutex_lock(&net_lock);
     for (int i = 0; i < NR_ROUTES; i++) {
         struct route *r = &routes[i];

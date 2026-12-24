@@ -27,6 +27,11 @@
 #include <kernel/rr.h>
 #include <kernel/ptrace.h>
 #include <kernel/sched.h>
+#include <kernel/seccomp.h>
+#include <kernel/landlock.h>
+#include <kernel/nsproxy.h>
+#include <kernel/pidns.h>
+
 #include <kernel/wait.h>
 #include <kernel/errno.h>
 #include <kernel/printk.h>
@@ -128,6 +133,8 @@ void put_task(struct task *t)
     if (!t || __atomic_sub_fetch(&t->usage, 1, __ATOMIC_ACQ_REL) > 0) return;
     if (t->kstack) vfree(t->kstack);
     if (t->fpu) kfree(t->fpu);
+    seccomp_release(t);
+    if (t->landlock) landlock_exit(t);     /* a clone that failed: exit let go of it otherwise */
     kfree(t);
 }
 
@@ -232,6 +239,7 @@ void task_free(struct task *t)
 {
     hash_del(t);
     process_free(t);
+    ns_exit(t);
     if (t->tid > 0) free_pid(t->tid);
     put_task(t);
 }
@@ -912,6 +920,8 @@ void task_swap_tids(struct task *a, struct task *b)
     int tid = a->tid;
     a->tid = b->tid;
     b->tid = tid;
+    pidns_swap(a, b);
     hash_add(a);
     hash_add(b);
 }
+

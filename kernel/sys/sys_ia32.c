@@ -20,6 +20,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/seccomp.h>
 #include <kernel/net.h>
 #include <kernel/printk.h>
 #include <kernel/time.h>
@@ -1346,6 +1347,7 @@ static const uint16_t same[NR_IA32] = {
     [410] = P(timerfd_gettime), [411] = P(timerfd_settime), [412] = P(utimensat),
     [414] = P(ppoll), [422] = P(futex), [423] = P(sched_rr_get_interval),
     /* from 424 on the numbers are the same as x86-64's */
+    [217] = P(pivot_root), [310] = P(unshare), [346] = P(setns), [354] = P(seccomp),
     [435] = P(clone3), [436] = P(close_range), [439] = P(faccessat2), [441] = P(epoll_pwait2),
     [452] = P(fchmodat2),
 };
@@ -1520,7 +1522,16 @@ void ia32_syscall(struct trap_frame *f)
     sti();
     uint64_t a[6] = { (uint32_t)f->rbx, (uint32_t)f->rcx, (uint32_t)f->rdx,
                       (uint32_t)f->rsi, (uint32_t)f->rdi, (uint32_t)f->rbp };
-    int64_t r = call32(f, nr, a);
+    int64_t r;
+    /* seccomp sees i386 calls by their own numbers (AUDIT_ARCH_I386). */
+    if (t->seccomp_mode && seccomp_syscall_enter(f, nr, a, true, &r)) {
+        f->rax = (uint64_t)r;
+        cli();
+        trap_exit_to_user(f);
+        return;
+    }
+    r = call32(f, nr, a);
+
     /* The whole value, so the restart codes are seen (the program sees
      * eax); the sigreturns leave eax as the interrupted code had it. */
     if (nr != 119 && nr != 173) f->rax = (uint64_t)r;

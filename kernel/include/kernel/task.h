@@ -115,6 +115,18 @@ struct task {
 
     struct completion *vfork_done;  /* parent waits on this after vfork */
 
+    /* -- sandboxing (kernel/proc/seccomp.c) -- */
+    int seccomp_mode;               /* SECCOMP_MODE_* */
+    struct seccomp_filter *seccomp_filter;  /* newest filter of the chain (counted) */
+    bool no_new_privs;              /* prctl(PR_SET_NO_NEW_PRIVS): execve never gains privileges */
+    struct landlock_domain *landlock;   /* Landlock layers (kernel/proc/landlock.c, counted); NULL: none */
+
+    /* -- namespaces (kernel/proc/nsproxy.c, pidns.c) -- */
+    struct nsproxy *nsproxy;        /* NULL: the first of each */
+    struct pid_ns *pid_ns;          /* where its pid lives; NULL: the first */
+    int pid_nrs[32];                /* its number in the namespace at level i + 1 */
+
+
     /* -- system calls -- */
     struct restart_block {
         int64_t (*fn)(struct restart_block *r);

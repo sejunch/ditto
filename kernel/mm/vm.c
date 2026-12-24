@@ -443,7 +443,16 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
         a = v->end;
     }
     prot &= PROT_READ | PROT_WRITE | PROT_EXEC;
+    /* A file from a noexec mount never becomes executable. */
+    if (prot & PROT_EXEC) {
+        for (uint64_t a = addr; a < end;) {
+            struct vma *v = vma_find(mm, a);
+            if (v->flags & VM_NOEXEC) return -EACCES;
+            a = v->end;
+        }
+    }
     /* A shared file mapping may only become writable if the file is. */
+
     if (prot & PROT_WRITE) {
         for (uint64_t a = addr; a < end;) {
             struct vma *v = vma_find(mm, a);

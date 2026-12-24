@@ -309,6 +309,10 @@ static int show_ostype(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "
 static int show_osrelease(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%s\n", UTS_RELEASE); return 0; }
 static int show_kversion(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%s\n", UTS_VERSION); return 0; }
 static int show_pid_max(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%d\n", PID_MAX); return 0; }
+/* the ids an unmapped one shows as in a user namespace (bubblewrap reads them) */
+static int show_overflow_id(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "65534\n"); return 0; }
+/* /proc/sys/user: Linux's limits on namespaces per user, read-only here */
+static int show_ns_limit(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "%d\n", 63675); return 0; }
 static int show_entropy(struct pctx *c, struct sbuf *s) { (void)c; sb_printf(s, "256\n"); return 0; }
 
 /* /proc/sys/fs/inotify: the limits (sys_inotify.c), read-only here. */
@@ -510,6 +514,7 @@ enum {
     D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
     D_SYS_FS, D_INOTIFY, E_IN_EVENTS, E_IN_WATCHES, E_IN_INSTANCES,
     E_DITTO_POWER_BUTTON, E_DITTO_STRACE, E_DITTO_FB_MODES,
+    E_OVERFLOWUID, E_OVERFLOWGID, D_SYS_USER, E_MAX_USERNS, E_MAX_MNTNS, E_MAX_PIDNS, E_MAX_NETNS,
     N_FIXED
 };
 
@@ -562,5 +567,12 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_DITTO_POWER_BUTTON] = { "power_button", D_DITTO, FK_FILE, 0644, show_power_button, write_power_button, NULL },
     [E_DITTO_STRACE] = { "strace", D_DITTO, FK_FILE, 0644, show_strace, write_strace, NULL },
     [E_DITTO_FB_MODES] = { "fb_modes", D_DITTO, FK_FILE, 0444, show_fb_modes, NULL, NULL },
+    [E_OVERFLOWUID] = { "overflowuid", D_SYS_KERNEL, FK_FILE, 0444, show_overflow_id, NULL, NULL },
+    [E_OVERFLOWGID] = { "overflowgid", D_SYS_KERNEL, FK_FILE, 0444, show_overflow_id, NULL, NULL },
+    [D_SYS_USER] = { "user", D_SYS, FK_DIR, 0555, NULL, NULL, NULL },
+    [E_MAX_USERNS] = { "max_user_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
+    [E_MAX_MNTNS] = { "max_mnt_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
+    [E_MAX_PIDNS] = { "max_pid_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
+    [E_MAX_NETNS] = { "max_net_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

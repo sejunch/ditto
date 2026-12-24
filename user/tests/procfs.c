@@ -483,7 +483,7 @@ T(system_files)
     CHECK(strstr(buf, "nodev\tproc\n") != NULL);
     CHECK(strstr(buf, "nodev\ttmpfs\n") != NULL);
     CHECK(slurp("/proc/mounts", buf, sizeof buf) > 0);
-    CHECK(strstr(buf, "proc /proc proc rw 0 0\n") != NULL);
+    CHECK(strstr(buf, "proc /proc proc rw,relatime 0 0\n") != NULL);
     CHECK(slurp("/proc/devices", buf, sizeof buf) > 0);
     CHECK(strncmp(buf, "Character devices:\n", 19) == 0);
     CHECK(strstr(buf, "  1 mem\n") != NULL || strstr(buf, "  5 ") != NULL);
@@ -558,7 +558,7 @@ T(directory_listing)
     CHECK_EQ(n, 0);
     CHECK(saw_status);
     CHECK(saw_fd);
-    CHECK_EQ(names, 19);                                /* . .. and 17 entries */
+    CHECK_EQ(names, 26);                                /* . .. and 24 entries */
     close(fd);
     CHECK(dir_has("/proc/sys/kernel", "hostname"));
     CHECK(dir_has("/proc/sys/kernel/random", "boot_id"));

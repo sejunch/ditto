@@ -3,12 +3,20 @@
  *
  * The BIOS loads this sector at 0x7C00 and jumps to it in 16-bit real
  * mode with DL = the drive it came from.  All it does is read the second
- * stage (boot/loader.S, 64 sectors starting at LBA 1, in the gap before
- * the first partition) to 0x8000 with the BIOS's LBA read (INT 13h,
- * AH=42h) and jump there, still with DL = the drive.
+ * stage (boot/loader.S, 64 sectors in the gap before the first partition)
+ * to 0x8000 with the BIOS's LBA read (INT 13h, AH=42h) and jump there,
+ * still with DL = the drive.
  *
- * Bytes 446..509 are the partition table, which tools/mkdisk.c writes;
- * this code must stay out of them.
+ * The gap holds two copies of the loader, at LBA 1 and LBA 65, each with
+ * its own list of kernels (the boot menu).  This sector says which one is
+ * in use: the Disk Address Packet at byte 416 names its first sector, and
+ * "DTMB" at byte 432 marks a disk laid out so.  `ditto update` writes the
+ * other copy, then this one sector, so that the switch to a new kernel
+ * happens all at once or not at all (user/sbin/ditto.c, docs/booting.md).
+ *
+ * Bytes 440..445 are the disk signature and 446..509 the partition table,
+ * which tools/mkdisk.c and ditto update write; this code stays out of
+ * them.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -72,12 +80,6 @@ puts:
     jmp     puts
 3:  ret
 
-    .balign 4
-dap:                                /* Disk Address Packet for AH=42h */
-    .byte   16, 0
-    .word   64                      /* sectors */
-    .word   0x8000, 0               /* offset, segment */
-    .quad   1                       /* starting LBA */
 drive:
     .byte   0
 
@@ -86,4 +88,11 @@ msg_read:   .asciz "Ditto: disk read error"
 msg_loader: .asciz "Ditto: the boot loader is missing"
 msg_halt:   .asciz ". Stopped.\r\n"
 
+    .org    416
+dap:                                /* Disk Address Packet for AH=42h */
+    .byte   16, 0
+    .word   64                      /* sectors */
+    .word   0x8000, 0               /* offset, segment */
+    .quad   1                       /* starting LBA: the loader in use */
+    .ascii  "DTMB"                  /* at 432: a disk with two loader copies */
     .org    446                     /* the partition table goes here */

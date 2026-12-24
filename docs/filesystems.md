@@ -102,7 +102,7 @@ Ditto를 디스크로 켜면 바꾼 것이 모두 남습니다. `/etc`의 설정
 | `/bin`, `/sbin`, `/lib` | `/usr/bin`, `/usr/sbin`, `/usr/lib`를 가리키는 링크 (리눅스와 같은 merged /usr) |
 | `/usr/lib/ditto` | Ditto의 시스템 폴더. 디스크에는 `/run/ditto/system/lib/ditto`(부팅 이미지)를 가리키는 링크 하나 |
 | `/usr/lib/ditto/bin`, `sbin` | Ditto의 프로그램 전부 (이미지의 `/bin`, `/sbin`) |
-| `/usr/lib/ditto/first` | 리눅스 것보다 먼저 찾는 Ditto 명령: `mount`, `umount`, `dmesg`, `reboot`, `poweroff`, `halt`, `ifconfig`, `route`, `netstat`, `ping`, `dhcp`, `hwinfo`, `firefox`, `claude`, `sudo`, `chsh` |
+| `/usr/lib/ditto/first` | 리눅스 것보다 먼저 찾는 Ditto 명령: `mount`, `umount`, `dmesg`, `reboot`, `poweroff`, `halt`, `ifconfig`, `route`, `netstat`, `ping`, `dhcp`, `hwinfo`, `firefox`, `claude`, `chsh` |
 | `/usr/bin/이름` | 리눅스 꾸러미가 쓰지 않는 이름이면 Ditto 명령(`dwin`, `dterm`, `pkg`, `linux`...)으로 가는 링크. 꾸러미가 나중에 그 이름을 깔면 꾸러미 것이 됩니다 |
 | `/etc` | 디스크의 것. 처음에 이미지의 `/etc`로 채우고, 켤 때마다 합칩니다 (아래) |
 | `/home/user` | 데스크톱 사용자(uid 1000)의 홈 하나. 다운로드·문서·사진·음악·동영상·바탕화면 |
@@ -152,8 +152,10 @@ Ditto의 시스템은 디스크에 복사되지 않으므로 새 커널과 이�
 로그인 셸입니다(명령줄의 `ditto.shell=경로`가 우선, 시험이 dsh를 씀). fish의 기본 설정은
 `/etc/fish/conf.d/ditto.fish`(인사말 끔, PATH, 짧은 프롬프트)와 `pkg`, `linux`의 자동 완성입니다.
 관리자 일은 `sudo`로 합니다(데스크톱 사용자는 암호 없이). `pkg`와 `user rename`은 알아서 sudo를
-거칩니다. `chsh -s fish`가 로그인 셸을 바꿉니다. 리눅스 쪽 sudo·chsh는 PAM을 써서 아직 Ditto에서
-돌지 않으므로 Ditto의 것이 먼저입니다.
+거칩니다. `chsh -s fish`가 로그인 셸을 바꿉니다(암호가 없는 데스크톱 사용자도 되도록 Ditto의 chsh가
+먼저). `pkg install sudo`로 리눅스 쪽 sudo를 깔면 그것이 `/usr/bin/sudo`가 되어 PAM으로 돌고
+(`/etc/pam.d`의 common-* 묶음, 암호는 `/etc/shadow`의 SHA-512), wheel 그룹(관리자)은 자기 암호로
+씁니다. su, login, passwd, chpasswd, useradd도 리눅스 쪽 것이 그대로 됩니다(`make check-pam`).
 
 Firefox가 받은 파일은 `~/다운로드`(`/home/user/다운로드`)에 들어가고, 파일 관리자의 왼쪽
 목록 맨 위에 홈과 다운로드·문서·사진·음악·동영상·바탕화면이 있습니다.
@@ -317,7 +319,7 @@ installs into "/" directly (no chroot, no /.linux); /bin, /sbin and /lib are
 links into /usr; /usr/lib/ditto is a link to the image's /lib/ditto, whose
 bin/ and sbin/ are Ditto's programs and first/ the few commands that come
 before Linux's in PATH (mount, umount, dmesg, reboot, poweroff, halt,
-ifconfig, route, netstat, ping, dhcp, hwinfo, firefox, claude, sudo, chsh);
+ifconfig, route, netstat, ping, dhcp, hwinfo, firefox, claude, chsh);
 Ditto's other commands are linked into /usr/bin where no package has the
 name.  PATH is /usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin,
 so Linux programs and scripts meet GNU's tools.  /etc is the disk's own,
@@ -330,6 +332,9 @@ root in place: its /etc files that Ditto now writes are backed up to
 다운로드 moves into the user's; nothing is deleted.  The desktop's apps run
 as the user (uid 1000, one home /home/user with Korean XDG folders);
 the terminal starts the login shell of /etc/passwd, fish by default
-(/etc/fish/conf.d/ditto.fish); `sudo` (Ditto's, no password for the
-desktop user) and `chsh` work without PAM.  `make check-root`,
+(/etc/fish/conf.d/ditto.fish); `sudo` is Ditto's (no password for the
+desktop user) until a package installs Ubuntu's, which then runs through
+PAM like su, login, passwd and chpasswd (/etc/pam.d/common-* from the
+image, SHA-512 in /etc/shadow; `make check-pam`); Ditto's `chsh` stays
+first so the desktop user, who has no password, can still change shells.  `make check-root`,
 `make test T=rootswitch`.

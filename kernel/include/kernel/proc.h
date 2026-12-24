@@ -46,11 +46,18 @@ struct tty;
 
 struct rlimit64 { uint64_t cur, max; };
 
+struct user_ns;
+/* Ids are the kernel's (the first user namespace's); a program sees them
+ * through its user namespace's maps (kernel/proc/userns.c). */
 struct cred {
     uint32_t uid, euid, suid, fsuid;
     uint32_t gid, egid, sgid, fsgid;
     int ngroups;
     uint32_t groups[16];
+    /* capabilities (bit n: capability n), as Linux keeps them */
+    uint64_t cap_inheritable, cap_permitted, cap_effective, cap_bset, cap_ambient;
+    uint32_t securebits;            /* SECBIT_* */
+    struct user_ns *user_ns;        /* NULL: the first namespace; counted reference otherwise */
 };
 
 /* What one thread group (process) shares. */
@@ -82,6 +89,9 @@ struct tgroup {
 
     struct cred cred;
     struct rlimit64 rlim[RLIM_NLIMITS];
+    bool undumpable;                /* prctl(PR_SET_DUMPABLE, 0), or a set-user-id exec */
+    bool subreaper;                 /* prctl(PR_SET_CHILD_SUBREAPER): adopts orphaned descendants */
+
 
     /* ITIMER_REAL / alarm() */
     struct ktimer real_timer;
@@ -106,6 +116,10 @@ struct tgroup {
     struct ksiginfo pt_info;
     struct wait_queue pt_wait;      /* threads waiting for their turn to stop */
     uint64_t dr[4], dr7;            /* hardware watchpoints, for every thread */
+
+    /* the audit login: /proc/PID/loginuid and sessionid (pam_loginuid sets them at a
+       login; ~0u: not set), inherited by children */
+    uint32_t loginuid, sessionid;
 };
 
 extern spinlock_t tasklist_lock;

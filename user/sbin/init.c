@@ -450,6 +450,34 @@ static void tell_root(void)
     }
 }
 
+/* ditto.update=auto (or =DEVICE or =PATH) on the command line: put the
+ * update that is there on the disk Ditto booted from, before anything
+ * else runs (tools/dist/run.sh update boots the new kernel this way).
+ * ditto.update.then=poweroff switches off afterwards. */
+static void run_update(void)
+{
+    char src[256], then[32];
+    if (!cmd_opt("ditto.update", src, sizeof src)) return;
+    say("\n\033[1;36m%s\033[0m\n", TR("Ditto 업데이트", "Ditto update"));
+    pid_t pid = fork();
+    if (pid == 0) {
+        child_reset();
+        take_console();
+        const char *argv[] = { "ditto", "update", strcmp(src, "auto") ? src : NULL, NULL };
+        execv("/usr/lib/ditto/bin/ditto", (char **)argv);
+        _exit(127);
+    }
+    int status = 1;
+    if (pid > 0)
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    bool ok = pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    say("ditto-update: %s\n", ok ? "done" : "failed");
+    if (!ok)
+        say("%s", TR("업데이트하지 못했습니다. 디스크는 전처럼 켜집니다.\n",
+                     "the update did not happen; the disk boots as before.\n"));
+    if (cmd_opt("ditto.update.then", then, sizeof then) && !strcmp(then, "poweroff")) want = (int)RB_POWER_OFF;
+}
+
 /* Run /etc/rc and wait for it (orphans it leaves are reaped later). */
 static void run_rc(void)
 {
@@ -624,7 +652,8 @@ int main(int argc, char **argv)
     set_hostname();
     banner();
     tell_root();
-    run_rc();
+    run_update();
+    if (!want) run_rc();
 
     pid_t shell = -1;
     double started = 0;

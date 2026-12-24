@@ -26,7 +26,6 @@ if [ ! -S "$R/tmp/wayland-0" ]; then
 fi
 [ $# -gt 0 ] || exit 0
 chroot "$R" /usr/bin/env -i $ENV WAYLAND_DISPLAY=/tmp/wayland-0 XDG_RUNTIME_DIR=/tmp \
-    GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_CONTENT_SANDBOX=1 \
-    MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 \
+    GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 \
     "$@" > "$R/tmp/$(basename "$1").log" 2>&1 &
 echo "$1 실행 중 (기록: $R/tmp/$(basename "$1").log)"

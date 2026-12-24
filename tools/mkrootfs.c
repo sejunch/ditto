@@ -113,7 +113,14 @@ static const char *const SKIP[] = {
 
 static const char *const ETC[][2] = {
     {"passwd", "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"},
-    {"group", "root:x:0:\nnogroup:x:65534:\n"},
+    /* Debian's static system groups (base-passwd), whose numbers packages
+       count on: files keep them (keep_owner).  Not uucp: its 10 is Ditto's
+       wheel (rootfs/etc/group). */
+    {"group", "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\ndisk:x:6:\nlp:x:7:\nmail:x:8:\n"
+              "news:x:9:\nman:x:12:\nproxy:x:13:\nkmem:x:15:\ndialout:x:20:\nfax:x:21:\nvoice:x:22:\n"
+              "cdrom:x:24:\nfloppy:x:25:\ntape:x:26:\nsudo:x:27:\naudio:x:29:\ndip:x:30:\nwww-data:x:33:\n"
+              "backup:x:34:\noperator:x:37:\nlist:x:38:\nirc:x:39:\nsrc:x:40:\nshadow:x:42:\nutmp:x:43:\nvideo:x:44:\n"
+              "sasl:x:45:\nplugdev:x:46:\nstaff:x:50:\ngames:x:60:\nusers:x:100:\nnogroup:x:65534:\n"},
     {"hostname", "ditto\n"},
     {"hosts", "127.0.0.1 localhost ditto\n"},
     {"nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n"},
@@ -426,6 +433,31 @@ static char *stage_root;
 static struct strmap copied;
 static struct strlist copied_list;      /* the same, in order */
 
+/* Files whose group is one of Debian's static system groups (base-passwd:
+   shadow for unix_chkpwd and chage, utmp, mail...) keep it, as dpkg would
+   have unpacked them; their set-group-id bit means nothing otherwise.
+   The groups get their lines in /etc/group (see static_groups()).  Other
+   owners (a uid or a dynamic group this machine made) become root's. */
+static struct strmap owners;            /* stage path -> "gid" */
+
+static bool static_gid(gid_t g)
+{
+    return g > 0 && g < 100 && g != 10;
+}
+
+static void keep_owner(const char *d, const struct stat *st)
+{
+    if (!static_gid(st->st_gid)) return;
+    if (geteuid() == 0) {
+        if (lchown(d, 0, st->st_gid)) die_errno("chown %s", d);
+        if (!S_ISLNK(st->st_mode) && chmod(d, st->st_mode & 07777)) die_errno("chmod %s", d);
+    } else {
+        char g[16];
+        snprintf(g, sizeof g, "%u", (unsigned)st->st_gid);
+        map_put(&owners, d + strlen(stage_root), g);
+    }
+}
+
 static char *dest(const char *path)
 {
     while (*path == '/') path++;
@@ -487,11 +519,13 @@ static void stage_copy(const char *path)
         if (n < 0) die_errno("readlink %s", path);
         target[n] = 0;
         symlink_or_die(target, d);
+        keep_owner(d, &st);
         char *dir = dirname_of(path), *j = join(dir, target), *next = normpath(j);
         stage_copy(next);
         free(dir), free(j), free(next);
     } else if (S_ISREG(st.st_mode)) {
         copy2(path, d);
+        keep_owner(d, &st);
     }
     free(d);
 }
@@ -989,7 +1023,9 @@ static int own_one(const char *p, const struct stat *st, int flag, struct FTW *f
     const char *rel = p + strlen(stage_root);
     if (!*rel) rel = "/";
     if (strchr(rel, '"') || strchr(rel, '\n')) return 0;
-    fprintf(own_script, "sif \"%s\" uid 0\nsif \"%s\" gid 0\n", rel, rel);
+    const char *g = map_get(&owners, rel);
+    fprintf(own_script, "sif \"%s\" uid 0\nsif \"%s\" gid %s\n", rel, rel, g ? g : "0");
+    /* debugfs sif leaves the mode alone, set-group-id included */
     return 0;
 }
 

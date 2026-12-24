@@ -47,7 +47,7 @@ static const char SCRIPT[] =
     "# the test's daemon, mounted by the user through fusermount3\n"
     "asuser 'mkdir -p m s; fuse-demo --serve-fusermount $HOME/m > /tmp/demo.log 2>&1 &'\n"
     "check user_mounts 'waitfor \"mounted $H/m\"'\n"
-    "check mount_line 'grep \" $H/m fuse.ditto-test\" /proc/mounts | grep -q \"rw,nosuid,nodev,user_id=1000,group_id=1000\"'\n"
+    "check mount_line 'grep \" $H/m fuse.ditto-test\" /proc/mounts | grep -q \"rw,nosuid,nodev,relatime,user_id=1000,group_id=1000\"'\n"
     "check user_reads '[ \"$(asuser \"cat m/hello\")\" = \"Hello, FUSE!\" ]'\n"
     "check user_writes '[ \"$(asuser \"echo written > m/new && cat m/new\")\" = written ]'\n"
     "check ls_l 'asuser \"ls -l m\" | grep -q \"^lrwxrwxrwx .* link -> hello\"'\n"

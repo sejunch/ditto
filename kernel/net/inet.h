@@ -38,8 +38,8 @@ struct dgram_meta {
 };
 
 /* Port allocation: true if (proto, lport) on laddr is free for a new bind. */
-bool inet_port_free(struct deck *list, uint32_t laddr, uint16_t port, bool reuse);
-uint16_t inet_ephemeral(struct deck *list, uint32_t laddr);
+bool inet_port_free(struct deck *list, struct net_ns *ns, uint32_t laddr, uint16_t port, bool reuse);
+uint16_t inet_ephemeral(struct deck *list, struct net_ns *ns, uint32_t laddr);
 
 /* sockaddr_in <-> host order */
 int inet_addr_in(const void *addr, int len, uint32_t *ip, uint16_t *port);
