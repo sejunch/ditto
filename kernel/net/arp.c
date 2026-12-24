@@ -213,6 +213,7 @@ bool arp_busy(void)
 void arp_describe(struct sbuf *s)
 {
     sb_printf(s, "IP address       HW type     Flags       HW address            Mask     Device\n");
+    if (net_current()) return;                  /* a namespace of its own: no neighbours */
     mutex_lock(&net_lock);
     for (int i = 0; i < ARP_ENTRIES; i++) {
         struct arp_entry *e = &cache[i];

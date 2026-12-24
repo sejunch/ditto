@@ -29,6 +29,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/nsproxy.h>
 #include <kernel/time.h>
 #include <kernel/wait.h>
 #include <lib/string.h>
@@ -109,6 +110,7 @@ struct ipc_obj {
     int64_t ctime;
     uint64_t gen;                   /* bumped on every change; waiters watch it */
     struct wait_queue wq;
+    struct ipc_ns *ns;              /* the IPC namespace it lives in: no other sees it */
 };
 
 struct msg {
@@ -172,7 +174,7 @@ static struct cred *cred(void) { return &current->group->cred; }
 static bool allowed(const struct ipc_obj *o, int want)
 {
     struct cred *c = cred();
-    if (c->euid == 0) return true;
+    if (ns_capable(o->ns->user_ns, CAP_IPC_OWNER)) return true;
     int bits;
     if (c->euid == o->uid || c->euid == o->cuid) bits = o->mode >> 6;
     else {
@@ -187,7 +189,7 @@ static bool allowed(const struct ipc_obj *o, int want)
 static bool owner(const struct ipc_obj *o)
 {
     struct cred *c = cred();
-    return c->euid == 0 || c->euid == o->uid || c->euid == o->cuid;
+    return c->euid == o->uid || c->euid == o->cuid || ns_capable(o->ns->user_ns, CAP_SYS_ADMIN);
 }
 
 static void changed(struct ipc_obj *o)
@@ -210,24 +212,27 @@ static void obj_make(struct ipc_obj *o, int32_t key, int flg)
     o->mode = (uint16_t)(flg & 0777);
     o->ctime = now();
     o->gen++;
+    o->ns = current_ipc_ns();
 }
 
 static void perm_of(const struct ipc_obj *o, struct ipc64_perm *p)
 {
     memset(p, 0, sizeof *p);
     p->key = o->key;
-    p->uid = o->uid;
-    p->gid = o->gid;
-    p->cuid = o->cuid;
-    p->cgid = o->cgid;
+    struct user_ns *uns = current_user_ns();
+    p->uid = from_kuid_munged(uns, o->uid);
+    p->gid = from_kgid_munged(uns, o->gid);
+    p->cuid = from_kuid_munged(uns, o->cuid);
+    p->cgid = from_kgid_munged(uns, o->cgid);
     p->mode = o->mode;
     p->seq = o->seq;
 }
 
 static void perm_set(struct ipc_obj *o, const struct ipc64_perm *p)
 {
-    o->uid = p->uid;
-    o->gid = p->gid;
+    uint32_t u = make_kuid(current_user_ns(), p->uid), g = make_kgid(current_user_ns(), p->gid);
+    if (u != INVALID_ID) o->uid = u;
+    if (g != INVALID_ID) o->gid = g;
     o->mode = (uint16_t)((o->mode & ~0777) | (p->mode & 0777));
     o->ctime = now();
 }
@@ -260,7 +265,7 @@ static struct msq *msq_lookup(int id)
 {
     if (id < 0) return NULL;
     struct msq *q = &msqs[id % MSGMNI];
-    return q->o.used && q->o.seq == id / MSGMNI ? q : NULL;
+    return q->o.used && q->o.seq == id / MSGMNI && q->o.ns == current_ipc_ns() ? q : NULL;
 }
 
 static void msq_free(struct msq *q)
@@ -283,7 +288,7 @@ int64_t sys_msgget(int32_t key, int flg)
     struct msq *q = NULL;
     if (key != IPC_PRIVATE)
         for (int i = 0; i < MSGMNI; i++)
-            if (msqs[i].o.used && msqs[i].o.key == key) { q = &msqs[i]; break; }
+            if (msqs[i].o.used && msqs[i].o.key == key && msqs[i].o.ns == current_ipc_ns()) { q = &msqs[i]; break; }
     if (q) {
         if ((flg & IPC_CREAT) && (flg & IPC_EXCL)) r = -EEXIST;
         else {
@@ -448,7 +453,7 @@ int64_t sys_msgctl(int id, int cmd, void *ubuf)
     case MSG_STAT_ANY:
     case IPC_STAT: {
         struct msq *q = cmd == IPC_STAT ? msq_lookup(id)
-                      : (id >= 0 && id < MSGMNI && msqs[id].o.used ? &msqs[id] : NULL);
+                      : (id >= 0 && id < MSGMNI && msqs[id].o.used && msqs[id].o.ns == current_ipc_ns() ? &msqs[id] : NULL);
         if (!q) { r = -EINVAL; break; }
         if (cmd != MSG_STAT_ANY && !allowed(&q->o, 4)) { r = -EACCES; break; }
         struct msqid64_ds d;
@@ -472,7 +477,7 @@ int64_t sys_msgctl(int id, int cmd, void *ubuf)
         if (!owner(&q->o)) { r = -EPERM; break; }
         struct msqid64_ds d;
         if (copy_from_user(&d, ubuf, sizeof d)) { r = -EFAULT; break; }
-        if (d.qbytes > MSGMNB && cred()->euid != 0) { r = -EPERM; break; }
+        if (d.qbytes > MSGMNB && !ns_capable(q->o.ns->user_ns, CAP_SYS_RESOURCE)) { r = -EPERM; break; }
         perm_set(&q->o, &d.perm);
         q->qbytes = d.qbytes;
         changed(&q->o);                     /* more room, perhaps */
@@ -500,7 +505,7 @@ static struct semset *set_lookup(int id)
 {
     if (id < 0) return NULL;
     struct semset *s = &sets[id % SEMMNI];
-    return s->o.used && s->o.seq == id / SEMMNI ? s : NULL;
+    return s->o.used && s->o.seq == id / SEMMNI && s->o.ns == current_ipc_ns() ? s : NULL;
 }
 
 /* Forget the adjustments for a set (num < 0: all its values). */
@@ -551,7 +556,7 @@ int64_t sys_semget(int32_t key, int nsems, int flg)
     struct semset *s = NULL;
     if (key != IPC_PRIVATE)
         for (int i = 0; i < SEMMNI; i++)
-            if (sets[i].o.used && sets[i].o.key == key) { s = &sets[i]; break; }
+            if (sets[i].o.used && sets[i].o.key == key && sets[i].o.ns == current_ipc_ns()) { s = &sets[i]; break; }
     if (s) {
         if ((flg & IPC_CREAT) && (flg & IPC_EXCL)) r = -EEXIST;
         else if (nsems > s->nsems) r = -EINVAL;
@@ -688,7 +693,8 @@ int64_t sys_semctl(int id, int num, int cmd, uint64_t arg)
         goto out;
     }
     struct semset *s = (cmd == SEM_STAT || cmd == SEM_STAT_ANY)
-                     ? (id >= 0 && id < SEMMNI && sets[id].o.used ? &sets[id] : NULL)
+                     ? (id >= 0 && id < SEMMNI && sets[id].o.used && sets[id].o.ns == current_ipc_ns() ? &sets[id] : NULL)
+
                      : set_lookup(id);
     if (!s) { r = -EINVAL; goto out; }
     switch (cmd) {
@@ -793,4 +799,19 @@ void sem_exit(int tgid)
         kfree(u);
     }
     mutex_unlock(&ipc_lock);
+}
+
+void shm_ns_destroy(struct ipc_ns *ns);
+
+/* An IPC namespace is gone (its last process left it): its queues,
+ * semaphores and shared memory go with it, as on Linux. */
+void ipc_ns_destroy(struct ipc_ns *ns)
+{
+    mutex_lock(&ipc_lock);
+    if (ipc_ready) {
+        for (int i = 0; i < MSGMNI; i++) if (msqs[i].o.used && msqs[i].o.ns == ns) msq_free(&msqs[i]);
+        for (int i = 0; i < SEMMNI; i++) if (sets[i].o.used && sets[i].o.ns == ns) set_free(&sets[i]);
+    }
+    mutex_unlock(&ipc_lock);
+    shm_ns_destroy(ns);
 }

@@ -62,6 +62,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -622,6 +623,85 @@ static void rs_move_into(const char *from, const char *to)
     if (moved) rs_note("ditto: 관리자의 다운로드 %d개를 사용자의 다운로드 폴더로 옮겼습니다", moved);
 }
 
+/* Does the text name the distribution the Linux programs came from?  Ditto
+ * says what it is itself (mkrootfs writes /etc/lsb-release and the like). */
+static bool rs_names_distro(const char *text)
+{
+    for (const char *p = text; p && *p; p++)
+        if ((p[0] | 32) == 'u' && strncasecmp(p, "ubuntu", 6) == 0) return true;
+    return false;
+}
+
+/* What a login on the console shows besides /etc/motd: pam_motd runs the
+ * scripts in /etc/update-motd.d and shows /etc/legal once to each user.
+ * The scripts that speak of the distribution (its help pages, its news)
+ * are switched off the documented way, by taking away their execute
+ * bits, and /etc/legal says the same in Ditto's words; the first version
+ * of each is kept in /var/lib/ditto/old-etc.  Every boot, as an upgrade of
+ * the package can bring them back. */
+static void rs_quiet_distro(void)
+{
+    DIR *d = opendir(DISK("etc/update-motd.d"));
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (e->d_name[0] == '.') continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/%s", DISK("etc/update-motd.d"), e->d_name);
+            struct stat st;
+            if (lstat(p, &st) < 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0111)) continue;
+            char *text = rs_read(p, NULL);
+            if (text && rs_names_distro(text)) chmod(p, st.st_mode & 07666);
+            free(text);
+        }
+        closedir(d);
+    }
+    const char *legal = DISK("etc/legal");
+    char *text = rs_read(legal, NULL);
+    if (text && rs_names_distro(text)) {
+        const char *keep = DISK(RS_STATE "/old-etc/legal");
+        if (!rs_lexists(keep)) rs_copy(legal, keep);
+        static const char ours[] =
+            "\nDitto에 깔린 리눅스 프로그램은 자유 소프트웨어입니다. 프로그램마다 배포 조건이\n"
+            "/usr/share/doc/*/copyright에 있습니다 (notices 명령으로 볼 수 있습니다).\n\n"
+            "이 프로그램들은 법이 허용하는 한 아무런 보증 없이 제공됩니다.\n\n";
+        rs_write(legal, ours, sizeof ours - 1, 0644);
+    }
+    free(text);
+}
+
+/* Disks made by an older tools/mkrootfs.c gave every file to root:root, so
+ * the set-group-id helpers that read /etc/shadow (pam_unix's unix_chkpwd,
+ * chage, expiry) lost their group, as did /etc/shadow when Ditto made it:
+ * give them back group shadow, as dpkg unpacks them.  Cheap enough for
+ * every boot. */
+static void rs_fix_shadow_group(void)
+{
+    char *grp = rs_read(DISK("etc/group"), NULL);
+    char *line = grp ? strstr(grp, "\nshadow:") : NULL;
+    if (grp && !line && strncmp(grp, "shadow:", 7) == 0) line = grp - 1;
+    long gid = -1;
+    if (line) {
+        const char *f = strchr(line + 8, ':');
+        if (f) gid = strtol(f + 1, NULL, 10);
+    }
+    free(grp);
+    if (gid <= 0) return;
+    static const char *const helpers[] = { "usr/sbin/unix_chkpwd", "usr/sbin/pam_extrausers_chkpwd",
+                                           "usr/bin/chage", "usr/bin/expiry", NULL };
+    for (int i = 0; helpers[i]; i++) {
+        struct stat st;
+        const char *p = DISK(helpers[i]);
+        if (lstat(p, &st) < 0 || !S_ISREG(st.st_mode) || !(st.st_mode & S_ISGID) || st.st_gid != 0) continue;
+        if (chown(p, 0, (gid_t)gid) == 0) chmod(p, st.st_mode & 07777);
+    }
+    struct stat st;
+    const char *sh = DISK("etc/shadow");
+    if (lstat(sh, &st) == 0 && S_ISREG(st.st_mode) && st.st_gid == 0 && (st.st_mode & 0077) == 0) {
+        if (chown(sh, 0, (gid_t)gid) == 0) chmod(sh, 0640);
+    }
+}
+
 /* ---- all of it ---- */
 
 /* Is this a Ditto root on the disk, the old Linux programs' partition, or a
@@ -725,6 +805,8 @@ static int rs_setup(const char *root, const char *image)
 
     /* /etc */
     rs_etc_walk("etc", fresh, 0);
+    rs_quiet_distro();
+    rs_fix_shadow_group();
 
     /* The desktop user (uid 1000) and its home. */
     char *pw = rs_passwd_of(RS_UID);

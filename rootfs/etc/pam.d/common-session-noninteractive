@@ -1,0 +1,11 @@
+#
+# /etc/pam.d/common-session-noninteractive - session-related modules for non-interactive services
+#
+# Ditto's default, as Ubuntu's pam-auth-update writes it (Ditto has no
+# systemd, so no pam_systemd).
+#
+session	[default=1]			pam_permit.so
+session	requisite			pam_deny.so
+session	required			pam_permit.so
+session	optional			pam_umask.so
+session	required			pam_unix.so

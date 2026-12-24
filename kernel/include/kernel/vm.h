@@ -39,6 +39,7 @@
 #define VM_HEAP    (1u << 2)
 #define VM_MAYSHARE (1u << 3)    /* mapped MAP_SHARED (shown as 's' in maps) */
 #define VM_FILESHARED (1u << 4)  /* shared file mapping through file_ops.map_page */
+#define VM_NOEXEC  (1u << 5)     /* a file from a noexec mount: PROT_EXEC never */
 
 struct file;
 

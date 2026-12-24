@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/nsproxy.h>
 #include <kernel/vm.h>
 #include <kernel/time.h>
 #include <lib/string.h>
@@ -54,6 +55,7 @@ struct seg {
     struct file *file;
     int64_t atime, dtime, ctime;
     int32_t cpid, lpid;
+    struct ipc_ns *ns;              /* the IPC namespace it lives in: no other sees it */
 };
 
 static struct seg segs[SHMMNI];
@@ -115,14 +117,15 @@ static struct seg *lookup(int id)
 {
     if (id < 0) return NULL;
     struct seg *s = &segs[id % SHMMNI];
-    return s->used && s->seq == id / SHMMNI ? s : NULL;
+    return s->used && s->seq == id / SHMMNI && s->ns == current_ipc_ns() ? s : NULL;
 }
 
-/* May the caller read (want 4) or read and write (6) the segment? */
+/* May the caller read (want 4) or read and write (6) the segment?
+ * CAP_IPC_OWNER over the namespace's owner passes everything. */
 static bool allowed(const struct seg *s, int want)
 {
     struct cred *c = cred();
-    if (c->euid == 0) return true;
+    if (ns_capable(s->ns->user_ns, CAP_IPC_OWNER)) return true;
     int bits;
     if (c->euid == s->uid || c->euid == s->cuid) bits = s->mode >> 6;
     else {
@@ -137,7 +140,23 @@ static bool allowed(const struct seg *s, int want)
 static bool owner(const struct seg *s)
 {
     struct cred *c = cred();
-    return c->euid == 0 || c->euid == s->uid || c->euid == s->cuid;
+    return c->euid == s->uid || c->euid == s->cuid || ns_capable(s->ns->user_ns, CAP_SYS_ADMIN);
+}
+
+/* An IPC namespace is gone: so are its segments (attached ones stay
+ * mapped, as their files hold the memory). */
+void shm_ns_destroy(struct ipc_ns *ns)
+{
+    mutex_lock(&shm_lock);
+    for (int i = 0; i < SHMMNI; i++) {
+        struct seg *s = &segs[i];
+        if (s->used && s->ns == ns) {
+            file_put(s->file);
+            s->file = NULL;
+            s->used = false;
+        }
+    }
+    mutex_unlock(&shm_lock);
 }
 
 int64_t sys_shmget(int32_t key, uint64_t size, int flg)
@@ -148,7 +167,10 @@ int64_t sys_shmget(int32_t key, uint64_t size, int flg)
     struct seg *s = NULL;
     if (key != IPC_PRIVATE) {
         for (int i = 0; i < SHMMNI; i++)
-            if (segs[i].used && !segs[i].removed && segs[i].key == key) { s = &segs[i]; break; }
+            if (segs[i].used && !segs[i].removed && segs[i].key == key && segs[i].ns == current_ipc_ns()) {
+                s = &segs[i];
+                break;
+            }
     }
     if (s) {
         if ((flg & IPC_CREAT) && (flg & IPC_EXCL)) { r = -EEXIST; goto out; }
@@ -183,6 +205,8 @@ int64_t sys_shmget(int32_t key, uint64_t size, int flg)
     s->file = f;
     s->ctime = now();
     s->cpid = task_pid(current);
+    s->ns = current_ipc_ns();
+
     r = segid(s);
 out:
     mutex_unlock(&shm_lock);
@@ -278,10 +302,12 @@ static void stat_of(const struct seg *s, struct shmid64_ds *d)
 {
     memset(d, 0, sizeof *d);
     d->perm.key = s->removed ? IPC_PRIVATE : s->key;
-    d->perm.uid = s->uid;
-    d->perm.gid = s->gid;
-    d->perm.cuid = s->cuid;
-    d->perm.cgid = s->cgid;
+    struct user_ns *uns = current_user_ns();
+    d->perm.uid = from_kuid_munged(uns, s->uid);
+    d->perm.gid = from_kgid_munged(uns, s->gid);
+    d->perm.cuid = from_kuid_munged(uns, s->cuid);
+    d->perm.cgid = from_kgid_munged(uns, s->cgid);
+
     d->perm.mode = s->mode | (s->removed ? SHM_DEST : 0);
     d->perm.seq = s->seq;
     d->segsz = s->size;
@@ -324,7 +350,7 @@ int64_t sys_shmctl(int id, int cmd, void *ubuf)
     case SHM_STAT_ANY:
     case IPC_STAT: {
         struct seg *s = cmd == IPC_STAT ? lookup(id)
-                       : (id >= 0 && id < SHMMNI && segs[id].used ? &segs[id] : NULL);
+                       : (id >= 0 && id < SHMMNI && segs[id].used && segs[id].ns == current_ipc_ns() ? &segs[id] : NULL);
         if (!s) { r = -EINVAL; break; }
         if (cmd != SHM_STAT_ANY && !allowed(s, 4)) { r = -EACCES; break; }
         struct shmid64_ds d;

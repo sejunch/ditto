@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +73,13 @@ static bool table_save(const struct table *t, const char *file, int mode)
     st_path(file, p, sizeof p);
     bool existed = access(p, F_OK) == 0;
     bool ok = file_put(p, out, mode);
-    if (ok && !existed) chmod(p, (mode_t)mode);
+    if (ok && !existed) {
+        /* a new /etc/shadow as Linux keeps it: root:shadow 0640, so that
+           pam_unix's set-group-id unix_chkpwd can read it */
+        struct group *sg = strcmp(file, SHADOW) == 0 ? getgrnam("shadow") : NULL;
+        if (sg && chown(p, 0, sg->gr_gid) == 0) mode = 0640;
+        chmod(p, (mode_t)mode);
+    }
     free(out);
     return ok;
 }

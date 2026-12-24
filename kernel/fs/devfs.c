@@ -132,7 +132,7 @@ int devfs_add(const char *name, uint32_t mode, uint64_t rdev)
 void devfs_set_owner(const char *name, uint32_t perm, uint32_t gid)
 {
     char path[NAME_MAX + 8];
-    snprintf(path, sizeof path, "/dev/%s", name);
+    snprintf(path, sizeof path, "dev/%s", name);      /* from the first root */
     struct dentry *d;
     if (vfs_lookup_at(vfs_root(), path, LOOKUP_NOPERM, &d, NULL)) return;
     d->inode->mode = (d->inode->mode & S_IFMT) | (perm & 07777);

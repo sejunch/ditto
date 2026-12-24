@@ -18,6 +18,7 @@
 #include <kernel/syscall.h>
 #include <kernel/uaccess.h>
 #include <kernel/vfs.h>
+#include <kernel/userns.h>
 #include <arch/trap.h>
 
 /* The user registers of the current system call. */

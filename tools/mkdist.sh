@@ -7,6 +7,9 @@
 #   dist/ditto.bin      the kernel and its initramfs, for QEMU's -kernel or
 #   dist/ditto-initramfs.cpio   GRUB (docs/booting.md)
 #   dist/run.sh, run.bat        start QEMU with the screen, network and sound
+#   dist/ditto-update.img (with --update) the same kernel and initramfs as an
+#                       update file: `sh run.sh update` puts them on a Ditto
+#                       disk that is already in use (docs/booting.md)
 #   dist/quake.qcow2    (when given the games) ext4 disks, compressed, with
 #   dist/q3.qcow2       GLQuake, and the Quake III engine with OpenArena,
 #                       each with the script that starts it
@@ -21,7 +24,7 @@
 #   dist/시작하기.md     docs/quickstart.md
 #   dist/버전.txt        the commit and the date it was made
 #
-# usage: sh tools/mkdist.sh OUT KERNEL INITRD DISK [--quake EXE GAME] [--q3 OUT GAME]
+# usage: sh tools/mkdist.sh OUT KERNEL INITRD DISK [--update IMG] [--quake EXE GAME] [--q3 OUT GAME]
 #                  [--linux --boot MBR LOADER EFI|- [--firefox TAR]]
 #
 # TOOLS names the folder of the build tools (build/host: mkdisk, mkrootfs).
@@ -32,10 +35,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 TOOLS=${TOOLS:-$root/build/host}
 
-[ $# -ge 4 ] || { sed -n '2,26s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 4 ] || { sed -n '2,29s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 out=$1 kernel=$2 initrd=$3 disk=$4
 shift 4
-quake_exe= quake_game= q3_build= q3_game= linux= mbr= loader= efi= firefox=
+quake_exe= quake_game= q3_build= q3_game= linux= mbr= loader= efi= firefox= update=
 while [ $# -gt 0 ]; do
     case $1 in
     --quake) quake_exe=$2 quake_game=$3; shift 3 ;;
@@ -43,6 +46,7 @@ while [ $# -gt 0 ]; do
     --linux) linux=1; shift ;;
     --boot) mbr=$2 loader=$3 efi=$4; shift 4 ;;
     --firefox) firefox=$2; shift 2 ;;
+    --update) update=$2; shift 2 ;;
     *) echo "mkdist: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -168,6 +172,7 @@ linux_disk() {
 mkdir -p "$out"
 cp "$kernel" "$initrd" "$disk" "$out/"
 cp "$here/dist/run.sh" "$out/"
+[ -z "$update" ] || cp "$update" "$out/ditto-update.img"
 chmod 755 "$out/run.sh"
 # Windows wants CRLF
 perl -pe 's/\r\n/\n/g; s/\n/\r\n/g' "$here/dist/run.bat" > "$out/run.bat"

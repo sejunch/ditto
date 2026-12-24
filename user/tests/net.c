@@ -379,6 +379,32 @@ T(unix_seqpacket_keeps_boundaries)
     close(sv[1]);
 }
 
+/* shutdown(SHUT_RD) from another thread ends a recv blocked on the socket
+ * with end of file (Firefox stops its sandbox reporter thread so). */
+static void *blocked_reader(void *arg)
+{
+    char c;
+    return (void *)(intptr_t)recv(*(int *)arg, &c, 1, 0);
+}
+
+T(unix_shutdown_wakes_a_blocked_reader)
+{
+    int types[] = { SOCK_SEQPACKET, SOCK_STREAM };
+    for (int i = 0; i < 2; i++) {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, types[i], 0, sv) == 0);
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, blocked_reader, &sv[1]) == 0);
+        usleep(100000);
+        CHECK_EQ(shutdown(sv[1], SHUT_RD), 0);
+        void *got;
+        CHECK(pthread_join(th, &got) == 0);
+        CHECK_EQ((intptr_t)got, 0);
+        close(sv[0]);
+        close(sv[1]);
+    }
+}
+
 T(unix_path_listen_and_connect)
 {
     const char *path = "/tmp/net-test.sock";
@@ -550,6 +576,7 @@ T_MAIN("net",
        TCASE(many_connections),
        TCASE(unix_socketpair_stream),
        TCASE(unix_seqpacket_keeps_boundaries),
+       TCASE(unix_shutdown_wakes_a_blocked_reader),
        TCASE(unix_path_listen_and_connect),
        TCASE(unix_abstract_dgram),
        TCASE(unix_passes_a_file_descriptor),

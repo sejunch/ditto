@@ -216,12 +216,8 @@ setup() {
     # pacman's free-space check reads the mount table, which in Ditto's
     # chroot is not the Arch root's own view.
     ar sed -i "s/^CheckSpace/#CheckSpace/" /etc/pacman.conf
-    # pacman 7 sandboxes its downloads with Landlock and seccomp, which
-    # Ditto does not have yet.
-    v=$(ar pacman -V 2> /dev/null | sed -n 's/.*Pacman v\([0-9]*\)\..*/\1/p' | head -n 1)
-    if [ -n "$v" ] && [ "$v" -ge 7 ] && ! grep -q '^DisableSandbox' "$A/etc/pacman.conf"; then
-        ar sed -i "s/^\\[options\\]\$/[options]\\nDisableSandbox/" /etc/pacman.conf
-    fi
+    # pacman 7 sandboxes its downloads (the download user, Landlock and
+    # seccomp): Ditto has what that needs, so it stays on.
     say "pacman의 서명 열쇠 묶음을 만듭니다 (몇 분 걸릴 수 있습니다)..."
     if ! ar pacman-key --init || ! ar pacman-key --populate archlinux; then
         err "pacman-key가 실패했습니다"

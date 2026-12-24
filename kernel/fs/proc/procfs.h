@@ -39,20 +39,24 @@ enum pnode_type {
     PN_PID_ENTRY,       /* a file, link or directory inside one of those; idx in proc_pid_entries[] */
     PN_FD_LINK,         /* .../fd/<fd> */
     PN_FDINFO,          /* .../fdinfo/<fd> */
+    PN_NS_LINK,         /* .../ns/<name>, fd = enum ns_type */
 };
 
+struct pid_ns;
 struct pnode {
     enum pnode_type type;
     int idx;
-    int pid, tid;       /* the process and the thread the node is about */
+    int pid, tid;       /* the process and the thread the node is about (kernel numbers) */
     bool in_task;       /* reached through task/<tid> (thread view) */
     int fd;
+    struct pid_ns *ns;  /* the pid namespace this /proc shows: names and contents use its numbers */
 };
 
 /* What a generated file is about, while its text is being produced. */
 struct pctx {
     const struct pnode *n;
     struct task *t;     /* the thread (a reference), NULL for fixed files */
+    struct pid_ns *ns;  /* the namespace whose numbers the text uses */
 };
 
 typedef int (*proc_show_fn)(struct pctx *c, struct sbuf *s);
@@ -76,7 +80,8 @@ extern const int proc_fixed_count;
 
 /* ---- per-process entries (proc_pid.c) ---- */
 
-enum pid_kind { PK_FILE, PK_LINK, PK_FD_DIR, PK_FDINFO_DIR, PK_TASK_DIR };
+enum pid_kind { PK_FILE, PK_LINK, PK_FD_DIR, PK_FDINFO_DIR, PK_TASK_DIR, PK_NS_DIR };
+
 enum pid_link { PL_NONE, PL_EXE, PL_CWD, PL_ROOT };
 
 #define PE_PRIVATE   1      /* only the owner (or root) may open or follow it */

@@ -334,6 +334,7 @@ int pipe_create(struct file **rd, struct file **wr, uint32_t flags)
     if (!pipefs) {
         pipefs = super_new("pipefs");
         if (!pipefs) return -ENOMEM;
+        pipefs->internal = true;
     }
     struct pipe *p = pipe_new();
     if (!p) return -ENOMEM;

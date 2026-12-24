@@ -1,0 +1,9 @@
+#
+# /etc/pam.d/common-account - authorization settings common to all services
+#
+# Ditto's default, as Ubuntu's pam-auth-update writes it: pam_unix checks
+# that the account (in /etc/shadow) has not expired.
+#
+account	[success=1 new_authtok_reqd=done default=ignore]	pam_unix.so
+account	requisite			pam_deny.so
+account	required			pam_permit.so

@@ -17,7 +17,7 @@
 #include <kernel/wait.h>
 #include <lib/string.h>
 
-#define KINDS 8
+#define KINDS 16
 static struct { const char *name; struct super *sb; } kinds[KINDS];
 static struct mutex kinds_lock = MUTEX_INIT(kinds_lock);
 
@@ -28,7 +28,10 @@ static struct super *kind_super(const char *name)
     for (int i = 0; i < KINDS && !sb; i++) {
         if (!kinds[i].name) {
             kinds[i].sb = super_new(name);
-            if (kinds[i].sb) kinds[i].name = name;
+            if (kinds[i].sb) {
+                kinds[i].sb->internal = true;
+                kinds[i].name = name;
+            }
             sb = kinds[i].sb;
             break;
         }

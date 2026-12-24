@@ -27,6 +27,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/ptrace.h>
+#include <kernel/landlock.h>
 #include <kernel/rr.h>
 #include <kernel/errno.h>
 #include <kernel/mm.h>
@@ -368,6 +369,13 @@ static int resume(struct tgroup *g, struct task *st, int64_t req, uint64_t data)
 int64_t sys_ptrace(int64_t req, int64_t pid, uint64_t addr, uint64_t data)
 {
     if (req == PTRACE_TRACEME) {
+        /* Landlock: a tracer in a domain traces only what is in it */
+        uint64_t lf = spin_lock_irqsave(&tasklist_lock);
+        struct task *tracer = get_task(current->parent);
+        spin_unlock_irqrestore(&tasklist_lock, lf);
+        bool scoped = !tracer || landlock_may_ptrace(tracer, current);
+        put_task(tracer);
+        if (!scoped) return -EPERM;
         struct tgroup *g = current->group;
         uint64_t fl = spin_lock_irqsave(&tasklist_lock);
         int r = g->ptraced || !current->parent ? -EPERM : 0;

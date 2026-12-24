@@ -13,7 +13,10 @@
  * which then comes first in PATH).
  *
  * Who may: root, uid 1000, and members of the groups sudo and wheel.
- * Nobody is asked for a password: there are none on Ditto yet.  The
+ * Nobody is asked for a password.  Once Ubuntu's sudo is installed (it then
+ * owns /usr/bin/sudo), this one hands every caller but root over to it,
+ * so that its rules and passwords hold even for whoever runs
+ * /usr/lib/ditto/bin/sudo by name.  The
  * command gets root's HOME, USER and LOGNAME, SUDO_USER and SUDO_UID, a
  * fixed PATH, and the caller's other variables (as sudo's env_keep,
  * loosely), without the ones that change how programs load (LD_*).
@@ -81,6 +84,15 @@ int main(int argc, char **argv)
             return 0;
         } else {
             usage();
+        }
+    }
+    /* Ubuntu's sudo, when a package installed it, decides for everyone but root */
+    if (me != 0) {
+        char real[4096], self[4096];
+        if (realpath("/usr/bin/sudo", real) && realpath("/proc/self/exe", self) && strcmp(real, self) &&
+            access(real, X_OK) == 0) {
+            argv[0] = "sudo";
+            execv("/usr/bin/sudo", argv);
         }
     }
     if (i >= argc && !login && !shell) usage();

@@ -31,17 +31,24 @@ _start:
     jmp     real_start
     .org    8
 
-/* ---- the header (filled in by tools/mkdisk.c) ---- */
-hdr_magic:      .ascii "DTOLDR01"
-kernel_lba:     .quad 0             /* first sector of the kernel's bytes */
-kernel_bytes:   .long 0             /* how many bytes to load */
-load_addr:      .long 0             /* where they go */
-bss_end:        .long 0             /* zero from the end of them to here */
-kernel_entry:   .long 0             /* where to jump */
-initrd_lba:     .quad 0
-initrd_bytes:   .long 0
+/* ---- the header (filled in by tools/mkdisk.c and user/sbin/ditto.c) ----
+ * The kernels to offer, the default first: each with where its bytes and
+ * its initramfs lie on the disk, where they go in memory, and its own
+ * command line.  ditto update keeps the one it replaces as the second
+ * entry, the way back from a bad update.
+ * The layout is boot/bootfmt.h's (entries of DITTO_ENTRY_SIZE bytes). */
+#include "bootfmt.h"
+#define ENTRY_SIZE   DITTO_ENTRY_SIZE
+#define MAX_ENTRIES  DITTO_MAX_ENTRIES
+#define E_NAME       DITTO_E_NAME
+#define E_CMDLINE    DITTO_E_CMDLINE
+#define E_FIELDS     DITTO_E_FIELDS
+hdr_magic:      .ascii "DTOLDR02"
 timeout:        .long 3             /* seconds to wait for a key */
-cmdline:        .space 256          /* the kernel command line, NUL-ended */
+n_entries:      .long 0
+default_entry:  .long 0
+                .long 0
+entries:        .space ENTRY_SIZE * MAX_ENTRIES
 /* ---- end of the header ---- */
 
 real_start:
@@ -60,6 +67,7 @@ real_start:
     call    puts
 
     call    countdown
+    call    add_boot_id
     call    enable_a20
     call    memory_map
 
@@ -240,34 +248,160 @@ getkey:
 /* The BIOS tick count (18.2 per second) at 0040:006C. */
 #define TICKS 0x46C
 
-/* Wait up to `timeout` seconds for a key.  Enter boots, e or E edits. */
+/* Choose entry EAX: its fields and command line become the ones booted. */
+select_entry:
+    pushal
+    movl    %eax, chosen
+    movl    $ENTRY_SIZE, %ecx
+    mull    %ecx
+    addl    $entries, %eax
+    movl    %eax, %esi
+    pushw   %si
+    movw    $cur, %di
+    movw    $E_FIELDS, %cx
+    rep movsb
+    popw    %si
+    addw    $E_CMDLINE, %si
+    movw    $cmdline, %di
+    movw    $256, %cx
+    rep movsb
+    movb    $0, cmdline+255
+    popal
+    ret
+
+/* The menu: each entry's number and name, the default marked. */
+print_menu:
+    pushal
+    xorl    %ebx, %ebx
+1:  cmpl    n_entries, %ebx
+    jae     9f
+    movw    $msg_indent, %si
+    call    puts
+    movb    %bl, %al
+    addb    $'1', %al
+    call    putc
+    movw    $msg_dot, %si
+    call    puts
+    movl    %ebx, %eax
+    movl    $ENTRY_SIZE, %ecx
+    mull    %ecx
+    addl    $entries+E_NAME, %eax
+    movw    %ax, %si
+    movb    $0, E_NAME+63-E_NAME(%si)
+    call    puts
+    cmpl    default_entry, %ebx
+    jne     2f
+    movw    $msg_default, %si
+    call    puts
+2:  call    newline
+    incl    %ebx
+    jmp     1b
+9:  popal
+    ret
+
+/* Wait up to `timeout` seconds for a key.  Enter boots the default, a
+ * digit boots that entry, e or E edits the command line. */
 countdown:
+    movl    n_entries, %eax
+    testl   %eax, %eax
+    jnz     1f
+    movw    $msg_no_entry, %si
+    jmp     die
+1:  cmpl    $MAX_ENTRIES, %eax
+    jbe     2f
+    movl    $MAX_ENTRIES, n_entries
+2:  movl    default_entry, %eax
+    cmpl    n_entries, %eax
+    jb      3f
+    xorl    %eax, %eax
+    movl    %eax, default_entry
+3:  call    select_entry
     movl    timeout, %ecx
     testl   %ecx, %ecx
     jz      9f
+    call    print_menu
     movw    $msg_cmdline, %si
     call    puts
     movw    $cmdline, %si
     call    puts
     call    newline
-1:  movw    $msg_wait, %si
-    call    puts
+4:  movw    $msg_wait, %si
+    cmpl    $1, n_entries
+    jbe     5f
+    movw    $msg_wait_menu, %si
+5:  call    puts
     movl    %ecx, %eax
     call    put_dec
     movl    TICKS, %ebx
     addl    $18, %ebx
-2:  call    getkey
-    jc      3f
+6:  call    getkey
+    jc      7f
     cmpl    TICKS, %ebx
-    ja      2b
-    loop    1b
+    ja      6b
+    loop    4b
     jmp     8f
-3:  cmpb    $'e', %al
+7:  cmpb    $'e', %al
     je      edit
     cmpb    $'E', %al
     je      edit
+    cmpb    $'1', %al
+    jb      8f
+    movzbl  %al, %eax
+    subl    $'1', %eax
+    cmpl    n_entries, %eax
+    jae     8f
+    call    select_entry
+    call    newline
+    movw    $msg_booting, %si
+    call    puts
+    movl    chosen, %eax
+    incl    %eax
+    call    put_dec
 8:  call    newline
 9:  ret
+
+/* Add " ditto.boot=N" to the command line, N the booted entry's serial
+ * number, so that Ditto knows which kernel of the menu it runs (ditto
+ * update keeps that one as the way back).  Left off when there is no
+ * room. */
+add_boot_id:
+    pushal
+    movw    $cmdline, %di
+1:  cmpb    $0, (%di)
+    je      2f
+    incw    %di
+    jmp     1b
+2:  movw    %di, %ax
+    subw    $cmdline, %ax
+    cmpw    $256 - 24, %ax
+    ja      9f
+    movw    $msg_boot_id, %si
+3:  lodsb
+    testb   %al, %al
+    jz      4f
+    stosb
+    jmp     3b
+4:  movl    chosen, %eax
+    movl    $ENTRY_SIZE, %ecx
+    mull    %ecx
+    addl    $entries+DITTO_E_SERIAL, %eax
+    movw    %ax, %si
+    movl    (%si), %eax
+    movl    $10, %ebx
+    xorw    %cx, %cx
+5:  xorl    %edx, %edx
+    divl    %ebx
+    pushw   %dx
+    incw    %cx
+    testl   %eax, %eax
+    jnz     5b
+6:  popw    %ax
+    addb    $'0', %al
+    stosb
+    loop    6b
+    movb    $0, (%di)
+9:  popal
+    ret
 
 /* Edit the command line in place. */
 edit:
@@ -890,6 +1024,21 @@ drive:      .byte 0
     .balign 4
 mem_top:    .long 0x100000      /* the end of usable memory above 1 MiB */
 
+/* The entry being booted: its first E_FIELDS bytes, laid out as in the
+ * header, then its command line, which E edits. */
+    .balign 8
+cur:
+kernel_lba:     .quad 0
+kernel_bytes:   .long 0
+load_addr:      .long 0
+bss_end:        .long 0
+kernel_entry:   .long 0
+initrd_lba:     .quad 0
+initrd_bytes:   .long 0
+                .long 0
+cmdline:        .space 256
+chosen:         .long 0
+
 /* The Multiboot information block. */
     .balign 4
 mbi:
@@ -932,6 +1081,13 @@ mod_name:       .asciz "initramfs"
 msg_hello:   .asciz "\r\nDitto boot loader (Ditto OS, designed by Sejun Cheon)\r\n"
 msg_cmdline: .asciz "Kernel command line: "
 msg_wait:    .asciz "\rEnter: boot now   E: edit the command line   ... "
+msg_wait_menu: .asciz "\rEnter: boot 1   2-4: boot that one   E: edit the command line   ... "
+msg_booting: .asciz "Booting entry "
+msg_boot_id: .asciz " ditto.boot="
+msg_indent:  .asciz "  "
+msg_dot:     .asciz ". "
+msg_default: .asciz "   (default)"
+msg_no_entry: .asciz "The boot loader lists no kernel"
 msg_edit:    .asciz "Command line (Enter to boot, Ctrl-U to clear): "
 msg_rubout:  .asciz "\b \b"
 msg_kernel:  .asciz "Loading the kernel "

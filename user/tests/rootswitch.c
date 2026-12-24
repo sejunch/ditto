@@ -78,7 +78,7 @@ T(pivot_and_back)
     put(D "/here", "old root");
     CHECK_ERR(pivot(D, D "/new/old"), EINVAL);              /* not a mount's root */
     CHECK_ERR(pivot(D "/new", "/tmp"), EINVAL);             /* put_old outside the new root */
-    CHECK_ERR(pivot(D "/new", D "/new"), EINVAL);
+    /* (put_old may be new_root itself, as on Linux: mntns tests that) */
     /* a child waits in its working directory, the old root */
     int p[2];
     CHECK_EQ(pipe(p), 0);

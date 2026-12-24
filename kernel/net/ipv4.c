@@ -78,6 +78,14 @@ static struct netif *out_dev(uint32_t dst, const struct ip_opts *o, uint32_t *ho
 {
     uint32_t hop;
     struct netif *dev;
+    if (o && o->netns) {
+        /* a namespace of its own: its loopback, once up with an address,
+         * for 127.0.0.0/8, and nowhere else */
+        struct netif *l = netns_lo(o->netns);
+        *hop_out = dst;
+        if ((o->dev && o->dev != l) || (dst >> 24) != 127 || !(l->flags & IFF_UP) || !l->addr) return NULL;
+        return l;
+    }
     if (o && o->dev) {
         dev = o->dev;
         hop = dst;
@@ -109,7 +117,17 @@ uint32_t ip_source(uint32_t dst, const struct ip_opts *o)
     uint32_t hop;
     struct netif *dev = out_dev(dst, o, &hop);
     if (!dev) return 0;
-    return dev == loopback_dev ? dst : dev->addr;
+    return (dev->flags & IFF_LOOPBACK) ? dst : dev->addr;
+}
+
+/* Options that send a reply out the way a packet came in: into the
+ * namespace of the loopback it arrived on. */
+static const struct ip_opts *reply_opts(struct netif *dev, struct ip_opts *tmp)
+{
+    if (!dev || !dev->netns) return NULL;
+    memset(tmp, 0, sizeof *tmp);
+    tmp->netns = dev->netns;
+    return tmp;
 }
 
 int ip_output(struct netbuf *nb, uint32_t src, uint32_t dst, uint8_t proto, const struct ip_opts *o)
@@ -120,7 +138,7 @@ int ip_output(struct netbuf *nb, uint32_t src, uint32_t dst, uint8_t proto, cons
         nb_free(nb);
         return -ENETUNREACH;
     }
-    if (!src) src = dev == loopback_dev ? dst : dev->addr;
+    if (!src) src = (dev->flags & IFF_LOOPBACK) ? dst : dev->addr;
     if (nb->len + IP_HLEN > dev->mtu) {
         nb_free(nb);
         return -EMSGSIZE;
@@ -166,8 +184,9 @@ static void icmp_error_to_socket(struct netbuf *nb, uint8_t type, uint8_t code)
         err = code == 3 ? ECONNREFUSED : code == 4 ? EMSGSIZE : code == 0 ? ENETUNREACH : EHOSTUNREACH;
     else
         err = EHOSTUNREACH;
-    if (proto == IPPROTO_UDP) udp_icmp_error(qsrc, sport, qdst, dport, err);
-    else if (proto == IPPROTO_TCP) tcp_icmp_error(qsrc, sport, qdst, dport, err);
+    struct net_ns *ns = nb->dev ? nb->dev->netns : NULL;
+    if (proto == IPPROTO_UDP) udp_icmp_error(ns, qsrc, sport, qdst, dport, err);
+    else if (proto == IPPROTO_TCP) tcp_icmp_error(ns, qsrc, sport, qdst, dport, err);
 }
 
 void icmp_input(struct netif *dev, struct netbuf *nb, uint32_t src, uint32_t dst)
@@ -187,7 +206,8 @@ void icmp_input(struct netif *dev, struct netbuf *nb, uint32_t src, uint32_t dst
         r->data[0] = ICMP_ECHOREPLY;
         put_be16(r->data + 2, 0);
         put_be16(r->data + 2, csum_fold(csum_add(0, r->data, r->len)));
-        ip_output(r, dst, src, IPPROTO_ICMP, NULL);
+        struct ip_opts ro;
+        ip_output(r, dst, src, IPPROTO_ICMP, reply_opts(dev, &ro));
         break;
     }
     case ICMP_ECHOREPLY:
@@ -206,7 +226,8 @@ void icmp_send_unreach(struct netbuf *orig, uint8_t code)
     uint8_t *ih = orig->nh;
     if (!ih) return;
     uint32_t src = get_be32(ih + 12), dst = get_be32(ih + 16);
-    if (dst == INADDR_BROADCAST || !ip_is_local(dst)) return;
+    struct net_ns *ns = orig->dev ? orig->dev->netns : NULL;
+    if (dst == INADDR_BROADCAST || !netns_addr_local(ns, dst)) return;
     uint32_t hl = (uint32_t)(ih[0] & 0xF) * 4;
     uint32_t qlen = hl + 8;
     uint32_t have = (uint32_t)(orig->data + orig->len - ih);
@@ -219,5 +240,6 @@ void icmp_send_unreach(struct netbuf *orig, uint8_t code)
     p[1] = code;
     memcpy(p + 8, ih, qlen);
     put_be16(p + 2, csum_fold(csum_add(0, p, 8 + qlen)));
-    ip_output(r, dst, src, IPPROTO_ICMP, NULL);
+    struct ip_opts ro;
+    ip_output(r, dst, src, IPPROTO_ICMP, reply_opts(orig->dev, &ro));
 }

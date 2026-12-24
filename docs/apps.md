@@ -138,8 +138,10 @@ Ditto 창입니다(`dwl`, Wayland 합성기이자 dwin 프로그램). 받은 파
 ![X 서버 없이 Wayland로 뜬 Firefox](img/firefox-wayland.png)
 
 - 켜는 데 TCG(가상화 없는 QEMU)에서 40초쯤, 페이지 하나 그리는 데 20~40초.
-- Ditto에 seccomp와 사용자 이름공간이 아직 없어서 Firefox의 보안 샌드박스는
-  꺼 두었습니다(`MOZ_DISABLE_*_SANDBOX`).
+- Firefox의 보안 샌드박스가 리눅스에서처럼 켜져 있습니다: Firefox가 띄우는
+  프로세스(내용, RDD, 확장 기능)는 모두 seccomp 필터 아래에서 돌고, 내용
+  프로세스는 자기 사용자 이름공간에 들어갑니다
+  (`make check-sandbox FIREFOX=...`로 시험합니다).
 - 이걸 돌리려고 커널에 memfd 봉인(`F_ADD_SEALS`)을 넣었습니다. Firefox는 공유
   메모리를 만들 때 봉인을 확인하고, 안 되면 스스로 멈춥니다.
 - 멈춘 프로그램을 들여다보려고 `/proc/<pid>/syscall`(리눅스와 같은 모양)과,

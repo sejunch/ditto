@@ -133,7 +133,31 @@ struct netif {
     void *priv;
     struct netif_stats stats;
     struct deck_node node;
+    struct net_ns *netns;           /* a network namespace's own loopback; NULL: the machine's */
 };
+
+/* ---- network namespaces (core.c) ----
+ *
+ * The first namespace has the machine's interfaces.  Every other one has
+ * only a loopback of its own, down and without an address until it is set
+ * up (bubblewrap does that through netlink): its sockets reach 127.0.0.0/8
+ * through that loopback and nothing else, and find, and are found by, only
+ * the sockets of the same namespace.  A socket keeps the namespace it was
+ * made in (ip_opts.netns), whoever holds it later. */
+struct net_ns;
+struct net_ns *net_current(void);           /* the caller's; NULL for the first */
+struct netif *netns_lo(struct net_ns *ns);  /* NULL for the first */
+/* May a socket of ns use addr as its own (bind, an arriving packet's dst)? */
+bool netns_addr_local(struct net_ns *ns, uint32_t addr);
+/* An interface by name or index as ns sees it */
+struct netif *netif_by_name_ns(struct net_ns *ns, const char *name);
+struct netif *netif_by_index_ns(struct net_ns *ns, int index);
+void netns_sock_get(struct net_ns *ns);
+void netns_sock_put(struct net_ns *ns);
+/* nsproxy.c: a new namespace's loopback; and its end (the memory goes once
+ * no packet in the receive queue names it) */
+int netns_net_init(struct net_ns *ns);
+void netns_net_free(struct net_ns *ns);
 
 int netif_register(struct netif *dev);
 /* The next free Ethernet name, eth0, eth1, ... (shared by every driver). */
@@ -208,6 +232,7 @@ struct ip_opts {
     uint8_t ttl, tos;
     struct netif *dev;              /* SO_BINDTODEVICE (or NULL) */
     bool broadcast;                 /* SO_BROADCAST */
+    struct net_ns *netns;           /* the socket's network namespace (NULL: the first) */
 };
 
 void ip_input(struct netif *dev, struct netbuf *nb);
@@ -227,8 +252,8 @@ void icmp_send_unreach(struct netbuf *orig, uint8_t code);
 void udp_input(struct netbuf *nb, uint32_t src, uint32_t dst);
 void tcp_input(struct netbuf *nb, uint32_t src, uint32_t dst);
 void raw_input(struct netbuf *nb, uint8_t proto, uint32_t src, uint32_t dst);
-void udp_icmp_error(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err);
-void tcp_icmp_error(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err);
+void udp_icmp_error(struct net_ns *ns, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err);
+void tcp_icmp_error(struct net_ns *ns, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err);
 bool tcp_timer(void);               /* true if any TCP timer is still armed */
 void tcp_describe(struct sbuf *s);  /* /proc/net/tcp */
 void udp_describe(struct sbuf *s);  /* /proc/net/udp */
@@ -417,6 +442,7 @@ void sock_sigpipe(void);
 int inet_create(struct socket *s, int type, int protocol);
 int unix_create(struct socket *s, int type, int protocol);
 int unix_socketpair(struct socket *a, struct socket *b);
+int netlink_create(struct socket *s, int type, int protocol);   /* in a network namespace of its own */
 
 /* Interface ioctls (SIOC*), shared by every socket. */
 int64_t net_ioctl(uint32_t cmd, uint64_t arg);

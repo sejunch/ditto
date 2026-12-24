@@ -227,8 +227,11 @@ Ray-Tracing Support For VMs".
     16비트 옛 호출 일부와 옛 stat·getdents. 변환은 스레드마다 4GiB 위에 둔 64KiB 작업 영역을
     거칩니다(프로그램은 못 보고 `/proc/self/maps`에도 안 나옴).
   - 아주 옛 바이너리(a.out, libc5)는 마지막에 봅니다.
-  - namespaces·seccomp, `/proc`·`/sys` 항목, inotify·fanotify, io_uring은 시험에서
-    필요한 순서대로.
+  - 샌드박스: seccomp, 사용자·PID·IPC·UTS·마운트·네트워크(루프백만)·cgroup 이름공간,
+    setns와 `/proc/PID/ns`, Landlock ABI 1이 됩니다(`make test`, `make check-sandbox`).
+    Firefox의 샌드박스는 켜져 있고 Ubuntu의 bubblewrap이 그대로 돕니다. 남은 것:
+    Landlock ABI 2 이상(REFER, TRUNCATE, 네트워크), 시간 이름공간, 마운트 전파.
+  - `/proc`·`/sys` 항목, inotify·fanotify, io_uring은 시험에서 필요한 순서대로.
 - **윈도우 (winrun, Wine 없이):**
   - 64비트 PE: 설치 파일(NSIS, Inno, MSI)이 쓰는 API부터, 그다음 흔한 Win32 GUI 앱.
   - 32비트 PE: WoW64처럼 32비트 코드를 64비트 커널 위에서 돌리는 길.

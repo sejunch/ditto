@@ -169,6 +169,7 @@ static void tcp_free(struct tcp_sock *tp)
     while ((nb = nb_of(deck_pop_front(&tp->ooo)))) nb_free(nb);
     vfree(tp->sbuf);
     vfree(tp->rbuf);
+    netns_sock_put(tp->in.ipo.netns);
     kfree(tp);
 }
 
@@ -271,7 +272,7 @@ static int tcp_xmit(struct tcp_sock *tp, uint32_t seq, uint8_t flags, uint32_t l
 static void tcp_send_ack(struct tcp_sock *tp) { tcp_xmit(tp, tp->snd_nxt, TH_ACK, 0); }
 
 /* A reset or ACK for a segment that has no connection here (RFC 9293 3.10.7.1). */
-static void tcp_reply_rst(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport,
+static void tcp_reply_rst(struct net_ns *ns, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport,
                           uint32_t seq, uint32_t ack, uint8_t flags)
 {
     struct netbuf *nb = nb_alloc(NB_HEADROOM);
@@ -285,7 +286,8 @@ static void tcp_reply_rst(uint32_t src, uint16_t sport, uint32_t dst, uint16_t d
     h[12] = (TCP_HLEN / 4) << 4;
     h[13] = flags;
     put_be16(h + 16, csum_fold(csum_add(csum_pseudo(dst, src, IPPROTO_TCP, TCP_HLEN), h, TCP_HLEN)));
-    ip_output(nb, dst, src, IPPROTO_TCP, NULL);
+    struct ip_opts o = { .netns = ns };     /* back into the namespace it came from */
+    ip_output(nb, dst, src, IPPROTO_TCP, ns ? &o : NULL);
 }
 
 static void arm_rto(struct tcp_sock *tp)
@@ -375,7 +377,8 @@ static void rto_fired(struct tcp_sock *tp)
     if (tp->retries > limit) {
         tp->in.err = ETIMEDOUT;
         if (tp->state != TCP_SYN_SENT && tp->state != TCP_SYN_RCVD)
-            tcp_reply_rst(tp->in.raddr, tp->in.rport, tp->in.laddr, tp->in.lport, 0, tp->snd_nxt, TH_RST);
+            tcp_reply_rst(tp->in.ipo.netns, tp->in.raddr, tp->in.rport, tp->in.laddr, tp->in.lport, 0,
+                          tp->snd_nxt, TH_RST);
         tcp_done(tp);
         return;
     }
@@ -651,12 +654,13 @@ static bool tcp_ack(struct tcp_sock *tp, uint32_t seq, uint32_t ack, uint32_t wn
     return true;
 }
 
-static struct tcp_sock *tcp_lookup(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport)
+/* The connection (or listener) of network namespace ns a segment is for. */
+static struct tcp_sock *tcp_lookup(struct net_ns *ns, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport)
 {
     struct tcp_sock *listener = NULL;
     for (struct deck_node *n = tcp_socks.head.next; n != &tcp_socks.head; n = n->next) {
         struct tcp_sock *tp = tcp_of(n);
-        if (tp->in.lport != dport) continue;
+        if (tp->in.lport != dport || tp->in.ipo.netns != ns) continue;
         if (tp->state == TCP_LISTEN) {
             if (!tp->in.laddr || tp->in.laddr == dst)
                 if (!listener || tp->in.laddr) listener = tp;
@@ -681,6 +685,7 @@ static void tcp_listen_syn(struct tcp_sock *lp, const uint8_t *h, uint32_t hl, u
     c->in.rport = sport;
     c->in.bound = c->in.connected = true;
     c->in.ipo = lp->in.ipo;
+    netns_sock_get(c->in.ipo.netns);
     c->nodelay = lp->nodelay;
     c->parent = lp;
     lp->nchildren++;
@@ -708,7 +713,8 @@ void tcp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
     if (hl < TCP_HLEN || hl > nb->len) goto drop;
     if (csum_fold(csum_add(csum_pseudo(src, dst, IPPROTO_TCP, (uint16_t)nb->len), h, nb->len)) != 0)
         goto drop;
-    if (dst == INADDR_BROADCAST || !ip_is_local(dst)) goto drop;
+    struct net_ns *ns = nb->dev ? nb->dev->netns : NULL;
+    if (dst == INADDR_BROADCAST || !netns_addr_local(ns, dst)) goto drop;
     uint16_t sport = get_be16(h), dport = get_be16(h + 2);
     uint32_t seq = get_be32(h + 4), ack = get_be32(h + 8);
     uint8_t fl = h[13];
@@ -718,18 +724,18 @@ void tcp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
     uint32_t len = nb->len;
     uint32_t seglen = len + ((fl & TH_SYN) ? 1 : 0) + ((fl & TH_FIN) ? 1 : 0);
 
-    struct tcp_sock *tp = tcp_lookup(src, sport, dst, dport);
+    struct tcp_sock *tp = tcp_lookup(ns, src, sport, dst, dport);
     if (!tp) {
         if (fl & TH_RST) goto drop;
-        if (fl & TH_ACK) tcp_reply_rst(src, sport, dst, dport, ack, 0, TH_RST);
-        else tcp_reply_rst(src, sport, dst, dport, 0, seq + seglen, TH_RST | TH_ACK);
+        if (fl & TH_ACK) tcp_reply_rst(ns, src, sport, dst, dport, ack, 0, TH_RST);
+        else tcp_reply_rst(ns, src, sport, dst, dport, 0, seq + seglen, TH_RST | TH_ACK);
         goto drop;
     }
 
     if (tp->state == TCP_LISTEN) {
         if (fl & TH_RST) goto drop;
         if (fl & TH_ACK) {
-            tcp_reply_rst(src, sport, dst, dport, ack, 0, TH_RST);
+            tcp_reply_rst(ns, src, sport, dst, dport, ack, 0, TH_RST);
             goto drop;
         }
         if (fl & TH_SYN) tcp_listen_syn(tp, h, hl, src, sport, dst, seq, wnd);
@@ -740,7 +746,7 @@ void tcp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
         bool ack_ok = false;
         if (fl & TH_ACK) {
             if (SEQ_LE(ack, tp->iss) || SEQ_GT(ack, tp->snd_nxt)) {
-                if (!(fl & TH_RST)) tcp_reply_rst(src, sport, dst, dport, ack, 0, TH_RST);
+                if (!(fl & TH_RST)) tcp_reply_rst(ns, src, sport, dst, dport, ack, 0, TH_RST);
                 goto drop;
             }
             ack_ok = true;
@@ -818,7 +824,7 @@ void tcp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
 
     if (tp->state == TCP_SYN_RCVD) {
         if (SEQ_LE(ack, tp->snd_una) || SEQ_GT(ack, tp->snd_nxt)) {
-            tcp_reply_rst(src, sport, dst, dport, ack, 0, TH_RST);
+            tcp_reply_rst(ns, src, sport, dst, dport, ack, 0, TH_RST);
             goto drop;
         }
         tcp_set_state(tp, TCP_ESTABLISHED);
@@ -848,7 +854,7 @@ void tcp_input(struct netbuf *nb, uint32_t src, uint32_t dst)
     if (tp->fin_rcvd) fin = false;
     tcp_data(tp, nb, seq, fin, fl & TH_PSH);
     /* the connection may be gone after tcp_data; look it up again */
-    tp = tcp_lookup(src, sport, dst, dport);
+    tp = tcp_lookup(ns, src, sport, dst, dport);
     if (!tp || tp->state == TCP_LISTEN || tp->state == TCP_CLOSED) return;
     tcp_output(tp);
     if (tp->ack_now) tcp_send_ack(tp);
@@ -857,9 +863,9 @@ drop:
     nb_free(nb);
 }
 
-void tcp_icmp_error(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err)
+void tcp_icmp_error(struct net_ns *ns, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, int err)
 {
-    struct tcp_sock *tp = tcp_lookup(dst, dport, src, sport);
+    struct tcp_sock *tp = tcp_lookup(ns, dst, dport, src, sport);
     if (!tp || tp->state == TCP_LISTEN) return;
     if (tp->state == TCP_SYN_SENT && (err == ECONNREFUSED || err == EHOSTUNREACH || err == ENETUNREACH)) {
         tp->in.err = err;
@@ -871,11 +877,11 @@ void tcp_icmp_error(uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, 
 
 /* ---- the socket calls ---- */
 
-static bool tcp_port_free(uint32_t laddr, uint16_t port, bool reuse)
+static bool tcp_port_free(struct net_ns *ns, uint32_t laddr, uint16_t port, bool reuse)
 {
     for (struct deck_node *n = tcp_socks.head.next; n != &tcp_socks.head; n = n->next) {
         struct tcp_sock *o = tcp_of(n);
-        if (!o->in.bound || o->in.lport != port) continue;
+        if (!o->in.bound || o->in.lport != port || o->in.ipo.netns != ns) continue;
         if (o->in.laddr && laddr && o->in.laddr != laddr) continue;
         if (reuse && o->state != TCP_LISTEN) continue;
         return false;
@@ -886,11 +892,12 @@ static bool tcp_port_free(uint32_t laddr, uint16_t port, bool reuse)
 static int tcp_bind_locked(struct tcp_sock *tp, uint32_t addr, uint16_t port, bool reuse)
 {
     if (tp->in.bound) return -EINVAL;
-    if (addr && !ip_is_local(addr)) return -EADDRNOTAVAIL;
+    struct net_ns *ns = tp->in.ipo.netns;
+    if (addr && !netns_addr_local(ns, addr)) return -EADDRNOTAVAIL;
     if (port) {
-        if (!tcp_port_free(addr, port, reuse)) return -EADDRINUSE;
+        if (!tcp_port_free(ns, addr, port, reuse)) return -EADDRINUSE;
     } else {
-        port = inet_ephemeral(&tcp_socks, addr);
+        port = inet_ephemeral(&tcp_socks, ns, addr);
         if (!port) return -EADDRINUSE;
     }
     tp->in.laddr = addr;
@@ -950,13 +957,14 @@ static int tcp_connect(struct socket *s, const void *addr, int len, bool nonbloc
     if (tp->state == TCP_CLOSED) {
         if (!port) { r = -ECONNREFUSED; goto out; }
         if (ip == INADDR_ANY) ip = INADDR_LOOPBACK;
-        uint32_t src = route_source(ip);
+        uint32_t src = tp->in.ipo.netns ? ip_source(ip, &tp->in.ipo) : route_source(ip);
         if (!src) { r = -ENETUNREACH; goto out; }
         if (!tp->in.bound && (r = tcp_bind_locked(tp, 0, 0, false))) goto out;
         if (!tp->in.laddr) tp->in.laddr = src;
         for (struct deck_node *n = tcp_socks.head.next; n != &tcp_socks.head; n = n->next) {
             struct tcp_sock *o = tcp_of(n);
-            if (o != tp && o->state != TCP_LISTEN && o->state != TCP_CLOSED && o->in.lport == tp->in.lport &&
+            if (o != tp && o->in.ipo.netns == tp->in.ipo.netns && o->state != TCP_LISTEN &&
+                o->state != TCP_CLOSED && o->in.lport == tp->in.lport &&
                 o->in.laddr == tp->in.laddr && o->in.raddr == ip && o->in.rport == port) {
                 r = -EADDRNOTAVAIL;
                 goto out;
@@ -1354,9 +1362,10 @@ void tcp_describe(struct sbuf *s)
     sb_printf(s, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     mutex_lock(&net_lock);
     int i = 0;
+    struct net_ns *ns = net_current();
     for (struct deck_node *n = tcp_socks.head.next; n != &tcp_socks.head; n = n->next, i++) {
         struct tcp_sock *tp = tcp_of(n);
-        if (tp->state == TCP_CLOSED) continue;
+        if (tp->state == TCP_CLOSED || tp->in.ipo.netns != ns) continue;
         sb_printf(s, "%4d: %08X:%04X %08X:%04X %02X %08X:%08X 00:00000000 %08X     0        0 0\n",
                   i, htonl(tp->in.laddr), tp->in.lport, htonl(tp->in.raddr), tp->in.rport,
                   linux_state[tp->state], tp->sb_len, tp->rb_len, tp->retries);

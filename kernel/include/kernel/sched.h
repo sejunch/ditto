@@ -40,6 +40,10 @@ bool schedule_until_ns(uint64_t deadline_ns);   /* precise; state set by the cal
 void msleep(uint64_t ms);
 
 struct task *task_by_tid(int tid);
+/* By a pid as the caller's pid namespace numbers it (kernel/proc/pidns.c). */
+struct task *task_by_vpid(int nr);
+struct task *get_task_by_vpid(int nr);     /* with a reference */
+
 /* sched_setaffinity's mask (bit n: CPU n); setting it moves the task if
  * it may no longer run where it is */
 void sched_set_affinity(struct task *t, uint64_t mask);
