@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-pam check-settings check-fish fish-debs dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -75,7 +75,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
-TEST_NAMES := boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
+TEST_NAMES := boottest pamtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -719,6 +719,12 @@ check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
 check-root: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/roottest
 	@$(MAKE) -s fish-debs; timeout 2400 $(TOOLS_DIR)/roottest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
+# Ubuntu's sudo, su, login, passwd, chpasswd, chsh and useradd through PAM
+# (tools/pamtest.c), with passwords set by them and by the Settings app.
+check-pam: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/pamtest
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
+	@timeout 1800 $(TOOLS_DIR)/pamtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
+
 # pkg (apt and dpkg on the Linux programs' disk) installing from a local archive.
 check-apt: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/apttest
 	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
@@ -762,10 +768,13 @@ ROOTFS_FILES := $(sort $(shell find rootfs -type f))
 # path that works on a disk root too, where /lib is /usr/lib): its scripts,
 # bin/ and sbin/ (the image's programs), and first/, the commands that come
 # before the Linux programs' in PATH because only Ditto's know its kernel
-# (mount), start a Linux program the Ditto way (firefox), or work without
-# PAM, which Ditto cannot run yet (sudo, chsh).  See
+# (mount), start a Linux program the Ditto way (firefox), or let the
+# desktop user, who has no password, change their own login shell and take
+# a short name (chsh -s fish).  sudo is not among them: Ubuntu's, through
+# PAM, wins once a package installs it, and Ditto's is the /usr/bin/sudo
+# link until then.  See
 # user/sbin/rootsetup.h and docs/filesystems.md.
-DITTO_FIRST := mount umount dmesg reboot poweroff halt ifconfig route netstat ping dhcp hwinfo firefox claude sudo chsh
+DITTO_FIRST := mount umount dmesg reboot poweroff halt ifconfig route netstat ping dhcp hwinfo firefox claude chsh
 DITTO_DIRS  := usr/lib/ usr/lib/ditto@../../lib/ditto lib/ditto/bin@../../bin lib/ditto/sbin@../../sbin \
 	lib/ditto/first/ $(foreach c,$(DITTO_FIRST),lib/ditto/first/$(c)@../../../bin/$(c))
 # Directories under rootfs/ that the image does not make otherwise, and

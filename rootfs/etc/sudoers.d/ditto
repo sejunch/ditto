@@ -1,0 +1,10 @@
+# Ditto's rules for Ubuntu's sudo (`pkg install sudo`; without it Ditto's own sudo,
+# which asks nobody for a password, runs instead).  The desktop user's own line, without a password,
+# is /etc/sudoers.d/ditto-user (rootfs/lib/ditto/linux-user).
+#
+# Ditto's commands that must come before the Linux ones (mount, reboot...)
+# stay first for commands run through sudo, as in Ditto's PATH.
+Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/lib/ditto/first:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/ditto/bin"
+# Ditto's administrators (Settings > 사용자 > 관리자) are the wheel group:
+# they use sudo with their own password, as the sudo group does on Ubuntu.
+%wheel	ALL=(ALL:ALL) ALL

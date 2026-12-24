@@ -49,6 +49,7 @@ struct tgroup *tgroup_new(void)
     g->rlim[RLIMIT_NPROC] = (struct rlimit64){ 4096, 4096 };
     g->rlim[RLIMIT_SIGPENDING] = (struct rlimit64){ 4096, 4096 };
     g->rlim[RLIMIT_MEMLOCK] = (struct rlimit64){ 8 << 20, 8 << 20 };
+    g->loginuid = g->sessionid = ~0u;
     return g;
 }
 
@@ -261,6 +262,8 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
         g->pgid = pg->pgid;
         g->sid = pg->sid;
         g->tty = pg->tty;
+        g->loginuid = pg->loginuid;
+        g->sessionid = pg->sessionid;
         g->cred = pg->cred;
         memcpy(g->rlim, pg->rlim, sizeof g->rlim);
         g->leader = t;

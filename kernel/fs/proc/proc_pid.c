@@ -354,6 +354,49 @@ static int64_t write_comm(struct pctx *c, const char *buf, size_t len)
     return (int64_t)len;
 }
 
+/* ---- loginuid, sessionid ---- */
+
+/* The audit login, as Linux keeps it: the uid a login (pam_loginuid, at
+ * login, sudo -i, su -l...) set for this process and everything it starts,
+ * 4294967295 while none has, and the session that the setting began.
+ * Written as a number by the process itself: by root at any time, by
+ * anyone while it is unset.  Both print without a newline, as Linux. */
+static uint32_t login_sessions;
+
+static int show_loginuid(struct pctx *c, struct sbuf *s)
+{
+    sb_printf(s, "%u", __atomic_load_n(&c->t->group->loginuid, __ATOMIC_RELAXED));
+    return 0;
+}
+
+static int show_sessionid(struct pctx *c, struct sbuf *s)
+{
+    sb_printf(s, "%u", __atomic_load_n(&c->t->group->sessionid, __ATOMIC_RELAXED));
+    return 0;
+}
+
+static int64_t write_loginuid(struct pctx *c, const char *buf, size_t len)
+{
+    if (c->t->group != current->group) return -EPERM;
+    uint64_t v = 0;
+    size_t i = 0;
+    while (i < len && buf[i] == ' ') i++;
+    size_t start = i;
+    for (; i < len && buf[i] >= '0' && buf[i] <= '9'; i++) {
+        v = v * 10 + (uint64_t)(buf[i] - '0');
+        if (v > 0xFFFFFFFFull) return -EINVAL;
+    }
+    if (i == start) return -EINVAL;
+    while (i < len && (buf[i] == '\n' || buf[i] == ' ' || buf[i] == 0)) i++;
+    if (i != len) return -EINVAL;
+    struct tgroup *g = current->group;
+    if (!capable() && g->loginuid != ~0u) return -EPERM;
+    uint32_t uid = (uint32_t)v;
+    g->sessionid = uid == ~0u ? ~0u : __atomic_add_fetch(&login_sessions, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g->loginuid, uid, __ATOMIC_RELAXED);
+    return (int64_t)len;
+}
+
 /* ---- maps ---- */
 
 struct map_snap {
@@ -546,6 +589,8 @@ const struct proc_pid_entry proc_pid_entries[] = {
     { "limits",  PK_FILE,       0444, 0,           show_limits, NULL, PL_NONE },
     { "comm",    PK_FILE,       0644, 0,           show_comm, write_comm, PL_NONE },
     { "cmdline", PK_FILE,       0444, 0,           show_cmdline, NULL, PL_NONE },
+    { "loginuid", PK_FILE,      0644, 0,           show_loginuid, write_loginuid, PL_NONE },
+    { "sessionid", PK_FILE,     0444, 0,           show_sessionid, NULL, PL_NONE },
     { "stat",    PK_FILE,       0444, 0,           show_stat, NULL, PL_NONE },
     { "statm",   PK_FILE,       0444, 0,           show_statm, NULL, PL_NONE },
     { "status",  PK_FILE,       0444, 0,           show_status, NULL, PL_NONE },
