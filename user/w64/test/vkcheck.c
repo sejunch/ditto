@@ -14,7 +14,9 @@
  * for x86_64-pc-windows-msvc and lld-link against msvcrt.dll and an
  * import library for vulkan-1.dll (vulkan-1.def), with Khronos' headers
  * in user/w64/inc.  It prints a line per check ("통과" or "실패") and
- * exits with the number of failures.
+ * exits with the number of failures.  The same source built for
+ * i686-pc-windows-msvc is vkcheck32.exe, for the 32-bit vulkan-1.dll
+ * (user/w64/vulkan32.c), with import libraries from user/w64/test/pe32.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -25,6 +27,14 @@
 
 #include "win.h"
 #include "wingui.h"
+#include "crt32.h"
+
+/* its name in what it prints: vkcheck, or vkcheck32 built for 32-bit Windows */
+#ifdef _WIN64
+#define NAME "vkcheck"
+#else
+#define NAME "vkcheck32"
+#endif
 
 typedef HANDLE HMONITOR;
 #define VK_USE_PLATFORM_WIN32_KHR 1
@@ -32,6 +42,7 @@ typedef HANDLE HMONITOR;
 #include "../inc/vulkan/vulkan_win32.h"
 
 int _fltused;
+
 
 IMP int __getmainargs(int *argc, char ***argv, char ***envp, int glob, void *startinfo);
 
@@ -437,7 +448,7 @@ static void pump(void)
 
 static int run(int frames, int hold)
 {
-    printf("vkcheck: Ditto의 Vulkan (vulkan-1.dll, VK_KHR_win32_surface)\n");
+    printf(NAME ": Ditto의 Vulkan (vulkan-1.dll, VK_KHR_win32_surface, %d비트)\n", (int)sizeof(void *) * 8);
     uint32_t n = 0;
     VkResult r = vkEnumerateInstanceExtensionProperties(NULL, &n, NULL);
     VkExtensionProperties ie[256];
@@ -607,7 +618,7 @@ static int run(int frames, int hold)
     }
     double t = seconds() - t0;
     check(!bad && shown == frames, "vkAcquireNextImageKHR, vkQueueSubmit, vkQueuePresentKHR: 모든 장이 창에");
-    printf("vkcheck: %d장, %.2f초, 초당 %.1f장 (%ux%u)\n", shown, t, t > 0 ? shown / t : 0.0, caps.currentExtent.width,
+    printf(NAME ": %d장, %.2f초, 초당 %.1f장 (%ux%u)\n", shown, t, t > 0 ? shown / t : 0.0, caps.currentExtent.width,
            caps.currentExtent.height);
     fflush(stdout);
     for (int i = 0; i < hold * 10; i++) {
@@ -634,7 +645,7 @@ static int run(int frames, int hold)
     vkDestroyInstance(inst, NULL);
     DestroyWindow(win);
     check(1, "모두 치우기");
-    printf("vkcheck: %d개 통과, %d개 실패\n", passed, failed);
+    printf(NAME ": %d개 통과, %d개 실패\n", passed, failed);
     fflush(stdout);
     return failed;
 }

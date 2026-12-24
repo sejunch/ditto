@@ -228,6 +228,49 @@ Wine의 winevulkan과 같은 방식입니다. 윈도우 프로그램의 Vulkan �
   `VK_ERROR_INITIALIZATION_FAILED`입니다. `WINRUN_LINUX=0`이면 바꾸지 않습니다.
   `WINRUN_VULKAN_DEBUG=1`은 숨긴 확장, 만든 스왑체인 같은 것을 알려 줍니다.
 
+### 32비트 윈도우 프로그램: 32비트 vulkan-1.dll
+
+32비트 프로그램(`user/w64/pe32.c`가 돌리는 PE32)도 같은 vulkan-1.dll을 씁니다.
+32비트에서는 포인터, `size_t`, 디스패치 핸들(`VkInstance`, `VkDevice`,
+`VkCommandBuffer` 등)이 4바이트라서, 그런 것을 가진 구조체는 64비트와 자리가
+다릅니다. 포인터가 없는 구조체는 같고(MSVC는 i386에서도 8바이트 멤버를 8에
+맞춥니다), 디스패치가 아닌 핸들은 32비트 윈도우에서도 `uint64_t`라 같습니다.
+
+- **변환:** `tools/vkgen32.c`가 Khronos 헤더(비디오 헤더까지)에서 구조체 840개의
+  32비트 꼴(`struct VkX_32`)과 양쪽으로 옮기는 함수, 명령 617개(625개 중)의 32비트
+  함수를 만듭니다(빌드할 때 `build/user/w64/vkthunk32.c`). 각 함수는 32비트 스택의
+  stdcall 인자를 읽어 다른 것만 64비트 꼴로 옮기고(한 호출의 작업 공간에), 64비트
+  vulkan-1.dll의 함수를 부른 뒤 드라이버가 쓴 것을 되옮깁니다. 그래서 로더, 창과
+  스왑체인 같은 64비트 쪽 일은 그대로 32비트 프로그램의 것이 됩니다. vk.xml이 없어서
+  헤더의 관례로 찾는 것이 둘입니다: 포인터가 배열인지와 그 길이(복수형 이름
+  `pStages`, `ppEnabledLayerNames`는 바로 앞의 가장 가까운 `...Count`가 길이),
+  pNext 사슬의 구조체 종류(구조체 이름과 `VK_STRUCTURE_TYPE_` 이름을 글자와
+  숫자로만 비교). 콜백을 가진 구조체는 사슬에서 뺍니다.
+- **디스패치 핸들:** 32비트 프로그램의 `VkDevice`는 4GiB 아래의 16바이트 객체이고
+  그 안에 64비트 핸들이 있습니다. 같은 핸들은 늘 같은 객체가 됩니다
+  (`vkEnumeratePhysicalDevices`가 매번 같은 장치를 돌려주듯이).
+- **매핑하는 메모리:** 프로그램이 `vkMapMemory`로 받는 주소는 4GiB 아래여야 하는데
+  64비트 드라이버는 거기에 두지 않습니다. 그래서 CPU가 보는 메모리는
+  vulkan32.c가 4GiB 아래에 잡아 `VK_EXT_external_memory_host`로 드라이버에 줍니다
+  (장치를 만들 때 그 확장을 켭니다). NVIDIA 드라이버가 오면
+  `VK_EXT_map_memory_placed`로 드라이버 메모리를 그 자리에 매핑하는 것이 더
+  낫습니다(Wine의 WoW64와 같은 길).
+- **안 되는 것:** 디버그 콜백(받아 두되 부르지 않음), 구조체를 품은 유니언을 쓰는
+  확장(`VK_KHR_acceleration_structure`와 레이 트레이싱 확장들, 디스크립터 버퍼,
+  NVX/CUDA 몇 개)은 32비트에 보이지 않습니다.
+- **시험:** `vkcheck.c`를 i686으로 빌드한 `vkcheck32.exe`가 64비트판과 같은 검사
+  28개(그려서 읽기, 창, 스왑체인 240장)를 합니다(`make check-vulkan`).
+
+32비트 프로그램이 폴더의 자기 DLL을 가져다 쓰면(예: 32비트 DXVK의 `d3d11.dll`),
+pe32.c는 그 DLL을 처음 부를 때 불러와 DllMain을 돌리고 그 함수로 넘어갑니다.
+32비트 DXVK는 그렇게 불러와지지만 아직 돌지는 않습니다: DXVK x32가 가져다 쓰는
+C 런타임 함수 50개쯤이 32비트 호출 층에 없습니다. 쉬운 것(`wctob`, `strnlen`,
+`_aligned_malloc` 같은)이 대부분이지만, 실수를 돌려주는 함수(`pow`, `fmaxf`,
+`fminf`: 32비트에서는 x87 레지스터로 돌려줌), 4GiB 위의 문자열이나 구조체를
+돌려주는 함수(`setlocale`, `strerror`, `localeconv`), `FILE *`을 받는 함수
+(`setvbuf`, `_fdopen`, `_fileno`), 32비트 `setjmp`/`longjmp`,
+`GetThreadContext`/`SetThreadContext`, setupapi 몇 개는 호출 층에 손이 갑니다.
+
 ### Direct3D 11: DXVK
 
 DXVK(zlib 허가)의 공식 릴리스에 든 x64 `d3d11.dll`과 `dxgi.dll`을 프로그램 옆에
@@ -241,14 +284,18 @@ Direct3D 11을 Vulkan으로 바꿔 그립니다. DXVK 2.7.1을 고치지 않고 
 ### 속도 (TCG, CPU 1개)
 
 QEMU TCG(하드웨어 가속 없음)에서 CPU 하나로 잰 값입니다(`make check-vulkan`,
-`make check-dxvk`; 다른 일로 바쁜 호스트라 돌릴 때마다 조금씩 다릅니다).
+`make check-dxvk`; 다른 일로 바쁜 호스트라 돌릴 때마다 조금씩 다릅니다). vkcube는
+Mesa의 overlay 층(`VK_LAYER_MESA_overlay`, 그리지 않고 2초마다 초당 장 수를 파일에
+씀)으로 300장을 재어 처음 두 번을 뺀 가운데값입니다. 시작 시간이 돌릴 때마다 몇
+초씩 달라서, 전에 쓰던 "240장 걸린 시간 빼기 40장 걸린 시간"은 믿을 수 없었습니다.
 
 | 무엇 | 크기 | 초당 |
 |---|---|---|
-| vkcube-wayland (dwl) | 500×500 | 13.7~15.4장 |
-| vkcube (XCB, Xwayland) | 500×500 | 24.5~28.8장 |
-| vkcheck.exe (vulkan-1.dll, 삼각형) | 320×240 | 109~147장 |
-| d3dcheck.exe (DXVK, 삼각형과 텍스처 사각형) | 320×240 | 17.9장 |
+| vkcube-wayland (dwl) | 500×500 | 20.0~22.6장 |
+| vkcube (XCB, Xwayland) | 500×500 | 10.0~18.5장 |
+| vkcheck.exe (vulkan-1.dll, 삼각형) | 320×240 | 66~141장 |
+| vkcheck32.exe (32비트 vulkan-1.dll) | 320×240 | 80~94장 |
+| d3dcheck.exe (DXVK, 삼각형과 텍스처 사각형) | 320×240 | 10.2~17.9장 |
 
 처음 한 번은 LLVM이 셰이더를 컴파일하느라(그리고 QEMU가 그 LLVM을 번역하느라)
 vkcube 첫 장까지 30초 남짓, 그 뒤 몇십 초는 한 장에 몇 초씩 걸립니다. Mesa가
@@ -260,14 +307,27 @@ TCG의 몫입니다.
 
 - **GPU 드라이버:** 아래 계획. lavapipe는 Vulkan 1.4를 다 하지만 레이 트레이싱이
   없고, CPU라 게임에는 느립니다.
-- **32비트 vulkan-1.dll:** 32비트 프로그램은 포인터 크기가 달라 구조체를 하나하나
-  64비트 꼴로 옮겨야 합니다(winevulkan이 vk.xml에서 만드는 변환). 아직 없습니다.
-  Portal with RTX는 RTX Remix 브리지가 32비트 게임과 64비트 렌더러를 나눠
-  돌리므로 64비트 길이 먼저 쓰입니다.
+- **32비트 Direct3D:** 32비트 vulkan-1.dll은 되지만(위) 32비트 DXVK(`d3d9.dll`,
+  `d3d11.dll`)에는 32비트 C 런타임 함수가 더 필요합니다. 오래된 게임은 대부분 32비트
+  Direct3D 9입니다. Portal with RTX는 RTX Remix 브리지가 32비트 게임과 64비트
+  렌더러를 나눠 돌리므로 64비트 길이 먼저 쓰이고, 32비트 쪽은 브리지가 프로세스
+  사이로 넘깁니다.
 - **나중에 불러오는 DLL:** 가져오기 표에도 폴더에도 없이 `LoadLibrary("vulkan-1.dll")`로
   나중에 부르는 프로그램(volk을 쓰는 Vulkan 게임)은 winrun-linux로 바꿀 때를 놓칩니다.
   디스크 루트에서는 창 프로그램을 늘 winrun-linux로 돌리는 것이 다음 걸음입니다.
-- **Direct3D 12**(vkd3d-proton), **Direct3D 9**(DXVK의 d3d9.dll, 32비트 게임이 많음).
+- **Direct3D 12 (Cyberpunk 2077):** vkd3d-proton의 `d3d12.dll`·`d3d12core.dll`을
+  DXVK의 `dxgi.dll`과 함께 프로그램 옆에 두는 길입니다(64비트만). winrun 쪽은
+  DXVK와 같이 DLL을 불러오면 되고(NEEDS_LINUX에 d3d12가 이미 있음), 필요한 것은
+  드라이버 쪽입니다: Vulkan 1.3에 `VK_KHR_buffer_device_address`, 타임라인
+  세마포어, `VK_EXT_descriptor_indexing`(가능하면 `VK_EXT_descriptor_buffer`),
+  `VK_EXT_mutable_descriptor_type`, `VK_KHR_dynamic_rendering`, 그리고 DXR(레이
+  트레이싱)을 쓰는 게임은 `VK_KHR_ray_tracing_pipeline`과 `VK_KHR_ray_query`.
+  lavapipe도 대부분 갖추었지만 CPU로는 게임이 돌 속도가 아니어서, 실제 시험은 GPU
+  드라이버(NVIDIA) 뒤입니다. 셰이더(DXIL)는 vkd3d-proton 안의 dxil-spirv가
+  바꾸므로 Ditto가 할 일은 없습니다. 그 밖에 게임이 부르는 Win32(D3D12 게임은
+  창과 입력, XAudio2, 스레드 풀을 많이 씀)와 Cyberpunk의 런처·DRM이 남습니다.
+- **Direct3D 9**(DXVK의 d3d9.dll, 32비트 게임이 많음): 32비트 DXVK가 돌면
+  됩니다(위의 32비트 C 런타임 함수들).
 - **DXGI 화면:** 전체 화면 전환, 모니터 모드 목록, 수직 동기(지금 스왑체인은 기다림
   없이 바로 보임), HDR.
 - **NVIDIA 기능:** DLSS·Reflex는 dxvk-nvapi(`nvapi64.dll`)와 드라이버의
@@ -406,6 +466,8 @@ user/3d/dcave_win.c    윈도우(Win32)판 바깥 부분
 user/3d/dcave_gl.c     윈도우 OpenGL판 바깥 부분 (그리기 백엔드)
 tools/g3dtest.c        make check-3d
 tools/vkgen.c          Vulkan 명령마다 윈도우→리눅스 호출 만들기 (user/w64/vkthunk.c)
+tools/vkgen32.c        32비트 윈도우 프로그램의 Vulkan 구조체 변환 만들기 (vkthunk32.c, 빌드 때)
+user/w64/vulkan32.c    32비트 vulkan-1.dll: 핸들, 4GiB 아래 메모리, GetProcAddr
 tools/vktest.c         make check-vulkan, make check-dxvk
 user/w64/vulkan.c      winrun의 vulkan-1.dll (로더에 넘기기, 창 표면, 스왑체인)
 user/w64/inc/vulkan/   Khronos의 Vulkan 헤더 (Apache-2.0)

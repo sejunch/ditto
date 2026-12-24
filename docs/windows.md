@@ -670,8 +670,9 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
 
 솔직하게 적습니다.
 
-- **Direct3D 9·10·12, 32비트 Vulkan, GPU**: Vulkan(64비트)은 winrun의
-  vulkan-1.dll이 리눅스 쪽 Vulkan 로더에 넘기고, Direct3D 11은 DXVK의
+- **Direct3D 9·10·12, 32비트 Direct3D, GPU**: Vulkan은 winrun의
+  vulkan-1.dll이 리눅스 쪽 Vulkan 로더에 넘기고(32비트 프로그램은 구조체를 64비트
+  꼴로 옮겨서), Direct3D 11은 DXVK의
   d3d11.dll·dxgi.dll을 프로그램 옆에 두면 그 위에서 됩니다
   ([graphics.md](graphics.md)의 "Vulkan과 Direct3D"). 다만 아직 그래픽 카드
   드라이버가 없어 CPU(Mesa의 lavapipe)가 그립니다. OpenGL은 1.1 전체와

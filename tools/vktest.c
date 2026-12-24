@@ -2,7 +2,7 @@
  * vktest: Vulkan on Ditto, drawn by the CPU (Mesa's lavapipe).
  *
  *   VULKAN_DEBS="mesa-vulkan-drivers_*.deb vulkan-tools_*.deb xwayland_*.deb libxcvt0_*.deb" \
- *   vktest KERNEL INITRD [VKCHECK.EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]
+ *   vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]
  *
  * The root disk is made with tools/mkrootfs.c --with-x and Ubuntu's
  * Vulkan packages unpacked over it (Mesa's Vulkan drivers, lavapipe among
@@ -16,14 +16,16 @@
  *     opens its window and the screen dumps show the textured cube on
  *     vkcube's grey, turning from one dump to the next;
  *   - vkcube (XCB) as the desktop's user, through Xwayland, the same;
- *   - how many frames a second each draws: the time of 40 frames taken
- *     from the time of 240 (start-up, shader compiling and the window
- *     left out; a short run before them writes Mesa's shader cache, so
- *     that both start alike), printed with the other numbers.
+ *   - how many frames a second each draws, a run of 300 frames timed by
+ *     Mesa's overlay layer (VK_LAYER_MESA_overlay with no_display: the
+ *     frames of each 2-second stretch; start-up and shader compiling are
+ *     left out), printed with the other numbers;
  *   - with VKCHECK.EXE (user/w64/test/vkcheck.c): a Windows program that
  *     draws with Vulkan through winrun's vulkan-1.dll, which winrun hands
  *     to winrun-linux (the Linux loader is a glibc library): its own
  *     checks pass and the dump shows its triangle in its dwin window.
+ *   - with vkcheck32= (the same program built for 32-bit Windows): the
+ *     same through the 32-bit vulkan-1.dll (user/w64/vulkan32.c);
  *   - with d3dcheck= and dxvk= (user/w64/test/d3dcheck.c and the folder
  *     of DXVK's x64 DLLs): a Windows program that draws with Direct3D 11,
  *     DXVK's d3d11.dll and dxgi.dll beside it, on that vulkan-1.dll, the
@@ -44,6 +46,11 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+/* Mesa's overlay layer, drawing nothing, writing the frames a second of
+   each 2-second stretch to the file named after it */
+#define OVERLAY "VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay " \
+    "VK_LAYER_MESA_OVERLAY_CONFIG=no_display,fps,fps_sampling_period=2000,output_file="
 
 static struct vm vm;
 static char *qmp, *tmp;
@@ -276,24 +283,57 @@ static double windows_program(const char *prog, const char *tag)
     return fps;
 }
 
-/* the frames a second of the timed vkcube runs, from the session's line
-   "vk: TAG STATUS40 STATUS240 SECONDS40 SECONDS240" */
-static double cube_timing(const char *tag, double *t40, double *t240)
+/* The frames a second of a timed vkcube run, from Mesa's overlay layer (it
+   draws nothing, no_display, and writes the frames a second of each
+   2-second stretch to a file, a line each with comma-separated columns,
+   named by its first line ("fps" among them), which the session prints
+   between "vk: TAG STATUS" and "vk: TAG fps END"): the median of the
+   samples after the first two (start-up and the shaders), and how many
+   there were. */
+static double cube_fps(const char *tag, int *nsamples)
 {
-    char *re = xasprintf("vk: %s [0-9]+ [0-9]+ [0-9.]+ [0-9.]+", tag);
+    char *re = xasprintf("vk: %s fps END", tag);
     bool timed = vm_wait_re(&vm, re, 900, NULL);
     free(re);
-    char *key = xasprintf("vk: %s ", tag), *fmt = xasprintf("vk: %s %%d %%d %%lf %%lf", tag);
-    char *line = NULL;
-    for (char *p = (char *)vm.seen.data; (p = strstr(p, key)); p++) line = p;
-    int s40 = -1, s240 = -1;
-    *t40 = *t240 = 0;
-    if (timed && line) sscanf(line, fmt, &s40, &s240, t40, t240);
+    char *key = xasprintf("vk: %s ", tag), *end = xasprintf("vk: %s fps END", tag);
+    const char *line = NULL, *stop = NULL;
+    for (const char *p = (const char *)vm.seen.data; (p = strstr(p, key)); p++) {
+        if (!strncmp(p, end, strlen(end))) stop = p;
+        else line = p;
+    }
+    int st = -1, n = 0;
+    double v[256];
+    if (timed && line && stop && stop > line) {
+        sscanf(line + strlen(key), "%d", &st);
+        int col = -1;               /* the fps column, from the header */
+        for (const char *p = line + strcspn(line, "\n"); p < stop && n < 256; p += strcspn(p, "\n")) {
+            p++;
+            size_t len = strcspn(p, "\r\n");
+            char *l = xstrndup(p, len);
+            int k = 0;
+            for (char *save = NULL, *t = strtok_r(l, ",", &save); t; t = strtok_r(NULL, ",", &save), k++) {
+                while (*t == ' ') t++;
+                char *e;
+                if (col < 0 && !strcmp(t, "fps")) col = k;
+                else if (k == col && (v[n] = strtod(t, &e), e > t)) n++;
+            }
+            free(l);
+        }
+    }
     char *name = xasprintf("vkcube_%s_frames_end_well", tag);
-    char *d = line ? xstrndup(line, strcspn(line, "\r\n")) : xstrdup("no line");
-    vm_check(name, s40 == 0 && s240 == 0, d);
-    free(key), free(fmt), free(name), free(d);
-    return *t240 > *t40 ? 200 / (*t240 - *t40) : 0;
+    char *d = !line ? xstrdup("no line") : n || !stop || stop < line ? xstrndup(line, strcspn(line, "\r\n"))
+                                          : xstrndup(line, (size_t)(stop - line) < 600 ? (size_t)(stop - line) : 600);
+    vm_check(name, st == 0 && n > 0, d);
+    free(key), free(end), free(name), free(d);
+    *nsamples = n;
+    if (!n) return 0;
+    int from = n > 3 ? 2 : 0;
+    for (int i = from + 1; i < n; i++)
+        for (int j = i; j > from && v[j - 1] > v[j]; j--) {
+            double t = v[j];
+            v[j] = v[j - 1], v[j - 1] = t;
+        }
+    return v[from + (n - from) / 2];
 }
 
 int main(int argc, char **argv)
@@ -301,11 +341,12 @@ int main(int argc, char **argv)
     tool_name = "vktest";
     check_prefix = "vk";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 3) die("usage: vktest KERNEL INITRD [VKCHECK.EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]");
-    const char *kernel = argv[1], *initrd = argv[2], *vkcheck = NULL, *d3dcheck = NULL, *dxvk = NULL;
+    if (argc < 3) die("usage: vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]");
+    const char *kernel = argv[1], *initrd = argv[2], *vkcheck = NULL, *vkcheck32 = NULL, *d3dcheck = NULL, *dxvk = NULL;
     bool cubes = true;
     for (int i = 3; i < argc; i++) {
-        if (starts_with(argv[i], "d3dcheck=")) d3dcheck = argv[i] + 9;
+        if (starts_with(argv[i], "vkcheck32=")) vkcheck32 = argv[i] + 10;
+        else if (starts_with(argv[i], "d3dcheck=")) d3dcheck = argv[i] + 9;
         else if (starts_with(argv[i], "dxvk=")) dxvk = argv[i] + 5;
         else if (!strcmp(argv[i], "--windows-only")) cubes = false;
         else vkcheck = argv[i];
@@ -333,6 +374,11 @@ int main(int argc, char **argv)
     debugfs_w(img, "mkdir /ditto");
     if (vkcheck) {
         char *w = xasprintf("write %s /vkcheck.exe", vkcheck);
+        debugfs_w(img, w);
+        free(w);
+    }
+    if (vkcheck32) {
+        char *w = xasprintf("write %s /vkcheck32.exe", vkcheck32);
         debugfs_w(img, w);
         free(w);
     }
@@ -378,24 +424,21 @@ int main(int argc, char **argv)
         "dwl /tmp/wayland-0 > /dev/ttyS0 2>&1 &",
         "sleep 1",
         "export WAYLAND_DISPLAY=/tmp/wayland-0",
-        "t() { a=$(date +%s.%N); \"$@\" > /dev/null 2>&1; echo \"$? $a $(date +%s.%N)\"; }",
     };
     static const char *const cube_lines[] = {
         "vkcube-wayland > /dev/ttyS0 2>&1 & p=$!",
         "while [ ! -e /tmp/go1 ]; do sleep 0.5; done; kill $p; wait $p",
-        /* a short run first: the shader cache a killed vkcube may not have
-           written is written, so that both timed runs start alike */
-        "vkcube-wayland --c 5 > /dev/null 2>&1",
-        "set -- $(t vkcube-wayland --c 40); s=$1; a=$(echo \"$3 - $2\" | bc)",
-        "set -- $(t vkcube-wayland --c 240); echo \"vk: wl $s $1 $a $(echo \"$3 - $2\" | bc)\" > /dev/ttyS0",
+        /* timed by Mesa's overlay layer: see cube_fps() */
+        "rm -f /tmp/wl.fps; env " OVERLAY "/tmp/wl.fps vkcube-wayland --c 300 > /dev/null 2>&1; echo \"vk: wl $?\" > /dev/ttyS0",
+        "cat /tmp/wl.fps > /dev/ttyS0; echo vk: wl fps E\"\"ND > /dev/ttyS0",
         "sh /lib/ditto/linux-run /usr/bin/vkcube > /dev/ttyS0 2>&1 & p=$!",
         "while [ ! -e /tmp/go2 ]; do sleep 0.5; done; kill $p; pkill -x vkcube; wait $p",
-        "sh /lib/ditto/linux-run /usr/bin/vkcube --c 5 > /dev/null 2>&1",
-        "set -- $(t sh /lib/ditto/linux-run /usr/bin/vkcube --c 40); s=$1; a=$(echo \"$3 - $2\" | bc)",
-        "set -- $(t sh /lib/ditto/linux-run /usr/bin/vkcube --c 240); echo \"vk: xcb $s $1 $a $(echo \"$3 - $2\" | bc)\" > /dev/ttyS0",
+        "rm -f /tmp/xcb.fps; sh /lib/ditto/linux-run /usr/bin/env " OVERLAY "/tmp/xcb.fps /usr/bin/vkcube --c 300 > /dev/null 2>&1; echo \"vk: xcb $?\" > /dev/ttyS0",
+        "cat /tmp/xcb.fps > /dev/ttyS0; echo vk: xcb fps E\"\"ND > /dev/ttyS0",
     };
     static const char *const win_lines[] = {
         "[ ! -e /vkcheck.exe ] || { winrun /vkcheck.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: win $?\" > /dev/ttyS0; }",
+        "[ ! -e /vkcheck32.exe ] || { winrun /vkcheck32.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: win32 $?\" > /dev/ttyS0; }",
         "[ ! -e /dxvk/d3dcheck.exe ] || { cd /dxvk && winrun d3dcheck.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: d3d $?\" > /dev/ttyS0; cd /; }",
         "echo vk: session E\"\"ND > /dev/ttyS0",
     };
@@ -411,26 +454,28 @@ int main(int argc, char **argv)
     bool dwl = vm_wait_str(&vm, "dwl: Wayland", 120);
     vm_check("dwl_starts", dwl, NULL);
 
-    double wlfps = 0, xfps = 0, t40 = 0, t240 = 0, x40 = 0, x240 = 0;
+    double wlfps = 0, xfps = 0;
+    int wln = 0, xn = 0;
     if (cubes) {
         cube_window("wayland", "dwl: 창 \"[^\"]*\" [0-9]+x[0-9]+");
         free(ditto_run(&vm, "touch /tmp/go1", 300, NULL));
-        wlfps = cube_timing("wl", &t40, &t240);
+        wlfps = cube_fps("wl", &wln);
         cube_window("xcb", "dwl: X 창 \"[^\"]*\" [0-9]+x[0-9]+");
         free(ditto_run(&vm, "touch /tmp/go2", 300, NULL));
-        xfps = cube_timing("xcb", &x40, &x240);
+        xfps = cube_fps("xcb", &xn);
     }
     /* Windows programs: vulkan-1.dll on the same loader; Direct3D 11 by
        DXVK on top of it */
     double winfps = vkcheck ? windows_program("vkcheck", "win") : 0;
+    double win32fps = vkcheck32 ? windows_program("vkcheck32", "win32") : 0;
     double d3dfps = d3dcheck ? windows_program("d3dcheck", "d3d") : 0;
 
     bool ended = vm_wait_str(&vm, "vk: session END", 300);
     vm_check("the_session_runs_to_its_end", ended, NULL);
     if (cubes)
-        printf("    vkcube 500x500, 초당: Wayland %.1f장 (40장 %.1f초, 240장 %.1f초), XCB %.1f장 (40장 %.1f초, 240장 %.1f초)\n",
-               wlfps, t40, t240, xfps, x40, x240);
+        printf("    vkcube 500x500, 초당: Wayland %.1f장, XCB %.1f장 (2초마다 잰 %d번, %d번의 가운데값)\n", wlfps, xfps, wln, xn);
     if (vkcheck) printf("    Windows vkcheck.exe 320x240 (vulkan-1.dll), 초당 %.1f장\n", winfps);
+    if (vkcheck32) printf("    Windows vkcheck32.exe 320x240 (32비트 vulkan-1.dll), 초당 %.1f장\n", win32fps);
     if (d3dcheck) printf("    Windows d3dcheck.exe 320x240 (DXVK의 d3d11.dll), 초당 %.1f장\n", d3dfps);
 
     if (checks_failed) {

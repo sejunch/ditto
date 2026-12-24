@@ -60,7 +60,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := vkgen gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
+TOOL_NAMES := vkgen vkgen32 gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -562,8 +562,23 @@ $(BUILD)/user/sbin/init: user/sbin/rootsetup.h
 # answers its calls into kernel32, ntdll and the other system DLLs.  The
 # table of those functions is made from the sources by tools/w64exports.c.
 W64_SRCS   := $(sort $(wildcard user/w64/*.c))
-W64_OBJS   := $(patsubst user/w64/%.c,$(BUILD)/user/w64/%.o,$(W64_SRCS))
+W64_OBJS   := $(patsubst user/w64/%.c,$(BUILD)/user/w64/%.o,$(W64_SRCS)) $(BUILD)/user/w64/vkthunk32.o
 W64_H      := $(wildcard user/w64/*.h)
+
+# The 32-bit side of vulkan-1.dll (user/w64/vulkan32.c): its conversions
+# are written from the Khronos headers by tools/vkgen32.c, with a .def for
+# the 32-bit test's import library.
+VK_HEADERS := user/w64/inc/vulkan/vulkan_core.h user/w64/inc/vulkan/vulkan_win32.h \
+	$(sort $(wildcard user/w64/inc/vulkan/vk_video/*.h))
+VKTHUNK32  := $(BUILD)/user/w64/vkthunk32.c
+VK32_DEF   := $(BUILD)/user/w64/vulkan-1-32.def
+$(VKTHUNK32) $(VK32_DEF) &: $(VK_HEADERS) $(TOOLS_DIR)/vkgen32
+	@mkdir -p $(dir $@)
+	$(call msg,GEN,$(VKTHUNK32))
+	$(Q)$(TOOLS_DIR)/vkgen32 $(VKTHUNK32) $(VK32_DEF) $(VK_HEADERS)
+$(BUILD)/user/w64/vkthunk32.o: $(VKTHUNK32) $(W64_H)
+	$(call msg,UCC,$<)
+	$(Q)$(USER_CC) $(USER_CFLAGS) -Iuser/w64 -c $< -o $@
 
 $(BUILD)/user/w64/exports.inc: $(filter-out user/w64/exports.c,$(W64_SRCS)) $(TOOLS_DIR)/w64exports
 	@mkdir -p $(dir $@)
@@ -596,10 +611,14 @@ winrun: $(WINRUN)
 WINRUN_LINUX := $(BUILD)/user/w64/winrun-linux
 W64L_DIR     := $(BUILD)/user/w64/linux
 W64L_SRCS    := $(W64_SRCS) $(TLS_SRCS) user/win/dwin.c user/win/gfx.c
-W64L_OBJS    := $(addprefix $(W64L_DIR)/,$(notdir $(W64L_SRCS:.c=.o)))
+W64L_OBJS    := $(addprefix $(W64L_DIR)/,$(notdir $(W64L_SRCS:.c=.o))) $(W64L_DIR)/vkthunk32.o
 W64L_CFLAGS  := -std=gnu11 -D_GNU_SOURCE -O2 -g -fPIE -Wall -Wextra $(WERROR) -Wno-unused-parameter -Wno-sign-compare \
 	-Iuser/lib -Ikernel/include/uapi -I$(BUILD)/user/w64 -Iuser/win
 $(W64L_DIR)/exports.o: $(BUILD)/user/w64/exports.inc
+$(W64L_DIR)/vkthunk32.o: $(VKTHUNK32) $(W64_H)
+	@mkdir -p $(dir $@)
+	$(call msg,HOSTCC,$@)
+	$(Q)$(HOST_CC) $(W64L_CFLAGS) -Iuser/w64 -c $< -o $@
 $(W64L_DIR)/%.o: user/w64/%.c $(W64_H)
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -812,8 +831,8 @@ check-xwayland: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/xwltest 
 # Vulkan drawn by the CPU (Mesa's lavapipe) on the root disk: vulkaninfo,
 # and vkcube through dwl (Wayland) and Xwayland (XCB), with how fast it
 # draws (tools/vktest.c), and a Windows program drawing with Vulkan
-# through winrun's vulkan-1.dll (vkcheck.exe, when clang and lld-link are
-# here).  VULKAN_DEBS: Ubuntu's mesa-vulkan-drivers,
+# through winrun's vulkan-1.dll (vkcheck.exe, and vkcheck32.exe through
+# the 32-bit one, when clang and lld-link are here).  VULKAN_DEBS: Ubuntu's mesa-vulkan-drivers,
 # vulkan-tools, xwayland and libxcvt0 (the build host does not have
 # them); by default they are fetched once with apt-get download into
 # build/vulkan-debs.  Without them the test is skipped.
@@ -826,8 +845,8 @@ vulkan-debs:
 VULKAN_DEBS_GOT = d="$(VULKAN_DEBS)"; [ -n "$$d" ] || d="$$(ls $(abspath $(VULKAN_DEBS_DIR))/*.deb 2>/dev/null | tr "\n" " ")"
 check-vulkan: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vulkan-debs
 	@$(VULKAN_DEBS_GOT); \
-	    $(if $(HAVE_PE),$(MAKE) --no-print-directory $(PE_VKCHECK) && )\
-	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) $(if $(HAVE_PE),$(PE_VKCHECK))
+	    $(if $(HAVE_PE),$(MAKE) --no-print-directory $(PE_VKCHECK) $(PE_VKCHECK32) && )\
+	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) $(if $(HAVE_PE),$(PE_VKCHECK) vkcheck32=$(PE_VKCHECK32))
 
 # Direct3D 11 by DXVK (the x64 d3d11.dll and dxgi.dll of its release,
 # beside d3dcheck.exe) on winrun's vulkan-1.dll, on check-vulkan's root
@@ -1082,6 +1101,45 @@ $(PE_DIR)/vkcheck.obj: user/w64/test/vkcheck.c $(wildcard user/w64/test/inc/*.h 
 	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_VKCHECK): $(PE_DIR)/vkcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/vulkan-1.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# vkcheck32.exe: the same program built for 32-bit Windows, through the
+# 32-bit vulkan-1.dll (user/w64/vulkan32.c, pe32.c's call layer); its
+# import library comes from the .def tools/vkgen32.c writes
+PE_VKCHECK32 := $(PE_DIR)/pe32/vkcheck32.exe
+$(PE_DIR)/pe32/vulkan-1.lib: $(VK32_DEF)
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE_DIR)/pe32/vk%.lib: user/w64/test/pe32/vk%.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE_DIR)/pe32/vkcheck32.obj: user/w64/test/vkcheck.c $(wildcard user/w64/test/inc/*.h user/w64/inc/vulkan/*.h) user/w64/test/crt32.h \
+	    user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_VKCHECK32): $(PE_DIR)/pe32/vkcheck32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)/pe32/vkk32.lib $(PE_DIR)/pe32/vku32.lib \
+	    $(PE_DIR)/pe32/vulkan-1.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# d3dcheck32.exe: the same for 32-bit Windows, with DXVK's x32 DLLs (no test
+# runs it yet: 32-bit DXVK needs more of the 32-bit C runtime, docs/graphics.md)
+PE_D3DCHECK32 := $(PE_DIR)/pe32/d3dcheck32.exe
+$(PE_DIR)/pe32/d3dcheck32.obj: user/w64/test/d3dcheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/wingui.h \
+	    user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_D3DCHECK32): $(PE_DIR)/pe32/d3dcheck32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)/pe32/vkk32.lib $(PE_DIR)/pe32/vku32.lib \
+	    $(PE_DIR)/pe32/vkd3d11.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 

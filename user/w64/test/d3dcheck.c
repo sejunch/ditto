@@ -33,6 +33,7 @@
 
 #include "win.h"
 #include "wingui.h"
+#include "crt32.h"
 
 int _fltused;
 
@@ -92,7 +93,7 @@ enum {
 
 static const GUID IID_ID3D11Texture2D = {0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 
-IMP HRESULT D3D11CreateDeviceAndSwapChain(void *adapter, UINT driver, HANDLE swrast, UINT flags, const UINT *levels,
+IMP HRESULT WINAPI D3D11CreateDeviceAndSwapChain(void *adapter, UINT driver, HANDLE swrast, UINT flags, const UINT *levels,
                                           UINT nlevels, UINT sdk, const DXGI_SWAP_CHAIN_DESC *desc, void **swap,
                                           void **dev, UINT *got, void **ctx);
 
