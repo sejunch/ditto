@@ -251,13 +251,26 @@ Node의 `fs.watch`(libuv), Claude Code, GNU `tail -F` 같은 프로그램이 파
   기다리게 합니다. `/sys/fs/fuse/connections/번호/abort`에 쓰면 연결을 끊습니다.
 - 데몬이 죽거나 `/dev/fuse`를 닫으면 그 마운트는 저절로 떨어집니다(리눅스는 남겨 두고
   ENOTCONN을 냄).
-- 시험: `make test T=fuse`(커널 쪽: 프로토콜을 직접 말하는 데몬), `make check-fuse`
-  (fusermount3, allow_other, squashfuse, 죽은 데몬, 나중에 떼기).
+- `open(O_CREAT)`은 리눅스처럼 CREATE 요청 하나로 파일을 만들면서 엽니다. 그래서 쓰기 권한이
+  없는 모드로 막 만든 파일도 쓰려고 열 수 있습니다(sshfs 위의 git이 객체 파일을 0444로 만듦).
+  CREATE가 없는 데몬에는 MKNOD와 OPEN을 보냅니다.
+- `close()`의 FLUSH가 답을 받은 뒤에야 RELEASE를 보냅니다(리눅스와 같은 순서). libfuse는 요청을
+  여러 스레드에서 처리하므로, 순서가 바뀌면 sshfs가 FLUSH 중인 핸들을 RELEASE에서 풀어 버려
+  멈췄습니다. 기다리던 프로그램이 죽은 뒤에 온 답(LOOKUP, CREATE, OPEN)은 FORGET과 RELEASE로
+  돌려줍니다.
+- 마운트 이름공간(샌드박스): 바깥에서 붙인 것은 새 이름공간에서도 그대로 쓰이고, 안에서 붙인
+  것은 그 안에만 있으며, 데몬이 죽으면 그 마운트는 모든 이름공간에서 떨어집니다. Landlock
+  규칙 아래에서는 규칙이 허락한 만큼만 읽고 쓰며, 붙이거나 뗄 수는 없습니다.
+- 시험: `make test T=fuse`(커널 쪽: 프로토콜을 직접 말하는 데몬, 이름공간, Landlock),
+  `make check-fuse`(fusermount3, allow_other, squashfuse, 죽은 데몬, 네트워크 없이 sftp-server와
+  잇는 sshfs로 쓰기·이름 바꾸기·권한·git 커밋, 멈춘 데몬을 기다리는 프로그램도 SIGKILL로 끝남,
+  나중에 떼기).
 
 ## 아직 없는 것
 
 UDF(블루레이), Btrfs, XFS, APFS, HFS+, NTFS와 ISO 쓰기. FUSE의 splice, 쓰기 캐시
-(writeback), 파일 잠금(GETLK/SETLK), 확장 속성, POLL, ioctl.
+(writeback), 파일 잠금(GETLK/SETLK: 잠금은 커널 안에서만), 확장 속성, POLL, ioctl, 사용자
+이름공간 안에서 FUSE 붙이기(리눅스 4.18부터 됨).
 
 ---
 
@@ -285,10 +298,19 @@ permits; nosuid and nodev forced), umount2 with MNT_DETACH and
 UMOUNT_NOFOLLOW, and fusectl at /sys/fs/fuse/connections.  Waits for the
 daemon are interruptible (FUSE_INTERRUPT; SIGKILL ends them) and never hold
 the tree's lock, so a stuck daemon only holds up its own users; a daemon
-that dies or closes /dev/fuse takes its mount with it.  tmpfs mounts are
+that dies or closes /dev/fuse takes its mount with it, in every mount
+namespace that has a copy.  open(O_CREAT) is one FUSE_CREATE, as Linux's
+atomic open (a new file opens for writing whatever its mode), with MKNOD
+and OPEN for daemons without it.  A RELEASE goes only once its FLUSH is answered,
+as Linux orders them (libfuse serves requests on several threads; sshfs
+freed a handle in RELEASE while FLUSH still waited on it), and answers that
+come after their caller was killed are given back (FORGET, RELEASE).  Mounts work in mount namespaces and
+under Landlock (which forbids mounting there).  tmpfs mounts are
 "tmpfs" in /proc/mounts and statfs (fusermount refuses to mount over
-ramfs).  `make test T=fuse`, `make check-fuse`.  Not yet: splice,
-writeback caching, locks, xattrs, POLL, ioctl.
+ramfs).  `make test T=fuse`, `make check-fuse` (with sshfs over
+sftp-server on a pipe, and a stopped daemon's users killed).  Not yet: splice,
+writeback caching, locks (local only), xattrs, POLL, ioctl, FUSE mounts
+from inside a user namespace.
 
 File change notification: Linux's inotify, generated in the VFS so every file
 system has it, with Linux's event order and rules (rename cookies, IN_IGNORED,

@@ -177,6 +177,26 @@ int fuse_open_common(struct inode *ino, struct file *f, bool dir)
     ff->fc = fc;
     ff->nodeid = fi->nodeid;
     ff->flags = f->flags;
+    /* the handle CREATE just opened for this open (fuse_create_open) */
+    bool have = false;
+    if (!dir) {
+        spin_lock(&fc->lock);
+        if (fi->stashed && current && fi->stash_tid == current->tid &&
+            (fi->stash_flags & O_ACCMODE) == (f->flags & O_ACCMODE)) {
+            fi->stashed = false;
+            ff->fh = fi->stash_fh;
+            ff->open_flags = fi->stash_open_flags;
+            have = true;
+        }
+        bool stale = !have && fi->stashed && current && fi->stash_tid == current->tid;
+        spin_unlock(&fc->lock);
+        if (stale) fuse_drop_stash(fi);     /* its own, not taken (O_PATH): let it go */
+    }
+    if (have) {
+        /* counted in open_files when it was made */
+        f->priv = ff;
+        return 0;
+    }
     if (!(dir ? fc->no_opendir : fc->no_open)) {
         struct fuse_open_in in = { f->flags & ~(uint32_t)(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC), 0 };
         struct fuse_open_out out = { 0 };
@@ -211,22 +231,64 @@ int fuse_release_common(struct inode *ino, struct file *f)
     f->priv = NULL;
     struct fuse_conn *fc = ff->fc;
     bool handles = !(ff->dir ? fc->no_opendir : fc->no_open);
-    if (!ff->dir && !fc->no_flush && (ff->flags & O_ACCMODE) != O_RDONLY && handles) {
-        /* close(): what was written is the daemon's to settle (no answer awaited) */
-        struct fuse_flush_in fl = { ff->fh, 0, 0, 0 };
-        struct fuse_req *req = fuse_req_new(fc, FUSE_FLUSH, ff->nodeid, &fl, sizeof fl, 0);
-        if (req) fuse_send_bg(req);
-    }
     struct fuse_req *rel = NULL;
     if (handles) {
         struct fuse_release_in in = { ff->fh, ff->flags, 0, 0 };
         rel = fuse_req_new(fc, ff->dir ? FUSE_RELEASEDIR : FUSE_RELEASE, ff->nodeid, &in, sizeof in, 0);
     }
+    struct fuse_req *flush = NULL;
+    if (!ff->dir && !fc->no_flush && (ff->flags & O_ACCMODE) != O_RDONLY && handles && rel) {
+        /* close(): what was written is the daemon's to settle (no answer
+         * awaited).  The RELEASE goes only once the FLUSH is answered, as
+         * on Linux, where close() waits for it: a daemon serving requests
+         * on several threads (libfuse) must never see the handle released
+         * while it still flushes it. */
+        struct fuse_flush_in fl = { ff->fh, 0, 0, 0 };
+        flush = fuse_req_new(fc, FUSE_FLUSH, ff->nodeid, &fl, sizeof fl, 0);
+        if (flush) flush->after = rel;
+    }
     kfree(ff);
     (void)ino;
-    if (rel) fuse_send_bg(rel);     /* its answer calls fuse_file_gone() */
+    if (flush) fuse_send_bg(flush);         /* then the RELEASE, whose answer calls fuse_file_gone() */
+    else if (rel) fuse_send_bg(rel);
     else fuse_file_gone(fc);
     return 0;
+}
+
+static void release_handle(struct fuse_conn *fc, uint64_t nodeid, uint64_t fh, uint32_t flags)
+{
+    struct fuse_release_in in = { fh, flags, 0, 0 };
+    struct fuse_req *rel = fuse_req_new(fc, FUSE_RELEASE, nodeid, &in, sizeof in, 0);
+    if (rel) fuse_send_bg(rel);     /* its answer calls fuse_file_gone() */
+    else fuse_file_gone(fc);
+}
+
+void fuse_stash_handle(struct fuse_inode *fi, uint64_t fh, uint32_t open_flags, uint32_t flags)
+{
+    struct fuse_conn *fc = fi->fc;
+    spin_lock(&fc->lock);
+    bool old = fi->stashed;
+    uint64_t ofh = fi->stash_fh;
+    uint32_t ofl = fi->stash_flags;
+    fi->stashed = true;
+    fi->stash_tid = current ? current->tid : 0;
+    fi->stash_fh = fh;
+    fi->stash_open_flags = open_flags;
+    fi->stash_flags = flags;
+    spin_unlock(&fc->lock);
+    if (old) release_handle(fc, fi->nodeid, ofh, ofl);     /* one nobody took */
+}
+
+void fuse_drop_stash(struct fuse_inode *fi)
+{
+    struct fuse_conn *fc = fi->fc;
+    spin_lock(&fc->lock);
+    bool had = fi->stashed;
+    uint64_t fh = fi->stash_fh;
+    uint32_t fl = fi->stash_flags;
+    fi->stashed = false;
+    spin_unlock(&fc->lock);
+    if (had) release_handle(fc, fi->nodeid, fh, fl);
 }
 
 static int file_open(struct inode *ino, struct file *f)

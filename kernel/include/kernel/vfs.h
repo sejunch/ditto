@@ -151,6 +151,12 @@ struct inode_ops {
     struct inode *(*lookup)(struct inode *dir, const char *name, int *err);
     int (*create)(struct inode *dir, const char *name, uint32_t mode, uint64_t rdev,
                   struct inode **out);
+    /* open(O_CREAT) of a new regular file, where the file system makes and
+     * opens it in one step (FUSE_CREATE: the new file opens for writing
+     * even when its mode gives no write bit); its open() follows at once
+     * in the same task.  Optional: create is used without it. */
+    int (*create_open)(struct inode *dir, const char *name, uint32_t mode, uint32_t flags,
+                       struct inode **out);
     int (*mkdir)(struct inode *dir, const char *name, uint32_t mode, struct inode **out);
     int (*symlink)(struct inode *dir, const char *name, const char *target, struct inode **out);
     int (*link)(struct inode *dir, const char *name, struct inode *target);

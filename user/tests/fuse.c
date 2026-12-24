@@ -62,15 +62,18 @@ struct node {
 };
 static struct node nodes[NN];
 static int dfd = -1;
+static bool no_create_op;          /* answer CREATE with ENOSYS (an older daemon) */
 static struct {
-    long inits, lookups, forgets, batch_forgets, interrupts, reads, releases, readdirplus, writes, destroys;
+    long inits, lookups, forgets, batch_forgets, interrupts, reads, releases, readdirplus, writes, destroys, creates, opens,
+        early_releases, slow_releases;
 } st;
 static unsigned char *self_exe;
 static size_t self_exe_len;
 
 struct deferred { uint64_t unique, nodeid; int kind; double due; };
 static struct deferred defer[16];
-enum { D_NONE, D_SLOW_READ, D_HANG, D_SLOW_LOOKUP };
+enum { D_NONE, D_SLOW_READ, D_HANG, D_SLOW_LOOKUP, D_SLOW_ENTRY, D_SLOW_FLUSH };
+static bool flushing[NN];          /* a FLUSH of the node not answered yet */
 
 static double now_s(void)
 {
@@ -136,8 +139,9 @@ static uint64_t child_of(uint64_t parent, const char *name)
 static void stats_text(struct node *n)
 {
     char t[256];
-    snprintf(t, sizeof t, "inits=%ld lookups=%ld forgets=%ld batch=%ld interrupts=%ld reads=%ld releases=%ld plus=%ld\n",
-             st.inits, st.lookups, st.forgets, st.batch_forgets, st.interrupts, st.reads, st.releases, st.readdirplus);
+    snprintf(t, sizeof t, "inits=%ld lookups=%ld forgets=%ld batch=%ld interrupts=%ld reads=%ld releases=%ld plus=%ld creates=%ld opens=%ld early=%ld slowrel=%ld\n",
+             st.inits, st.lookups, st.forgets, st.batch_forgets, st.interrupts, st.reads, st.releases, st.readdirplus,
+             st.creates, st.opens, st.early_releases, st.slow_releases);
     if (n->data) free(n->data);
     n->data = strdup(t);
     n->size = strlen(t);
@@ -278,6 +282,7 @@ static void handle(const unsigned char *buf, size_t len)
         const char *name = in;
         st.lookups++;
         if (!strcmp(name, "slowname")) { do_defer(h->unique, id, D_SLOW_LOOKUP, 1.5); break; }
+        if (!strcmp(name, "slowhello")) { do_defer(h->unique, 2, D_SLOW_ENTRY, 1.0); break; }   /* "hello", late */
         uint64_t c = child_of(id, name);
         if (!c) reply(h->unique, -ENOENT, NULL, 0);
         else reply_entry(h->unique, c);
@@ -369,7 +374,41 @@ static void handle(const unsigned char *buf, size_t len)
         reply(h->unique, 0, NULL, 0);
         break;
     }
+    case FUSE_CREATE: {
+        /* make and open in one step, as sshfs does over SFTP: the new file
+           opens for writing whatever its mode says */
+        if (no_create_op) { reply(h->unique, -ENOSYS, NULL, 0); break; }
+        st.creates++;
+        const struct fuse_create_in *ci = in;
+        const char *name = (const char *)in + sizeof(struct fuse_create_in);
+        uint64_t c = child_of(id, name);
+        if (c && (ci->flags & O_EXCL)) { reply(h->unique, -EEXIST, NULL, 0); break; }
+        if (!c) {
+            c = add_node(id, name, S_IFREG | (ci->mode & 07777), NULL);
+            if (!c) { reply(h->unique, -ENOSPC, NULL, 0); break; }
+            nodes[c].uid = h->uid;
+            nodes[c].gid = h->gid;
+        }
+        struct { struct fuse_entry_out e; struct fuse_open_out o; } r = { 0 };
+        r.e.nodeid = c;
+        r.e.generation = 1;
+        r.e.entry_valid = r.e.attr_valid = 10;
+        fill_attr(c, &r.e.attr);
+        nodes[c].nlookup++;
+        r.o.fh = c;
+        reply(h->unique, 0, &r, sizeof r);
+        break;
+    }
     case FUSE_OPEN:
+        /* the daemon decides who may (no default_permissions), as an SFTP
+           server opening the file as its user would */
+        st.opens++;
+        if (h->uid != 0 && (((const struct fuse_open_in *)in)->flags & O_ACCMODE) != O_RDONLY &&
+            !(n->mode & 0200) && strcmp(n->name, ".stats")) {
+            reply(h->unique, -EACCES, NULL, 0);
+            break;
+        }
+        /* fall through */
     case FUSE_OPENDIR: {
         struct fuse_open_out o = { id, FOPEN_KEEP_CACHE, 0 };
         if (!strcmp(n->name, ".stats")) o.open_flags = FOPEN_DIRECT_IO;
@@ -417,9 +456,14 @@ static void handle(const unsigned char *buf, size_t len)
     case FUSE_RELEASE:
     case FUSE_RELEASEDIR:
         st.releases++;
+        if (!strcmp(n->name, "slowflush")) st.slow_releases++;
+        if (flushing[id]) st.early_releases++;      /* the handle went while it was flushed */
         reply(h->unique, 0, NULL, 0);
         break;
     case FUSE_FLUSH:
+        if (!strcmp(n->name, "slowflush")) { flushing[id] = true; do_defer(h->unique, id, D_SLOW_FLUSH, 0.5); break; }
+        reply(h->unique, 0, NULL, 0);
+        break;
     case FUSE_FSYNC:
     case FUSE_FSYNCDIR:
         reply(h->unique, 0, NULL, 0);
@@ -468,6 +512,8 @@ static int serve(void)
             if (defer[i].kind != D_NONE && defer[i].due <= now_s()) {
                 if (defer[i].kind == D_SLOW_READ) reply(defer[i].unique, 0, "slow\n", 5);
                 else if (defer[i].kind == D_SLOW_LOOKUP) reply(defer[i].unique, -ENOENT, NULL, 0);
+                else if (defer[i].kind == D_SLOW_ENTRY) reply_entry(defer[i].unique, defer[i].nodeid);
+                else if (defer[i].kind == D_SLOW_FLUSH) { flushing[defer[i].nodeid] = false; reply(defer[i].unique, 0, NULL, 0); }
                 defer[i].kind = D_NONE;
             }
         if (pr <= 0) continue;
@@ -744,6 +790,52 @@ T(make_and_change)
     stop(&m);
 }
 
+
+/* open(O_CREAT) is one FUSE_CREATE (Linux's atomic open): a new file whose
+ * mode gives no write bit still opens for writing, as git's object files
+ * (0444) need over sshfs; a daemon without CREATE gets MKNOD and OPEN. */
+static int make_readonly_file(void *arg)
+{
+    (void)arg;
+    int fd = open("/tmp/fuse-s/ro-new", O_RDWR | O_CREAT | O_EXCL, 0444);
+    if (fd < 0) return 1;
+    if (write(fd, "abc", 3) != 3) return 2;
+    close(fd);
+    errno = 0;
+    if (open("/tmp/fuse-s/ro-new", O_WRONLY) >= 0 || errno != EACCES) return 3;     /* the daemon says no now */
+    return 0;
+}
+
+T(create_opens_in_one_step)
+{
+    struct mnt m;
+    CHECK(do_mount(&m, "/tmp/fuse-s", 0, "allow_other", false));
+    CHECK_EQ(as_uid(1000, make_readonly_file, NULL), 0);
+    CHECK_EQ(stat_of("/tmp/fuse-s", "creates"), 1);
+    size_t n;
+    char *t = slurp("/tmp/fuse-s/ro-new", &n);
+    CHECK(t && n == 3 && !memcmp(t, "abc", 3));
+    free(t);
+    struct stat s;
+    CHECK_EQ(stat("/tmp/fuse-s/ro-new", &s), 0);
+    CHECK_EQ(s.st_mode & 07777, 0444);
+    CHECK_EQ(s.st_uid, 1000);
+    stop(&m);
+
+    no_create_op = true;
+    CHECK(do_mount(&m, "/tmp/fuse-t", 0, NULL, false));
+    no_create_op = false;
+    int fd = open("/tmp/fuse-t/made", O_WRONLY | O_CREAT, 0644);
+    CHECK(fd >= 0);
+    CHECK_EQ(write(fd, "xy", 2), 2);
+    close(fd);
+    CHECK_EQ(stat_of("/tmp/fuse-t", "creates"), 0);
+    CHECK(stat_of("/tmp/fuse-t", "opens") >= 1);
+    t = slurp("/tmp/fuse-t/made", &n);
+    CHECK(t && n == 2 && !memcmp(t, "xy", 2));
+    free(t);
+    stop(&m);
+}
 T(readdirplus_fills_names)
 {
     struct mnt m;
@@ -813,6 +905,55 @@ T(sigkill_ends_a_hung_wait)
     stop(&m);
 }
 
+
+/* A lookup whose caller is killed while the daemon works on it: the answer
+ * that comes later is given back (FORGET), or the daemon would keep the
+ * node counted for good. */
+T(a_killed_lookup_is_forgotten)
+{
+    struct mnt m;
+    CHECK(do_mount(&m, "/tmp/fuse-u", 0, NULL, false));
+    long before = stat_of("/tmp/fuse-u", "forgets") + stat_of("/tmp/fuse-u", "batch");
+    pid_t p = fork();
+    if (p == 0) {
+        struct stat s;
+        stat("/tmp/fuse-u/slowhello", &s);
+        _exit(0);
+    }
+    msleep(300);
+    kill(p, SIGKILL);
+    int s = -1;
+    waitpid(p, &s, 0);
+    CHECK(WIFSIGNALED(s) && WTERMSIG(s) == SIGKILL);
+    long after = before;
+    for (int i = 0; i < 100 && after <= before; i++) {
+        msleep(30);
+        after = stat_of("/tmp/fuse-u", "forgets") + stat_of("/tmp/fuse-u", "batch");
+    }
+    CHECK(after > before);
+    stop(&m);
+}
+
+/* close() of a written file: FLUSH, and the RELEASE only once the FLUSH is
+ * answered, as on Linux.  libfuse serves requests on several threads, and
+ * sshfs frees its handle in RELEASE while FLUSH still waits on it. */
+T(release_waits_for_flush)
+{
+    struct mnt m;
+    CHECK(do_mount(&m, "/tmp/fuse-v", 0, NULL, false));
+    int fd = open("/tmp/fuse-v/slowflush", O_WRONLY | O_CREAT, 0644);
+    CHECK(fd >= 0);
+    CHECK_EQ(write(fd, "x", 1), 1);
+    close(fd);
+    long rel = 0;
+    for (int i = 0; i < 100 && rel < 1; i++) {
+        msleep(30);
+        rel = stat_of("/tmp/fuse-v", "slowrel");
+    }
+    CHECK_EQ(rel, 1);
+    CHECK_EQ(stat_of("/tmp/fuse-v", "early"), 0);
+    stop(&m);
+}
 static int stat_slowname(void *arg)
 {
     struct stat s;
@@ -1179,8 +1320,10 @@ int main(int argc, char **argv)
         return serve();
     }
     static const struct t_case cases[] = {
-        TCASE(tree), TCASE(read_cache_and_mmap), TCASE(make_and_change), TCASE(readdirplus_fills_names),
-        TCASE(signal_interrupts), TCASE(sigkill_ends_a_hung_wait), TCASE(a_slow_daemon_holds_up_only_its_users),
+        TCASE(tree), TCASE(read_cache_and_mmap), TCASE(make_and_change), TCASE(create_opens_in_one_step),
+        TCASE(readdirplus_fills_names),
+        TCASE(signal_interrupts), TCASE(sigkill_ends_a_hung_wait), TCASE(a_killed_lookup_is_forgotten),
+        TCASE(release_waits_for_flush), TCASE(a_slow_daemon_holds_up_only_its_users),
         TCASE(nosuid_nodev), TCASE(who_may_use_it), TCASE(abort_through_fusectl), TCASE(the_daemon_dies),
         TCASE(umount_tells_the_daemon), TCASE(lazy_umount_waits_for_open_files),
         TCASE(in_a_mount_namespace), TCASE(with_landlock_rules),

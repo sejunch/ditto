@@ -229,6 +229,7 @@ static void fuse_evict(struct inode *ino)
     if (*pp) *pp = fi->hnext;
     uint64_t n = fi->nlookup;
     spin_unlock(&fc->ilock);
+    fuse_drop_stash(fi);            /* a CREATE handle no open took */
     fuse_cache_drop(fi);
     if (n && fi->nodeid != FUSE_ROOT_ID) fuse_queue_forget(fc, fi->nodeid, n);
     ino->priv = NULL;

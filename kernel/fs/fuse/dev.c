@@ -127,6 +127,7 @@ struct fuse_req *fuse_req_new(struct fuse_conn *fc, uint32_t opcode, uint64_t no
 void fuse_req_put(struct fuse_req *req)
 {
     if (!req || __atomic_sub_fetch(&req->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (req->after) fuse_send_bg(req->after);   /* never queued: what waited for it goes anyway */
     kfree(req->in);
     kfree(req->out);
     kfree(req);
@@ -204,8 +205,15 @@ static int wait_answer(struct fuse_req *req)
                 fuse_req_put(req);              /* the queue's */
                 return -EINTR;
             }
+            if (fatal && req->state == REQ_ANSWERING) {
+                /* the answer is being copied in: it is ours in a moment */
+                spin_unlock(&fc->lock);
+                continue;
+            }
             if (fatal) {
-                /* leave it to be answered (and freed) without us */
+                /* leave it to be answered (and freed) without us; what the
+                 * answer gives is given back then (answer_nobody_took) */
+                req->abandoned = true;
                 spin_unlock(&fc->lock);
                 finish_wait(&req->wq);
                 return -EINTR;
@@ -277,12 +285,50 @@ void fuse_file_gone(struct fuse_conn *fc)
     if (last) fuse_abort(fc);
 }
 
+/* An answer whose caller was killed while the daemon worked on it: what
+ * the daemon counted for it (a lookup of a node, an open handle) is given
+ * back, as nobody will use it. */
+static void answer_nobody_took(struct fuse_req *req)
+{
+    struct fuse_conn *fc = req->fc;
+    if (req->error || !req->out) return;
+    uint32_t op = req->ih.opcode;
+    const struct fuse_entry_out *eo = req->out;
+    const struct fuse_open_out *oo = NULL;
+    uint64_t node = req->ih.nodeid;
+    bool entry = op == FUSE_LOOKUP || op == FUSE_MKNOD || op == FUSE_MKDIR || op == FUSE_SYMLINK ||
+                 op == FUSE_LINK || op == FUSE_CREATE;
+    if (entry && req->out_len >= sizeof *eo && eo->nodeid) fuse_queue_forget(fc, eo->nodeid, 1);
+    if (op == FUSE_CREATE && req->out_len >= sizeof *eo + sizeof *oo) {
+        oo = (const void *)(eo + 1);
+        node = eo->nodeid;
+    } else if ((op == FUSE_OPEN || op == FUSE_OPENDIR) && req->out_len >= sizeof *oo) {
+        oo = req->out;
+    }
+    if (!oo) return;
+    struct fuse_release_in in = { oo->fh, 0, 0, 0 };
+    struct fuse_req *rel = fuse_req_new(fc, op == FUSE_OPENDIR ? FUSE_RELEASEDIR : FUSE_RELEASE, node, &in, sizeof in, 0);
+    if (!rel) return;
+    spin_lock(&fc->lock);
+    fc->open_files++;           /* the RELEASE's end takes it back (fuse_file_gone) */
+    spin_unlock(&fc->lock);
+    fuse_send_bg(rel);
+}
+
 static void req_end(struct fuse_req *req)
 {
     wake_up(&req->wq);
+    if (req->abandoned) answer_nobody_took(req);
+    if (req->after) {
+        /* what waited for this one to end (a RELEASE for its FLUSH) goes now */
+        struct fuse_req *a = req->after;
+        req->after = NULL;
+        fuse_send_bg(a);
+    }
     if (req->background) {
         if (req->ih.opcode == FUSE_INIT) init_answered(req);
         else if (req->ih.opcode == FUSE_RELEASE || req->ih.opcode == FUSE_RELEASEDIR) fuse_file_gone(req->fc);
+        else if (req->ih.opcode == FUSE_FLUSH && req->error == -ENOSYS) req->fc->no_flush = true;
     }
     fuse_req_put(req);      /* the queue's */
 }

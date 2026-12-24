@@ -537,9 +537,11 @@ int vfs_open_at(struct dentry *base, const char *path, uint32_t flags, uint32_t 
             if ((r = landlock_check_make(dir, S_IFREG))) { dput(dir); goto out; }
             r = inode_permission(di, MAY_WRITE | MAY_EXEC);
             if (r) { dput(dir); goto out; }
-            if (!di->iops || !di->iops->create) { dput(dir); r = -EPERM; goto out; }
+            if (!di->iops || (!di->iops->create && !di->iops->create_open)) { dput(dir); r = -EPERM; goto out; }
             uint32_t um = current && current->fs ? current->fs->umask : 022;
-            r = di->iops->create(di, name, S_IFREG | (mode & 07777 & ~um), 0, &ni);
+            uint32_t nm = S_IFREG | (mode & 07777 & ~um);
+            r = di->iops->create_open ? di->iops->create_open(di, name, nm, flags, &ni)
+                                      : di->iops->create(di, name, nm, 0, &ni);
             if (r) { dput(dir); goto out; }
             set_new_owner(di, ni);
             inode_touch(di, true, true);

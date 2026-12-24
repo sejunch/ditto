@@ -111,6 +111,9 @@ static int entry_request(struct inode *dir, uint32_t op, const void *a, uint32_t
     return 0;
 }
 
+static int create_request(struct inode *dir, const char *name, uint32_t mode, uint32_t flags, struct inode **out,
+                          bool keep);
+
 static int fuse_create(struct inode *dir, const char *name, uint32_t mode, uint64_t rdev, struct inode **out)
 {
     struct fuse_conn *fc = FC(dir);
@@ -122,9 +125,20 @@ static int fuse_create(struct inode *dir, const char *name, uint32_t mode, uint6
     }
     if (!S_ISREG(mode) || fc->no_create) return -ENOSYS;
     /* A daemon without MKNOD: CREATE makes and opens it; the handle goes
-     * at once (the VFS opens the file again). */
-    struct fuse_create_in in = { 0x41 /* O_WRONLY | O_CREAT */ | O_EXCL, mode, fuse_umask(), 0 };
+     * at once (nobody opens it: this is mknod(2)). */
+    return create_request(dir, name, mode, 0x41 /* O_WRONLY | O_CREAT */ | O_EXCL, out, false);
+}
+
+/* FUSE_CREATE: make the file and open it in one step, with the open's
+ * flags.  The handle is kept for the open that follows in this task
+ * (fuse_open_common), as Linux's atomic open does, or let go at once. */
+static int create_request(struct inode *dir, const char *name, uint32_t mode, uint32_t flags, struct inode **out,
+                          bool keep)
+{
+    struct fuse_conn *fc = FC(dir);
     uint32_t nl = (uint32_t)strlen(name) + 1;
+    if (nl > NAME_MAX + 1) return -ENAMETOOLONG;
+    struct fuse_create_in in = { flags, mode, fuse_umask(), 0 };
     struct fuse_req *req = fuse_req_new2(fc, FUSE_CREATE, FI(dir)->nodeid, &in, fc->minor >= 12 ? sizeof in : 8,
                                          name, nl, NULL, 0,
                                          sizeof(struct fuse_entry_out) + sizeof(struct fuse_open_out));
@@ -139,13 +153,16 @@ static int fuse_create(struct inode *dir, const char *name, uint32_t mode, uint6
         const struct fuse_open_out *oo = (const void *)((const uint8_t *)req->out + sizeof *eo);
         ino = entry_inode(fc, eo, &err);
         if (!ino) r = err;
-        struct fuse_release_in ri = { oo->fh, 0x41, 0, 0 };
-        struct fuse_req *rel = fuse_req_new(fc, FUSE_RELEASE, eo->nodeid, &ri, sizeof ri, 0);
-        if (rel) {
-            spin_lock(&fc->lock);
-            fc->open_files++;   /* fuse_file_gone() takes it back */
-            spin_unlock(&fc->lock);
-            fuse_send_bg(rel);
+        spin_lock(&fc->lock);
+        fc->open_files++;       /* fuse_file_gone() takes it back */
+        spin_unlock(&fc->lock);
+        if (ino && keep) {
+            fuse_stash_handle(FI(ino), oo->fh, oo->open_flags, flags);
+        } else {
+            struct fuse_release_in ri = { oo->fh, flags, 0, 0 };
+            struct fuse_req *rel = fuse_req_new(fc, FUSE_RELEASE, eo->nodeid, &ri, sizeof ri, 0);
+            if (rel) fuse_send_bg(rel);
+            else fuse_file_gone(fc);
         }
     }
     fuse_req_put(req);
@@ -153,6 +170,18 @@ static int fuse_create(struct inode *dir, const char *name, uint32_t mode, uint6
     if (r < 0) return r;
     *out = ino;
     return 0;
+}
+
+static int fuse_create_open(struct inode *dir, const char *name, uint32_t mode, uint32_t flags, struct inode **out)
+{
+    struct fuse_conn *fc = FC(dir);
+    if (!fc->no_create) {
+        uint32_t f = (flags & ~(uint32_t)(O_NOCTTY | O_CLOEXEC | O_PATH | O_KEXEC)) | O_CREAT;
+        int r = create_request(dir, name, mode, f, out, !(flags & O_PATH));
+        if (r != -ENOSYS) return r;
+    }
+    /* no CREATE: MKNOD, and the VFS's open asks for a handle (OPEN) */
+    return fuse_create(dir, name, mode, 0, out);
 }
 
 static int fuse_mkdir(struct inode *dir, const char *name, uint32_t mode, struct inode **out)
@@ -310,6 +339,7 @@ static int fuse_permission(struct inode *ino, int mask, const struct cred *c)
 const struct inode_ops fuse_dir_iops = {
     .lookup = fuse_lookup,
     .create = fuse_create,
+    .create_open = fuse_create_open,
     .mkdir = fuse_mkdir,
     .symlink = fuse_symlink,
     .link = fuse_link,

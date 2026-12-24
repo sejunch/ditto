@@ -45,6 +45,8 @@ struct fuse_req {
     bool intr_queued;
     bool background;                /* nobody waits: freed when answered */
     bool killable_only;             /* only a fatal signal ends the wait (page faults) */
+    bool abandoned;                 /* its caller was killed after the daemon took it (fc->lock) */
+    struct fuse_req *after;         /* background: queued once this one has ended (RELEASE after FLUSH) */
     struct wait_queue wq;
     struct fuse_conn *fc;
 };
@@ -97,6 +99,12 @@ struct fuse_inode {
     uint64_t cache_size;
     struct deck pages;              /* its cached pages (file.c) */
     uint32_t npages;
+    /* The handle FUSE_CREATE opened, for the open(2) that follows in the
+     * task that made it (fc->lock) */
+    bool stashed;
+    int stash_tid;
+    uint64_t stash_fh;
+    uint32_t stash_open_flags, stash_flags;
     struct fuse_inode *hnext;
 };
 
@@ -163,6 +171,10 @@ void fuse_cache_drop(struct fuse_inode *fi);
 void fuse_cache_drop_conn(struct fuse_conn *fc);
 int fuse_open_common(struct inode *ino, struct file *f, bool dir);
 int fuse_release_common(struct inode *ino, struct file *f);
+/* Keep a handle CREATE opened for the current task's open (one counted
+ * in fc->open_files); fuse_drop_stash lets go of one nobody took. */
+void fuse_stash_handle(struct fuse_inode *fi, uint64_t fh, uint32_t open_flags, uint32_t flags);
+void fuse_drop_stash(struct fuse_inode *fi);
 
 /* control.c */
 void fusectl_register(void);

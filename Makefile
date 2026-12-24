@@ -720,8 +720,10 @@ export FISH_DEBS := $(abspath $(FISH_DEBS))
 # FUSE, for AppImages: Ubuntu's fuse3 (fusermount3, set-user-id root, through
 # which users mount), libfuse3 and libfuse2 (AppImages made with the old
 # runtime load libfuse.so.2), fetched with fish (the same checks) and put on
-# the test and dist disks by mkrootfs (FUSE_DEBS).  squashfuse and its
-# library are for check-fuse only (SQUASHFUSE_DEBS).
+# the test and dist disks by mkrootfs (FUSE_DEBS).  For check-fuse only
+# (SQUASHFUSE_DEBS): squashfuse and its library, and sshfs with OpenSSH's
+# sftp-server, which it talks to over a pipe in place of ssh (every write
+# operation through libfuse3, no network).
 UBUNTU_POOL  := http://archive.ubuntu.com/ubuntu/pool
 FUSE_FILES   := main/f/fuse3/fuse3_3.14.0-5build1_amd64.deb main/f/fuse3/libfuse3-3_3.14.0-5build1_amd64.deb \
                 universe/f/fuse/libfuse2t64_2.9.9-8.1build1_amd64.deb
@@ -729,9 +731,13 @@ FUSE_SHA256  := 1e5580eeb72e830f0b242254b2438669a94c9912abf1e2f188b2992f188cc995
                 3042159c6d7d4dcb3df9d49cd21e49ecb57f4ba8c4153a72102f512a4fc534a2 \
                 42919b326576c6c5cde85f4748092351c13b1b365c8793adb926b9c11cd5b22d
 SQFUSE_FILES := universe/s/squashfuse/squashfuse_0.5.0-2build1_amd64.deb \
-                universe/s/squashfuse/libsquashfuse0_0.5.0-2build1_amd64.deb
+                universe/s/squashfuse/libsquashfuse0_0.5.0-2build1_amd64.deb \
+                universe/s/sshfs-fuse/sshfs_3.7.3-1.1build3_amd64.deb \
+                main/o/openssh/openssh-sftp-server_9.6p1-3ubuntu13.20_amd64.deb
 SQFUSE_SHA256 := 5c423daf90b9821c9dcc214ea9fcf130e5727040d5de7bb728493dc6e4ea7a70 \
-                 19594e096e5772165df1ecb4382f63c1b267cf14703c15ee02011b503d0715b3
+                 19594e096e5772165df1ecb4382f63c1b267cf14703c15ee02011b503d0715b3 \
+                 9f61fe87df1cbb924b6a02b7f1a3b5bf8ad57076f25d691a1e29ae9e880f93bd \
+                 111fb22cab9abf220b681f97eefa195ccfacef7d85561772ecef22e88db2d7bb
 FUSE_DEBS    := $(addprefix $(BUILD)/debs/,$(notdir $(FUSE_FILES)))
 SQUASHFUSE_DEBS := $(addprefix $(BUILD)/debs/,$(notdir $(SQFUSE_FILES)))
 fuse-debs:
