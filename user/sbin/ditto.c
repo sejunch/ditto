@@ -674,6 +674,9 @@ static int update(struct disk *d, const struct source *s)
         update_efi(d, &s->it[IT_EFI]);
         return 0;
     }
+    if (!d->v2 && !s->it[IT_MBR].data)
+        fail("%s", TR("이 디스크는 옛 형식이라 새 MBR 코드(mbr.bin)가 있는 업데이트가 필요합니다",
+                      "this disk has the old layout; the update must bring the new MBR code (mbr.bin)"));
     if (!d->v2 && !s->it[IT_LOADER].data)
         fail("%s", TR("이 디스크는 옛 형식이라 새 부트로더(loader.bin)가 있는 업데이트가 필요합니다",
                       "this disk has the old layout; the update must bring the new loader (loader.bin)"));
