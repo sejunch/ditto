@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/nsproxy.h>
 #include <kernel/inotify.h>
 #include <kernel/pipe.h>
 #include <kernel/time.h>
@@ -718,6 +719,7 @@ int64_t sys_truncate(const char *upath, int64_t len)
     if (r) return r;
     if (S_ISDIR(d->inode->mode)) r = -EISDIR;
     else if (!S_ISREG(d->inode->mode)) r = -EINVAL;
+    else if (vfs_dentry_readonly(d)) r = -EROFS;
     else if ((r = inode_permission(d->inode, MAY_WRITE))) ;
     else r = vfs_truncate(d->inode, (uint64_t)len);
     if (r == 0) fsnotify_dentry(d, IN_MODIFY);
@@ -761,6 +763,9 @@ int64_t sys_umask(uint32_t mask)
 
 static bool on_readonly(struct inode *ino) { return ino->sb && ino->sb->readonly; }
 
+/* Read-only by its file system or by the mount it was reached through. */
+static bool readonly_at(struct dentry *d, struct inode *ino) { return d ? vfs_dentry_readonly(d) : on_readonly(ino); }
+
 /* IN_ATTRIB for a file found by path (d) or held only by its inode. */
 static void attrib_changed(struct dentry *d, struct inode *ino)
 {
@@ -768,9 +773,9 @@ static void attrib_changed(struct dentry *d, struct inode *ino)
     else fsnotify_inode(ino, IN_ATTRIB);
 }
 
-static int set_mode(struct inode *ino, uint32_t mode)
+static int set_mode(struct dentry *d, struct inode *ino, uint32_t mode)
 {
-    if (on_readonly(ino)) return -EROFS;
+    if (readonly_at(d, ino)) return -EROFS;
     /* Only the owner (or root) changes a mode; set-group-id on a file
      * whose group the caller is not in is dropped, as on Linux. */
     if (!owner_or_capable(ino)) return -EPERM;
@@ -788,7 +793,7 @@ int64_t sys_fchmod(int fd, uint32_t mode)
 {
     struct file *f = fd_get(fd);
     if (!f) return -EBADF;
-    int r = set_mode(f->inode, mode);
+    int r = set_mode(f->dentry, f->inode, mode);
     if (r == 0) fsnotify_file(f, IN_ATTRIB);
     file_put(f);
     return r;
@@ -800,7 +805,7 @@ int64_t sys_fchmodat(int dirfd, const char *upath, uint32_t mode)
     struct dentry *d;
     int how = lookup_for_stat(dirfd, upath, 0, &ino, &d);
     if (how < 0) return how;
-    int r = set_mode(ino, mode);
+    int r = set_mode(d, ino, mode);
     if (r == 0) attrib_changed(d, ino);
     stat_release(d, ino, how);
     return r;
@@ -817,15 +822,15 @@ int64_t sys_fchmodat2(int dirfd, const char *upath, uint32_t mode, int flags)
     struct dentry *d;
     int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
     if (how < 0) return how;
-    int r = S_ISLNK(ino->mode) ? -EOPNOTSUPP : set_mode(ino, mode);
+    int r = S_ISLNK(ino->mode) ? -EOPNOTSUPP : set_mode(d, ino, mode);
     if (r == 0) attrib_changed(d, ino);
     stat_release(d, ino, how);
     return r;
 }
 
-static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
+static int set_owner(struct dentry *d, struct inode *ino, uint32_t uid, uint32_t gid)
 {
-    if (on_readonly(ino)) return -EROFS;
+    if (readonly_at(d, ino)) return -EROFS;
     /* Ids are the caller's namespace's.  CAP_CHOWN gives files away; an
      * owner may only move one to a group of its own.  A new owner or group
      * takes set-user-id and set-group-id off a file, as on Linux. */
@@ -857,7 +862,7 @@ int64_t sys_fchownat(int dirfd, const char *upath, uint32_t uid, uint32_t gid, i
     struct dentry *d;
     int how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
     if (how < 0) return how;
-    int r = set_owner(ino, uid, gid);
+    int r = set_owner(d, ino, uid, gid);
     if (r == 0) attrib_changed(d, ino);
     stat_release(d, ino, how);
     return r;
@@ -870,7 +875,7 @@ int64_t sys_fchown(int fd, uint32_t uid, uint32_t gid)
 {
     struct file *f = fd_get(fd);
     if (!f) return -EBADF;
-    int r = set_owner(f->inode, uid, gid);
+    int r = set_owner(f->dentry, f->inode, uid, gid);
     if (r == 0) fsnotify_file(f, IN_ATTRIB);
     file_put(f);
     return r;
@@ -916,7 +921,7 @@ static int64_t do_utimens(int dirfd, const char *upath, struct timespec_k *tsin,
         how = lookup_for_stat(dirfd, upath, flags, &ino, &d);
         if (how < 0) return how;
     }
-    if (on_readonly(ino)) { stat_release(d, ino, how); return -EROFS; }
+    if (readonly_at(d, ino)) { stat_release(d, ino, how); return -EROFS; }
     /* Times of one's choosing are the owner's to set; "now" also anyone
      * who may write the file. */
     bool to_now = !tsin || ((tsin[0].nsec == UTIME_NOW || tsin[0].nsec == UTIME_OMIT) &&
@@ -1014,14 +1019,31 @@ static int fill_statfs(struct super *sb, struct statfs_k *s)
     return 0;
 }
 
+/* f_flags, as Linux gives them: the mount's flags in ST_* terms. */
+static void mount_statfs_flags(struct dentry *d, struct statfs_k *s)
+{
+    static const struct { uint32_t mnt, st; } map[] = {
+        { MNT_RDONLY, 0x0001 }, { MNT_NOSUID, 0x0002 }, { MNT_NODEV, 0x0004 }, { MNT_NOEXEC, 0x0008 },
+        { MNT_NOATIME, 0x0400 }, { MNT_NODIRATIME, 0x0800 }, { MNT_RELATIME, 0x1000 },
+        { MNT_NOSYMFOLLOW, 0x2000 },
+    };
+    s->flags |= 0x0020;                 /* ST_VALID */
+    if (!d) return;
+    if (vfs_dentry_readonly(d)) s->flags |= 0x0001;
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (vfs_dentry_mnt_flag(d, map[i].mnt)) s->flags |= map[i].st;
+}
+
 int64_t sys_statfs(const char *upath, struct statfs_k *ubuf)
 {
+
     struct inode *ino;
     struct dentry *d;
     int how = lookup_for_stat(AT_FDCWD, upath, 0, &ino, &d);
     if (how < 0) return how;
     struct statfs_k s;
     int r = fill_statfs(ino->sb, &s);
+    if (!r) mount_statfs_flags(d, &s);
     stat_release(d, ino, how);
     if (r) return r;
     return copy_to_user(ubuf, &s, sizeof s) ? -EFAULT : 0;
@@ -1033,38 +1055,73 @@ int64_t sys_fstatfs(int fd, struct statfs_k *ubuf)
     if (!f) return -EBADF;
     struct statfs_k s;
     int r = fill_statfs(f->inode->sb, &s);
+    if (!r) mount_statfs_flags(f->dentry, &s);
     file_put(f);
     if (r) return r;
     return copy_to_user(ubuf, &s, sizeof s) ? -EFAULT : 0;
 }
 
+#define MOUNT_TYPE_LEN 32
+static int mount_args(const char *src, const char *utarget, const char *utype, uint64_t flags,
+                      const void *data, char *type);
+
+/* Mounting needs CAP_SYS_ADMIN over the owner of the caller's mount
+ * namespace (vfs.c checks, as it knows the namespace). */
 int64_t sys_mount(const char *usource, const char *utarget, const char *utype, uint64_t flags,
                   const void *data)
 {
-    if (!capable()) return -EPERM;
-    char src[64] = "none", type[32];
-    if (usource && strncpy_from_user(src, usource, sizeof src) < 0) return -EFAULT;
-    src[sizeof src - 1] = 0;
-    /* moving, binding and remounting need no type (Linux ignores it) */
-    if (!utype) {
-        if (!(flags & (0x2000 | 0x1000 | 0x20))) return -EINVAL;     /* MS_MOVE, MS_BIND, MS_REMOUNT */
-        strlcpy(type, "none", sizeof type);
+    /* A bind's or a move's source is a path (of any length); other
+     * mounts' is only a name, kept for /proc/mounts. */
+    char *src;
+    bool src_path = (flags & (0x1000 | 0x2000)) && !(flags & 0x20);    /* MS_BIND, MS_MOVE, not MS_REMOUNT */
+    if (src_path) {
+        src = user_path_alloc(usource, false);
+        if (IS_ERR_VALUE(src)) return PTR_ERR(src);
     } else {
-        long n = strncpy_from_user(type, utype, sizeof type);
+        src = kmalloc(64);
+        if (!src) return -ENOMEM;
+        strlcpy(src, "none", 64);
+        if (usource && strncpy_from_user(src, usource, 64) < 0) { kfree(src); return -EFAULT; }
+        src[63] = 0;
+    }
+    char type[MOUNT_TYPE_LEN];
+    int r = mount_args(src, utarget, utype, flags, data, type);
+    kfree(src);
+    return r;
+}
+
+static int mount_args(const char *src, const char *utarget, const char *utype, uint64_t flags,
+                      const void *data, char *type)
+{
+    /* moving, binding, remounting and changing propagation need no type
+     * (Linux ignores it) */
+    if (!utype) {
+        /* MS_MOVE, MS_BIND, MS_REMOUNT; MS_UNBINDABLE, MS_PRIVATE, MS_SLAVE, MS_SHARED */
+        if (!(flags & (0x2000 | 0x1000 | 0x20 | 0x1e0000))) return -EINVAL;
+        strlcpy(type, "none", MOUNT_TYPE_LEN);
+    } else {
+        long n = strncpy_from_user(type, utype, MOUNT_TYPE_LEN);
         if (n < 0) return n;
-        if (n >= (long)sizeof type) return -ENODEV;
+        if (n >= MOUNT_TYPE_LEN) return -ENODEV;
     }
     char *target = user_path_alloc(utarget, false);
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);
-    int r = vfs_mount(src, target, type, (uint32_t)flags, NULL);
+    /* Options reach the file systems that read them (tmpfs's mode=,
+     * devpts's ptmxmode=); the disk file systems take none. */
+    char opts[256] = "";
+    if (data && (!strcmp(type, "tmpfs") || !strcmp(type, "devpts"))) {
+        long n = strncpy_from_user(opts, data, sizeof opts);
+        if (n < 0) { kfree(target); return n; }
+        opts[sizeof opts - 1] = 0;
+    }
+    int r = vfs_mount(src, target, type, (uint32_t)flags, opts[0] ? opts : NULL);
     kfree(target);
-    (void)data;
     return r;
 }
 
 int64_t sys_pivot_root(const char *unew, const char *uold)
 {
-    if (!capable()) return -EPERM;
+    if (!ns_capable(mntns_user_ns(task_nsproxy(current)->mnt), CAP_SYS_ADMIN)) return -EPERM;
     char *nr = user_path_alloc(unew, false);
     if (IS_ERR_VALUE(nr)) return PTR_ERR(nr);
     char *po = user_path_alloc(uold, false);
@@ -1077,8 +1134,9 @@ int64_t sys_pivot_root(const char *unew, const char *uold)
 
 int64_t sys_umount2(const char *utarget, int flags)
 {
-    if (!capable()) return -EPERM;
-    if (flags & ~3) return -EINVAL;
+    if (!ns_capable(mntns_user_ns(task_nsproxy(current)->mnt), CAP_SYS_ADMIN)) return -EPERM;
+    if (flags & ~(1 | 2 | 8)) return -EINVAL;           /* MNT_FORCE, MNT_DETACH, UMOUNT_NOFOLLOW */
+
     char *target = user_path_alloc(utarget, false);
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);
     int r = vfs_umount(target, flags);

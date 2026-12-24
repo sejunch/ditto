@@ -13,6 +13,7 @@
 #include <kernel/uaccess.h>
 #include <kernel/proc.h>
 #include <kernel/sched.h>
+#include <kernel/userns.h>
 #include <lib/string.h>
 
 struct rentry {
@@ -426,9 +427,9 @@ static const struct file_ops ramfs_file_fops = { .read = r_read, .write = r_writ
                                                  .map_page = r_map_page };
 static const struct super_ops ramfs_sops = { .evict = r_evict, .statfs = r_statfs };
 
-static int mount_with_mode(const char *source, uint32_t mode, struct super **out)
+static int mount_with_mode(const char *type, uint32_t mode, struct super **out)
 {
-    struct super *sb = super_new("ramfs");
+    struct super *sb = super_new(type);
     if (!sb) return -ENOMEM;
     sb->ops = &ramfs_sops;
     sb->root = ramfs_inode(sb, S_IFDIR | mode);
@@ -437,17 +438,70 @@ static int mount_with_mode(const char *source, uint32_t mode, struct super **out
     return 0;
 }
 
+/* The root directory belongs to whoever mounts it (as on Linux), unless
+ * tmpfs's uid= and gid= say otherwise. */
+static void own_root(struct super *sb, uint32_t uid, uint32_t gid)
+{
+    const struct cred *c = caller_cred();
+    sb->root->uid = uid != INVALID_ID ? uid : c ? c->fsuid : 0;
+    sb->root->gid = gid != INVALID_ID ? gid : c ? c->fsgid : 0;
+}
+
 static int ramfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
-    return mount_with_mode(source, 0755, out);
+    int r = mount_with_mode("ramfs", 0755, out);
+    if (!r) own_root(*out, INVALID_ID, INVALID_ID);
+    return r;
+}
+
+/* An option's number: mode= in octal, uid= and gid= in decimal. */
+static bool opt_number(const char *s, size_t n, int base, uint32_t *out)
+{
+    if (!n) return false;
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        int d = s[i] - '0';
+        if (d < 0 || d >= base) return false;
+        v = v * (uint64_t)base + (uint64_t)d;
+        if (v > 0xffffffffu) return false;
+    }
+    *out = (uint32_t)v;
+    return true;
 }
 
 /* tmpfs, as on Linux, is open to everyone with the sticky bit (/tmp, /dev/shm);
- * /dev (devtmpfs) is root's. */
+ * /dev (devtmpfs) is root's.  Options: mode=, uid=, gid= (ids of the
+ * mounter's user namespace).  The rest (size=, nr_inodes=, huge=...) set
+ * limits and policies this tmpfs does not keep: taken and ignored. */
 static int tmpfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
-    return mount_with_mode(source, source && !strcmp(source, "devtmpfs") ? 0755 : 01777, out);
+    uint32_t mode = source && !strcmp(source, "devtmpfs") ? 0755 : 01777;
+    uint32_t uid = INVALID_ID, gid = INVALID_ID;
+    for (const char *s = data; s && *s;) {
+        const char *e = s;
+        while (*e && *e != ',') e++;
+        const char *eq = s;
+        while (eq < e && *eq != '=') eq++;
+        size_t kn = (size_t)(eq - s), vn = eq < e ? (size_t)(e - eq - 1) : 0;
+        const char *v = eq + 1;
+        uint32_t x;
+        if (kn == 4 && !memcmp(s, "mode", 4) && opt_number(v, vn, 8, &x) && x <= 07777) mode = x;
+        else if (kn == 3 && !memcmp(s, "uid", 3) && opt_number(v, vn, 10, &x)) {
+            uid = make_kuid(current_user_ns(), x);
+            if (uid == INVALID_ID) return -EINVAL;
+        } else if (kn == 3 && !memcmp(s, "gid", 3) && opt_number(v, vn, 10, &x)) {
+            gid = make_kgid(current_user_ns(), x);
+            if (gid == INVALID_ID) return -EINVAL;
+        } else if (kn == 4 && !memcmp(s, "mode", 4)) {
+            return -EINVAL;                     /* not a mode */
+        }
+        s = *e ? e + 1 : e;
+    }
+    int r = mount_with_mode(source && !strcmp(source, "devtmpfs") ? "devtmpfs" : "tmpfs", mode, out);
+    if (!r) own_root(*out, uid, gid);
+    return r;
 }
+
 
 static struct fs_type ramfs_type = { .name = "ramfs", .mount = ramfs_mount };
 static struct fs_type tmpfs_type = { .name = "tmpfs", .mount = tmpfs_mount };

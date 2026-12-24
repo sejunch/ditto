@@ -64,10 +64,23 @@ int64_t sys_mmap(uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, int
             return -ENODEV;
         }
     }
+    /* A file of a noexec mount is never mapped executable (Linux's
+     * path_noexec: EPERM now, EACCES from mprotect later). */
+    bool noexec = f && vfs_dentry_mnt_flag(f->dentry, MNT_NOEXEC);
+    if (noexec && (prot & PROT_EXEC)) { file_put(f); return -EPERM; }
     struct mm *mm = current->mm;
     mutex_lock(&mm->lock);
     int64_t r = mm_map(mm, addr, len, prot & 7, flags, f, (uint64_t)off);
+    if (r >= 0 && noexec) {
+        for (uint64_t a = (uint64_t)r; a < (uint64_t)r + len;) {
+            struct vma *v = vma_find(mm, a);
+            if (!v) break;
+            v->flags |= VM_NOEXEC;
+            a = v->end;
+        }
+    }
     mutex_unlock(&mm->lock);
+
     if (f) file_put(f);
     return r;
 }

@@ -234,6 +234,8 @@ int ns_clone(struct task *child, struct task *parent, uint64_t flags, struct cre
     return 0;
 }
 
+/* The task is freed: its pid numbers go (do_exit let go of the rest; a
+ * failed clone has its nsproxy still). */
 void ns_exit(struct task *t)
 {
     struct nsproxy *p = t->nsproxy;
@@ -241,6 +243,7 @@ void ns_exit(struct task *t)
     nsproxy_put(p);
     pidns_detach(t);
 }
+
 
 /* ---- unshare ---- */
 

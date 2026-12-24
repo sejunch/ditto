@@ -224,6 +224,8 @@ struct super {
     bool exact_blocks;              /* inode->blocks is right even when 0 (no estimate from size) */
     bool fold_case;                 /* names match without regard to ASCII case (FAT) */
     bool no_owners;                 /* no owners kept (FAT): everyone gets the owner's bits */
+    struct user_ns *user_ns;        /* mounted by a user namespace's root (tmpfs): its owner; NULL: the first */
+    bool nodev;                     /* device nodes on it never open (mounted from a user namespace) */
     spinlock_t inodes_lock;
     struct deck inodes;
 };
@@ -236,7 +238,37 @@ struct mount {
     char source[64];
     bool bind;                      /* MS_BIND: another view of a mounted file system */
     struct dentry *src;             /* bind: the directory it shows, in the tree it was bound from */
+    /* mount namespaces (vfs.c) */
+    struct mnt_ns *ns;              /* the namespace it is in; NULL once detached */
+    int id;                         /* /proc/PID/mountinfo's mount ID */
+    uint32_t flags;                 /* MNT_RDONLY ...: this view's own flags */
+    uint32_t lock_flags;            /* flags a less privileged namespace may not clear */
+    bool locked;                    /* came from a more privileged namespace: not unmounted alone */
+    uint8_t propagation;            /* MNT_PRIVATE, MNT_SHARED, MNT_SLAVE, MNT_UNBINDABLE */
+    int group;                      /* shared: the peer group's number */
+    bool pinned;                    /* its mount point was a /proc-style uncached dentry, kept for it */
 };
+
+/* A mount's own flags (the mount(2) MS_ values). */
+#define MNT_RDONLY      0x0001
+#define MNT_NOSUID      0x0002
+#define MNT_NODEV       0x0004
+#define MNT_NOEXEC      0x0008
+#define MNT_NOSYMFOLLOW 0x0100
+#define MNT_NOATIME     0x0400
+#define MNT_NODIRATIME  0x0800
+#define MNT_RELATIME    0x200000
+#define MNT_STRICTATIME 0x1000000
+#define MNT_FLAGS_MASK  (MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC | MNT_NOSYMFOLLOW | \
+                         MNT_NOATIME | MNT_NODIRATIME | MNT_RELATIME | MNT_STRICTATIME)
+enum { MNT_PRIVATE, MNT_SHARED, MNT_SLAVE, MNT_UNBINDABLE };
+
+/* The mount a dentry is seen through (NULL for none). */
+struct mount *vfs_mount_of(struct dentry *d);
+/* Is the file system at d read-only, through its super or this mount? */
+bool vfs_dentry_readonly(struct dentry *d);
+/* Does d's mount carry this flag (MNT_NOSUID, MNT_NODEV, MNT_NOEXEC)? */
+bool vfs_dentry_mnt_flag(struct dentry *d, uint32_t flag);
 
 struct dentry {
     char name[NAME_MAX + 1];
@@ -396,7 +428,12 @@ void fs_register(struct fs_type *t);
 void for_each_fs_type(void (*fn)(const struct fs_type *t, void *arg), void *arg);
 /* "source mountpoint type options 0 0" lines, as in /proc/mounts.  Writes at
  * most len bytes and returns the full length (call again if larger). */
-size_t vfs_describe_mounts(char *buf, size_t len);
+/* /proc/PID/mounts (info false) or mountinfo of namespace ns (NULL: the
+ * first) as a process with that root sees it: the full length, of which
+ * at most len bytes are written. */
+size_t vfs_describe_mounts(struct mnt_ns *ns, struct dentry *root, bool info, char *buf, size_t len);
+struct task;
+struct mnt_ns *task_mntns_get(struct task *t);     /* mntns_put it */
 /* sync(2): every mounted file system writes out what it holds. */
 void vfs_sync_all(void);
 struct super *super_new(const char *type);

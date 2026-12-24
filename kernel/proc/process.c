@@ -494,6 +494,14 @@ __noreturn void do_exit(int status)
     if (mm) mm_put(mm);
     files_put(files);
     fs_ctx_put(fs);
+    /* Its namespaces go now (a mount namespace's end may sleep); the pid
+     * stays in its pid namespace until the zombie is reaped. */
+    task_lock(t);
+    struct nsproxy *nsp = t->nsproxy;
+    t->nsproxy = NULL;
+    task_unlock(t);
+    nsproxy_put(nsp);
+
 
     struct tgroup *g = t->group;
     uint64_t fl = spin_lock_irqsave(&tasklist_lock);

@@ -38,8 +38,14 @@
 #define PTY_MAX 1024
 #define TTY_GID 5           /* the "tty" group */
 
+/* devpts.c: a devpts mount's own slaves */
+bool devpts_super(struct super *sb);
+void *devpts_add(struct super *sb, int index, uint64_t rdev);
+void devpts_remove(void *instance, int index);
+
 struct pty_pair {
     int index;
+    void *devpts;           /* opened through a devpts mount's ptmx: its instance */
     bool locked;
     int slave_opens;
     int live;               /* halves not yet destroyed */
@@ -155,9 +161,13 @@ static void master_destroy(struct tty *t)
     tty_unregister(s);
     tty_hangup(s);
 
-    char path[32];
-    snprintf(path, sizeof path, "/dev/pts/%d", p->index);
-    vfs_unlink_at(vfs_root(), path, false);
+    if (p->devpts) {
+        devpts_remove(p->devpts, p->index);
+    } else {
+        char path[32];
+        snprintf(path, sizeof path, "dev/pts/%d", p->index);   /* from the first root */
+        vfs_unlink_at(vfs_root(), path, false);
+    }
 
     fl = spin_lock_irqsave(&pty_lock);
     pty_used[p->index / 64] &= ~(1ULL << (p->index % 64));
@@ -226,10 +236,18 @@ int ptmx_open(struct inode *ino, struct file *f)
 
     tty_register(&p->slave);
     char path[32];
-    snprintf(path, sizeof path, "pts/%d", idx);
-    int r = devfs_add(path, S_IFCHR | 0620, slave_dev(idx));
-    if (r == 0) {
-        snprintf(path, sizeof path, "/dev/pts/%d", idx);
+    int r = 0;
+    if (devpts_super(ino->sb)) {
+        /* the ptmx of a devpts mount: the slave shows there only */
+        p->devpts = devpts_add(ino->sb, idx, slave_dev(idx));
+        if (!p->devpts) r = -ENOMEM;
+    } else {
+        snprintf(path, sizeof path, "pts/%d", idx);
+        r = devfs_add(path, S_IFCHR | 0620, slave_dev(idx));
+    }
+    if (r == 0 && !p->devpts) {
+
+        snprintf(path, sizeof path, "dev/pts/%d", idx);
         struct dentry *d;
         if (vfs_lookup_at(vfs_root(), path, LOOKUP_NOPERM, &d, NULL) == 0) {
             d->inode->uid = current->group->cred.fsuid;

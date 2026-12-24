@@ -677,13 +677,13 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     if ((r = elf_read(exe))) goto out;
     /* A set-user-id (set-group-id) program runs as its file's owner
      * (group); not under a tracer, not for a script, not after
-     * PR_SET_NO_NEW_PRIVS, and not for an owner the caller's user
-     * namespace cannot name (as Linux).  The capability sets change as
-     * Linux's commoncap says (cred_exec). */
+     * PR_SET_NO_NEW_PRIVS, not from a nosuid mount, and not for an owner
+     * the caller's user namespace cannot name (as Linux).  The capability
+     * sets change as Linux's commoncap says (cred_exec). */
     struct cred *cr = &t->group->cred;
     struct inode *xi = exe->file->inode;
     uint32_t xmode = xi->mode;
-    bool nosuid = t->group->ptraced || t->no_new_privs;
+    bool nosuid = t->group->ptraced || t->no_new_privs || vfs_dentry_mnt_flag(exe->file->dentry, MNT_NOSUID);
     struct user_ns *uns = current_user_ns();
     b->cred = *cr;
     if ((xmode & S_ISUID) && !nosuid && kuid_has_mapping(uns, xi->uid)) b->cred.euid = xi->uid;

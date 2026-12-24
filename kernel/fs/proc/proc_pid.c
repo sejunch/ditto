@@ -494,26 +494,39 @@ static int show_limits(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
-/* ---- mounts (one name space: every process sees the same) ---- */
+/* ---- mounts and mountinfo: the process's mount namespace, as seen from
+ * its root (mounts outside a chroot are left out, as on Linux) ---- */
 
-int proc_show_mounts(struct pctx *c, struct sbuf *s)
+static int show_mounts_of(struct pctx *c, struct sbuf *s, bool info)
 {
-    (void)c;
-    size_t want = vfs_describe_mounts(NULL, 0);
+    struct fs_ctx *fc = proc_task_fs(c->t);
+    if (!fc) return 0;                  /* exited */
+    struct dentry *root = fs_ctx_dir(fc, true);
+    fs_ctx_put(fc);
+    struct mnt_ns *ns = task_mntns_get(c->t);
+    int r = -EAGAIN;
+    size_t want = vfs_describe_mounts(ns, root, info, NULL, 0);
     for (int tries = 0; tries < 4; tries++) {
         char *buf = kmalloc(want + 256);
-        if (!buf) return -ENOMEM;
-        size_t got = vfs_describe_mounts(buf, want + 256);
+        if (!buf) { r = -ENOMEM; break; }
+        size_t got = vfs_describe_mounts(ns, root, info, buf, want + 256);
         if (got < want + 256) {
             sb_put(s, buf, got);
             kfree(buf);
-            return 0;
+            r = 0;
+            break;
         }
         kfree(buf);
         want = got;                     /* mounted meanwhile: try again */
     }
-    return -EAGAIN;
+    mntns_put(ns);
+    dput(root);
+    return r;
 }
+
+int proc_show_mounts(struct pctx *c, struct sbuf *s) { return show_mounts_of(c, s, false); }
+static int show_mountinfo(struct pctx *c, struct sbuf *s) { return show_mounts_of(c, s, true); }
+
 
 /* ---- fdinfo ---- */
 
@@ -601,6 +614,7 @@ const struct proc_pid_entry proc_pid_entries[] = {
     { "status",  PK_FILE,       0444, 0,           show_status, NULL, PL_NONE },
     { "maps",    PK_FILE,       0444, PE_PRIVATE,  show_maps, NULL, PL_NONE },
     { "mounts",  PK_FILE,       0444, 0,           proc_show_mounts, NULL, PL_NONE },
+    { "mountinfo", PK_FILE,     0444, 0,           show_mountinfo, NULL, PL_NONE },
     { "wchan",   PK_FILE,       0444, 0,           show_wchan, NULL, PL_NONE },
     { "syscall", PK_FILE,       0400, PE_PRIVATE,  show_syscall, NULL, PL_NONE },
     { "cwd",     PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_CWD },
