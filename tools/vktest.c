@@ -2,7 +2,7 @@
  * vktest: Vulkan on Ditto, drawn by the CPU (Mesa's lavapipe).
  *
  *   VULKAN_DEBS="mesa-vulkan-drivers_*.deb vulkan-tools_*.deb xwayland_*.deb libxcvt0_*.deb" \
- *   vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [vkload=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]
+ *   vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [vkload=EXE] [d3dcheck=EXE dxvk=DIR] [d3d9check=EXE] [d3dcheck32=EXE d3d9check32=EXE dxvk32=DIR] [--windows-only]
  *
  * The root disk is made with tools/mkrootfs.c --with-x and Ubuntu's
  * Vulkan packages unpacked over it (Mesa's Vulkan drivers, lavapipe among
@@ -31,7 +31,12 @@
  *   - with d3dcheck= and dxvk= (user/w64/test/d3dcheck.c and the folder
  *     of DXVK's x64 DLLs): a Windows program that draws with Direct3D 11,
  *     DXVK's d3d11.dll and dxgi.dll beside it, on that vulkan-1.dll, the
- *     same way.
+ *     same way;
+ *   - with d3d9check= (user/w64/test/d3d9check.c): Direct3D 9 the same way,
+ *     DXVK's d3d9.dll beside it;
+ *   - with d3dcheck32=, d3d9check32= and dxvk32= (the folder of DXVK's x32
+ *     DLLs): the two built for 32-bit Windows, through pe32.c's call layer
+ *     and the 32-bit vulkan-1.dll.
  *
  * --windows-only leaves the vkcubes out (check-dxvk).
  *
@@ -338,23 +343,49 @@ static double cube_fps(const char *tag, int *nsamples)
     return v[from + (n - from) / 2];
 }
 
+/* A folder of Windows programs and DXVK's DLLs beside them (none without a program) */
+static void dxvk_folder(const char *img, const char *dir, const char *dlls, const char *a, const char *aname, const char *b,
+                        const char *bname)
+{
+    if (!a && !b) return;
+    char *w = xasprintf("mkdir %s", dir);
+    debugfs_w(img, w);
+    free(w);
+    const char *files[][2] = {{a, aname}, {b, bname}, {"d3d11.dll", "d3d11.dll"}, {"dxgi.dll", "dxgi.dll"},
+                              {"d3d9.dll", "d3d9.dll"}};
+    for (int i = 0; i < 5; i++) {
+        if (i < 2 && !files[i][0]) continue;
+        char *src = i >= 2 ? xasprintf("%s/%s", dlls, files[i][0]) : xstrdup(files[i][0]);
+        if (access(src, R_OK)) die("no %s", src);
+        w = xasprintf("write %s %s/%s", src, dir, files[i][1]);
+        debugfs_w(img, w);
+        free(w), free(src);
+    }
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "vktest";
     check_prefix = "vk";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 3) die("usage: vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [vkload=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]");
+    if (argc < 3) die("usage: vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [vkload=EXE] [d3dcheck=EXE dxvk=DIR] [d3d9check=EXE] [d3dcheck32=EXE d3d9check32=EXE dxvk32=DIR] [--windows-only]");
     const char *kernel = argv[1], *initrd = argv[2], *vkcheck = NULL, *vkcheck32 = NULL, *vkload = NULL, *d3dcheck = NULL, *dxvk = NULL;
+    const char *d3d9check = NULL, *d3dcheck32 = NULL, *d3d9check32 = NULL, *dxvk32 = NULL;
     bool cubes = true;
     for (int i = 3; i < argc; i++) {
         if (starts_with(argv[i], "vkcheck32=")) vkcheck32 = argv[i] + 10;
         else if (starts_with(argv[i], "vkload=")) vkload = argv[i] + 7;
         else if (starts_with(argv[i], "d3dcheck=")) d3dcheck = argv[i] + 9;
         else if (starts_with(argv[i], "dxvk=")) dxvk = argv[i] + 5;
+        else if (starts_with(argv[i], "d3d9check=")) d3d9check = argv[i] + 10;
+        else if (starts_with(argv[i], "d3dcheck32=")) d3dcheck32 = argv[i] + 11;
+        else if (starts_with(argv[i], "d3d9check32=")) d3d9check32 = argv[i] + 12;
+        else if (starts_with(argv[i], "dxvk32=")) dxvk32 = argv[i] + 7;
         else if (!strcmp(argv[i], "--windows-only")) cubes = false;
         else vkcheck = argv[i];
     }
-    if (!dxvk) d3dcheck = NULL;
+    if (!dxvk) d3dcheck = d3d9check = NULL;
+    if (!dxvk32) d3dcheck32 = d3d9check32 = NULL;
     const char *debs = getenv("VULKAN_DEBS");
     if (!debs || !*debs || !have_prog("dpkg-deb") || !have_prog("mkfs.ext4") || !have_prog("debugfs")) {
         printf("vktest: skipped (VULKAN_DEBS names Ubuntu's mesa-vulkan-drivers, vulkan-tools, xwayland, libxcvt0)\n");
@@ -390,18 +421,9 @@ int main(int argc, char **argv)
         debugfs_w(img, w);
         free(w);
     }
-    if (d3dcheck) {
-        /* the program's folder: it and DXVK's two DLLs */
-        debugfs_w(img, "mkdir /dxvk");
-        const char *files[][2] = {{d3dcheck, "d3dcheck.exe"}, {"d3d11.dll", "d3d11.dll"}, {"dxgi.dll", "dxgi.dll"}};
-        for (int i = 0; i < 3; i++) {
-            char *src = i ? xasprintf("%s/%s", dxvk, files[i][0]) : xstrdup(files[i][0]);
-            if (access(src, R_OK)) die("no %s", src);
-            char *w = xasprintf("write %s /dxvk/%s", src, files[i][1]);
-            debugfs_w(img, w);
-            free(w), free(src);
-        }
-    }
+    /* the programs' folders: them and DXVK's DLLs, x64 in /dxvk, x32 in /dxvk32 */
+    dxvk_folder(img, "/dxvk", dxvk, d3dcheck, "d3dcheck.exe", d3d9check, "d3d9check.exe");
+    dxvk_folder(img, "/dxvk32", dxvk32, d3dcheck32, "d3dcheck32.exe", d3d9check32, "d3d9check32.exe");
 
     qmp = xasprintf("%s/qmp.sock", tmp);
     char *qmparg = xasprintf("unix:%s,server=on,wait=off", qmp);
@@ -449,6 +471,9 @@ int main(int argc, char **argv)
         "[ ! -e /vkcheck.exe ] || { winrun /vkcheck.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: win $?\" > /dev/ttyS0; }",
         "[ ! -e /vkcheck32.exe ] || { winrun /vkcheck32.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: win32 $?\" > /dev/ttyS0; }",
         "[ ! -e /dxvk/d3dcheck.exe ] || { cd /dxvk && winrun d3dcheck.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: d3d $?\" > /dev/ttyS0; cd /; }",
+        "[ ! -e /dxvk/d3d9check.exe ] || { cd /dxvk && winrun d3d9check.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: d3d9 $?\" > /dev/ttyS0; cd /; }",
+        "[ ! -e /dxvk32/d3dcheck32.exe ] || { cd /dxvk32 && winrun d3dcheck32.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: d3d32 $?\" > /dev/ttyS0; cd /; }",
+        "[ ! -e /dxvk32/d3d9check32.exe ] || { cd /dxvk32 && winrun d3d9check32.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: d3d9x32 $?\" > /dev/ttyS0; cd /; }",
         "echo vk: session E\"\"ND > /dev/ttyS0",
     };
     const char *session[32];
@@ -488,6 +513,9 @@ int main(int argc, char **argv)
     double winfps = vkcheck ? windows_program("vkcheck", "win") : 0;
     double win32fps = vkcheck32 ? windows_program("vkcheck32", "win32") : 0;
     double d3dfps = d3dcheck ? windows_program("d3dcheck", "d3d") : 0;
+    double d3d9fps = d3d9check ? windows_program("d3d9check", "d3d9") : 0;
+    double d3d32fps = d3dcheck32 ? windows_program("d3dcheck32", "d3d32") : 0;
+    double d3d9x32fps = d3d9check32 ? windows_program("d3d9check32", "d3d9x32") : 0;
 
     bool ended = vm_wait_str(&vm, "vk: session END", 300);
     vm_check("the_session_runs_to_its_end", ended, NULL);
@@ -496,6 +524,9 @@ int main(int argc, char **argv)
     if (vkcheck) printf("    Windows vkcheck.exe 320x240 (vulkan-1.dll), 초당 %.1f장\n", winfps);
     if (vkcheck32) printf("    Windows vkcheck32.exe 320x240 (32비트 vulkan-1.dll), 초당 %.1f장\n", win32fps);
     if (d3dcheck) printf("    Windows d3dcheck.exe 320x240 (DXVK의 d3d11.dll), 초당 %.1f장\n", d3dfps);
+    if (d3d9check) printf("    Windows d3d9check.exe 320x240 (DXVK의 d3d9.dll), 초당 %.1f장\n", d3d9fps);
+    if (d3dcheck32) printf("    Windows d3dcheck32.exe 320x240 (DXVK의 32비트 d3d11.dll), 초당 %.1f장\n", d3d32fps);
+    if (d3d9check32) printf("    Windows d3d9check32.exe 320x240 (DXVK의 32비트 d3d9.dll), 초당 %.1f장\n", d3d9x32fps);
 
     if (checks_failed) {
         const char *s = (const char *)vm.seen.data;

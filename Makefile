@@ -882,13 +882,16 @@ check-vulkan: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vul
 	    $(if $(HAVE_PE),$(MAKE) --no-print-directory $(PE_VKCHECK) $(PE_VKCHECK32) $(PE_VKLOAD) && )\
 	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) $(if $(HAVE_PE),$(PE_VKCHECK) vkcheck32=$(PE_VKCHECK32) vkload=$(PE_VKLOAD))
 
-# Direct3D 11 by DXVK (the x64 d3d11.dll and dxgi.dll of its release,
-# beside d3dcheck.exe) on winrun's vulkan-1.dll, on check-vulkan's root
-# disk (tools/vktest.c --windows-only).  DXVK_DIR: the folder of those
+# Direct3D 11 and 9 by DXVK (the d3d11.dll, dxgi.dll and d3d9.dll of its
+# release, beside d3dcheck.exe and d3d9check.exe) on winrun's vulkan-1.dll,
+# on check-vulkan's root disk (tools/vktest.c --windows-only), for x64 and
+# for 32-bit Windows (DXVK's x32 DLLs, d3dcheck32.exe and d3d9check32.exe,
+# through pe32.c's call layer).  DXVK_DIR, DXVK32_DIR: the folders of those
 # DLLs; by default DXVK's release is fetched once into build/dxvk.  DXVK
 # (zlib licence) is only used by this test, not put in Ditto's images.
 DXVK_VERSION ?= 2.7.1
 DXVK_DIR ?= $(BUILD)/dxvk/dxvk-$(DXVK_VERSION)/x64
+DXVK32_DIR ?= $(BUILD)/dxvk/dxvk-$(DXVK_VERSION)/x32
 check-dxvk: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vulkan-debs
 	@if [ ! -e $(DXVK_DIR)/d3d11.dll ] && [ ! -e $(BUILD)/dxvk/.tried ]; then \
 	    mkdir -p $(BUILD)/dxvk && touch $(BUILD)/dxvk/.tried && \
@@ -896,9 +899,12 @@ check-dxvk: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vulka
 	        https://github.com/doitsujin/dxvk/releases/download/v$(DXVK_VERSION)/dxvk-$(DXVK_VERSION).tar.gz && \
 	    tar xzf $(BUILD)/dxvk/dxvk.tar.gz -C $(BUILD)/dxvk || echo "check-dxvk: could not fetch DXVK $(DXVK_VERSION)"; fi
 	@if [ -z "$(HAVE_PE)" ] || [ ! -e $(DXVK_DIR)/d3d11.dll ]; then echo "check-dxvk: skipped (needs clang, lld-link and DXVK)"; \
-	else $(VULKAN_DEBS_GOT); $(MAKE) --no-print-directory $(PE_D3DCHECK) && \
-	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) \
-	        d3dcheck=$(PE_D3DCHECK) dxvk=$(abspath $(DXVK_DIR)) --windows-only; fi
+	else $(VULKAN_DEBS_GOT); $(MAKE) --no-print-directory $(PE_D3DCHECK) $(PE_D3D9CHECK) $(PE_D3DCHECK32) $(PE_D3D9CHECK32) && \
+	    VULKAN_DEBS="$$d" timeout 3000 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) \
+	        d3dcheck=$(PE_D3DCHECK) d3d9check=$(PE_D3D9CHECK) dxvk=$(abspath $(DXVK_DIR)) \
+	        $$([ -e $(DXVK32_DIR)/d3d9.dll ] && echo d3dcheck32=$(PE_D3DCHECK32) d3d9check32=$(PE_D3D9CHECK32) \
+	            dxvk32=$(abspath $(DXVK32_DIR))) \
+	        --windows-only; fi
 # Linux's BusyBox, unmodified, for the shell tests (user/tests/busybox.c):
 # the build host's static binary (Ubuntu: busybox-static) with a link per
 # applet.  Optional; without it those cases are skipped.  It is used only
@@ -1174,8 +1180,7 @@ $(PE_VKCHECK32): $(PE_DIR)/pe32/vkcheck32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
-# d3dcheck32.exe: the same for 32-bit Windows, with DXVK's x32 DLLs (no test
-# runs it yet: 32-bit DXVK needs more of the 32-bit C runtime, docs/graphics.md)
+# d3dcheck32.exe: the same for 32-bit Windows, with DXVK's x32 DLLs (check-dxvk)
 PE_D3DCHECK32 := $(PE_DIR)/pe32/d3dcheck32.exe
 $(PE_DIR)/pe32/d3dcheck32.obj: user/w64/test/d3dcheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/wingui.h \
 	    user/w64/test/crt32.h
@@ -1199,6 +1204,32 @@ $(PE_DIR)/d3dcheck.obj: user/w64/test/d3dcheck.c $(wildcard user/w64/test/inc/*.
 	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_D3DCHECK): $(PE_DIR)/d3dcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/d3d11.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# d3d9check.exe and d3d9check32.exe: Direct3D 9 (fixed function: a triangle,
+# a textured quad) through DXVK's d3d9.dll, for x64 and 32-bit Windows (check-dxvk)
+PE_D3D9CHECK := $(PE_DIR)/d3d9check.exe
+PE_D3D9CHECK32 := $(PE_DIR)/pe32/d3d9check32.exe
+$(PE_DIR)/d3d9check.obj: user/w64/test/d3d9check.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/wingui.h \
+	    user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_D3D9CHECK): $(PE_DIR)/d3d9check.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/d3d9.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+$(PE_DIR)/pe32/d3d9check32.obj: user/w64/test/d3d9check.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h \
+	    user/w64/test/wingui.h user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_D3D9CHECK32): $(PE_DIR)/pe32/d3d9check32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)/pe32/vkk32.lib \
+	    $(PE_DIR)/pe32/vku32.lib $(PE_DIR)/pe32/vkd3d9.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 

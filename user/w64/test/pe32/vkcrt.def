@@ -11,3 +11,5 @@ strcmp
 strlen
 puts
 memcmp
+snprintf
+_controlfp

@@ -265,23 +265,28 @@ Wine의 winevulkan과 같은 방식입니다. 윈도우 프로그램의 Vulkan �
 
 32비트 프로그램이 폴더의 자기 DLL을 가져다 쓰면(예: 32비트 DXVK의 `d3d11.dll`),
 pe32.c는 그 DLL을 처음 부를 때 불러와 DllMain을 돌리고 그 함수로 넘어갑니다.
-32비트 DXVK는 그렇게 불러와지지만 아직 돌지는 않습니다: DXVK x32가 가져다 쓰는
-C 런타임 함수 50개쯤이 32비트 호출 층에 없습니다. 쉬운 것(`wctob`, `strnlen`,
-`_aligned_malloc` 같은)이 대부분이지만, 실수를 돌려주는 함수(`pow`, `fmaxf`,
-`fminf`: 32비트에서는 x87 레지스터로 돌려줌), 4GiB 위의 문자열이나 구조체를
-돌려주는 함수(`setlocale`, `strerror`, `localeconv`), `FILE *`을 받는 함수
-(`setvbuf`, `_fdopen`, `_fileno`), 32비트 `setjmp`/`longjmp`,
-`GetThreadContext`/`SetThreadContext`, setupapi 몇 개는 호출 층에 손이 갑니다.
+32비트 DXVK가 가져다 쓰는 C 런타임 함수 50개쯤은 32비트 호출 층의 C 런타임
+(`user/w64/crt32.c`, [windows.md](windows.md)의 "C 런타임")이 맡습니다: 실수를 x87의
+st(0)로 돌려주는 함수(`pow`, `fmaxf`, `fminf`, `cos`), 4GiB 위의 글자나 구조체를
+돌려주는 함수(`setlocale`, `strerror`, `localeconv`), `FILE *`을 받는 함수(`setvbuf`,
+`_fdopen`, `_fileno`), 32비트 `_setjmp3`/`longjmp`. 그 밖에 setupapi 몇 개,
+`DeviceIoControl`, `GetThreadContext`(부른 스레드의 것), `IsWindowUnicode`,
+`EnumDisplayDevicesA`를 채웠습니다.
 
-### Direct3D 11: DXVK
+### Direct3D 11과 9: DXVK
 
-DXVK(zlib 허가)의 공식 릴리스에 든 x64 `d3d11.dll`과 `dxgi.dll`을 프로그램 옆에
-두면, winrun은 다른 DLL처럼 그것을 불러오고 DXVK는 winrun의 vulkan-1.dll 위에서
-Direct3D 11을 Vulkan으로 바꿔 그립니다. DXVK 2.7.1을 고치지 않고 씁니다. DXVK가
-부르는데 Ditto에 없던 함수 다섯(`AllocateLocallyUniqueId`,
-`SetProcessAffinityMask`, `DeviceIoControl`, api-ms-win-crt의
-`__intrinsic_setjmpex`, `RtlDllShutdownInProgress`)을 채웠습니다. DXVK는 Ditto
-이미지에 넣지 않습니다(시험이 받아 씁니다).
+DXVK(zlib 허가)의 공식 릴리스에 든 `d3d11.dll`과 `dxgi.dll`(Direct3D 11), `d3d9.dll`
+(Direct3D 9)을 프로그램 옆에 두면, winrun은 다른 DLL처럼 그것을 불러오고 DXVK는
+winrun의 vulkan-1.dll 위에서 Direct3D를 Vulkan으로 바꿔 그립니다. DXVK 2.7.1을 고치지
+않고 씁니다. 64비트 프로그램에는 x64 DLL을, 32비트 프로그램에는 x32 DLL을 둡니다. 32비트
+DXVK는 pe32.c의 호출 층과 32비트 vulkan-1.dll 위에서 돕니다. DXVK가 부르는데 Ditto에
+없던 64비트 함수 다섯(`AllocateLocallyUniqueId`, `SetProcessAffinityMask`,
+`DeviceIoControl`, api-ms-win-crt의 `__intrinsic_setjmpex`, `RtlDllShutdownInProgress`)을
+채웠습니다. DXVK는 Ditto 이미지에 넣지 않습니다(시험이 받아 씁니다).
+
+Direct3D 9는 장치를 만들 때(`D3DCREATE_FPU_PRESERVE`가 없으면) x87을 24비트 정밀도로
+바꿉니다. 윈도우와 같고, winrun은 프로그램의 제어 워드를 맡아 두고 자기 코드는 제 정밀도로
+돌리므로 C 런타임의 printf나 수학 함수는 틀리지 않습니다(`d3d9check32.exe`가 확인).
 
 ### 속도 (TCG, CPU 1개)
 
@@ -298,6 +303,9 @@ Mesa의 overlay 층(`VK_LAYER_MESA_overlay`, 그리지 않고 2초마다 초당 
 | vkcheck.exe (vulkan-1.dll, 삼각형) | 320×240 | 66~141장 |
 | vkcheck32.exe (32비트 vulkan-1.dll) | 320×240 | 80~109장 |
 | d3dcheck.exe (DXVK, 삼각형과 텍스처 사각형) | 320×240 | 10.2~17.9장 |
+| d3d9check.exe (DXVK의 Direct3D 9, 같은 그림) | 320×240 | 14.7장 |
+| d3dcheck32.exe (32비트 DXVK, Direct3D 11) | 320×240 | 12.0장 |
+| d3d9check32.exe (32비트 DXVK, Direct3D 9) | 320×240 | 22.1장 |
 
 처음 한 번은 LLVM이 셰이더를 컴파일하느라(그리고 QEMU가 그 LLVM을 번역하느라)
 vkcube 첫 장까지 30초 남짓, 그 뒤 몇십 초는 한 장에 몇 초씩 걸립니다. Mesa가
@@ -309,11 +317,11 @@ TCG의 몫입니다.
 
 - **GPU 드라이버:** 아래 계획. lavapipe는 Vulkan 1.4를 다 하지만 레이 트레이싱이
   없고, CPU라 게임에는 느립니다.
-- **32비트 Direct3D:** 32비트 vulkan-1.dll은 되지만(위) 32비트 DXVK(`d3d9.dll`,
-  `d3d11.dll`)에는 32비트 C 런타임 함수가 더 필요합니다. 오래된 게임은 대부분 32비트
-  Direct3D 9입니다. Portal with RTX는 RTX Remix 브리지가 32비트 게임과 64비트
-  렌더러를 나눠 돌리므로 64비트 길이 먼저 쓰이고, 32비트 쪽은 브리지가 프로세스
-  사이로 넘깁니다.
+- **32비트 Direct3D:** 32비트 DXVK의 Direct3D 9와 11이 그립니다(위). 오래된 게임은 대부분
+  32비트 Direct3D 9인데, 실제 게임에는 msvcp(C++ 표준 라이브러리 DLL), DirectSound,
+  DirectInput, XInput, D3DX 같은 것이 더 필요합니다. Portal with RTX는 RTX Remix
+  브리지가 32비트 게임과 64비트 렌더러를 나눠 돌리므로 64비트 길이 먼저 쓰이고, 32비트
+  쪽은 브리지가 프로세스 사이로 넘깁니다.
 - **이름을 만들어 부르는 DLL:** 가져오기 표에도 폴더에도 없이
   `LoadLibrary("vulkan-1.dll")`로 부르는 프로그램(volk을 쓰는 Vulkan 게임)은 winrun이
   파일 안에서 `vulkan-1` 이름(ASCII나 UTF-16)을 찾아 winrun-linux로 넘깁니다
@@ -448,14 +456,16 @@ Vulkan과 Direct3D는 따로 시험합니다(우분투의 Vulkan 꾸러미를 �
 
 ```sh
 make check-vulkan    # vulkaninfo, vkcube(Wayland, XCB)의 화면과 속도, vkcheck.exe
-make check-dxvk      # DXVK 릴리스를 받아 d3dcheck.exe
+make check-dxvk      # DXVK 릴리스를 받아 d3dcheck.exe, d3d9check.exe와 그 32비트판
 ```
 
 `vkcheck.exe`는 Vulkan으로 64×64 그림에 삼각형을 그려 읽어 보고(꼭짓점의 색, 섞인
 가운데) 창에 240장을 보입니다. `d3dcheck.exe`는 Direct3D 11로 같은 삼각형과 2×2
 텍스처 사각형을 그려 읽어 보고 창에 240장을 보입니다. 셰이더는 HLSL 컴파일러 없이
-DXBC 바이트코드로 직접 적었습니다. 두 시험 모두 화면 덤프에서 창 안의 삼각형을
-확인합니다.
+DXBC 바이트코드로 직접 적었습니다. `d3d9check.exe`는 Direct3D 9의 고정 기능
+파이프라인(셰이더 없이, 변환된 꼭짓점)으로 같은 그림을 그려 `GetRenderTargetData`로 읽어
+봅니다. 둘 다 i686으로도 빌드해(`d3dcheck32.exe`, `d3d9check32.exe`) DXVK의 x32 DLL로
+돌립니다. 모든 시험이 화면 덤프에서 창 안의 삼각형을 확인합니다.
 
 ## 소스
 

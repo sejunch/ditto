@@ -17,9 +17,11 @@
  *
  *   d3dcheck.exe [FRAMES] [--hold SECONDS]
  *
- * The program's folder holds d3d11.dll and dxgi.dll (DXVK's, for x64);
- * winrun loads them as it loads any DLL of a program's.  It prints a line
- * per check ("통과" or "실패") and exits with the number of failures.
+ * The program's folder holds d3d11.dll and dxgi.dll (DXVK's, for x64; built
+ * for 32-bit Windows it is d3dcheck32.exe, with DXVK's x32 DLLs, through
+ * pe32.c's call layer); winrun loads them as it loads any DLL of a
+ * program's.  It prints a line per check ("통과" or "실패") and exits with
+ * the number of failures.
  * The interfaces are called through their tables of functions, in the
  * order of Microsoft's d3d11.h and dxgi.h (Wine's d3d11.idl and dxgi.idl
  * list them the same way).
@@ -34,6 +36,13 @@
 #include "win.h"
 #include "wingui.h"
 #include "crt32.h"
+
+/* its name in what it prints: d3dcheck, or d3dcheck32 built for 32-bit Windows */
+#ifdef _WIN64
+#define NAME "d3dcheck"
+#else
+#define NAME "d3dcheck32"
+#endif
 
 int _fltused;
 
@@ -422,7 +431,7 @@ static void offscreen(void)
 
 static int run(int frames, int hold)
 {
-    printf("d3dcheck: Direct3D 11 (d3d11.dll, dxgi.dll) on Ditto's Vulkan\n");
+    printf(NAME ": Direct3D 11 (d3d11.dll, dxgi.dll) on Ditto's Vulkan\n");
     RECT rc = {0, 0, W, H};
     AdjustWindowRect(&rc, 0x00CF0000, FALSE);
     WNDCLASSEXW wc;
@@ -452,7 +461,7 @@ static int run(int frames, int hold)
     printf("    D3D11CreateDeviceAndSwapChain: %08lX, 기능 수준 %X\n", (unsigned long)hr, level);
     check(!hr && dev && ctx && swap, "D3D11CreateDeviceAndSwapChain");
     if (hr) {
-        printf("d3dcheck: %d개 통과, %d개 실패\n", passed, failed);
+        printf(NAME ": %d개 통과, %d개 실패\n", passed, failed);
         return failed;
     }
     check(level == D3D_FEATURE_LEVEL_11_0 && METHOD(dev, DEV_GetFeatureLevel, level_fn)(dev) == level, "기능 수준 11_0");
@@ -486,7 +495,7 @@ static int run(int frames, int hold)
     if (!hr) hr = METHOD(dev, DEV_CreateSamplerState, create_sampler_fn)(dev, &smp, &sampler);
     check(!hr, "텍스처 (2x2, IMMUTABLE), 셰이더 리소스 뷰, 샘플러");
     if (hr) {
-        printf("d3dcheck: %d개 통과, %d개 실패\n", passed, failed);
+        printf(NAME ": %d개 통과, %d개 실패\n", passed, failed);
         return failed;
     }
 
@@ -511,7 +520,7 @@ static int run(int frames, int hold)
     }
     double t = seconds() - t0;
     check(!bad && shown == frames, "Present: 모든 장이 창에");
-    printf("d3dcheck: %d장, %.2f초, 초당 %.1f장 (%dx%d)\n", shown, t, t > 0 ? shown / t : 0.0, W, H);
+    printf(NAME ": %d장, %.2f초, 초당 %.1f장 (%dx%d)\n", shown, t, t > 0 ? shown / t : 0.0, W, H);
     fflush(stdout);
     for (int i = 0; i < hold * 10; i++) {
         pump();
@@ -523,7 +532,7 @@ static int run(int frames, int hold)
     release(ps_tex), release(ps_color), release(vs), release(swap), release(ctx), release(dev);
     DestroyWindow(win);
     check(1, "모두 치우기");
-    printf("d3dcheck: %d개 통과, %d개 실패\n", passed, failed);
+    printf(NAME ": %d개 통과, %d개 실패\n", passed, failed);
     fflush(stdout);
     return failed;
 }
