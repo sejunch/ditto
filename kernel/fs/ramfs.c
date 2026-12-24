@@ -426,9 +426,9 @@ static const struct file_ops ramfs_file_fops = { .read = r_read, .write = r_writ
                                                  .map_page = r_map_page };
 static const struct super_ops ramfs_sops = { .evict = r_evict, .statfs = r_statfs };
 
-static int mount_with_mode(const char *source, uint32_t mode, struct super **out)
+static int mount_with_mode(const char *type, uint32_t mode, struct super **out)
 {
-    struct super *sb = super_new("ramfs");
+    struct super *sb = super_new(type);
     if (!sb) return -ENOMEM;
     sb->ops = &ramfs_sops;
     sb->root = ramfs_inode(sb, S_IFDIR | mode);
@@ -439,14 +439,16 @@ static int mount_with_mode(const char *source, uint32_t mode, struct super **out
 
 static int ramfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
-    return mount_with_mode(source, 0755, out);
+    return mount_with_mode("ramfs", 0755, out);
 }
 
 /* tmpfs, as on Linux, is open to everyone with the sticky bit (/tmp, /dev/shm);
- * /dev (devtmpfs) is root's. */
+ * /dev (devtmpfs) is root's.  Each says what it is in /proc/mounts and
+ * statfs, as on Linux: fusermount mounts over tmpfs but not over ramfs. */
 static int tmpfs_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
-    return mount_with_mode(source, source && !strcmp(source, "devtmpfs") ? 0755 : 01777, out);
+    bool dev = source && !strcmp(source, "devtmpfs");
+    return mount_with_mode(dev ? "devtmpfs" : "tmpfs", dev ? 0755 : 01777, out);
 }
 
 static struct fs_type ramfs_type = { .name = "ramfs", .mount = ramfs_mount };

@@ -498,7 +498,13 @@ static const struct app apps[] = {
 
 /* Linux programs installed with pkg: their .desktop files, where Linux
  * keeps them (one tree: the root on the disk is theirs too), read each
- * time the launcher opens, run through /lib/ditto/linux-app. */
+ * time the launcher opens, run through /lib/ditto/linux-app.  As the XDG
+ * menu does, the desktop user's own entries come first
+ * (~/.local/share/applications: AppImages that pkg or appimage put in the
+ * launcher, and what other programs leave there), then Flatpak's exports
+ * (the user's and the system's), then the system's; a name (its desktop
+ * file id) found once is not taken again, so the user's entry, a hidden
+ * one too (Hidden=true), stands in for the system's. */
 #define MAX_LINUX_APPS 64
 #define NAPPS (NSTATIC + MAX_LINUX_APPS)
 #define LINUX_ROOT ""
@@ -511,22 +517,57 @@ static const struct app *app_at(int i) { return i < NSTATIC ? &apps[i] : &linux_
 
 static void read_windows_apps(void);
 
+/* The desktop user's home: uid 1000's (the apps run as it, become_user),
+ * or HOME when dwin keeps them as itself. */
+static const char *desktop_home(void)
+{
+    const char *want = getenv("DWIN_USER");
+    if (geteuid() == 0 && !(want && !strcmp(want, "root"))) {
+        struct passwd *pw = getpwuid(1000);
+        if (pw && pw->pw_dir && pw->pw_dir[0]) return pw->pw_dir;
+    }
+    const char *h = getenv("HOME");
+    return h && *h ? h : NULL;
+}
+
 static void read_linux_apps(void)
 {
     static const uint32_t colors[] = { 0x2563eb, 0x16a34a, 0xdc2626, 0x9333ea, 0x0891b2, 0xd97706, 0xdb2777, 0x4f46e5 };
-    static const char *const dirs[] = { LINUX_ROOT "/usr/share/applications", LINUX_ROOT "/usr/local/share/applications",
-                                        LINUX_ROOT ARCH_SUBDIR "/usr/share/applications",
-                                        LINUX_ROOT ARCH_SUBDIR "/usr/local/share/applications" };
+    const char *home = desktop_home();
+    struct { char path[512]; bool arch; } dirs[8];
+    int nd = 0;
+    if (home) {
+        snprintf(dirs[nd].path, sizeof dirs[nd].path, "%s/.local/share/applications", home), dirs[nd++].arch = false;
+        snprintf(dirs[nd].path, sizeof dirs[nd].path, "%s/.local/share/flatpak/exports/share/applications", home);
+        dirs[nd++].arch = false;
+    }
+    static const char *const sys[] = { "/var/lib/flatpak/exports/share/applications",
+                                       LINUX_ROOT "/usr/local/share/applications", LINUX_ROOT "/usr/share/applications" };
+    for (size_t i = 0; i < sizeof sys / sizeof *sys; i++)
+        snprintf(dirs[nd].path, sizeof dirs[nd].path, "%s", sys[i]), dirs[nd++].arch = false;
+    snprintf(dirs[nd].path, sizeof dirs[nd].path, "%s", LINUX_ROOT ARCH_SUBDIR "/usr/local/share/applications");
+    dirs[nd++].arch = true;
+    snprintf(dirs[nd].path, sizeof dirs[nd].path, "%s", LINUX_ROOT ARCH_SUBDIR "/usr/share/applications");
+    dirs[nd++].arch = true;
+    /* the ids seen, the Arch root's apart (it is another system) */
+    static char seen[2 * MAX_LINUX_APPS + 64][128];
+    int nseen = 0;
     nlinux = 0;
-    for (size_t d = 0; d < sizeof dirs / sizeof *dirs; d++) {
-        DIR *dp = opendir(dirs[d]);
+    for (int d = 0; d < nd; d++) {
+        DIR *dp = opendir(dirs[d].path);
         if (!dp) continue;
         struct dirent *de;
         while ((de = readdir(dp)) && nlinux < MAX_LINUX_APPS) {
             size_t l = strlen(de->d_name);
             if (l < 9 || strcmp(de->d_name + l - 8, ".desktop")) continue;
-            char path[512], text[8192];
-            snprintf(path, sizeof path, "%s/%s", dirs[d], de->d_name);
+            char id[128];
+            snprintf(id, sizeof id, "%s%s", dirs[d].arch ? "arch:" : "", de->d_name);
+            bool dup = false;
+            for (int s = 0; s < nseen && !dup; s++) dup = !strcmp(seen[s], id);
+            if (dup) continue;
+            if (nseen < (int)(sizeof seen / sizeof *seen)) snprintf(seen[nseen++], sizeof seen[0], "%s", id);
+            char path[800], text[8192];
+            if (snprintf(path, sizeof path, "%s/%s", dirs[d].path, de->d_name) >= (int)sizeof path) continue;
             FILE *f = fopen(path, "re");
             if (!f) continue;
             size_t n = fread(text, 1, sizeof text - 1, f);
@@ -546,8 +587,8 @@ static void read_linux_apps(void)
             uint32_t h = 2166136261u;
             for (const char *q = e.name; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
             linux_apps[nlinux] = (struct app){ t[0], t[1], t[2], colors[h % 8], "/lib/ditto/linux-app",
-                                               d >= 2 ? (e.terminal ? "arch-terminal" : "arch-window")
-                                                      : (e.terminal ? "terminal" : "window"), t[3] };
+                                               dirs[d].arch ? (e.terminal ? "arch-terminal" : "arch-window")
+                                                            : (e.terminal ? "terminal" : "window"), t[3] };
             nlinux++;
         }
         closedir(dp);

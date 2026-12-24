@@ -9,8 +9,81 @@
 #   pkg upgrade [-y]      깐 것 모두 새 판으로 (AUR 꾸러미는 다시 빌드)
 #   pkg list              깐 것과 출처
 #   pkg setup-arch [-y]   아치 리눅스 쪽 만들기 (처음 한 번, AUR도 이걸로 씀)
+#   pkg install ./앱.AppImage   AppImage를 ~/Applications에 넣고 시작 메뉴에 올리기
+#   pkg remove 이름|앱.AppImage 시작 메뉴에서 빼고 ~/Applications의 파일 지우기
 # AUR 꾸러미는 빌드 스크립트(PKGBUILD)를 보여 주고 물어본 뒤에 빌드합니다. -y는 묻지 않습니다.
 # 깐 프로그램은 Ditto 디스크에 들어가고, `linux 이름`으로 실행합니다.
+
+# AppImages are the user's own: the file goes to ~/Applications and its
+# entry and icon to ~/.local/share (user/cmd/appimage.c), so pkg handles
+# them as the user who asked, before it becomes root for apt; root's pkg
+# handles them for the desktop's user (uid 1000).
+AI=/usr/lib/ditto/bin/appimage
+desktop_user() { sh /lib/ditto/linux-user name / 2> /dev/null; }
+home_of() { grep "^$1:" /etc/passwd | head -n 1 | cut -d: -f6; }
+ai() {
+    if [ "$(id -u)" = 0 ]; then
+        u=$(desktop_user)
+        if [ -n "$u" ]; then
+            /usr/lib/ditto/bin/chroot --user="$u" / /usr/bin/env HOME="$(home_of "$u")" USER="$u" \
+                LANG="${LANG:-ko_KR.UTF-8}" PATH="$PATH" "$AI" "$@"
+            return
+        fi
+    fi
+    "$AI" "$@"
+}
+is_appimage() { [ -f "$1" ] && "$AI" is "$1" 2> /dev/null; }
+ai_install() {
+    f=$(readlink -f "$1")
+    u=
+    [ "$(id -u)" = 0 ] && u=$(desktop_user)
+    if [ -n "$u" ] && ! /usr/lib/ditto/bin/chroot --user="$u" / /bin/sh -c 'test -r "$1"' sh "$f"; then
+        # root's file the user cannot read: root puts the copy in place
+        h=$(home_of "$u")
+        mkdir -p "$h/Applications" && chown "$u" "$h/Applications" &&
+            cp "$f" "$h/Applications/" && chown "$u" "$h/Applications/${f##*/}" || return 1
+        f="$h/Applications/${f##*/}"
+    fi
+    ai integrate $2 "$f"
+}
+case "$1" in
+install)
+    shift
+    ayes=
+    for a in "$@"; do case "$a" in -y | --yes) ayes=-y ;; esac; done
+    rest=
+    names=
+    found=
+    st=0
+    for a in "$@"; do
+        case "$a" in
+        -*) rest="$rest $a" ;;
+        *)
+            if is_appimage "$a"; then
+                found=1
+                ai_install "$a" $ayes || st=1
+            else
+                rest="$rest $a"
+                names=1
+            fi ;;
+        esac
+    done
+    [ -n "$found" ] && [ -z "$names" ] && exit $st
+    set -- install $rest ;;
+remove)
+    shift
+    rest=
+    for a in "$@"; do
+        if ai find "$a" > /dev/null 2>&1; then
+            ai remove "$a" || exit 1
+        else
+            rest="$rest $a"
+        fi
+    done
+    [ $# -gt 0 ] && [ -z "$rest" ] && exit 0
+    set -- remove $rest ;;
+esac
+
 # apt needs root: the desktop's user gets there through sudo
 [ "$(id -u)" = 0 ] || exec sudo -n sh "$0" "$@"
 R=$(sh /lib/ditto/linux-disk)
@@ -167,7 +240,8 @@ upgrade)
     arch_ready && arch upgrade $yes ;;
 list)
     chroot "$R" /usr/bin/dpkg-query -W -f 'apt   ${Package} ${Version}\n'
-    arch_ready && arch list ;;
+    arch_ready && arch list
+    ai list 2> /dev/null | while IFS='	' read -r n v p; do echo "appimage $n $v"; done ;;
 setup-arch)
     opts "$@"
     arch setup $yes ;;

@@ -176,6 +176,59 @@ static bool wants(struct task *t, int sig)
     return !(t->blocked & SIGBIT(sig)) && t->state != TASK_DEAD && t->state != TASK_ZOMBIE;
 }
 
+/* A signal sent to the whole process is taken by the thread that
+ * complete_signal woke for it, as on Linux, where only that thread is
+ * told: the others carry on (a thread that sends its own process
+ * SIGTERM, as a FUSE daemon's keep-alive thread does, must not take it
+ * from the main thread blocked in read()).  Called with the sighand lock
+ * held, or racily from signal_pending. */
+static void own_shared(struct tgroup *g, int sig, const struct task *owner)
+{
+    g->shared_owner[sig - 1] = owner ? owner->tid : 0;
+    if (owner) g->shared_owned |= SIGBIT(sig);
+    else g->shared_owned &= ~SIGBIT(sig);
+}
+
+/* The shared signals t may take: those with no owner, and its own. */
+static sigset_t shared_for(const struct task *t)
+{
+    const struct tgroup *g = t->group;
+    sigset_t s = g->shared_pending.set, owned = s & g->shared_owned;
+    while (owned) {
+        int b = __builtin_ctzll(owned);
+        owned &= owned - 1;
+        if (g->shared_owner[b] != t->tid) s &= ~(1ULL << b);
+    }
+    return s;
+}
+
+/* The owner can no longer take sig (it blocked it, or it is leaving):
+ * another thread that can is woken for it, or anyone may take it. */
+static void retarget_shared(struct task *from, int sig)
+{
+    struct tgroup *g = from->group;
+    own_shared(g, sig, NULL);
+    if (!(g->shared_pending.set & SIGBIT(sig))) return;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &g->threads) {
+        struct task *th = deck_entry(pos, struct task, thread_node);
+        if (th != from && wants(th, sig)) {
+            own_shared(g, sig, th);
+            signal_wake(th, false);
+            return;
+        }
+    }
+}
+
+/* A thread leaves: what it owned goes to another (sighand lock held). */
+void signal_thread_exit(struct task *t)
+{
+    struct tgroup *g = t->group;
+    if (!g) return;
+    for (int s = 1; s <= NSIG; s++)
+        if ((g->shared_owned & SIGBIT(s)) && g->shared_owner[s - 1] == t->tid) retarget_shared(t, s);
+}
+
 /* Called with the sighand lock held: start or end a group stop, kill the
  * group for fatal signals, and pick a thread to wake. */
 static void complete_signal(struct task *t, int sig, bool group)
@@ -189,8 +242,9 @@ static void complete_signal(struct task *t, int sig, bool group)
             struct task *th = deck_entry(pos, struct task, thread_node);
             if (wants(th, sig)) { target = th; break; }
         }
-        if (!target) return;    /* everyone blocks it: stays pending */
+        if (!target) { own_shared(g, sig, NULL); return; }    /* everyone blocks it: stays pending */
     }
+    if (group) own_shared(g, sig, target);
 
     uint64_t handler = t->sighand->action[sig - 1].handler;
     bool fatal = sig == SIGKILL ||
@@ -353,14 +407,20 @@ bool signal_pending(struct task *t)
 {
     if (!t->group) return false;
     if (t->group->exiting || t->stop_pending) return true;
-    return ((t->pending.set | t->group->shared_pending.set) & ~t->blocked) != 0;
+    return ((t->pending.set | shared_for(t)) & ~t->blocked) != 0;
 }
 
 void set_blocked(sigset_t mask)
 {
     struct task *t = current;
     uint64_t f = spin_lock_irqsave(&t->sighand->lock);
+    sigset_t newly = mask & ~SIG_UNBLOCKABLE & ~t->blocked;
     t->blocked = mask & ~SIG_UNBLOCKABLE;
+    /* a shared signal it was to take goes to another thread */
+    if (t->group && (newly & t->group->shared_owned))
+        for (int s = 1; s <= NSIG; s++)
+            if ((newly & t->group->shared_owned & SIGBIT(s)) && t->group->shared_owner[s - 1] == t->tid)
+                retarget_shared(t, s);
     spin_unlock_irqrestore(&t->sighand->lock, f);
 }
 
@@ -597,7 +657,7 @@ void signal_deliver(struct trap_frame *f)
             do_signal_stop(t->group->stop_signal ? t->group->stop_signal : SIGSTOP);
             continue;
         }
-        sigset_t ready = (t->pending.set | t->group->shared_pending.set) & ~t->blocked;
+        sigset_t ready = (t->pending.set | shared_for(t)) & ~t->blocked;
         /* A recorded program gets signals only where the recording can say
          * when; a replayed one gets the recorded signals at the same places. */
         if (t->rr) ready &= rr_signal_allowed(t);
@@ -611,7 +671,7 @@ void signal_deliver(struct trap_frame *f)
         }
         if (injected) { /* not queued: it comes from the trace */ }
         else if (t->pending.set & ~t->blocked & SIGBIT(sig)) take_signal(&t->pending, sig, &info);
-        else take_signal(&t->group->shared_pending, sig, &info);
+        else { take_signal(&t->group->shared_pending, sig, &info); own_shared(t->group, sig, NULL); }
         if (t->group->ptraced && sig != SIGKILL && !injected) {
             /* The debugger sees it first, and may swallow or change it. */
             spin_unlock_irqrestore(&h->lock, fl);
@@ -736,8 +796,10 @@ int signal_dequeue(sigset_t mask, struct ksiginfo *info)
     uint64_t f = spin_lock_irqsave(&t->sighand->lock);
     int sig = pick_signal(t->pending.set & mask);
     if (sig) take_signal(&t->pending, sig, info);
-    else if ((sig = pick_signal(t->group->shared_pending.set & mask)))
+    else if ((sig = pick_signal(t->group->shared_pending.set & mask))) {
         take_signal(&t->group->shared_pending, sig, info);
+        own_shared(t->group, sig, NULL);
+    }
     spin_unlock_irqrestore(&t->sighand->lock, f);
     return sig;
 }

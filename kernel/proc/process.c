@@ -447,6 +447,7 @@ __noreturn void do_exit(int status)
     g->dead_utime += t->utime_ticks;
     g->dead_stime += t->stime_ticks;
     sigpending_flush(&t->pending);
+    signal_thread_exit(t);          /* shared signals it was to take go to another thread */
     /* Leaving during a group stop must not leave the stop waiting for us. */
     if (t->stop_pending && g->stop_count > 0) g->stop_count--;
     t->stop_pending = false;

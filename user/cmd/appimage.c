@@ -320,6 +320,15 @@ static void desktop_get(const char *text, const char *key, char *out, size_t len
     }
 }
 
+/* The name to show: the Korean one when there is one (Ditto speaks Korean
+   first, as its launcher does, user/win/desktop.h), else Name. */
+static void desktop_name(const char *text, char *out, size_t len)
+{
+    desktop_get(text, "Name[ko]", out, len);
+    if (!out[0]) desktop_get(text, "Name[ko_KR]", out, len);
+    if (!out[0]) desktop_get(text, "Name", out, len);
+}
+
 /* ---- reading top-level files out of the image ---- */
 
 /* ISO 9660 (type 1): the root directory's files, Rock Ridge names (NM) and
@@ -418,6 +427,10 @@ static bool iso_extract_root(const char *path, const char *dir)
 /* The top of the image (its .desktop entries and icons) into dir/root. */
 static bool extract_top(const char *file, const struct ai *a, const char *dir, const char *also)
 {
+    /* the tools run in dir: the file by its full path */
+    char abs[4096];
+    if (!realpath(file, abs)) snprintf(abs, sizeof abs, "%s", file);
+    file = abs;
     char root[4096];
     snprintf(root, sizeof root, "%s/root", dir);
     if (a->type == 1) {
@@ -470,7 +483,7 @@ static void each_entry(bool (*fn)(const struct entry *e, void *arg), void *arg)
         snprintf(e.desktop, sizeof e.desktop, "%s/%s", dd, de->d_name);
         char *t = read_text(e.desktop);
         if (!t) continue;
-        desktop_get(t, "Name", e.name, sizeof e.name);
+        desktop_name(t, e.name, sizeof e.name);
         desktop_get(t, "X-AppImage-Version", e.version, sizeof e.version);
         desktop_get(t, "X-AppImage-Path", e.path, sizeof e.path);
         snprintf(e.id, sizeof e.id, "%.32s", de->d_name + 12);
@@ -659,7 +672,7 @@ static int integrate(const char *file, bool yes, bool run_after)
     rm_tree(tmp);
     char nm[256];
     char *t2 = read_text(dfile);
-    desktop_get(t2 ? t2 : "", "Name", nm, sizeof nm);
+    desktop_name(t2 ? t2 : "", nm, sizeof nm);
     free(t2);
     printf(TR("시작 메뉴에 넣었습니다: %s (%s)\n", "Added to the launcher: %s (%s)\n"), nm, dest);
     if (run_after) {
@@ -810,7 +823,7 @@ static int info(const char *file)
             snprintf(p, sizeof p, "%s/%s", root, de->d_name);
             char *t = read_text(p);
             if (!t) continue;
-            desktop_get(t, "Name", v, sizeof v);
+            desktop_name(t, v, sizeof v);
             printf(TR("이름: %s\n", "name: %s\n"), v);
             desktop_get(t, "X-AppImage-Version", v, sizeof v);
             if (v[0]) printf(TR("판: %s\n", "version: %s\n"), v);
@@ -874,6 +887,16 @@ static int appimage_main(int argc, char **argv)
     if (!strcmp(c, "list") && argc == 2) { each_entry(print_entry, NULL); return 0; }
     if (!strcmp(c, "update") && argc == 3) return update(argv[2]);
     if (!strcmp(c, "is") && argc == 3) return probe(argv[2]).type ? 0 : 1;
+    if (!strcmp(c, "find") && argc == 3) {
+        /* the integrated one by name or file: its path (pkg remove asks) */
+        struct find f;
+        memset(&f, 0, sizeof f);
+        f.what = argv[2];
+        each_entry(match_entry, &f);
+        if (!f.found) return 1;
+        printf("%s\n", f.e.path);
+        return 0;
+    }
     usage();
 }
 
@@ -885,6 +908,8 @@ const struct command appimage_commands[] = {
       "  integrate [-y] [--run] 파일  ~/Applications에 복사하고 시작 메뉴에 올리기\n"
       "  remove 이름|파일           시작 메뉴에서 빼고 ~/Applications의 파일 지우기\n"
       "  list                       시작 메뉴에 올린 AppImage\n"
+      "  find 이름|파일             시작 메뉴에 올린 것이면 그 파일 경로\n"
+      "  is 파일                    AppImage인지 (종료 상태로)\n"
       "  update 이름|파일           AppImageUpdate가 있으면 새 판 받기\n"
       "pkg install ./앱.AppImage 와 pkg remove 이름 도 이것을 씁니다.",
       "Handle AppImages (one-file Linux apps).\n"

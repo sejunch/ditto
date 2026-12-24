@@ -229,9 +229,33 @@ Node의 `fs.watch`(libuv), Claude Code, GNU `tail -F` 같은 프로그램이 파
 파일 연산마다 원자적 읽기 하나입니다. 시험: `make test T=inotify`, `make check-linux`의
 `tail -F`. 아직 없는 것: fanotify, 메모리 매핑으로 쓴 내용의 `IN_MODIFY`(리눅스도 없음).
 
+## FUSE (사용자 공간 파일 시스템)
+
+리눅스의 FUSE가 있어서 AppImage, squashfuse, sshfs 같은 프로그램이 파일 시스템을 직접
+만들어 붙입니다(`kernel/fs/fuse`). 데몬은 `/dev/fuse`를 열고 `mount(2)`에 `fuse`나
+`fuse.이름`으로 그 번호(`fd=`)를 넘기며, 보통 사용자(uid 1000)는 우분투의 `fusermount3`
+(set-user-id root)를 거쳐 붙입니다. 리눅스와 같은 규칙입니다: 붙인 사람만 쓰고(관리자도
+못 들어감), 다른 사람이 쓰게 하는 `allow_other`는 `/etc/fuse.conf`에 `user_allow_other`가
+있을 때만 되며, 사용자가 붙인 것은 늘 `nosuid,nodev`입니다. `fusermount3 -u`, `-u -z`(나중에
+떼기: 열린 파일은 닫을 때까지 읽힘)로 뗍니다.
+
+- 프로토콜 7.9 이상: LOOKUP, FORGET(묶음 포함), GETATTR, SETATTR, READLINK, SYMLINK, MKNOD,
+  MKDIR, UNLINK, RMDIR, RENAME, LINK, OPEN, READ, WRITE, STATFS, RELEASE, FLUSH, FSYNC,
+  OPENDIR, READDIR, READDIRPLUS, RELEASEDIR, FSYNCDIR, CREATE, INTERRUPT, LSEEK과 알림
+  (INVAL_INODE, INVAL_ENTRY, DELETE). 읽기는 페이지 캐시와 미리 읽기(한 번에 128 KiB)를
+  거칩니다.
+- 데몬이 커널을 멈추게 하지 못합니다: 기다리는 프로그램은 신호를 받으면 FUSE_INTERRUPT를
+  보내고, SIGKILL이면 곧바로 끝나며, 느린 데몬은 그 파일 시스템을 쓰는 프로그램만
+  기다리게 합니다. `/sys/fs/fuse/connections/번호/abort`에 쓰면 연결을 끊습니다.
+- 데몬이 죽거나 `/dev/fuse`를 닫으면 그 마운트는 저절로 떨어집니다(리눅스는 남겨 두고
+  ENOTCONN을 냄).
+- 시험: `make test T=fuse`(커널 쪽: 프로토콜을 직접 말하는 데몬), `make check-fuse`
+  (fusermount3, allow_other, squashfuse, 죽은 데몬, 나중에 떼기).
+
 ## 아직 없는 것
 
-UDF(블루레이), Btrfs, XFS, APFS, HFS+, NTFS와 ISO 쓰기.
+UDF(블루레이), Btrfs, XFS, APFS, HFS+, NTFS와 ISO 쓰기. FUSE의 splice, 쓰기 캐시
+(writeback), 파일 잠금(GETLK/SETLK), 확장 속성, POLL, ioctl.
 
 ---
 
@@ -247,6 +271,22 @@ host's real e2fsprogs. exFAT, ISO 9660 and NTFS are tested against C
 tools written for these tests from the published format descriptions,
 independently of the kernel drivers; no volume made by Windows or by Linux's
 own tools has been tried yet.
+
+FUSE (kernel/fs/fuse): /dev/fuse and protocol 7.9 and newer (every request
+listed above, READDIRPLUS priming the name cache, a page cache with 128 KiB
+read-ahead), mount(2) of "fuse" and "fuse.NAME" with fusermount's options
+(fd=, rootmode=, user_id=, group_id=, default_permissions, allow_other,
+allow_root, max_read=, blksize=), unprivileged mounts through Ubuntu's
+set-user-id fusermount3 with Linux's rules (only the mounting user, not
+even root, unless allow_other, which /etc/fuse.conf's user_allow_other
+permits; nosuid and nodev forced), umount2 with MNT_DETACH and
+UMOUNT_NOFOLLOW, and fusectl at /sys/fs/fuse/connections.  Waits for the
+daemon are interruptible (FUSE_INTERRUPT; SIGKILL ends them) and never hold
+the tree's lock, so a stuck daemon only holds up its own users; a daemon
+that dies or closes /dev/fuse takes its mount with it.  tmpfs mounts are
+"tmpfs" in /proc/mounts and statfs (fusermount refuses to mount over
+ramfs).  `make test T=fuse`, `make check-fuse`.  Not yet: splice,
+writeback caching, locks, xattrs, POLL, ioctl.
 
 File change notification: Linux's inotify, generated in the VFS so every file
 system has it, with Linux's event order and rules (rename cookies, IN_IGNORED,

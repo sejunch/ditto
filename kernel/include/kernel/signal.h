@@ -171,6 +171,8 @@ bool may_signal(struct task *t, int sig);  /* the caller may send t sig (Linux's
 void force_sig_fault(int sig, int code, uint64_t addr);
 
 bool signal_pending(struct task *t);
+/* A thread leaves: the process signals it was to take go to another (sighand lock held). */
+void signal_thread_exit(struct task *t);
 /* Run default actions and set up handlers before returning to user mode. */
 void signal_deliver(struct trap_frame *f);
 int64_t sys_rt_sigreturn(struct trap_frame *f);

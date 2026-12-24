@@ -26,6 +26,7 @@
 #include "../settings/settings.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -76,6 +77,11 @@ static int menu_items[16], menu_n;
 
 /* a question before something that can't be undone */
 static bool asking;
+/* opening an AppImage that is not in the launcher yet: put it there, or
+ * run it just this once (user/cmd/appimage.c does either) */
+#define APPIMAGE_CMD "/usr/lib/ditto/bin/appimage"
+static bool ai_asking;
+static char ai_path[FO_PATH_MAX], ai_name[FO_NAME_MAX];
 
 /* type-ahead */
 static char ahead[64];
@@ -332,6 +338,21 @@ static bool open_with(const char *mime, const char *path, const char *what)
     launch(cwd, argv, what);
     return true;
 }
+/* Is this AppImage in the launcher already (appimage find)? */
+static bool appimage_known(const char *path)
+{
+    pid_t c = fork();
+    if (c < 0) return false;
+    if (c == 0) {
+        int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
+        execl(APPIMAGE_CMD, "appimage", "find", path, (char *)NULL);
+        _exit(127);
+    }
+    int st;
+    return waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
 static void open_entry(int i)
 {
     if (i < 0 || i >= n) return;
@@ -360,9 +381,36 @@ static void open_entry(int i)
         say(false, "실행했습니다: %s", ent[i].name);
         return;
     }
+    case FK_APPIMAGE:
+        if (appimage_known(p)) {
+            const char *argv[] = { APPIMAGE_CMD, "run", p, NULL };
+            launch(cwd, argv, "AppImage를");
+            say(false, "실행했습니다: %s", ent[i].name);
+        } else {
+            snprintf(ai_path, sizeof ai_path, "%s", p);
+            snprintf(ai_name, sizeof ai_name, "%s", ent[i].name);
+            ai_asking = true;
+        }
+        return;
     case FK_OTHER:
         say(true, "열 프로그램이 없습니다: %s (글자 파일이 아닙니다)", ent[i].name);
         return;
+    }
+}
+
+/* The answer to the AppImage question: 1 put it in the launcher (and run
+ * it), 2 run it this once, 0 neither. */
+static void ai_answer(int how)
+{
+    ai_asking = false;
+    if (how == 1) {
+        const char *argv[] = { APPIMAGE_CMD, "integrate", "-y", "--run", ai_path, NULL };
+        launch(cwd, argv, "AppImage를");
+        say(false, "시작 메뉴에 넣고 실행합니다: %s (~/Applications에 복사)", ai_name);
+    } else if (how == 2) {
+        const char *argv[] = { APPIMAGE_CMD, "run", ai_path, NULL };
+        launch(cwd, argv, "AppImage를");
+        say(false, "실행했습니다: %s", ai_name);
     }
 }
 
@@ -556,6 +604,9 @@ static void run_in_terminal(int i)
     if (fo_kind(p, &ent[i]) == FK_HAN) {
         const char *argv[] = { "dterm", "/bin/han", p, NULL };
         launch(cwd, argv, "터미널을");
+    } else if (fo_kind(p, &ent[i]) == FK_APPIMAGE) {
+        const char *argv[] = { "dterm", APPIMAGE_CMD, "run", p, NULL };
+        launch(cwd, argv, "터미널을");
     } else {
         const char *argv[] = { "dterm", p, NULL };
         launch(cwd, argv, "터미널을");
@@ -593,7 +644,7 @@ static void open_menu(int x, int y)
                 if (sel[i]) {
                     path_of(i, p, sizeof p);
                     enum fo_kind fk = fo_kind(p, &ent[i]);
-                    if (fk == FK_EXEC || fk == FK_HAN) menu_items[menu_n++] = M_RUN;
+                    if (fk == FK_EXEC || fk == FK_HAN || fk == FK_APPIMAGE) menu_items[menu_n++] = M_RUN;
                 }
         }
         if (k) {
@@ -667,7 +718,7 @@ static void draw_icon(surface *s, int x, int y, const struct fentry *e, enum fo_
     }
     (void)clip;
     uint32_t band = k == FK_TEXT ? 0x64748b : k == FK_HAN ? 0x0d9488 : k == FK_IMAGE ? 0xdb2777
-                  : k == FK_EXEC ? 0x16a34a : 0x9ca3af;
+                  : k == FK_EXEC ? 0x16a34a : k == FK_APPIMAGE ? 0x7c3aed : 0x9ca3af;
     fill_round(s, mkrect(x + 2, y, 16, 20), 3, 0xFFffffff, CORNERS_ALL);
     frame_round(s, mkrect(x + 2, y, 16, 20), 3, 0xFF94a3b8, CORNERS_ALL);
     fill(s, mkrect(x + 3, y + 12, 14, 7), band);
@@ -770,6 +821,7 @@ static void draw_list(surface *s)
             size_t l = strlen(nm);
             if (l > 4 && !strcasecmp(nm + l - 4, ".han")) kind = FK_HAN;
             else if (l > 4 && !strcasecmp(nm + l - 4, ".ppm")) kind = FK_IMAGE;
+            else if (l > 9 && !strcasecmp(nm + l - 9, ".AppImage")) kind = FK_APPIMAGE;
             else if (ent[i].exec || (l > 4 && !strcasecmp(nm + l - 4, ".exe"))) kind = FK_EXEC;
             else kind = FK_TEXT;
         }
@@ -872,6 +924,34 @@ static void draw_ask(surface *s)
     ui_button(s, ask_no(), "취소", false, true);
 }
 
+static rect ai_rect(void) { return mkrect((win->pic.w - 460) / 2, (win->pic.h - 160) / 2, 460, 160); }
+static rect ai_button(int i)    /* 0 넣고 실행, 1 한 번만 실행, 2 취소 */
+{
+    rect r = ai_rect();
+    static const int x[] = { 404, 280, 84 }, w[] = { 120, 116, 76 };
+    return mkrect(r.x + r.w - x[i], r.y + r.h - 44, w[i], 30);
+}
+
+static void draw_ai_ask(surface *s)
+{
+    if (!ai_asking) return;
+    fill_blend(s, surface_rect(s), 0x50000000);
+    rect r = ai_rect();
+    shadow_round(s, r, 12, 16, 80);
+    fill_round(s, r, 12, 0xFFffffff, CORNERS_ALL);
+    char cut[FO_NAME_MAX * 2], t[FO_NAME_MAX * 2 + 64];
+    text_fit(ai_name, r.w - 40 - text_width("을(를) 시작 메뉴에 넣을까요?"), cut, sizeof cut);
+    snprintf(t, sizeof t, "%s을(를) 시작 메뉴에 넣을까요?", cut);
+    draw_text(s, r.x + 20, r.y + 22, t, UI_TEXT, r);
+    draw_text(s, r.x + 20, r.y + 48, "AppImage 앱입니다. 넣으면 ~/Applications에 복사되고", UI_MUTED, r);
+    draw_text(s, r.x + 20, r.y + 68, "시작 메뉴에 타일이 생깁니다 (pkg remove로 뺍니다).", UI_MUTED, r);
+    rect y = ai_button(0);
+    fill_round(s, y, 6, 0xFF000000 | UI_ACCENT, CORNERS_ALL);
+    draw_text(s, y.x + (y.w - text_width("넣고 실행")) / 2, y.y + 7, "넣고 실행", 0xffffff, y);
+    ui_button(s, ai_button(1), "한 번만 실행", false, true);
+    ui_button(s, ai_button(2), "취소", false, true);
+}
+
 static void redraw(void)
 {
     surface *s = &win->pic;
@@ -881,6 +961,7 @@ static void redraw(void)
     draw_status(s);
     draw_menu(s);
     draw_ask(s);
+    draw_ai_ask(s);
     dw_damage(win, surface_rect(s));
 }
 
@@ -923,6 +1004,12 @@ static void key(const struct dw_ev_key *k)
     if (asking) {
         if (k->code == KEY_ENTER || k->code == KEY_KPENTER) delete_for_good();
         else if (k->code == KEY_ESC) asking = false;
+        return;
+    }
+    if (ai_asking) {
+        if (k->code == KEY_ENTER || k->code == KEY_KPENTER) ai_answer(1);
+        else if (k->code == KEY_ESC) ai_answer(0);
+        else if (c == 'o' || c == 'r') ai_answer(2);      /* 한 번만: Once, Run */
         return;
     }
     if (menu_open) {
@@ -1016,7 +1103,7 @@ static int row_at(int y)
 static void mouse(const struct dw_ev_mouse *m)
 {
     if (m->kind == DW_MOUSE_WHEEL) {
-        if (menu_open || asking) return;
+        if (menu_open || asking || ai_asking) return;
         top -= m->wheel * 3;
         if (top > n - list_rows()) top = n - list_rows();
         if (top < 0) top = 0;
@@ -1026,6 +1113,12 @@ static void mouse(const struct dw_ev_mouse *m)
         if (m->kind != DW_MOUSE_DOWN) return;
         if (rect_has(ask_yes(), m->x, m->y)) delete_for_good();
         else if (rect_has(ask_no(), m->x, m->y)) asking = false;
+        return;
+    }
+    if (ai_asking) {
+        if (m->kind != DW_MOUSE_DOWN) return;
+        for (int b = 0; b < 3; b++)
+            if (rect_has(ai_button(b), m->x, m->y)) ai_answer(b == 0 ? 1 : b == 1 ? 2 : 0);
         return;
     }
     if (menu_open) {

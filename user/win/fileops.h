@@ -28,7 +28,7 @@ struct fentry {
     mode_t mode;
 };
 
-enum fo_kind { FK_DIR, FK_TEXT, FK_IMAGE, FK_EXEC, FK_HAN, FK_OTHER };
+enum fo_kind { FK_DIR, FK_TEXT, FK_IMAGE, FK_EXEC, FK_HAN, FK_OTHER, FK_APPIMAGE };
 
 /* The folder's entries, folders first, then by name (Latin letters
  * without case); `.` and `..` left out, and names starting with `.` unless

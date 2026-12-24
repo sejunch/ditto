@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-root check-settings check-fish fish-debs fuse-debs check-fuse dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-root check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -74,7 +74,7 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench
+SCREEN_NAMES := screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
 TEST_NAMES := fusetest boottest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -1126,14 +1126,46 @@ check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest
 
 # fish in Ditto's terminal, on a disk root that has it (tools/fishtest.c):
 # Hangul, a wide character edited in the middle, autosuggestions, Tab.
+check-fish: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fishtest
+	@$(MAKE) -s fish-debs; timeout 900 $(TOOLS_DIR)/fishtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(FONT_SRC)
+
 # FUSE as a desktop user uses it: fusermount3, squashfuse, mounts going away
 # with their daemon (tools/fusetest.c; the kernel side is user/tests/fuse.c).
 check-fuse: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/mksqfs $(TOOLS_DIR)/fusetest $(BUILD)/user/test/fuse
 	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
 	@$(MAKE) -s fish-debs; timeout 1800 $(TOOLS_DIR)/fusetest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BUILD)/user/test/fuse
 
-check-fish: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fishtest
-	@$(MAKE) -s fish-debs; timeout 900 $(TOOLS_DIR)/fishtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(FONT_SRC)
+# AppImages from GitHub releases, for check-appimage (APPIMAGE_FILES): two
+# real ones, Neovim 0.10.3 (the old runtime, which loads libfuse.so.2) and
+# 0.11.5 (the static runtime, which calls fusermount3), and AppImageKit 6's
+# AppImageAssistant, a type 1 AppImage (ISO 9660) whose runtime the test
+# reuses for one of its own.  They are only ever run inside Ditto, under
+# QEMU.  A file that cannot be fetched (or does not match) is skipped.
+APPIMAGE_DIR   := $(BUILD)/appimages
+APPIMAGE_GET   := neovim/neovim/releases/download/v0.10.3/nvim.appimage=nvim-0.10.3.AppImage \
+                  neovim/neovim/releases/download/v0.11.5/nvim-linux-x86_64.appimage=nvim-0.11.5.AppImage \
+                  AppImage/AppImageKit/releases/download/6/AppImageAssistant_6-x86_64.AppImage=AppImageAssistant_6.AppImage
+APPIMAGE_SHA256 := ce5f6462d4fa7150cc90c593955f66f7707ab5edc1d18f87413ea482e096c24e \
+                   7a4adf657f0b775ee4f4de6c94353b4a0548a3c6b31049a20538e05d4eea411a \
+                   e792fa6ba1dd81de6438844fde39aa12d6b6d15238154ec46baf01da1c92d59f
+appimage-files:
+	@mkdir -p $(APPIMAGE_DIR); set -- $(APPIMAGE_SHA256); for p in $(APPIMAGE_GET); do \
+	    f=$(APPIMAGE_DIR)/$${p#*=}; \
+	    if [ ! -s "$$f" ]; then curl -fsSL -o "$$f.part" "https://github.com/$${p%%=*}" && \
+	        echo "$$1  $$f.part" | sha256sum -c --quiet - && mv "$$f.part" "$$f" || \
+	        { rm -f "$$f.part"; echo "appimage-files: $$(basename $$f)를 받지 못했습니다 (그것 없이 시험합니다)"; }; fi; shift; done
+export APPIMAGE_FILES := $(abspath $(APPIMAGE_DIR))
+
+# AppImages as on a Linux desktop (tools/appimagetest.c): type 1 and type 2
+# (old and new runtime) run through FUSE as the user, and without FUSE
+# (--appimage-extract-and-run); pkg install puts one in ~/Applications and
+# the launcher (its tile, on the screen) and pkg remove takes it out;
+# ~/.local/share/applications and Flatpak's exports in the launcher; the
+# file manager's offer to integrate one.
+check-appimage: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/mksqfs $(TOOLS_DIR)/mkiso $(TOOLS_DIR)/appimagetest
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
+	@$(MAKE) -s fish-debs appimage-files; timeout 2400 $(TOOLS_DIR)/appimagetest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(FONT_SRC)
+
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

@@ -148,6 +148,18 @@ FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 
 `.desktop` 파일이 있는 것(창 프로그램 대부분)은 시작 메뉴에 타일로 뜨고, 누르면
 창이나 터미널로 실행됩니다. `dwin --apps`가 시작 메뉴의 목록을 글로 보여 줍니다.
 
+**AppImage.** 파일 하나가 앱인 리눅스 프로그램(`앱.AppImage`)은 받은 그대로
+`chmod +x 앱.AppImage; ./앱.AppImage`로 돌아갑니다(1형·2형, 예전 런타임과 새 런타임 모두,
+FUSE로 붙여서). 실행 권한이 없어도 `appimage run 앱.AppImage`가 붙여 주고 돌립니다. 시작 메뉴에
+올리려면 `pkg install ./앱.AppImage`, 또는 파일 관리자에서 그 파일을 열고 "넣고 실행"을 누릅니다.
+파일은 `~/Applications`에 복사되고(받은 파일은 그대로), 그 안의 `.desktop`과 아이콘이
+`~/.local/share/applications`와 `~/.local/share/icons`에 들어가 타일이 생깁니다. 빼기는
+`pkg remove 이름`(또는 파일 이름)이고 `~/Applications`의 복사본도 지웁니다. `pkg list`,
+`appimage list`가 넣은 것을 보여 주고 `appimage info 파일`이 종류·이름·판을 알려 줍니다.
+FUSE를 못 쓰는 곳에서는 `--appimage-extract-and-run`처럼 풀어서 실행합니다. 시작 메뉴는
+`~/.local/share/applications`(다른 프로그램이 넣은 것도)와 Flatpak의 내보낸 앱
+(`/var/lib/flatpak/exports`, `~/.local/share/flatpak/exports`)도 읽습니다.
+
 **사용자와 셸.** 창 시스템의 앱(터미널, 파일, 리눅스·윈도우 프로그램)은 리눅스 데스크톱처럼
 보통 사용자(uid 1000, 처음 이름 `user`)로 돕니다. 스팀처럼 관리자(root)로는 아예 켜지지 않는
 프로그램이 있고, 관리자로 돌면 아무 파일이나 바꿀 수 있기 때문입니다. 홈은 `/home/user` 하나이고

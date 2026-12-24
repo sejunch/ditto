@@ -277,9 +277,47 @@ T(signal_to_one_thread)
     signal(SIGUSR2, SIG_DFL);
 }
 
+/* kill(getpid()) from a second thread while the first sleeps in read():
+ * the first takes it (the read ends with EINTR), as on Linux, where the
+ * thread the kernel wakes for a process signal is the one that gets it.
+ * A FUSE daemon's keep-alive thread stops the daemon this way. */
+static volatile pid_t term_tid;
+static void on_term(int s) { term_tid = (pid_t)syscall(SYS_gettid); }
+static void *send_term(void *a)
+{
+    struct timespec ts = { 0, 100 * 1000000 };
+    nanosleep(&ts, NULL);       /* the main thread is in read() by now */
+    kill(getpid(), SIGTERM);
+    for (int i = 0; i < 200000000 && !term_tid; i++) __asm__ volatile("" ::: "memory");
+    return a;
+}
+
+T(process_signal_goes_to_the_woken_thread)
+{
+    struct sigaction sa = { 0 };
+    sa.sa_handler = on_term;      /* no SA_RESTART: read ends */
+    sigaction(SIGTERM, &sa, NULL);
+    int p[2];
+    CHECK_EQ(pipe(p), 0);
+    term_tid = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, send_term, NULL);
+    char c;
+    errno = 0;
+    ssize_t n = read(p[0], &c, 1);
+    int e = errno;
+    pthread_join(t, NULL);
+    CHECK_EQ(n, -1);
+    CHECK_EQ(e, EINTR);
+    CHECK_EQ(term_tid, (pid_t)syscall(SYS_gettid));
+    close(p[0]), close(p[1]);
+    signal(SIGTERM, SIG_DFL);
+}
+
 T_MAIN("threads",
        TCASE(create_and_join), TCASE(threads_share_pid), TCASE(mutex_contention),
        TCASE(atomics_across_threads), TCASE(condition_variable), TCASE(timed_wait_times_out),
        TCASE(semaphores), TCASE(thread_local_storage), TCASE(exit_ends_all_threads),
        TCASE(fault_in_thread_kills_process), TCASE(many_short_threads),
-       TCASE(robust_mutex_owner_died), TCASE(signal_to_one_thread))
+       TCASE(robust_mutex_owner_died), TCASE(signal_to_one_thread),
+       TCASE(process_signal_goes_to_the_woken_thread))

@@ -61,6 +61,11 @@ struct tgroup {
     struct deck threads;            /* task->thread_node */
     struct task *leader;
     struct sigpending shared_pending;
+    /* A shared signal is the thread's that complete_signal woke for it
+     * (kernel/proc/signal.c), as on Linux: shared_owner[sig - 1] its tid,
+     * shared_owned the signals that have one. */
+    sigset_t shared_owned;
+    int shared_owner[64];
 
     /* exit */
     bool exiting;                   /* exit_group or a fatal signal */
