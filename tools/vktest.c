@@ -2,7 +2,7 @@
  * vktest: Vulkan on Ditto, drawn by the CPU (Mesa's lavapipe).
  *
  *   VULKAN_DEBS="mesa-vulkan-drivers_*.deb vulkan-tools_*.deb xwayland_*.deb libxcvt0_*.deb" \
- *   vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]
+ *   vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [vkload=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]
  *
  * The root disk is made with tools/mkrootfs.c --with-x and Ubuntu's
  * Vulkan packages unpacked over it (Mesa's Vulkan drivers, lavapipe among
@@ -26,6 +26,8 @@
  *     checks pass and the dump shows its triangle in its dwin window.
  *   - with vkcheck32= (the same program built for 32-bit Windows): the
  *     same through the 32-bit vulkan-1.dll (user/w64/vulkan32.c);
+ *   - with vkload= (user/w64/test/vkload.c): a Windows program that loads
+ *     vulkan-1.dll itself (LoadLibrary) finds the device too;
  *   - with d3dcheck= and dxvk= (user/w64/test/d3dcheck.c and the folder
  *     of DXVK's x64 DLLs): a Windows program that draws with Direct3D 11,
  *     DXVK's d3d11.dll and dxgi.dll beside it, on that vulkan-1.dll, the
@@ -341,11 +343,12 @@ int main(int argc, char **argv)
     tool_name = "vktest";
     check_prefix = "vk";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 3) die("usage: vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]");
-    const char *kernel = argv[1], *initrd = argv[2], *vkcheck = NULL, *vkcheck32 = NULL, *d3dcheck = NULL, *dxvk = NULL;
+    if (argc < 3) die("usage: vktest KERNEL INITRD [VKCHECK.EXE] [vkcheck32=EXE] [vkload=EXE] [d3dcheck=EXE dxvk=DIR] [--windows-only]");
+    const char *kernel = argv[1], *initrd = argv[2], *vkcheck = NULL, *vkcheck32 = NULL, *vkload = NULL, *d3dcheck = NULL, *dxvk = NULL;
     bool cubes = true;
     for (int i = 3; i < argc; i++) {
         if (starts_with(argv[i], "vkcheck32=")) vkcheck32 = argv[i] + 10;
+        else if (starts_with(argv[i], "vkload=")) vkload = argv[i] + 7;
         else if (starts_with(argv[i], "d3dcheck=")) d3dcheck = argv[i] + 9;
         else if (starts_with(argv[i], "dxvk=")) dxvk = argv[i] + 5;
         else if (!strcmp(argv[i], "--windows-only")) cubes = false;
@@ -379,6 +382,11 @@ int main(int argc, char **argv)
     }
     if (vkcheck32) {
         char *w = xasprintf("write %s /vkcheck32.exe", vkcheck32);
+        debugfs_w(img, w);
+        free(w);
+    }
+    if (vkload) {
+        char *w = xasprintf("write %s /vkload.exe", vkload);
         debugfs_w(img, w);
         free(w);
     }
@@ -437,6 +445,7 @@ int main(int argc, char **argv)
         "cat /tmp/xcb.fps > /dev/ttyS0; echo vk: xcb fps E\"\"ND > /dev/ttyS0",
     };
     static const char *const win_lines[] = {
+        "[ ! -e /vkload.exe ] || { winrun /vkload.exe > /dev/ttyS0 2>&1; echo \"vk: load $?\" > /dev/ttyS0; }",
         "[ ! -e /vkcheck.exe ] || { winrun /vkcheck.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: win $?\" > /dev/ttyS0; }",
         "[ ! -e /vkcheck32.exe ] || { winrun /vkcheck32.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: win32 $?\" > /dev/ttyS0; }",
         "[ ! -e /dxvk/d3dcheck.exe ] || { cd /dxvk && winrun d3dcheck.exe 240 --hold 30 > /dev/ttyS0 2>&1; echo \"vk: d3d $?\" > /dev/ttyS0; cd /; }",
@@ -466,6 +475,16 @@ int main(int argc, char **argv)
     }
     /* Windows programs: vulkan-1.dll on the same loader; Direct3D 11 by
        DXVK on top of it */
+    if (vkload) {
+        /* loaded by the program itself: winrun found its name in the file */
+        struct vm_match m;
+        bool done = vm_wait_re(&vm, "vk: load ([0-9]+)", 600, &m);
+        char *st = done ? vm_group(&vm, &m, 1) : xstrdup("none");
+        const char *dev = strstr((const char *)vm.seen.data, "vkload: ");
+        char *line = dev ? xstrndup(dev, strcspn(dev, "\r\n")) : xstrdup("no line");
+        vm_check("win_loads_vulkan_itself", done && !strcmp(st, "0") && has(line, "vkload: 장치 "), line);
+        free(st), free(line);
+    }
     double winfps = vkcheck ? windows_program("vkcheck", "win") : 0;
     double win32fps = vkcheck32 ? windows_program("vkcheck32", "win32") : 0;
     double d3dfps = d3dcheck ? windows_program("d3dcheck", "d3d") : 0;

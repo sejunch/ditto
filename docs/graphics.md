@@ -223,7 +223,9 @@ Wine의 winevulkan과 같은 방식입니다. 윈도우 프로그램의 Vulkan �
   라이브러리(로더, 드라이버)를 불러올 수 없습니다. 그래서 같은 소스를 glibc로도
   빌드해 `/lib/ditto/winrun-linux`에 둡니다. 프로그램(또는 그것이 부르는 DLL)이
   vulkan-1, d3d11, dxgi, d3d9, d3d12 같은 DLL을 가져다 쓰거나 프로그램 폴더에 그런
-  DLL(DXVK의 것)이 있으면, winrun은 프로그램 코드가 한 줄도 돌기 전에 같은 인자로 winrun-linux를 실행합니다. 리눅스의 동적
+  DLL(DXVK의 것)이 있으면, 또는 파일 안에 `vulkan-1`이라는 이름이 있으면(스스로
+  `LoadLibrary`하는 프로그램), winrun은 프로그램 코드가 한 줄도 돌기 전에 같은 인자로
+  winrun-linux를 실행합니다. 리눅스의 동적
   로더가 없는 곳(디스크 루트 없이 켠 Ditto)에서는 그대로 winrun이 돌고 Vulkan은
   `VK_ERROR_INITIALIZATION_FAILED`입니다. `WINRUN_LINUX=0`이면 바꾸지 않습니다.
   `WINRUN_VULKAN_DEBUG=1`은 숨긴 확장, 만든 스왑체인 같은 것을 알려 줍니다.
@@ -291,10 +293,10 @@ Mesa의 overlay 층(`VK_LAYER_MESA_overlay`, 그리지 않고 2초마다 초당 
 
 | 무엇 | 크기 | 초당 |
 |---|---|---|
-| vkcube-wayland (dwl) | 500×500 | 20.0~22.6장 |
+| vkcube-wayland (dwl) | 500×500 | 18.3~22.6장 |
 | vkcube (XCB, Xwayland) | 500×500 | 10.0~18.5장 |
 | vkcheck.exe (vulkan-1.dll, 삼각형) | 320×240 | 66~141장 |
-| vkcheck32.exe (32비트 vulkan-1.dll) | 320×240 | 80~94장 |
+| vkcheck32.exe (32비트 vulkan-1.dll) | 320×240 | 80~109장 |
 | d3dcheck.exe (DXVK, 삼각형과 텍스처 사각형) | 320×240 | 10.2~17.9장 |
 
 처음 한 번은 LLVM이 셰이더를 컴파일하느라(그리고 QEMU가 그 LLVM을 번역하느라)
@@ -312,9 +314,11 @@ TCG의 몫입니다.
   Direct3D 9입니다. Portal with RTX는 RTX Remix 브리지가 32비트 게임과 64비트
   렌더러를 나눠 돌리므로 64비트 길이 먼저 쓰이고, 32비트 쪽은 브리지가 프로세스
   사이로 넘깁니다.
-- **나중에 불러오는 DLL:** 가져오기 표에도 폴더에도 없이 `LoadLibrary("vulkan-1.dll")`로
-  나중에 부르는 프로그램(volk을 쓰는 Vulkan 게임)은 winrun-linux로 바꿀 때를 놓칩니다.
-  디스크 루트에서는 창 프로그램을 늘 winrun-linux로 돌리는 것이 다음 걸음입니다.
+- **이름을 만들어 부르는 DLL:** 가져오기 표에도 폴더에도 없이
+  `LoadLibrary("vulkan-1.dll")`로 부르는 프로그램(volk을 쓰는 Vulkan 게임)은 winrun이
+  파일 안에서 `vulkan-1` 이름(ASCII나 UTF-16)을 찾아 winrun-linux로 넘깁니다
+  (`vkload.exe`가 시험). 이름을 조각내 만들거나 압축한 프로그램은 놓치고, 반대로
+  이름만 들어 있는 프로그램(CEF처럼)도 winrun-linux에서 돕니다(그래도 같은 winrun).
 - **Direct3D 12 (Cyberpunk 2077):** vkd3d-proton의 `d3d12.dll`·`d3d12core.dll`을
   DXVK의 `dxgi.dll`과 함께 프로그램 옆에 두는 길입니다(64비트만). winrun 쪽은
   DXVK와 같이 DLL을 불러오면 되고(NEEDS_LINUX에 d3d12가 이미 있음), 필요한 것은

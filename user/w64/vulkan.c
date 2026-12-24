@@ -58,8 +58,11 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #ifdef __GLIBC__
 #include <dlfcn.h>
 #endif
@@ -1248,6 +1251,30 @@ void w64_linux_switch(const char *key)
 #endif
 }
 
+#ifndef __GLIBC__
+/* Whether the program's file names vulkan-1.dll (in ASCII or UTF-16): a
+   program that loads it itself (LoadLibrary, as volk does) has its name. */
+static bool names_vulkan(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return false;
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return false;
+    static const char *const forms[] = {"vulkan-1", "VULKAN-1", "Vulkan-1"};
+    static const char wide[] = "v\0u\0l\0k\0a\0n\0-\0" "1\0";
+    bool found = memmem(p, (size_t)st.st_size, wide, sizeof wide - 1) != NULL;
+    for (int i = 0; i < 3 && !found; i++) found = memmem(p, (size_t)st.st_size, forms[i], 8) != NULL;
+    munmap(p, (size_t)st.st_size);
+    return found;
+}
+#endif
+
 void w64_linux_switch_dir(const char *path)
 {
 #ifndef __GLIBC__
@@ -1261,6 +1288,8 @@ void w64_linux_switch_dir(const char *path)
             return;
         }
     }
+    /* nothing beside it, but it may load vulkan-1.dll later */
+    if (!access("/lib64/ld-linux-x86-64.so.2", X_OK) && names_vulkan(path)) w64_linux_switch("vulkan-1");
 #else
     (void)path;
 #endif

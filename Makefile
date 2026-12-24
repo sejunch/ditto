@@ -845,8 +845,8 @@ vulkan-debs:
 VULKAN_DEBS_GOT = d="$(VULKAN_DEBS)"; [ -n "$$d" ] || d="$$(ls $(abspath $(VULKAN_DEBS_DIR))/*.deb 2>/dev/null | tr "\n" " ")"
 check-vulkan: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/vktest vulkan-debs
 	@$(VULKAN_DEBS_GOT); \
-	    $(if $(HAVE_PE),$(MAKE) --no-print-directory $(PE_VKCHECK) $(PE_VKCHECK32) && )\
-	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) $(if $(HAVE_PE),$(PE_VKCHECK) vkcheck32=$(PE_VKCHECK32))
+	    $(if $(HAVE_PE),$(MAKE) --no-print-directory $(PE_VKCHECK) $(PE_VKCHECK32) $(PE_VKLOAD) && )\
+	    VULKAN_DEBS="$$d" timeout 2400 $(TOOLS_DIR)/vktest $(BUILD)/ditto.bin $(DITTO_CPIO) $(if $(HAVE_PE),$(PE_VKCHECK) vkcheck32=$(PE_VKCHECK32) vkload=$(PE_VKLOAD))
 
 # Direct3D 11 by DXVK (the x64 d3d11.dll and dxgi.dll of its release,
 # beside d3dcheck.exe) on winrun's vulkan-1.dll, on check-vulkan's root
@@ -1103,6 +1103,18 @@ $(PE_DIR)/vkcheck.obj: user/w64/test/vkcheck.c $(wildcard user/w64/test/inc/*.h 
 $(PE_VKCHECK): $(PE_DIR)/vkcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/vulkan-1.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# vkload.exe: loads vulkan-1.dll itself (LoadLibrary), with no import of it
+PE_VKLOAD := $(PE_DIR)/vkload.exe
+$(PE_DIR)/vkload.obj: user/w64/test/vkload.c $(wildcard user/w64/test/inc/*.h user/w64/inc/vulkan/*.h) user/w64/test/win.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_VKLOAD): $(PE_DIR)/vkload.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
 
 # vkcheck32.exe: the same program built for 32-bit Windows, through the
 # 32-bit vulkan-1.dll (user/w64/vulkan32.c, pe32.c's call layer); its
