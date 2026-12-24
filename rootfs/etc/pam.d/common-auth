@@ -1,0 +1,12 @@
+#
+# /etc/pam.d/common-auth - authentication settings common to all services
+#
+# Ditto's default, as Ubuntu's pam-auth-update writes it with the "Unix
+# authentication" profile: passwords from /etc/shadow (pam_unix).  An
+# account whose password field is empty needs none (nullok); one marked
+# "!" or "*" (no password set yet, Ditto's default) cannot log in with
+# one.  pam-auth-update may manage this file later.
+#
+auth	[success=1 default=ignore]	pam_unix.so nullok
+auth	requisite			pam_deny.so
+auth	required			pam_permit.so

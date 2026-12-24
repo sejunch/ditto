@@ -111,6 +111,10 @@ struct tgroup {
     struct ksiginfo pt_info;
     struct wait_queue pt_wait;      /* threads waiting for their turn to stop */
     uint64_t dr[4], dr7;            /* hardware watchpoints, for every thread */
+
+    /* the audit login: /proc/PID/loginuid and sessionid (pam_loginuid sets them at a
+       login; ~0u: not set), inherited by children */
+    uint32_t loginuid, sessionid;
 };
 
 extern spinlock_t tasklist_lock;

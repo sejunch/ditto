@@ -8,10 +8,14 @@
  * The image:
  *
  *   LBA 0         boot/mbr.S, with the partition table
- *   LBA 1..64     boot/loader.S, its header filled in here
+ *   LBA 1..64     boot/loader.S, its header (the boot menu, here with one
+ *                 kernel) filled in; sector 0 names this copy
+ *   LBA 65..128   the same again: the copy `ditto update` writes next
  *   1 MiB         partition 1 (type 0xDA, "non-file-system data", marked
  *                 active): the kernel's bytes, then the initramfs on the
- *                 next 4 KiB boundary
+ *                 next 4 KiB boundary, and room for three more of them (at
+ *                 least 128 MiB in all), where updates go; see
+ *                 boot/bootfmt.h and user/sbin/ditto.c
  *   after it      partition 3 (type 0xEF), only with --efi: the EFI system
  *                 partition, FAT32, with \EFI\BOOT\BOOTX64.EFI (boot/efi.c)
  *                 and \DITTO\ holding the kernel, the initramfs and
@@ -33,6 +37,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include "../boot/bootfmt.h"
 #include "fat32.h"
 #include "tool.h"
 
@@ -44,9 +49,25 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define SECTOR 512
-#define LOADER_SECTORS 64
-#define PART1_LBA 2048          /* 1 MiB, where partitioners put the first one */
+#define SECTOR DITTO_SECTOR
+#define LOADER_SECTORS DITTO_LOADER_SECTORS
+#define PART1_LBA DITTO_FIRST_PART_LBA  /* 1 MiB, where partitioners put the first one */
+#define BOOT_PART_MIN (128u << 11)      /* sectors: 128 MiB */
+
+/* CRC-32 (zlib's), which the boot menu keeps for each kernel */
+static uint32_t crc32_of(const uint8_t *p, size_t n)
+{
+    static uint32_t table[256];
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    uint32_t c = ~0u;
+    while (n--) c = table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
 #define MB_MAGIC 0x1BADB002u
 #define MB_AOUT (1u << 16)
 
@@ -103,7 +124,7 @@ static void part_entry(uint8_t *e, int active, uint8_t type, uint64_t lba, uint6
 static void usage(void)
 {
     fprintf(stderr, "usage: mkdisk --mbr MBR --loader LOADER --kernel KERNEL [--initrd CPIO] [--cmdline TEXT]\n"
-                    "              [--timeout N] [--data IMAGE] [--efi BOOTX64.EFI] -o OUT\n");
+                    "              [--timeout N] [--label NAME] [--data IMAGE] [--efi BOOTX64.EFI] -o OUT\n");
     exit(2);
 }
 
@@ -124,13 +145,13 @@ int main(int argc, char **argv)
 {
     tool_name = "mkdisk";
     const char *mbr_path = NULL, *loader_path = NULL, *kernel_path = NULL, *initrd_path = NULL, *cmdline = "";
-    const char *data_path = NULL, *efi_path = NULL, *out_path = NULL;
+    const char *data_path = NULL, *efi_path = NULL, *out_path = NULL, *label = "Ditto";
     long timeout = 3;
     for (int i = 1; i < argc; i++) {
         static const char *const names[] = {"--mbr", "--loader", "--kernel", "--initrd", "--cmdline",
-                                            "--timeout", "--data", "--efi", "--output", "-o"};
+                                            "--timeout", "--data", "--efi", "--output", "-o", "--label"};
         const char **dst[] = {&mbr_path, &loader_path, &kernel_path, &initrd_path, &cmdline,
-                              NULL, &data_path, &efi_path, &out_path, &out_path};
+                              NULL, &data_path, &efi_path, &out_path, &out_path, &label};
         const char *val = NULL;
         size_t k;
         for (k = 0; k < sizeof names / sizeof names[0]; k++) {
@@ -171,26 +192,42 @@ int main(int argc, char **argv)
     if (mbr_len > 446) die("the MBR code is %zu bytes; it must fit in 446", mbr_len);
     if (loader_len > LOADER_SECTORS * SECTOR)
         die("the loader is %zu bytes; it must fit in %d", loader_len, LOADER_SECTORS * SECTOR);
-    if (loader_len < 16 || memcmp(loader + 8, "DTOLDR01", 8)) die("the loader has no DTOLDR01 header at offset 8");
+    if (loader_len < 16 || memcmp(loader + DITTO_HDR_MAGIC, "DTOLDR02", 8)) die("the loader has no DTOLDR02 header at offset 8");
+    if (mbr_len < DITTO_MBR_MAGIC + 4 || memcmp(mbr + DITTO_MBR_MAGIC, "DTMB", 4))
+        die("the MBR code is not the kind that reads one of two loader copies (DTMB)");
+    if (strlen(label) >= DITTO_E_NAME_MAX) die("the label is longer than %d bytes", DITTO_E_NAME_MAX - 1);
     size_t cmdlen = strlen(cmdline);
     if (cmdlen > 255) die("the command line is longer than 255 bytes");
 
     struct mb mb = multiboot_header(kernel, klen);
     uint64_t kernel_lba = PART1_LBA;
     uint64_t initrd_lba = kernel_lba + (sectors(mb.size) + 7) / 8 * 8;
-    uint64_t part1_end = initrd_lba + sectors(initrd_len);
+    /* room for three more kernels and initramfs images of this size */
+    uint64_t set = initrd_lba + (sectors(initrd_len) + 7) / 8 * 8 - kernel_lba;
+    uint64_t part1_end = kernel_lba + (4 * set > BOOT_PART_MIN ? 4 * set : BOOT_PART_MIN);
     part1_end = (part1_end + 2047) / 2048 * 2048;
     uint64_t part1_len = part1_end - PART1_LBA;
 
-    if (loader_len < 56 + 256) {
-        loader = xrealloc(loader, 56 + 256);
-        loader_len = 56 + 256;
+    size_t hdr_end = DITTO_HDR_ENTRIES + DITTO_ENTRY_SIZE * DITTO_MAX_ENTRIES;
+    if (loader_len < hdr_end) {
+        loader = xrealloc(loader, hdr_end);
+        loader_len = hdr_end;
     }
-    put64(loader + 16, kernel_lba), put32(loader + 24, mb.size), put32(loader + 28, mb.load_addr);
-    put32(loader + 32, mb.bss_end), put32(loader + 36, mb.entry), put64(loader + 40, initrd_len ? initrd_lba : 0);
-    put32(loader + 48, initrd_len), put32(loader + 52, timeout);
-    memset(loader + 56, 0, 256);
-    memcpy(loader + 56, cmdline, cmdlen);
+    /* the menu: this one kernel, serial number 1 */
+    memset(loader + DITTO_HDR_TIMEOUT, 0, hdr_end - DITTO_HDR_TIMEOUT);
+    put32(loader + DITTO_HDR_TIMEOUT, timeout);
+    put32(loader + DITTO_HDR_COUNT, 1);
+    put32(loader + DITTO_HDR_DEFAULT, 0);
+    uint8_t *e = loader + DITTO_HDR_ENTRIES;
+    put64(e + DITTO_E_KERNEL_LBA, kernel_lba), put32(e + DITTO_E_KERNEL_BYTES, mb.size);
+    put32(e + DITTO_E_LOAD_ADDR, mb.load_addr), put32(e + DITTO_E_BSS_END, mb.bss_end);
+    put32(e + DITTO_E_ENTRY, mb.entry);
+    put64(e + DITTO_E_INITRD_LBA, initrd_len ? initrd_lba : 0), put32(e + DITTO_E_INITRD_BYTES, initrd_len);
+    put32(e + DITTO_E_KERNEL_CRC, crc32_of(kernel + mb.start, mb.size));
+    put32(e + DITTO_E_INITRD_CRC, initrd_len ? crc32_of(initrd, initrd_len) : 0);
+    put32(e + DITTO_E_SERIAL, 1);
+    memcpy(e + DITTO_E_NAME, label, strlen(label));
+    memcpy(e + DITTO_E_CMDLINE, cmdline, cmdlen);
 
     uint8_t table[64] = {0};
     part_entry(table, 1, 0xDA, PART1_LBA, part1_len);
@@ -229,14 +266,25 @@ int main(int argc, char **argv)
     put32(img + 440, 0x44545430);       /* disk signature "0TTD" */
     memcpy(img + 446, table, 64);
     img[510] = 0x55, img[511] = 0xAA;
-    memcpy(img + SECTOR, loader, loader_len);
+    memcpy(img + DITTO_LOADER_A * SECTOR, loader, loader_len);
+    memcpy(img + DITTO_LOADER_B * SECTOR, loader, loader_len);
     memcpy(img + kernel_lba * SECTOR, kernel + mb.start, mb.size);
     if (initrd_len) memcpy(img + initrd_lba * SECTOR, initrd, initrd_len);
     if (esp) memcpy(img + esp_lba * SECTOR, esp, esp_size);
 
     int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) die_errno("%s", out_path);
-    write_all(fd, img, head * SECTOR, out_path);
+    /* the boot partition is mostly room for updates: holes */
+    for (uint64_t off = 0, step = 1 << 20; off < head * SECTOR; off += step) {
+        uint64_t n = head * SECTOR - off < step ? head * SECTOR - off : step;
+        bool zero = true;
+        for (uint64_t i = 0; i < n && zero; i++) zero = !img[off + i];
+        if (zero) {
+            if (lseek(fd, (off_t)n, SEEK_CUR) < 0) die_errno("%s", out_path);
+        } else {
+            write_all(fd, img + off, n, out_path);
+        }
+    }
     if (data_size) {
         /* A big file system (the Linux programs' one is gigabytes, mostly
            empty): a mebibyte at a time, and runs of zeros left as holes. */

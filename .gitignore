@@ -16,3 +16,6 @@ build-dld/
 *.key
 # fish reads its defaults from a folder named conf.d
 !rootfs/etc/fish/conf.d
+# and PAM and sudo read theirs from pam.d and sudoers.d
+!rootfs/etc/pam.d
+!rootfs/etc/sudoers.d

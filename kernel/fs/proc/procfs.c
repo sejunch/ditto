@@ -279,7 +279,7 @@ uint64_t proc_ns_to_clock(uint64_t ns) { return ns / (NSEC_PER_SEC / USER_HZ); }
 
 /* ---- inodes ---- */
 
-static const struct inode_ops dir_iops, link_iops, magic_iops;
+static const struct inode_ops dir_iops, link_iops, magic_iops, file_iops;
 static const struct file_ops dir_fops, file_fops;
 
 static uint64_t pnode_ino(const struct pnode *n)
@@ -344,7 +344,7 @@ static struct inode *fixed_inode(int idx, struct pid_ns *ns)
     struct pnode n = { .type = PN_FIXED, .idx = idx, .ns = ns };
     switch (e->kind) {
     case FK_DIR: return proc_inode(&n, fixed_mode(e), &dir_iops, &dir_fops);
-    case FK_FILE: return proc_inode(&n, fixed_mode(e), NULL, &file_fops);
+    case FK_FILE: return proc_inode(&n, fixed_mode(e), &file_iops, &file_fops);
     default: return proc_inode(&n, fixed_mode(e), &link_iops, NULL);
     }
 }
@@ -366,7 +366,7 @@ static struct inode *pid_entry_inode(const struct pnode *dir, int idx, struct ta
     n.idx = idx;
     struct inode *ino;
     switch (e->kind) {
-    case PK_FILE: ino = proc_inode(&n, pid_entry_mode(e), NULL, &file_fops); break;
+    case PK_FILE: ino = proc_inode(&n, pid_entry_mode(e), &file_iops, &file_fops); break;
     case PK_LINK: ino = proc_inode(&n, pid_entry_mode(e), &magic_iops, NULL); break;
     default: ino = proc_inode(&n, pid_entry_mode(e), &dir_iops, &dir_fops); break;
     }
@@ -812,6 +812,14 @@ static struct dentry *magic_get_link(struct inode *ino, struct dentry *self, int
 static const struct inode_ops dir_iops = { .lookup = proc_lookup };
 static const struct inode_ops link_iops = { .readlink = fixed_readlink };
 static const struct inode_ops magic_iops = { .readlink = magic_readlink, .get_link = magic_get_link };
+/* Truncating a file here does nothing and succeeds, as on Linux:
+ * pam_loginuid writes /proc/self/loginuid after lseek and ftruncate. */
+static int file_truncate(struct inode *ino, uint64_t size)
+{
+    (void)ino, (void)size;
+    return 0;
+}
+static const struct inode_ops file_iops = { .truncate = file_truncate };
 /* fd/ and fdinfo/ of another process: only for those who may look inside. */
 static int dir_open(struct inode *ino, struct file *f)
 {
