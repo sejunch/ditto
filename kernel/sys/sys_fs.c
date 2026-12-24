@@ -340,7 +340,13 @@ int64_t sys_faccessat2(int dirfd, const char *upath, int mode, int flags)
      * for its caller); AT_EACCESS with the effective ones. */
     const struct cred *me = caller_cred();
     struct cred as = me ? *me : (struct cred){ 0 };
-    if (me && !(flags & 0x200)) { as.fsuid = me->uid; as.fsgid = me->gid; }
+    if (me && !(flags & 0x200)) {
+        as.fsuid = me->uid;
+        as.fsgid = me->gid;
+        /* and the capabilities the real uid would have (Linux's access()) */
+        if (!(me->securebits & SECBIT_NO_SETUID_FIXUP))
+            as.cap_effective = me->uid == make_kuid(current_user_ns(), 0) ? me->cap_permitted : 0;
+    }
     int r = 0;
     if (mode && me) r = inode_permission_cred(&as, ino, mode & 7);
     stat_release(d, ino, how);
@@ -396,7 +402,7 @@ int64_t sys_fchdir(int fd)
 
 int64_t sys_chroot(const char *upath)
 {
-    if (!capable()) return -EPERM;
+    if (!ns_capable(current_user_ns(), CAP_SYS_CHROOT)) return -EPERM;
     struct patharg pa;
     int r = patharg_get(&pa, AT_FDCWD, upath, false);
     if (r) return r;
@@ -427,7 +433,7 @@ int64_t sys_mknodat(int dirfd, const char *upath, uint32_t mode, uint32_t dev)
     if (type == 0) mode |= S_IFREG;
     else if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO &&
              type != S_IFSOCK) return -EINVAL;
-    if ((type == S_IFCHR || type == S_IFBLK) && !capable()) return -EPERM;
+    if ((type == S_IFCHR || type == S_IFBLK) && !capable_cap(CAP_MKNOD)) return -EPERM;
     struct patharg pa;
     int r = patharg_get(&pa, dirfd, upath, false);
     if (r) return r;
@@ -769,7 +775,8 @@ static int set_mode(struct inode *ino, uint32_t mode)
      * whose group the caller is not in is dropped, as on Linux. */
     if (!owner_or_capable(ino)) return -EPERM;
     const struct cred *c = caller_cred();
-    if (c && c->fsuid != 0 && !S_ISDIR(ino->mode) && !cred_in_group(c, ino->gid)) mode &= ~(uint32_t)S_ISGID;
+    if (c && !S_ISDIR(ino->mode) && !cred_in_group(c, ino->gid) && !capable_wrt_inode(c, ino, CAP_FSETID))
+        mode &= ~(uint32_t)S_ISGID;
     mutex_lock(&ino->lock);
     ino->mode = (ino->mode & S_IFMT) | (mode & 07777);
     mutex_unlock(&ino->lock);
@@ -819,11 +826,14 @@ int64_t sys_fchmodat2(int dirfd, const char *upath, uint32_t mode, int flags)
 static int set_owner(struct inode *ino, uint32_t uid, uint32_t gid)
 {
     if (on_readonly(ino)) return -EROFS;
-    /* Root gives files away; an owner may only move one to a group of
-     * its own.  A new owner or group takes set-user-id and set-group-id
-     * off a file, as on Linux. */
+    /* Ids are the caller's namespace's.  CAP_CHOWN gives files away; an
+     * owner may only move one to a group of its own.  A new owner or group
+     * takes set-user-id and set-group-id off a file, as on Linux. */
+    struct user_ns *ns = current_user_ns();
+    if (uid != (uint32_t)-1 && (uid = make_kuid(ns, uid)) == INVALID_ID) return -EINVAL;
+    if (gid != (uint32_t)-1 && (gid = make_kgid(ns, gid)) == INVALID_ID) return -EINVAL;
     const struct cred *c = caller_cred();
-    if (c && c->fsuid != 0 && !(ino->sb && ino->sb->no_owners)) {
+    if (c && !(ino->sb && ino->sb->no_owners) && !capable_wrt_inode(c, ino, CAP_CHOWN)) {
         if (uid != (uint32_t)-1 && uid != ino->uid) return -EPERM;
         if (c->fsuid != ino->uid && (uid != (uint32_t)-1 || gid != (uint32_t)-1)) return -EPERM;
         if (gid != (uint32_t)-1 && gid != ino->gid && !cred_in_group(c, gid)) return -EPERM;
@@ -1067,7 +1077,7 @@ int64_t sys_pivot_root(const char *unew, const char *uold)
 
 int64_t sys_umount2(const char *utarget, int flags)
 {
-    if (current->group->cred.euid != 0) return -EPERM;
+    if (!capable()) return -EPERM;
     if (flags & ~3) return -EINVAL;
     char *target = user_path_alloc(utarget, false);
     if (IS_ERR_VALUE(target)) return PTR_ERR(target);

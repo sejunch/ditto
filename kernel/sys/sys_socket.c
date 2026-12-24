@@ -23,6 +23,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "sys.h"
+#include <kernel/nsproxy.h>
 #include <kernel/anon.h>
 #include <kernel/net.h>
 #include <kernel/timer.h>
@@ -800,7 +801,7 @@ struct rtentry_k {
     uint16_t pad6[3];
 };
 
-static bool net_admin(void) { return current->group && current->group->cred.euid == 0; }
+static bool net_admin(void) { return ns_capable(current_net_user_ns(), CAP_NET_ADMIN); }
 
 static void sin_put(struct sockaddr_in_k *sa, uint32_t ip)
 {

@@ -353,6 +353,22 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
 int vfs_umount(const char *target, int flags);
 int vfs_pivot_root(const char *new_root, const char *put_old);
 
+/* Mount namespaces: each has its own tree of mounts (NULL stands for the
+ * first one).  See vfs.c. */
+struct mnt_ns;
+struct user_ns;
+struct mnt_ns *mntns_get(struct mnt_ns *ns);
+void mntns_put(struct mnt_ns *ns);
+/* A copy of old's tree owned by user; fs's root and working directory
+ * move to the copy.  NULL with *err on failure. */
+struct mnt_ns *mntns_copy(struct mnt_ns *old, struct user_ns *user, struct fs_ctx *fs, int *err);
+uint64_t mntns_ino(struct mnt_ns *ns);
+struct user_ns *mntns_user_ns(struct mnt_ns *ns);
+/* setns: fs moves to the root of ns. */
+int mntns_install(struct mnt_ns *ns, struct fs_ctx *fs);
+/* Is fs's root not its namespace's root (a chroot)? */
+bool fs_chrooted(struct fs_ctx *fs, struct mnt_ns *ns);
+
 int64_t vfs_read(struct file *f, void *buf, uint64_t len, bool user);
 int64_t vfs_write(struct file *f, const void *buf, uint64_t len, bool user);
 int64_t vfs_pread(struct file *f, void *buf, uint64_t len, uint64_t off, bool user);

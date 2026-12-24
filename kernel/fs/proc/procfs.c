@@ -9,6 +9,10 @@
  */
 #include "procfs.h"
 
+#include <kernel/nsproxy.h>
+#include <kernel/pidns.h>
+#include <kernel/userns.h>
+
 #include <kernel/errno.h>
 #include <kernel/printk.h>
 #include <kernel/slab.h>
@@ -79,6 +83,78 @@ struct task *pnode_task(const struct pnode *n)
     if (t->tgid != n->pid || t->state == TASK_DEAD) { put_task(t); return NULL; }
     return t;
 }
+
+/* ---- pid namespaces ----
+ * The first /proc shows the first namespace; /proc mounted from inside a
+ * pid namespace has a super of its own (pidns->proc_sb) and shows that
+ * namespace: its processes by their numbers there, and nothing else. */
+
+static struct super *proc_sb;
+
+static struct pid_ns *sb_pidns(struct super *sb)
+{
+    if (!sb || sb == proc_sb) return &init_pid_ns;
+    return sb->priv;                    /* NULL once the namespace is gone */
+}
+
+static struct super *pidns_sb(struct pid_ns *ns)
+{
+    return !ns || ns == &init_pid_ns ? proc_sb : ns->proc_sb;
+}
+
+void procfs_pidns_gone(struct pid_ns *ns)
+{
+    if (ns->proc_sb) ns->proc_sb->priv = NULL;
+    ns->proc_sb = NULL;
+}
+
+static int pid_global_in(struct pid_ns *ns, int nr)
+{
+    struct task *t = task_by_pid_ns(nr, ns);
+    return t ? t->tid : 0;
+}
+
+/* A node's namespace comes from its super at each use, so a node of a
+ * namespace that is gone sees NULL instead of a freed one. */
+static void pnode_fresh(struct inode *ino)
+{
+    struct pnode *n = ino->priv;
+    if (n) n->ns = sb_pidns(ino->sb);
+}
+
+/* A task by its number in ns, with a reference. */
+
+
+static struct task *get_task_in(struct pid_ns *ns, int nr)
+{
+    if (!ns) return NULL;
+    if (ns == &init_pid_ns) return get_task_by_tid(nr);
+    struct task *t = task_by_pid_ns(nr, ns);
+    return t ? get_task(t) : NULL;
+}
+
+struct next_proc { struct pid_ns *ns; int from, best; struct task *leader; };
+
+static void next_proc_one(struct task *t, void *arg)
+{
+    struct next_proc *p = arg;
+    if (p->leader ? t->tgid != p->leader->tgid : !task_is_leader(t)) return;
+    if (t->state == TASK_DEAD) return;
+    int nr = task_pid_nr_ns(t, p->ns);
+    if (nr >= p->from && (p->best < 0 || nr < p->best)) p->best = nr;
+}
+
+/* The smallest process number >= from in ns (or thread number of leader's
+ * process), -1 if none. */
+static int next_in_ns(struct pid_ns *ns, int from, struct task *leader)
+{
+    if (!ns) return -1;
+    if (ns == &init_pid_ns && !leader) return next_process_pid(from);
+    struct next_proc p = { ns, from < 1 ? 1 : from, -1, leader };
+    for_each_task(next_proc_one, &p);
+    return p.best;
+}
+
 
 struct mm *proc_task_mm(struct task *t)
 {
@@ -205,7 +281,6 @@ uint64_t proc_ns_to_clock(uint64_t ns) { return ns / (NSEC_PER_SEC / USER_HZ); }
 
 static const struct inode_ops dir_iops, link_iops, magic_iops;
 static const struct file_ops dir_fops, file_fops;
-static struct super *proc_sb;
 
 static uint64_t pnode_ino(const struct pnode *n)
 {
@@ -217,7 +292,9 @@ static uint64_t pnode_ino(const struct pnode *n)
 static struct inode *proc_inode(const struct pnode *n, uint32_t mode, const struct inode_ops *iops,
                                 const struct file_ops *fops)
 {
-    struct inode *ino = inode_new(proc_sb, mode);
+    struct super *sb = pidns_sb(n->ns);
+    if (!sb) return NULL;
+    struct inode *ino = inode_new(sb, mode);
     if (!ino) return NULL;
     struct pnode *p = kmalloc(sizeof *p);
     if (!p) { ino->nlink = 0; inode_put(ino); return NULL; }
@@ -261,10 +338,10 @@ static uint32_t fixed_mode(const struct proc_fixed_entry *e)
     }
 }
 
-static struct inode *fixed_inode(int idx)
+static struct inode *fixed_inode(int idx, struct pid_ns *ns)
 {
     const struct proc_fixed_entry *e = &proc_fixed[idx];
-    struct pnode n = { .type = PN_FIXED, .idx = idx };
+    struct pnode n = { .type = PN_FIXED, .idx = idx, .ns = ns };
     switch (e->kind) {
     case FK_DIR: return proc_inode(&n, fixed_mode(e), &dir_iops, &dir_fops);
     case FK_FILE: return proc_inode(&n, fixed_mode(e), NULL, &file_fops);
@@ -297,10 +374,10 @@ static struct inode *pid_entry_inode(const struct pnode *dir, int idx, struct ta
     return ino;
 }
 
-static struct inode *process_dir_inode(int pid, int tid, bool in_task, struct task *t)
+static struct inode *process_dir_inode(int pid, int tid, bool in_task, struct task *t, struct pid_ns *ns)
 {
     struct pnode n = { .type = in_task ? PN_TID_DIR : PN_PID_DIR, .pid = pid, .tid = tid,
-                       .in_task = in_task };
+                       .in_task = in_task, .ns = ns };
     struct inode *ino = proc_inode(&n, S_IFDIR | 0555, &dir_iops, &dir_fops);
     if (ino) own_by_process(ino, t);
     return ino;
@@ -320,24 +397,26 @@ static int parse_number(const char *s)
 
 /* ---- lookup ---- */
 
-static struct inode *lookup_fixed(int dir_idx, const char *name, int *err)
+static struct inode *lookup_fixed(int dir_idx, const char *name, int *err, struct pid_ns *ns)
 {
+    if (!ns) return NULL;                       /* its pid namespace is gone */
     for (int i = 1; i < proc_fixed_count; i++)
         if (proc_fixed[i].parent == dir_idx && !strcmp(proc_fixed[i].name, name)) {
-            struct inode *ino = fixed_inode(i);
+            struct inode *ino = fixed_inode(i, ns);
             if (!ino) *err = -ENOMEM;
             return ino;
         }
     if (dir_idx != 0) return NULL;
     /* /proc/<pid>: any thread's id works, as on Linux, though only process
-     * ids are listed. */
-    int tid = parse_number(name);
-    if (tid <= 0) return NULL;
-    struct task *t = get_task_by_tid(tid);
+     * ids are listed.  The number is the namespace's. */
+    int nr = parse_number(name);
+    if (nr <= 0) return NULL;
+    struct task *t = get_task_in(ns, nr);
     if (!t) return NULL;
+    int tid = t->tid;
     struct inode *ino = NULL;
     if (t->tgid > 0 && t->state != TASK_DEAD) {
-        ino = process_dir_inode(t->tgid, tid, false, t);
+        ino = process_dir_inode(t->tgid, tid, false, t, ns);
         if (ino) ((struct pnode *)ino->priv)->pid = t->tgid;
         if (!ino) *err = -ENOMEM;
     }
@@ -362,18 +441,42 @@ static struct inode *lookup_process(const struct pnode *dn, const char *name, in
     return ino;
 }
 
-static bool thread_in_group(struct task *leader, int tid, struct task **out)
+static bool thread_in_group(struct task *leader, int nr, struct pid_ns *ns, struct task **out)
 {
-    struct task *th = get_task_by_tid(tid);
+    struct task *th = get_task_in(ns, nr);
     if (!th) return false;
     if (th->tgid != leader->tgid || th->state == TASK_DEAD) { put_task(th); return false; }
     *out = th;
     return true;
 }
 
+/* ns/<name>: links to the namespaces (nsfs inodes) */
+static int ns_index(const char *name)
+{
+    if (!strcmp(name, "pid_for_children")) return NS_PID_CHILDREN;
+    for (int i = 0; i < NS_NTYPES; i++)
+        if (i != NS_PID_CHILDREN && i != NS_TIME && i != NS_TIME_CHILDREN && !strcmp(name, ns_type_name(i)))
+            return i;
+    return -1;
+}
+
 static struct inode *lookup_in_entry(const struct pnode *dn, const char *name, int *err)
 {
     const struct proc_pid_entry *e = &proc_pid_entries[dn->idx];
+    if (e->kind == PK_NS_DIR) {
+        int i = ns_index(name);
+        if (i < 0) return NULL;
+        struct task *t = pnode_task(dn);
+        if (!t) { *err = -ENOENT; return NULL; }
+        struct pnode n = *dn;
+        n.type = PN_NS_LINK;
+        n.fd = i;
+        struct inode *ino = proc_inode(&n, S_IFLNK | 0777, &magic_iops, NULL);
+        if (ino) own_by_process(ino, t);
+        else *err = -ENOMEM;
+        put_task(t);
+        return ino;
+    }
     int num = parse_number(name);
     if (num < 0) return NULL;
     struct task *t = pnode_task(dn);
@@ -381,8 +484,8 @@ static struct inode *lookup_in_entry(const struct pnode *dn, const char *name, i
     struct inode *ino = NULL;
     if (e->kind == PK_TASK_DIR) {
         struct task *th;
-        if (thread_in_group(t, num, &th)) {
-            ino = process_dir_inode(dn->pid, num, true, th);
+        if (thread_in_group(t, num, dn->ns, &th)) {
+            ino = process_dir_inode(dn->pid, th->tid, true, th, dn->ns);
             put_task(th);
             if (!ino) *err = -ENOMEM;
         }
@@ -417,10 +520,12 @@ static struct inode *lookup_in_entry(const struct pnode *dn, const char *name, i
 
 static struct inode *proc_lookup(struct inode *dir, const char *name, int *err)
 {
+    pnode_fresh(dir);
     const struct pnode *dn = dir->priv;
     *err = -ENOENT;
     switch (dn->type) {
-    case PN_FIXED: return lookup_fixed(dn->idx, name, err);
+    case PN_FIXED: return lookup_fixed(dn->idx, name, err, dn->ns);
+
     case PN_PID_DIR:
     case PN_TID_DIR: return lookup_process(dn, name, err);
     case PN_PID_ENTRY: return lookup_in_entry(dn, name, err);
@@ -467,26 +572,10 @@ static int next_fd(struct task *t, int from)
     return found;
 }
 
-/* Smallest thread id >= from in t's process, or -1. */
-static int next_tid(struct task *t, int from)
-{
-    struct tgroup *g = proc_task_group(t);
-    if (!g) return t->tid >= from ? t->tid : -1;
-    int best = -1;
-    uint64_t f = spin_lock_irqsave(&tasklist_lock);
-    struct deck_node *pos, *tmp;
-    deck_for_each(pos, tmp, &g->threads) {
-        struct task *th = deck_entry(pos, struct task, thread_node);
-        if (th->tid >= from && (best < 0 || th->tid < best)) best = th->tid;
-    }
-    spin_unlock_irqrestore(&tasklist_lock, f);
-    tgroup_put(g);
-    return best;
-}
-
 static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
 {
     struct inode *dir = f->inode;
+    pnode_fresh(dir);
     const struct pnode *dn = dir->priv;
     struct emit e = { buf, 0, len };
     char name[16];
@@ -513,9 +602,10 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
         if (dn->idx != 0) return (int64_t)e.used;
         if (f->pos < NUM_BASE) f->pos = NUM_BASE;
         while (f->pos < POS_END) {
-            int pid = next_process_pid((int)(f->pos - NUM_BASE));
+            int pid = next_in_ns(dn->ns, (int)(f->pos - NUM_BASE), NULL);
             if (pid < 0) { f->pos = POS_END; break; }
-            struct pnode n = { .type = PN_PID_DIR, .pid = pid, .tid = pid };
+            int gpid = dn->ns == &init_pid_ns ? pid : pid_global_in(dn->ns, pid);
+            struct pnode n = { .type = PN_PID_DIR, .pid = gpid, .tid = gpid, .ns = dn->ns };
             snprintf(name, sizeof name, "%d", pid);
             if (!emit(&e, pnode_ino(&n), NUM_BASE + (uint64_t)pid + 1, DT_DIR, name)) break;
             f->pos = NUM_BASE + (uint64_t)pid + 1;
@@ -538,6 +628,18 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
             }
             f->pos++;
         }
+    } else if (dn->type == PN_PID_ENTRY && proc_pid_entries[dn->idx].kind == PK_NS_DIR) {
+        while (f->pos - 2 < NS_NTYPES) {
+            int i = (int)(f->pos - 2);
+            if (i != NS_TIME && i != NS_TIME_CHILDREN) {
+                struct pnode n = *dn;
+                n.type = PN_NS_LINK;
+                n.fd = i;
+                const char *nm = i == NS_PID_CHILDREN ? "pid_for_children" : ns_type_name(i);
+                if (!emit(&e, pnode_ino(&n), f->pos + 1, DT_LNK, nm)) break;
+            }
+            f->pos++;
+        }
     } else if (dn->type == PN_PID_ENTRY) {
         const struct proc_pid_entry *pe = &proc_pid_entries[dn->idx];
         if (f->pos < NUM_BASE) f->pos = NUM_BASE;
@@ -545,10 +647,18 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
         if (fds && !proc_may_inspect(t)) { put_task(t); return -EACCES; }
         while (f->pos < POS_END) {
             int from = (int)(f->pos - NUM_BASE);
-            int num = fds ? next_fd(t, from) : next_tid(t, from);
+            int num = fds ? next_fd(t, from) : next_in_ns(dn->ns, from, t);
+
             if (num < 0) { f->pos = POS_END; break; }
             struct pnode n = *dn;
-            if (pe->kind == PK_TASK_DIR) { n.type = PN_TID_DIR; n.tid = num; n.in_task = true; }
+            if (pe->kind == PK_TASK_DIR) {
+                struct task *th = get_task_in(dn->ns, num);
+                n.type = PN_TID_DIR;
+                n.tid = th ? th->tid : 0;
+                n.in_task = true;
+                if (th) put_task(th);
+            }
+
             else { n.type = pe->kind == PK_FD_DIR ? PN_FD_LINK : PN_FDINFO; n.fd = num; }
             uint8_t type = pe->kind == PK_TASK_DIR ? DT_DIR : pe->kind == PK_FD_DIR ? DT_LNK : DT_REG;
             snprintf(name, sizeof name, "%d", num);
@@ -564,18 +674,22 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
 
 static int64_t fixed_readlink(struct inode *ino, char *buf, uint64_t len)
 {
+    pnode_fresh(ino);
     const struct pnode *n = ino->priv;
     const struct proc_fixed_entry *e = &proc_fixed[n->idx];
     char tmp[64];
     switch (e->kind) {
     case FK_SELF:
-        if (current->tgid <= 0) return -ENOENT;     /* kernel threads have no self */
-        snprintf(tmp, sizeof tmp, "%d", current->tgid);
+    case FK_THREAD_SELF: {
+        /* our numbers in the namespace this /proc shows; none outside it */
+        int pid = n->ns ? task_tgid_nr_ns(current, n->ns) : 0;
+        int tid = n->ns ? task_pid_nr_ns(current, n->ns) : 0;
+        if (current->tgid <= 0 || pid <= 0) return -ENOENT;     /* kernel threads have no self */
+        if (e->kind == FK_SELF) snprintf(tmp, sizeof tmp, "%d", pid);
+        else snprintf(tmp, sizeof tmp, "%d/task/%d", pid, tid);
         break;
-    case FK_THREAD_SELF:
-        if (current->tgid <= 0) return -ENOENT;
-        snprintf(tmp, sizeof tmp, "%d/task/%d", current->tgid, current->tid);
-        break;
+    }
+
     default:
         strlcpy(tmp, e->link ? e->link : "", sizeof tmp);
     }
@@ -620,8 +734,23 @@ static int magic_target(const struct pnode *n, struct dentry **d, struct file **
 
 static int64_t magic_readlink(struct inode *ino, char *buf, uint64_t len)
 {
+    pnode_fresh(ino);
+    const struct pnode *pn = ino->priv;
+    if (pn->type == PN_NS_LINK) {
+        struct task *t = pnode_task(pn);
+        if (!t) return -ENOENT;
+        if (!proc_may_inspect(t)) { put_task(t); return -EACCES; }
+        char tmp[48];
+        int n = ns_describe(t, (enum ns_type)pn->fd, tmp, sizeof tmp);
+        put_task(t);
+        if (n < 0) return n;
+        if ((uint64_t)n > len) n = (int)len;
+        memcpy(buf, tmp, (size_t)n);
+        return n;
+    }
     struct dentry *d;
     struct file *f;
+    pnode_fresh(ino);
     int r = magic_target(ino->priv, &d, &f);
     if (r) return r;
     char *tmp = kmalloc(PATH_MAX);
@@ -645,8 +774,26 @@ static int64_t magic_readlink(struct inode *ino, char *buf, uint64_t len)
  * has no name any more (deleted) or never had one (a pipe). */
 static struct dentry *magic_get_link(struct inode *ino, struct dentry *self, int *err)
 {
+    pnode_fresh(ino);
+    const struct pnode *pn = ino->priv;
+    if (pn->type == PN_NS_LINK) {
+        /* the namespace itself, as an nsfs file (setns takes it) */
+        struct task *t = pnode_task(pn);
+        if (!t) { *err = -ENOENT; return NULL; }
+        if (!proc_may_inspect(t)) { put_task(t); *err = -EACCES; return NULL; }
+        char name[48];
+        ns_describe(t, (enum ns_type)pn->fd, name, sizeof name);
+        struct inode *ni = ns_inode(t, (enum ns_type)pn->fd, err);
+        put_task(t);
+        if (!ni) return NULL;
+        struct dentry *nd = d_alloc_transient(self->parent, name, ni);
+        if (!nd) { inode_put(ni); *err = -ENOMEM; }
+        return nd;
+    }
     struct dentry *d;
+
     struct file *f;
+    pnode_fresh(ino);
     int r = magic_target(ino->priv, &d, &f);
     if (r) { *err = r; return NULL; }
     if (d) return d;
@@ -669,6 +816,7 @@ static const struct inode_ops magic_iops = { .readlink = magic_readlink, .get_li
 static int dir_open(struct inode *ino, struct file *f)
 {
     (void)f;
+    pnode_fresh(ino);
     const struct pnode *n = ino->priv;
     if (n->type != PN_PID_ENTRY) return 0;
     if (!(proc_pid_entries[n->idx].flags & PE_PRIVATE)) return 0;
@@ -709,6 +857,7 @@ static void file_methods(const struct pnode *n, proc_show_fn *show, proc_write_f
 
 static int pf_open(struct inode *ino, struct file *f)
 {
+    pnode_fresh(ino);
     const struct pnode *n = ino->priv;
     proc_show_fn show;
     proc_write_fn write;
@@ -718,7 +867,8 @@ static int pf_open(struct inode *ino, struct file *f)
     if (acc != O_RDONLY && !write) return -EACCES;
     if (acc != O_WRONLY && !show) return -EACCES;
 
-    struct pctx c = { .n = n };
+    struct pctx c = { .n = n, .ns = n->ns };
+    if (!c.ns) return -ESRCH;                   /* its pid namespace is gone */
     if (n->type != PN_FIXED) {
         c.t = pnode_task(n);
         if (!c.t) return -ESRCH;
@@ -757,6 +907,7 @@ static int64_t pf_read(struct file *f, void *buf, uint64_t len, uint64_t *pos, b
 
 static int64_t pf_write(struct file *f, const void *buf, uint64_t len, uint64_t *pos, bool user)
 {
+    pnode_fresh(f->inode);
     const struct pnode *n = f->inode->priv;
     proc_show_fn show;
     proc_write_fn write;
@@ -769,8 +920,8 @@ static int64_t pf_write(struct file *f, const void *buf, uint64_t len, uint64_t 
     int r = vfs_copy_in(k, buf, len, user);
     if (r) { kfree(k); return r; }
     k[len] = 0;
-    struct pctx c = { .n = n };
-    if (n->type != PN_FIXED && !(c.t = pnode_task(n))) { kfree(k); return -ESRCH; }
+    struct pctx c = { .n = n, .ns = n->ns };
+    if (!c.ns || (n->type != PN_FIXED && !(c.t = pnode_task(n)))) { kfree(k); return -ESRCH; }
     int64_t w = write(&c, k, len);
     if (c.t) put_task(c.t);
     kfree(k);
@@ -805,22 +956,33 @@ static const struct file_ops file_fops = {
 
 /* ---- mounting ---- */
 
+/* /proc shows the pid namespace of the process that mounts it (as on
+ * Linux); every mount from the same namespace shows the same tree. */
 static int proc_mount(const char *source, const void *data, uint32_t flags, struct super **out)
 {
-    if (!proc_sb) {
+    struct pid_ns *ns = current && current->group ? task_pidns(current) : &init_pid_ns;
+    struct super *have = pidns_sb(ns);
+    if (!have) {
         struct super *sb = super_new("proc");
         if (!sb) return -ENOMEM;
         sb->ops = &proc_sops;
         sb->no_dcache = true;
         sb->free_unused = true;
-        proc_sb = sb;
-        sb->root = fixed_inode(0);
-        if (!sb->root) { proc_sb = NULL; kfree(sb); return -ENOMEM; }
+        if (ns == &init_pid_ns) proc_sb = sb;
+        else { ns->proc_sb = sb; sb->priv = ns; }
+        sb->root = fixed_inode(0, ns);
+        if (!sb->root) {
+            if (ns == &init_pid_ns) proc_sb = NULL;
+            else ns->proc_sb = NULL;
+            kfree(sb);
+            return -ENOMEM;
+        }
+        have = sb;
     }
-    /* Every mount of /proc shows the same tree. */
-    *out = proc_sb;
+    *out = have;
     return 0;
 }
+
 
 static struct fs_type proc_type = { .name = "proc", .mount = proc_mount };
 

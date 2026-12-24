@@ -23,6 +23,7 @@
 #include <kernel/ptrace.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
+#include <kernel/userns.h>
 #include <kernel/uaccess.h>
 #include <kernel/vfs.h>
 #include <kernel/vm.h>
@@ -126,6 +127,7 @@ struct bprm {
     char interp[PATH_MAX];  /* PT_INTERP, if any */
     uint32_t euid, egid;    /* the effective ids the program runs with */
     bool secure;            /* set-user-id or set-group-id: AT_SECURE */
+    struct cred cred;       /* the credentials the program runs with (ids and capabilities) */
 };
 
 static int bprm_add(struct bprm *b, const char *s, bool user)
@@ -464,7 +466,8 @@ static int build_stack(struct mm *mm, struct bprm *b, struct elf_image *exe,
         AT_BASE, interp ? interp->base : 0,
         AT_FLAGS, 0,
         AT_ENTRY, exe->base + exe->eh.entry,
-        AT_UID, cr->uid, AT_EUID, b->euid, AT_GID, cr->gid, AT_EGID, b->egid,
+        AT_UID, from_kuid_munged(current_user_ns(), cr->uid), AT_EUID, from_kuid_munged(current_user_ns(), b->euid),
+        AT_GID, from_kgid_munged(current_user_ns(), cr->gid), AT_EGID, from_kgid_munged(current_user_ns(), b->egid),
         AT_PLATFORM, platform,
         AT_HWCAP, d,
         AT_CLKTCK, 100,
@@ -673,15 +676,22 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     }
     if ((r = elf_read(exe))) goto out;
     /* A set-user-id (set-group-id) program runs as its file's owner
-     * (group); not under a tracer, and not for a script (as Linux). */
+     * (group); not under a tracer, not for a script, not after
+     * PR_SET_NO_NEW_PRIVS, and not for an owner the caller's user
+     * namespace cannot name (as Linux).  The capability sets change as
+     * Linux's commoncap says (cred_exec). */
     struct cred *cr = &t->group->cred;
-    b->euid = cr->euid;
-    b->egid = cr->egid;
-    uint32_t xmode = exe->file->inode->mode;
-    bool traced = t->group->ptraced;
-    if ((xmode & S_ISUID) && !traced) b->euid = exe->file->inode->uid;
-    if ((xmode & S_ISGID) && (xmode & 0010) && !traced) b->egid = exe->file->inode->gid;
-    b->secure = b->euid != cr->uid || b->egid != cr->gid;
+    struct inode *xi = exe->file->inode;
+    uint32_t xmode = xi->mode;
+    bool nosuid = t->group->ptraced || t->no_new_privs;
+    struct user_ns *uns = current_user_ns();
+    b->cred = *cr;
+    if ((xmode & S_ISUID) && !nosuid && kuid_has_mapping(uns, xi->uid)) b->cred.euid = xi->uid;
+    if ((xmode & S_ISGID) && (xmode & 0010) && !nosuid && kgid_has_mapping(uns, xi->gid)) b->cred.egid = xi->gid;
+    bool setid = b->cred.euid != cr->euid || b->cred.egid != cr->egid;
+    b->secure = cred_exec(cr, &b->cred, setid);
+    b->euid = b->cred.euid;
+    b->egid = b->cred.egid;
     int has_interp = elf_interp(exe, b->interp);
     if (has_interp < 0) { r = has_interp; goto out; }
     if (has_interp) {
@@ -738,6 +748,12 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     /* The saved ids follow the effective ones across exec (Linux). */
     cr->euid = cr->suid = cr->fsuid = b->euid;
     cr->egid = cr->sgid = cr->fsgid = b->egid;
+    cr->cap_permitted = b->cred.cap_permitted;
+    cr->cap_effective = b->cred.cap_effective;
+    cr->cap_ambient = b->cred.cap_ambient;
+    cr->securebits = b->cred.securebits;
+    /* A program that gained privileges may not be looked into. */
+    t->group->undumpable = b->secure;
     if (t->vfork_done) { complete(t->vfork_done); t->vfork_done = NULL; }
     if (t->files->refs > 1) {
         struct files *nf = files_dup(t->files);

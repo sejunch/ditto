@@ -10,7 +10,12 @@
 #include <kernel/printk.h>
 #include <kernel/power.h>
 #include <kernel/sched.h>
+#include <kernel/seccomp.h>
+#include <kernel/nsproxy.h>
+#include <kernel/pidns.h>
+
 #include <kernel/slab.h>
+#include <kernel/userns.h>
 #include <kernel/time.h>
 #include <kernel/uaccess.h>
 #include <kernel/vfs.h>
@@ -58,6 +63,7 @@ void tgroup_put(struct tgroup *g)
     ktimer_cancel(&g->real_timer);
     ptimers_delete_all(g);
     sigpending_flush(&g->shared_pending);
+    userns_put(g->cred.user_ns);
     kfree(g);
 }
 
@@ -159,9 +165,12 @@ static void fill_chld_info(struct ksiginfo *info, struct task *leader, int code,
     memset(info, 0, sizeof *info);
     info->si_signo = SIGCHLD;
     info->si_code = code;
-    info->chld.pid = leader->tgid;
+    /* as the parent's namespaces name the child */
+    struct task *to = leader->parent;
+    info->chld.pid = to ? task_tgid_nr_ns(leader, task_pidns(to)) : leader->tgid;
     info->chld.status = status;
-    info->chld.uid = leader->group->cred.uid;
+    struct user_ns *uns = to && to->group && to->group->cred.user_ns ? to->group->cred.user_ns : &init_user_ns;
+    info->chld.uid = from_kuid_munged(uns, leader->group->cred.uid);
     info->chld.utime = clock_ticks(leader->group->dead_utime);   /* siginfo uses USER_HZ */
     info->chld.stime = clock_ticks(leader->group->dead_stime);
 }
@@ -197,7 +206,7 @@ static void fork_child_start(void *arg)
     struct trap_frame *f = arg;
     struct task *t = current;
     if (t->set_child_tid) {
-        int tid = t->tid;
+        int tid = task_pid_vnr(t);
         copy_to_user((void *)t->set_child_tid, &tid, sizeof tid);
     }
     if (t->rr) rr_child_start(f);
@@ -214,8 +223,11 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     struct task *cur = current;
     if ((flags & CLONE_THREAD) && !(flags & CLONE_SIGHAND)) return -EINVAL;
     if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM)) return -EINVAL;
-    if (flags & (CLONE_NEWNS | 0x7E000000ULL /* other namespaces */)) return -EINVAL;
+    int err = ns_clone_check(flags);
+    if (err) return err;
     if (cur->group->exiting) return -EINTR;
+    /* A chrooted process may not make a user namespace (Linux). */
+    if ((flags & CLONE_NEWUSER) && fs_chrooted(cur->fs, task_nsproxy(cur)->mnt)) return -EPERM;
 
     struct task *t = task_alloc(cur->name);
     if (!t) return -ENOMEM;
@@ -223,7 +235,7 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     if (!t->fpu) { task_free(t); return -ENOMEM; }
     fpu_save(t->fpu);           /* the child starts with our live FPU registers */
 
-    int err = -ENOMEM;
+    err = -ENOMEM;
     /* address space */
     if (flags & CLONE_VM) {
         mm_get(cur->mm);
@@ -262,18 +274,29 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
         g->sid = pg->sid;
         g->tty = pg->tty;
         g->cred = pg->cred;
+        userns_get(g->cred.user_ns);
+        g->undumpable = pg->undumpable;
         memcpy(g->rlim, pg->rlim, sizeof g->rlim);
         g->leader = t;
         t->group = g;
     }
 
     /* An i386 program's CLONE_SETTLS names a TLS descriptor, not a base. */
+    seccomp_fork(t, cur);
     memcpy(t->tls, cur->tls, sizeof t->tls);
     bool settls32 = (flags & CLONE_SETTLS) && cur->mm->ia32;
     if (settls32 && (err = ia32_clone_tls(t, tls)) < 0) goto fail;
 
+    /* Namespaces: a new user namespace for the child's credentials first,
+     * then the others (owned by it), then its numbers in its pid namespace. */
+    if ((flags & CLONE_NEWUSER) && (err = userns_create(&t->group->cred))) goto fail;
+    if ((err = ns_clone(t, cur, flags, &t->group->cred))) goto fail;
+    struct pid_ns *pns = (flags & CLONE_THREAD) ? task_pidns(cur) : task_nsproxy(t)->pid_for_children;
     err = task_register(t);
     if (err < 0) goto fail;
+    if ((err = pidns_attach(t, pns))) goto fail;
+    /* The first process of a new pid namespace is its init. */
+    if (pns != &init_pid_ns && !(flags & CLONE_THREAD) && !pns->reaper) pns->reaper = t;
     t->tgid = (flags & CLONE_THREAD) ? cur->tgid : t->tid;
     if (!(flags & CLONE_THREAD)) __atomic_add_fetch(&total_forks, 1, __ATOMIC_RELAXED);
     t->exit_signal = (flags & CLONE_THREAD) ? 0 : (int)(flags & CSIGNAL);
@@ -303,7 +326,8 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
         t->vfork_done = &vfork;
     }
 
-    int tid = t->tid;
+    /* The parent sees the child's number in its own pid namespace. */
+    int tid = task_pid_nr_ns(t, task_pidns(cur));
     if (flags & CLONE_PARENT_SETTID) copy_to_user((void *)ptid, &tid, sizeof tid);
 
     uint64_t fl = spin_lock_irqsave(&tasklist_lock);
@@ -332,21 +356,49 @@ fail:
     if (t->mm) mm_put(t->mm);
     if (t->files) files_put(t->files);
     if (t->fs) fs_ctx_put(t->fs);
-    if (t->sighand) sighand_put(t->sighand);
-    if (t->group && !(flags & CLONE_THREAD)) tgroup_put(t->group);
-    else if (t->group) tgroup_put(t->group);
+    t->mm = NULL;
+    t->files = NULL;
+    t->fs = NULL;
+    /* task_free lets go of the group, the handlers, the namespaces and
+     * the pid (process_free, ns_exit). */
+    if (!t->sighand || !t->group) {
+        if (t->sighand) sighand_put(t->sighand);
+        if (t->group) tgroup_put(t->group);
+        t->sighand = NULL;
+        t->group = NULL;
+    }
     task_free(t);
     return err;
+
 }
 
 /* ---- exit ---- */
 
-/* Give the children of `leader` to init. */
+/* Who adopts the orphans of `leader`: the nearest ancestor that asked to
+ * (PR_SET_CHILD_SUBREAPER) within its pid namespace, else the init of
+ * that namespace, else PID 1.  Tasklist locked. */
+static struct task *find_reaper(struct task *leader)
+{
+    struct pid_ns *ns = task_pidns(leader);
+    struct task *nsinit = ns == &init_pid_ns ? init_task : ns->reaper;
+    for (struct task *p = leader->parent; p && p != nsinit; p = p->parent) {
+        if (!p->group || p->group->exiting || p->state == TASK_ZOMBIE || p->state == TASK_DEAD) continue;
+        if (p->group->subreaper && task_pidns(p) == ns) return p;
+        if (p->parent == p) break;
+    }
+    if (nsinit && nsinit != leader && nsinit->state != TASK_DEAD) return nsinit;
+    /* the namespace's init itself: its orphans go up a namespace */
+    struct task *up = pidns_reaper_for(leader);
+    if (up) return up;
+    return init_task == leader ? NULL : init_task;
+}
+
+/* Give the children of `leader` to their new reaper. */
 static void reparent_children(struct task *leader)
 {
-    struct task *reaper = init_task;
     /* init itself is exiting (the system stops next): nobody adopts. */
-    if (reaper == leader) reaper = NULL;
+    struct task *reaper = find_reaper(leader);
+
     bool zombies = false;
     while (!deck_empty(&leader->children)) {
         struct task *c = deck_entry(deck_pop_front(&leader->children), struct task, sibling);
@@ -369,7 +421,10 @@ static void reparent_children(struct task *leader)
 static void exit_notify(struct task *leader)
 {
     struct tgroup *g = leader->group;
+    /* The init of a pid namespace takes the namespace with it. */
+    if (pidns_is_child_init(leader)) pidns_init_exiting(leader);
     reparent_children(leader);
+
     struct task *parent = leader->parent;
     int status = g->exit_status;
     if (parent && (leader->rr_reap || (leader->exit_signal == SIGCHLD && parent_wants_no_zombies(parent)))) {
@@ -554,13 +609,15 @@ static void ticks_to_tv(uint64_t ticks, int64_t *sec, int64_t *usec)
     *usec = (int64_t)((ticks % HZ) * (1000000 / HZ));
 }
 
+/* pid is the caller's pid namespace's number. */
 static bool wait_matches(struct task *c, int pid, struct tgroup *me)
 {
-    if (pid > 0) return c->tgid == pid;
+    if (pid > 0) return task_tgid_vnr(c) == pid;
     if (pid == -1) return true;
     if (pid == 0) return c->group->pgid == me->pgid;
-    return c->group->pgid == -pid;
+    return c->group->pgid == pid_global_of_vnr(-pid);
 }
+
 
 /*
  * The engine behind wait4 and waitid.  `pid` selects children as wait4
@@ -588,8 +645,8 @@ static int64_t do_wait(int pid, int options, struct wait_result *res)
             struct tgroup *g = c->group;
             if ((options & WEXITED) && c->state == TASK_ZOMBIE && g->nr_threads == 0) {
                 r.status = g->exit_status;
-                r.pid = c->tgid;
-                r.uid = g->cred.uid;
+                r.pid = task_tgid_vnr(c);
+                r.uid = from_kuid_munged(current_user_ns(), g->cred.uid);
                 r.why = WAIT_EXITED;
                 r.cu = g->dead_utime + g->child_utime;
                 r.cs = g->dead_stime + g->child_stime;
@@ -605,24 +662,24 @@ static int64_t do_wait(int pid, int options, struct wait_result *res)
             if (ptrace_wait_report(c, &pst)) {
                 /* A debugger stop: reported whatever the options. */
                 r.status = pst;
-                r.pid = c->tgid;
-                r.uid = g->cred.uid;
+                r.pid = task_tgid_vnr(c);
+                r.uid = from_kuid_munged(current_user_ns(), g->cred.uid);
                 r.why = WAIT_STOPPED;
                 if (!(options & WNOWAIT)) ptrace_wait_reported(c);
                 break;
             }
             if ((options & WSTOPPED) && g->stop_unreported && g->stop_signal) {
                 r.status = W_STOPCODE(g->stop_signal);
-                r.pid = c->tgid;
-                r.uid = g->cred.uid;
+                r.pid = task_tgid_vnr(c);
+                r.uid = from_kuid_munged(current_user_ns(), g->cred.uid);
                 r.why = WAIT_STOPPED;
                 if (!(options & WNOWAIT)) g->stop_unreported = false;
                 break;
             }
             if ((options & WCONTINUED) && g->cont_unreported) {
                 r.status = W_CONTINUED;
-                r.pid = c->tgid;
-                r.uid = g->cred.uid;
+                r.pid = task_tgid_vnr(c);
+                r.uid = from_kuid_munged(current_user_ns(), g->cred.uid);
                 r.why = WAIT_CONTINUED;
                 if (!(options & WNOWAIT)) g->cont_unreported = false;
                 break;
@@ -731,6 +788,7 @@ void proc_start_init(const char *path, char *const argv[], char *const envp[])
     sigpending_init(&t->pending);
     g->leader = t;
     g->pgid = g->sid = t->tid;
+    cred_init_root(&g->cred);          /* every capability, in the first user namespace */
     g->nr_threads = 1;
     deck_push_back(&g->threads, &t->thread_node);
     t->group = g;

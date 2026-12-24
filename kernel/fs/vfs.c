@@ -16,6 +16,7 @@
 #include <kernel/slab.h>
 #include <kernel/time.h>
 #include <kernel/uaccess.h>
+#include <kernel/userns.h>
 #include <lib/format.h>
 #include <lib/string.h>
 
@@ -881,8 +882,8 @@ void vfs_fill_stat(struct inode *ino, struct linux_stat *st)
     st->st_ino = ino->ino;
     st->st_nlink = ino->nlink;
     st->st_mode = ino->mode;
-    st->st_uid = ino->uid;
-    st->st_gid = ino->gid;
+    st->st_uid = from_kuid_munged(current_user_ns(), ino->uid);    /* as the caller's namespace names it */
+    st->st_gid = from_kgid_munged(current_user_ns(), ino->gid);
     st->st_rdev = ino->rdev;
     st->st_size = (int64_t)ino->size;
     st->st_blksize = 4096;
@@ -1305,3 +1306,18 @@ void vfs_init(void)
     if (r) panic("vfs: cannot mount the root ramfs (%d)", r);
     printk("vfs: root file system is ramfs\n");
 }
+
+/* ---- mount namespaces (to come) ---- */
+
+struct mnt_ns *mntns_get(struct mnt_ns *ns) { return ns; }
+void mntns_put(struct mnt_ns *ns) { (void)ns; }
+struct mnt_ns *mntns_copy(struct mnt_ns *old, struct user_ns *user, struct fs_ctx *fs, int *err)
+{
+    (void)old; (void)user; (void)fs;
+    *err = -EINVAL;
+    return NULL;
+}
+uint64_t mntns_ino(struct mnt_ns *ns) { (void)ns; return 0xF0000001u; }
+struct user_ns *mntns_user_ns(struct mnt_ns *ns) { (void)ns; return &init_user_ns; }
+int mntns_install(struct mnt_ns *ns, struct fs_ctx *fs) { (void)ns; (void)fs; return -EINVAL; }
+bool fs_chrooted(struct fs_ctx *fs, struct mnt_ns *ns) { (void)ns; return fs && fs->root != root_dentry; }

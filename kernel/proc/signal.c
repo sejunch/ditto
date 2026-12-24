@@ -11,6 +11,9 @@
 #include <kernel/proc.h>
 #include <kernel/sched.h>
 #include <kernel/slab.h>
+#include <kernel/userns.h>
+#include <kernel/pidns.h>
+
 #include <kernel/syscall.h>
 #include <kernel/uaccess.h>
 #include <kernel/vm.h>
@@ -161,6 +164,12 @@ static bool sig_ignored(struct task *t, int sig)
         /* PID 1 only gets the signals it has handlers for; it cannot be
          * killed or stopped by accident. */
         if (init_task && t->group == init_task->group) return true;
+        /* The init of a pid namespace likewise, except for SIGKILL and
+         * SIGSTOP from outside its namespace (Linux's SIGNAL_UNKILLABLE). */
+        if (pidns_is_child_init(t)) {
+            bool outside = current && current->group && !task_pid_nr_ns(current, task_pidns(t));
+            if (!(outside && (sig == SIGKILL || sig == SIGSTOP))) return true;
+        }
     }
     return false;
 }
@@ -293,16 +302,18 @@ int send_signal_group(struct task *t, int sig, const struct ksiginfo *info)
     return r;
 }
 
-/* Linux's rule for who may signal whom: root anyone; others a process
- * whose real or saved user id is their real or effective one; SIGCONT
- * anyone in the same session. */
+/* Linux's rule for who may signal whom: a process whose real or saved
+ * user id is the sender's real or effective one, anyone with CAP_KILL
+ * over the target's user namespace, and for SIGCONT anyone in the same
+ * session. */
 bool may_signal(struct task *t, int sig)
 {
     struct tgroup *me = current ? current->group : NULL;
     if (!me || !t->group || me == t->group) return true;
     const struct cred *a = &me->cred, *b = &t->group->cred;
-    if (a->euid == 0) return true;
     if (a->euid == b->uid || a->euid == b->suid || a->uid == b->uid || a->uid == b->suid) return true;
+    if (cred_ns_capable(a, b->user_ns ? b->user_ns : &init_user_ns, CAP_KILL)) return true;
+
     return sig == SIGCONT && t->group->sid == me->sid;
 }
 
@@ -329,13 +340,19 @@ int kill_pgrp(int pgid, int sig, const struct ksiginfo *info)
 
 void force_sig_fault(int sig, int code, uint64_t addr)
 {
-    struct task *t = current;
     struct ksiginfo info;
     memset(&info, 0, sizeof info);
     info.si_signo = sig;
     info.si_code = code;
     info.fault.addr = addr;
     if (syscall_trace_all) syscall_trace_fault(sig, code, addr);
+    force_sig_info(&info);
+}
+
+void force_sig_info(const struct ksiginfo *info)
+{
+    struct task *t = current;
+    int sig = info->si_signo;
     if (t->rr) rr_note_sync(t, sig);
     uint64_t f = spin_lock_irqsave(&t->sighand->lock);
     /* A fault while the signal is blocked or ignored cannot be survived:
@@ -345,7 +362,7 @@ void force_sig_fault(int sig, int code, uint64_t addr)
         a->handler = SIG_DFL;
         t->blocked &= ~SIGBIT(sig);
     }
-    send_locked(t, sig, &info, false);
+    send_locked(t, sig, info, false);
     spin_unlock_irqrestore(&t->sighand->lock, f);
 }
 
@@ -638,7 +655,7 @@ void signal_deliver(struct trap_frame *f)
              * on a synchronous signal) still ends it: returning would fault
              * again forever.  Linux does the same. */
             bool forced = (SYNC_SIGNALS & SIGBIT(sig)) && info.si_code > 0;
-            bool is_init = init_task && t->group == init_task->group;
+            bool is_init = (init_task && t->group == init_task->group) || pidns_is_child_init(t);
             spin_unlock_irqrestore(&h->lock, fl);
             if (act == ACT_IGN || act == ACT_CONT) continue;
             if (is_init && sig != SIGKILL && !forced) continue;
@@ -848,6 +865,9 @@ void siginfo_to32(const struct ksiginfo *k, uint8_t out[128])
     } else if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) {
         v[0] = (uint32_t)k->fault.addr;
         n = 1;
+    } else if (sig == SIGSYS && k->si_code == 1 /* SYS_SECCOMP */) {
+        v[0] = (uint32_t)k->sys.call_addr; v[1] = (uint32_t)k->sys.syscall; v[2] = k->sys.arch;
+        n = 3;
     } else if (sig == SIGIO) {
         v[0] = (uint32_t)k->poll.band; v[1] = (uint32_t)k->poll.fd;
         n = 2;

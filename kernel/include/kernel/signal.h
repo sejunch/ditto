@@ -127,6 +127,7 @@ struct ksiginfo {
                  int64_t utime, stime; } chld;               /* SIGCHLD */
         struct { int32_t pid; uint32_t uid; uint64_t value; } kill;  /* kill, sigqueue */
         struct { uint64_t addr; } fault;                     /* SEGV, BUS, ILL, FPE */
+        struct { uint64_t call_addr; int32_t syscall; uint32_t arch; } sys;  /* SIGSYS (seccomp) */
         struct { int64_t band; int32_t fd; } poll;
         uint8_t raw[112];
     };
@@ -169,6 +170,8 @@ int kill_pgrp(int pgid, int sig, const struct ksiginfo *info);
 bool may_signal(struct task *t, int sig);  /* the caller may send t sig (Linux's rule) */
 /* A fault in user mode: deliver now, even if blocked or ignored. */
 void force_sig_fault(int sig, int code, uint64_t addr);
+/* The same with a whole siginfo (seccomp's SIGSYS). */
+void force_sig_info(const struct ksiginfo *info);
 
 bool signal_pending(struct task *t);
 /* Run default actions and set up handlers before returning to user mode. */

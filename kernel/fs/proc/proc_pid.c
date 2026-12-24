@@ -9,6 +9,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include "procfs.h"
+#include <kernel/seccomp.h>
+#include <kernel/userns.h>
+#include <kernel/pidns.h>
 #include <arch/trap.h>
 #include <kernel/eventpoll.h>
 
@@ -76,11 +79,12 @@ static int count_queue(struct sigpending *p)
     return (int)deck_count(&p->queue);
 }
 
-static void collect(struct task *t, bool whole, struct pinfo *pi)
+/* Process numbers as the pid namespace `ns` (the /proc's) names them. */
+static void collect(struct task *t, bool whole, struct pinfo *pi, struct pid_ns *ns)
 {
     memset(pi, 0, sizeof *pi);
-    pi->pid = t->tgid;
-    pi->tid = t->tid;
+    pi->pid = task_tgid_nr_ns(t, ns);
+    pi->tid = task_pid_nr_ns(t, ns);
     pi->state = state_char(t->state);
     proc_task_name(t, pi->name);
     pi->flags = (t->flags & TF_KTHREAD) ? PF_KTHREAD : 0;
@@ -98,16 +102,17 @@ static void collect(struct task *t, bool whole, struct pinfo *pi)
         pi->has_group = true;
         uint64_t f = spin_lock_irqsave(&tasklist_lock);
         struct task *ld = g->leader ? g->leader : t;
-        pi->ppid = ld->parent ? ld->parent->tgid : 0;
+        pi->ppid = ld->parent ? task_tgid_nr_ns(ld->parent, ns) : 0;
         pi->exit_signal = ld->exit_signal;
         pi->exit_code = ld->state == TASK_ZOMBIE ? ld->exit_code : 0;
-        pi->pgrp = g->pgid;
-        pi->sid = g->sid;
+        pi->pgrp = pid_nr_ns_of_global(g->pgid, ns);
+        pi->sid = pid_nr_ns_of_global(g->sid, ns);
         pi->tpgid = -1;
         if (g->tty) {
             pi->tty_nr = (int)g->tty->dev;
-            pi->tpgid = g->tty->pgrp > 0 ? g->tty->pgrp : -1;
+            pi->tpgid = g->tty->pgrp > 0 ? pid_nr_ns_of_global(g->tty->pgrp, ns) : -1;
         }
+
         pi->threads = g->nr_threads;
         if (whole) {
             pi->utime = g->dead_utime;
@@ -203,7 +208,7 @@ static int show_stat(struct pctx *c, struct sbuf *s)
 {
     struct pinfo pi;
     struct vmstat v;
-    collect(c->t, whole_process(c), &pi);
+    collect(c->t, whole_process(c), &pi, c->ns);
     vm_collect(c->t, &v);
     /* Addresses only for those who may look inside (as Linux). */
     if (!proc_may_inspect(c->t)) {
@@ -246,19 +251,36 @@ static void put_kb(struct sbuf *s, const char *label, uint64_t pages)
 static int show_status(struct pctx *c, struct sbuf *s)
 {
     struct pinfo pi;
-    collect(c->t, whole_process(c), &pi);
+    collect(c->t, whole_process(c), &pi, c->ns);
     sb_printf(s, "Name:\t%s\n", pi.name);
     if (pi.has_group) sb_printf(s, "Umask:\t%04o\n", pi.umask);
     sb_printf(s, "State:\t%s\n", state_name(pi.state));
     sb_printf(s, "Tgid:\t%d\nNgid:\t0\nPid:\t%d\nPPid:\t%d\nTracerPid:\t0\n", pi.pid, pi.tid,
               pi.ppid);
+    /* ids as the reader's user namespace names them */
     const struct cred *cr = &pi.cred;
-    sb_printf(s, "Uid:\t%u\t%u\t%u\t%u\n", cr->uid, cr->euid, cr->suid, cr->fsuid);
-    sb_printf(s, "Gid:\t%u\t%u\t%u\t%u\n", cr->gid, cr->egid, cr->sgid, cr->fsgid);
+    struct user_ns *ns = current_user_ns();
+    sb_printf(s, "Uid:\t%u\t%u\t%u\t%u\n", from_kuid_munged(ns, cr->uid), from_kuid_munged(ns, cr->euid),
+              from_kuid_munged(ns, cr->suid), from_kuid_munged(ns, cr->fsuid));
+    sb_printf(s, "Gid:\t%u\t%u\t%u\t%u\n", from_kgid_munged(ns, cr->gid), from_kgid_munged(ns, cr->egid),
+              from_kgid_munged(ns, cr->sgid), from_kgid_munged(ns, cr->fsgid));
     sb_printf(s, "FDSize:\t%d\nGroups:\t", pi.fd_slots);
-    for (int i = 0; i < cr->ngroups && i < 16; i++) sb_printf(s, "%u ", cr->groups[i]);
-    sb_printf(s, "\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\n", pi.pid, pi.tid, pi.pgrp,
-              pi.sid);
+    for (int i = 0; i < cr->ngroups && i < 16; i++) sb_printf(s, "%u ", from_kgid_munged(ns, cr->groups[i]));
+    /* its numbers from this /proc's namespace down to its own */
+    sb_printf(s, "\nNStgid:");
+    struct pid_ns *own = task_pidns(c->t);
+    for (int lv = c->ns->level; lv <= own->level; lv++) {
+        struct pid_ns *p = own;
+        while (p->level > lv) p = p->parent;
+        sb_printf(s, "\t%d", task_tgid_nr_ns(c->t, p));
+    }
+    sb_printf(s, "\nNSpid:");
+    for (int lv = c->ns->level; lv <= own->level; lv++) {
+        struct pid_ns *p = own;
+        while (p->level > lv) p = p->parent;
+        sb_printf(s, "\t%d", task_pid_nr_ns(c->t, p));
+    }
+    sb_printf(s, "\nNSpgid:\t%d\nNSsid:\t%d\n", pi.pgrp, pi.sid);
     struct vmstat v;
     if (vm_collect(c->t, &v)) {
         put_kb(s, "VmPeak", v.peak);
@@ -278,11 +300,10 @@ static int show_status(struct pctx *c, struct sbuf *s)
     else sb_printf(s, "SigQ:\t%d/%lu\n", pi.queued, pi.sigpending_lim);
     sb_printf(s, "SigPnd:\t%016lx\nShdPnd:\t%016lx\nSigBlk:\t%016lx\nSigIgn:\t%016lx\nSigCgt:\t%016lx\n",
               pi.pending, pi.shared_pending, pi.blocked, pi.ignored, pi.caught);
-    /* Root holds every capability, everyone else none (no finer model). */
-    uint64_t caps = pi.cred.euid == 0 ? 0x000001ffffffffffULL : 0;
     sb_printf(s, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\nCapBnd:\t%016lx\nCapAmb:\t%016lx\n",
-              0UL, caps, caps, 0x000001ffffffffffUL, 0UL);
-    sb_printf(s, "NoNewPrivs:\t0\nSeccomp:\t0\n");
+              cr->cap_inheritable, cr->cap_permitted, cr->cap_effective, cr->cap_bset, cr->cap_ambient);
+    sb_printf(s, "NoNewPrivs:\t%d\nSeccomp:\t%d\nSeccomp_filters:\t%d\n", c->t->no_new_privs,
+              c->t->seccomp_mode, seccomp_filter_count(c->t));
     uint64_t mask = cpu_count >= 64 ? ~0ULL : (1ULL << cpu_count) - 1;
     sb_printf(s, "Cpus_allowed:\t%lx\n", mask);
     if (cpu_count > 1) sb_printf(s, "Cpus_allowed_list:\t0-%d\n", cpu_count - 1);
@@ -538,7 +559,36 @@ static int show_wchan(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+/* ---- user namespaces (kernel/proc/userns.c) ---- */
+
+static int show_map(struct pctx *c, struct sbuf *s, int which)
+{
+    char buf[1024];
+    int n = userns_read_map(c->t, which, buf, sizeof buf);
+    if (n > 0) sb_put(s, buf, (size_t)n);
+    return 0;
+}
+
+static int show_uid_map(struct pctx *c, struct sbuf *s) { return show_map(c, s, 0); }
+static int show_gid_map(struct pctx *c, struct sbuf *s) { return show_map(c, s, 1); }
+static int64_t write_uid_map(struct pctx *c, const char *buf, size_t len) { return userns_write_map(c->t, 0, buf, len); }
+static int64_t write_gid_map(struct pctx *c, const char *buf, size_t len) { return userns_write_map(c->t, 1, buf, len); }
+
+static int show_setgroups(struct pctx *c, struct sbuf *s)
+{
+    char buf[8];
+    int n = userns_read_setgroups(c->t, buf, sizeof buf);
+    if (n > 0) sb_put(s, buf, (size_t)n);
+    return 0;
+}
+
+static int64_t write_setgroups(struct pctx *c, const char *buf, size_t len)
+{
+    return userns_write_setgroups(c->t, buf, len);
+}
+
 const struct proc_pid_entry proc_pid_entries[] = {
+
     { "task",    PK_TASK_DIR,   0555, PE_PID_ONLY, NULL, NULL, PL_NONE },
     { "fd",      PK_FD_DIR,     0500, PE_PRIVATE,  NULL, NULL, PL_NONE },
     { "fdinfo",  PK_FDINFO_DIR, 0500, PE_PRIVATE,  NULL, NULL, PL_NONE },
@@ -556,5 +606,10 @@ const struct proc_pid_entry proc_pid_entries[] = {
     { "cwd",     PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_CWD },
     { "root",    PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_ROOT },
     { "exe",     PK_LINK,       0777, PE_PRIVATE,  NULL, NULL, PL_EXE },
+    { "uid_map", PK_FILE,       0644, 0,           show_uid_map, write_uid_map, PL_NONE },
+    { "gid_map", PK_FILE,       0644, 0,           show_gid_map, write_gid_map, PL_NONE },
+    { "setgroups", PK_FILE,     0644, 0,           show_setgroups, write_setgroups, PL_NONE },
+    { "ns",      PK_NS_DIR,     0511, 0,           NULL, NULL, PL_NONE },
+
 };
 const int proc_pid_entry_count = (int)(sizeof proc_pid_entries / sizeof proc_pid_entries[0]);

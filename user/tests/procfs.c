@@ -558,7 +558,7 @@ T(directory_listing)
     CHECK_EQ(n, 0);
     CHECK(saw_status);
     CHECK(saw_fd);
-    CHECK_EQ(names, 19);                                /* . .. and 17 entries */
+    CHECK_EQ(names, 23);                                /* . .. and 21 entries */
     close(fd);
     CHECK(dir_has("/proc/sys/kernel", "hostname"));
     CHECK(dir_has("/proc/sys/kernel/random", "boot_id"));

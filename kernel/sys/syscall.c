@@ -11,6 +11,8 @@
 #include "sys.h"
 #include <kernel/printk.h>
 #include <kernel/rr.h>
+#include <kernel/seccomp.h>
+
 #include <kernel/task.h>
 #include <kernel/vm.h>
 #include <kernel/wait.h>
@@ -149,6 +151,11 @@ void syscall_dispatch(struct trap_frame *f)
     if (tr && trace_only[0])
         printk("[%d %s] %s(%#lx, %#lx, %#lx, %#lx) ...\n", t->tid, t->name, syscall_name(nr),
                f->rdi, f->rsi, f->rdx, f->r10);
+    /* A sandboxed thread's filters see the call first (seccomp.c). */
+    if (t->seccomp_mode) {
+        uint64_t a[6] = { f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9 };
+        if (seccomp_syscall_enter(f, nr, a, false, &r)) goto done;
+    }
     if (t->rr && rr_syscall_enter(f, &r)) goto done;
     syscall_fn fn = nr < NR_SYSCALLS ? table[nr] : NULL;
     if (fn) {
