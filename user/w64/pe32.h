@@ -1,0 +1,31 @@
+/*
+ * pe32.h: between the 32-bit call layer (pe32.c) and the C runtime of
+ * 32-bit programs (crt32.c).
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef PE32_H
+#define PE32_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* pe32.c */
+uint32_t pe32_call32(uint32_t fn, const uint32_t *args, int n);  /* a 32-bit function of the program, its eax */
+uint32_t pe32_import_stub(const char *dll, const char *name);    /* a 32-bit address that calls winrun's function */
+uint16_t *pe32_fcw(void);               /* the program's x87 control word, kept while winrun's code runs */
+uint32_t pe32_vars_reg(int which);      /* the program's ebx, esi, edi, ebp at its call: 0..3 */
+uint32_t *pe32_arg_cell(int which);     /* argc, argv, wargv, environ, wenviron: cells below 4 GiB */
+void pe32_widen(const void *fmt, int wide, const uint32_t *ap, uint64_t *out, int max);  /* printf's arguments */
+
+/* crt32.c */
+const char *crt32_sig(const char *name);                        /* NULL: not one of its own */
+void *crt32_fn(const char *dll, const char *name);          /* its function, or winrun's 64-bit one (dll: NULL any) */
+uint32_t crt32_native(const char *name, int make);   /* a variable or a 32-bit helper; 0: none (make 0: only whether) */
+void *crt32_file64(uint32_t f);                                  /* a 32-bit FILE: winrun's own, or NULL */
+uint32_t crt32_file32(void *f);                                  /* and back (a stand-in below 4 GiB) */
+void crt32_file_sync(uint32_t f);                                /* the stand-in's flags after a call */
+uint32_t crt32_low_copy(const void *key, const void *p, size_t n);   /* a per-thread copy below 4 GiB */
+uint32_t *crt32_errno_cell(void);                                /* the thread's errno as the program sees it */
+
+#endif

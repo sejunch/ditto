@@ -27,6 +27,7 @@
 #include "w64.h"
 #include "gui.h"
 #include "shlink.h"
+#include "pe32.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,7 +186,7 @@ int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose)
                 const char *name = (const char *)(img + v + 2);
                 if (w64_has_export(dll, name) || done_here(name)) {
                     nh++;
-                    if (sig_of(name)) r.ready++;
+                    if (sig_of(name) || done_here(name)) r.ready++;
                     else if (verbose > 1) printf("    %s!%s: 32비트로 넘기는 법을 아직 모름\n", dll, name);
                 }
                 else if (ml + strlen(name) + 3 < sizeof missing)
@@ -235,7 +236,19 @@ int pe32_report(const char *path, const uint8_t *f, size_t fsize, int verbose)
  * alone for varargs (the arguments' address).  R and a number (vulkan32.c's
  * Vulkan commands): the function gets the arguments' address and converts
  * them itself; the number is how many 4-byte slots stdcall pops.  The result goes back in
- * eax, its high half in edx (for the functions that return 64 bits). */
+ * eax, its high half in edx (for the functions that return 64 bits).
+ *
+ * The C runtime's (crt32.c) add: d a double (two slots) and f a float, both
+ * passed in an xmm register as ms_abi wants; S a FILE (the 32-bit stand-in,
+ * winrun's own FILE passed); P a pointer to a pointer the function reads and
+ * may move (char **: zero-extended in, narrowed back).  And a result other
+ * than eax, written first as '>' and a letter: d or f, a floating-point
+ * value, which 32-bit code gets in the x87's st(0); z or w, a string (char,
+ * WCHAR) the function keeps in its own memory above 4 GiB, which the program
+ * gets as a copy below it, one per thread and function, overwritten by the
+ * next call (as strerror's buffer is); Z or W, a string the function
+ * allocated, moved to the 32-bit heap (the program frees it); S, a FILE; T,
+ * a struct tm (36 bytes) kept per thread like z. */
 #define W __attribute__((ms_abi))
 static uint32_t W k32_LoadLibraryA(uint64_t name);
 static uint32_t W k32_GetModuleHandleA(uint64_t name);
@@ -286,7 +299,6 @@ static uint32_t W crt_wcsdup(uint64_t p);
 static uint32_t W crt_nothing(void);
 static uint32_t W crt_p_fmode(void);
 static uint32_t W crt_p_commode(void);
-static uint32_t W crt_controlfp(uint64_t v, uint64_t mask);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W crt_wgetmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
 static uint32_t W stop_here(void);
@@ -487,22 +499,11 @@ static uint32_t W crt_local_unwind2(uint64_t frame, uint64_t level);
 static uint32_t W crt_local_unwind4(uint64_t cookie, uint64_t frame, uint64_t level);
 static uint32_t W crt_XcptFilter(uint64_t code, uint64_t ep);
 static uint32_t W crt_CxxThrowException32(uint64_t obj, uint64_t ti);
-static uint32_t W u32_acrt_iob_func(uint64_t i);
-static uint32_t W u32_iob_func(void);
-static uint32_t W u32_fopen(uint64_t path, uint64_t mode);
-static uint32_t W u32_wfopen(uint64_t path, uint64_t mode);
-static uint32_t W u32_fclose(uint64_t f);
-static uint32_t W u32_fflush(uint64_t f);
-static uint32_t W u32_fwrite(uint64_t p, uint64_t s, uint64_t n, uint64_t f);
-static uint32_t W u32_fread(uint64_t p, uint64_t s, uint64_t n, uint64_t f);
-static uint32_t W u32_fputs(uint64_t s, uint64_t f);
-static uint32_t W u32_fgets(uint64_t buf, uint64_t n, uint64_t f);
-static uint32_t W u32_fputc(uint64_t ch, uint64_t f);
-static uint32_t W u32_fgetc(uint64_t f);
-static uint32_t W u32_feof(uint64_t f);
-static uint32_t W u32_ferror(uint64_t f);
-static uint32_t W u32_fseek(uint64_t f, uint64_t off, uint64_t wh);
-static uint32_t W u32_ftell(uint64_t f);
+static uint32_t W crt_setjmp32(uint64_t args);
+static uint32_t W crt_setjmp3_32(uint64_t args);
+static uint32_t W crt_longjmp32(uint64_t jb, uint64_t val);
+static uint32_t W k32_GetThreadContext32(uint64_t h, uint64_t ctx);
+static uint32_t W k32_SetThreadContext32(uint64_t h, uint64_t ctx);
 static uint32_t W u32_common_vfprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va);
 static uint32_t W u32_common_vfwprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va);
 static uint32_t W u32_common_vsprintf(uint64_t opts, uint64_t buf, uint64_t n, uint64_t fmt, uint64_t loc, uint64_t va);
@@ -541,8 +542,6 @@ static uint32_t W u32_atexit(uint64_t fn);
 static uint32_t W u32_onexit(uint64_t fn);
 static uint32_t W u32_cexit(void);
 static uint32_t W u32_exit(uint64_t code);
-static uint32_t W u32_errno(void);
-static uint32_t W u32_controlfp_s(uint64_t cur, uint64_t v, uint64_t mask);
 static uint32_t W u32_seh_filter_exe(uint64_t code, uint64_t ep);
 static uint32_t W u32_zero(void);
 static uint32_t W u32_invalid_parameter_noreturn(void);
@@ -650,27 +649,13 @@ static uint32_t W k32_WriteFileEx32(uint64_t h, uint64_t buf, uint64_t n, uint64
 /* Functions done here rather than by winrun's 64-bit ones: they deal in
  * 32-bit addresses (memory below 4 GiB, callable 32-bit stubs). */
 static const struct { const char *name, *sig; void *fn; } sigs[] = {
+    { "_setjmp", "V", (void *)crt_setjmp32 },
+    { "_setjmp3", "V", (void *)crt_setjmp3_32 },
+    { "longjmp", "pi", (void *)crt_longjmp32 },
+    { "GetThreadContext", "hp", (void *)k32_GetThreadContext32 },
+    { "SetThreadContext", "hp", (void *)k32_SetThreadContext32 },
     /* the UCRT and vcruntime140 for 32-bit programs (see u32_common_vfprintf);
      * first here, so they are found before the plain entries below */
-    { "__acrt_iob_func", "u", (void *)u32_acrt_iob_func },
-    { "__iob_func", "", (void *)u32_iob_func },
-    { "__p__iob", "", (void *)u32_iob_func },
-    { "fopen", "pp", (void *)u32_fopen },
-    { "_wfopen", "pp", (void *)u32_wfopen },
-    { "fclose", "p", (void *)u32_fclose },
-    { "fflush", "p", (void *)u32_fflush },
-    { "fwrite", "puup", (void *)u32_fwrite },
-    { "fread", "puup", (void *)u32_fread },
-    { "fputs", "pp", (void *)u32_fputs },
-    { "fgets", "pip", (void *)u32_fgets },
-    { "fputc", "ip", (void *)u32_fputc },
-    { "putc", "ip", (void *)u32_fputc },
-    { "fgetc", "p", (void *)u32_fgetc },
-    { "getc", "p", (void *)u32_fgetc },
-    { "feof", "p", (void *)u32_feof },
-    { "ferror", "p", (void *)u32_ferror },
-    { "fseek", "pip", (void *)u32_fseek },
-    { "ftell", "p", (void *)u32_ftell },
     { "__stdio_common_vfprintf", "qpppp", (void *)u32_common_vfprintf },
     { "__stdio_common_vfprintf_s", "qpppp", (void *)u32_common_vfprintf },
     { "__stdio_common_vfprintf_p", "qpppp", (void *)u32_common_vfprintf },
@@ -725,8 +710,6 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "_cexit", "", (void *)u32_cexit },
     { "_c_exit", "", (void *)u32_zero },
     { "exit", "i", (void *)u32_exit },
-    { "_errno", "", (void *)u32_errno },
-    { "_controlfp_s", "puu", (void *)u32_controlfp_s },
     { "_seh_filter_exe", "up", (void *)u32_seh_filter_exe },
     { "_seh_filter_dll", "up", (void *)u32_seh_filter_exe },
     { "_invalid_parameter_noinfo", "", (void *)u32_zero },
@@ -1254,7 +1237,6 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "__setusermatherr", "p", (void *)crt_nothing },
     { "__p__fmode", "", (void *)crt_p_fmode },
     { "__p__commode", "", (void *)crt_p_commode },
-    { "_controlfp", "uu", (void *)crt_controlfp },
     { "__getmainargs", "ppppp", (void *)crt_getmainargs },
     { "__wgetmainargs", "ppppp", (void *)crt_wgetmainargs },
     /* there for the exception machinery; stop the program if called */
@@ -1972,6 +1954,22 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "EnumDisplaySettingsW", "pup", NULL },
     { "EnumDisplaySettingsExW", "pupu", NULL },
     { "EnumDisplayDevicesW", "pupu", NULL },
+    { "EnumDisplayDevicesA", "pupu", NULL },
+    { "IsWindowUnicode", "h", NULL },
+    { "DisplayConfigGetDeviceInfo", "p", NULL },
+    /* what DXVK reaches for besides */
+    { "AllocateLocallyUniqueId", "p", NULL },
+    { "RtlDllShutdownInProgress", "", NULL },
+    { "SetProcessAffinityMask", "hu", NULL },
+    { "DeviceIoControl", "hupupupO", NULL },
+    { "SetupDiGetClassDevsW", "pphu", NULL },
+    { "SetupDiGetClassDevsExW", "pphuhpp", NULL },
+    { "SetupDiDestroyDeviceInfoList", "h", NULL },
+    { "SetupDiEnumDeviceInfo", "hup", NULL },
+    { "SetupDiEnumDeviceInterfaces", "hppup", NULL },
+    { "SetupDiGetDeviceInterfaceDetailW", "hppupp", NULL },
+    { "SetupDiGetDeviceRegistryPropertyW", "hpuppup", NULL },
+    { "SetupDiOpenDevRegKey", "hpuuuu", NULL },
     { "ChangeDisplaySettingsA", "pu", NULL },
     { "ChangeDisplaySettingsW", "pu", NULL },
     { "ChangeDisplaySettingsExA", "pphup", NULL },
@@ -2353,6 +2351,8 @@ static void seh32_signals(void);
 #define V_ESI     116
 #define V_EDI     120
 #define V_EBP     124
+#define V_FRET    0x80      /* non-zero: load V_FVAL into st(0) on the way back */
+#define V_FVAL    0x88      /* (a double: what a C runtime function returns in st(0)) */
 #define V_JUMPCTX 0x800     /* a CONTEXT to go on from (seh32_jump) */
 #define G_CBLAND  48        /* (in the low page's own variables: LOW_CBLAND's far pointer) */
 #define TB_VARS 0x1000     /* in a thread's block: its TEB, then these variables */
@@ -2430,6 +2430,8 @@ static uint32_t cxxfh_thunk(void);
 
 static uint32_t native_of(const char *name)
 {
+    uint32_t c = crt32_native(name, 1);                /* the C runtime's variables and x87 helpers */
+    if (c) return c;
     if (!strcmp(name, "__CxxFrameHandler3") || !strcmp(name, "__CxxFrameHandler") || !strcmp(name, "__CxxFrameHandler2"))
         return cxxfh_thunk();
     static const struct { const char *name; int off; } t[] = {
@@ -2498,6 +2500,8 @@ const char *vk32_sig(const char *name);
 
 static const char *sig_of(const char *name)
 {
+    const char *c = crt32_sig(name);                   /* the C runtime's (crt32.c) first */
+    if (c) return c;
     if (name[0] == 'v' && name[1] == 'k') {
         const char *s = vk32_sig(name);
         if (s) return s;
@@ -2508,6 +2512,8 @@ static const char *sig_of(const char *name)
 
 static int done_here(const char *name)
 {
+    if (crt32_native(name, 0)) return 1;
+    if (crt32_sig(name)) return crt32_fn(NULL, name) != NULL;
     int i = sig_at(name);
     return (i >= 0 && sigs[i].fn) || native_of(name) || !strcmp(name, "_initterm") || !strcmp(name, "_EH_prolog") ||
            !strcmp(name, "_acmdln") || !strcmp(name, "_adjust_fdiv") || !strcmp(name, "_fmode") ||
@@ -2520,6 +2526,7 @@ static void *fn_of(const char *dll, const char *name)
     char base[64];
     w64_dll_base(dll, base, sizeof base);
     if (!strcmp(base, "vulkan-1")) return vk32_fn(name);
+    if (crt32_sig(name)) return crt32_fn(dll, name);
     int i = sig_at(name);
     if (i >= 0 && sigs[i].fn) return sigs[i].fn;
     return w64_export_fn(dll, name);
@@ -2529,8 +2536,53 @@ typedef uint64_t (__attribute__((ms_abi)) *fn12)(uint64_t, uint64_t, uint64_t, u
                                                    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                                                    uint64_t, uint64_t);     /* up to 14 arguments (CreateFont) */
 
+/* An ms_abi call with floating point among the arguments or as the result:
+ * each of the first four arguments goes in both its integer and its xmm
+ * register (the callee reads the one its type says, as for varargs), the
+ * rest on the stack as they are; xmm0 comes back in *x0.  System V. */
+uint64_t pe32_callms(void *fn, const uint64_t *a, uint64_t *x0);
+__asm__(".text\n"
+        ".globl pe32_callms\n"
+        ".type pe32_callms, @function\n"
+        "pe32_callms:\n\t"
+        "push %rbp\n\t"
+        "mov %rsp, %rbp\n\t"
+        "push %rbx\n\t"
+        "mov %rdx, %rbx\n\t"
+        "mov %rdi, %r11\n\t"
+        "mov %rsi, %r10\n\t"
+        "sub $120, %rsp\n\t"                /* 32 bytes of home space, ten arguments, 16-byte aligned */
+        "xor %eax, %eax\n"
+        "1:\n\t"
+        "mov 32(%r10,%rax,8), %rcx\n\t"
+        "mov %rcx, 32(%rsp,%rax,8)\n\t"
+        "inc %eax\n\t"
+        "cmp $10, %eax\n\t"
+        "jb 1b\n\t"
+        "mov (%r10), %rcx\n\t"
+        "mov 8(%r10), %rdx\n\t"
+        "mov 16(%r10), %r8\n\t"
+        "mov 24(%r10), %r9\n\t"
+        "movq %rcx, %xmm0\n\t"
+        "movq %rdx, %xmm1\n\t"
+        "movq %r8, %xmm2\n\t"
+        "movq %r9, %xmm3\n\t"
+        "call *%r11\n\t"
+        "movq %xmm0, (%rbx)\n\t"
+        "add $120, %rsp\n\t"
+        "pop %rbx\n\t"
+        "pop %rbp\n\t"
+        "ret\n\t"
+        ".size pe32_callms, .-pe32_callms\n");
+
+WINAPI int *crt__errno(void);
+
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars);
 static __thread uint8_t *cur_vars;   /* the calling thread's variables, for callbacks */
+static __thread uint16_t *cur_fcw;   /* the program's x87 control word, saved on the dispatcher's stack */
+static uint16_t fcw_none = 0x27f;    /* (outside any call: Windows' default, 53-bit precision) */
+
+uint16_t *pe32_fcw(void) { return cur_fcw ? cur_fcw : &fcw_none; }
 static uint32_t lazy_import(struct import32 *im);
 static int beside(const char *dll);
 
@@ -2563,6 +2615,8 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     uint8_t *outer_vars = cur_vars;
     uint32_t outer_cur = *(uint32_t *)(vars + V_CUR);
     cur_vars = vars;
+    uint16_t *outer_fcw = cur_fcw;
+    cur_fcw = (uint16_t *)(uintptr_t)(*(uint64_t *)(vars + V_STACK64) - 32);   /* the dispatcher saved it there */
     *(uint32_t *)(vars + V_CUR) = (uint32_t)esp32;      /* a callback's frame goes below this call's */
     w64_teb()->last_error = teb[0x34 / 4];   /* the program may set it itself (fs:[0x34]) */
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
@@ -2571,6 +2625,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     if (im->sig && im->sig[0] == 'L') {                /* a DLL beside the program: load it now, then into it */
         uint32_t to = lazy_import(im);
         cur_vars = outer_vars;
+        cur_fcw = outer_fcw;
         *(uint32_t *)(vars + V_CUR) = outer_cur;
         *(uint32_t *)(vars + V_ESP) = (uint32_t)esp32;         /* the call as it was made: its return address on top */
         *(uint32_t *)(vars + V_BACK) = to;
@@ -2585,23 +2640,46 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     struct { uint32_t len; uint32_t pad; uint64_t sd; uint32_t inherit; uint32_t pad2; } sa64[2];
     uint64_t out64[4] = { 0 };                          /* 'o': a HANDLE written back, 8 bytes in 64 bits, 4 in 32 */
     uint32_t *out32[4] = { 0 };
+    uint64_t pp64[4] = { 0 };                           /* 'P': a char ** read and moved */
+    uint32_t *pp32[4] = { 0 };
+    uint32_t files[2] = { 0 };                          /* 'S': the stand-ins, their flags after */
     struct { uint64_t internal, internal_high; uint32_t offset, offset_high; uint64_t event; } ov64;
     uint32_t *ov32 = NULL;                              /* 'O': the program's OVERLAPPED, 20 bytes in 32 bits */
-    int n = (int)strlen(im->sig), nsa = 0, nout = 0, slot = 0;
-    if (im->sig[0] == 'V') {                            /* varargs: the argument list itself */
+    const char *sig = im->sig;
+    char rk = 0;                                        /* '>': what the result is */
+    if (sig[0] == '>') {
+        rk = sig[1];
+        sig += 2;
+    }
+    int fp = rk == 'd' || rk == 'f';                    /* floating point in or out: pe32_callms */
+    int n = (int)strlen(sig), nsa = 0, nout = 0, npp = 0, nfiles = 0, slot = 0;
+    if (sig[0] == 'V') {                                /* varargs: the argument list itself */
         a[0] = (uint64_t)(uintptr_t)(st + 1);
         n = 0;
     }
-    int raw = im->sig[0] == 'R';                       /* vulkan32.c: the arguments' address, and their slots */
+    int raw = sig[0] == 'R';                           /* vulkan32.c: the arguments' address, and their slots */
     if (raw) {
         n = 0;
-        slot = atoi(im->sig + 1);
+        slot = atoi(sig + 1);
     }
     for (int k = 0; k < n && k < 14; k++) {
         uint32_t v = st[1 + slot++];
-        switch (im->sig[k]) {
+        switch (sig[k]) {
         case 'i': case 'h': a[k] = (uint64_t)(int64_t)(int32_t)v; break;
         case 'q': a[k] = v | (uint64_t)st[1 + slot++] << 32; break;   /* 64 bits by value: two slots */
+        case 'd': a[k] = v | (uint64_t)st[1 + slot++] << 32; fp = 1; break;   /* a double's bits */
+        case 'f': a[k] = v; fp = 1; break;                             /* a float's, in the low half */
+        case 'S':
+            a[k] = (uint64_t)(uintptr_t)crt32_file64(v);
+            if (nfiles < 2) files[nfiles++] = v;
+            break;
+        case 'P':
+            if (v && npp < 4) {
+                pp32[npp] = (uint32_t *)(uintptr_t)v;
+                pp64[npp] = *pp32[npp];
+                a[k] = (uint64_t)(uintptr_t)&pp64[npp++];
+            } else a[k] = v;
+            break;
         case 'm': a[k] = v == image32 ? 0 : v; break;      /* a module: the program's own is winrun's main one */
         case 's':                                           /* SECURITY_ATTRIBUTES: 12 bytes in 32 bits, 24 in 64 */
             if (v && nsa < 2) {
@@ -2647,9 +2725,47 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     if (w64_trace)
         fprintf(stderr, "[32] %s!%s(%x %x %x %x)\n", im->dll, im->name, n > 0 ? st[1] : 0, n > 1 ? st[2] : 0,
                 n > 2 ? st[3] : 0, n > 3 ? st[4] : 0);
-    uint64_t r = raw ? ((uint64_t (*)(const uint32_t *))im->fn)(st + 1) :
+    /* the C runtime's errno: the program's copy is the one that counts (it may set it itself) */
+    uint32_t *errno32 = im->cdecl ? crt32_errno_cell() : NULL;
+    if (errno32) *crt__errno() = (int)*errno32;
+    uint64_t xmm0 = 0, r = raw ? ((uint64_t (*)(const uint32_t *))im->fn)(st + 1) :
+        fp ? pe32_callms(im->fn, a, &xmm0) :
         ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    if (errno32) *errno32 = (uint32_t)*crt__errno();
     for (int k = 0; k < nout; k++) *out32[k] = (uint32_t)out64[k];
+    for (int k = 0; k < npp; k++) *pp32[k] = (uint32_t)pp64[k];
+    for (int k = 0; k < nfiles; k++) crt32_file_sync(files[k]);
+    switch (rk) {
+    case 'd': case 'f': {                               /* to st(0), by the dispatcher on the way back */
+        double d;
+        if (rk == 'f') {
+            float f;
+            memcpy(&f, &xmm0, 4);
+            d = f;
+        } else memcpy(&d, &xmm0, 8);
+        memcpy(vars + V_FVAL, &d, 8);
+        vars[V_FRET] = 1;
+        break;
+    }
+    case 'z': case 'w': case 'T':                       /* kept by the function: a copy below 4 GiB */
+        if (r >> 32) {
+            size_t len = rk == 'T' ? 36 : rk == 'z' ? strlen((const char *)(uintptr_t)r) + 1 :
+                         2 * (wlen((const WCHAR *)(uintptr_t)r) + 1);
+            r = crt32_low_copy(im->fn, (const void *)(uintptr_t)r, len);
+        }
+        break;
+    case 'Z': case 'W':                                 /* allocated by the function: to the 32-bit heap */
+        if (r >> 32) {
+            void *p = (void *)(uintptr_t)r;
+            size_t len = rk == 'Z' ? strlen(p) + 1 : 2 * (wlen(p) + 1);
+            void *c = h32_alloc(len, 0);
+            if (c) memcpy(c, p, len);
+            ((void (WINAPI *)(void *))w64_export_fn("ucrtbase", "free"))(p);   /* winrun's 64-bit free */
+            r = (uint32_t)(uintptr_t)c;
+        }
+        break;
+    case 'S': r = crt32_file32((void *)(uintptr_t)r); break;
+    }
     if (ov32) {
         ov32[0] = (uint32_t)ov64.internal;
         ov32[1] = (uint32_t)ov64.internal_high;
@@ -2670,6 +2786,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     }
     teb[0x34 / 4] = w64_teb()->last_error;
     cur_vars = outer_vars;
+    cur_fcw = outer_fcw;
     *(uint32_t *)(vars + V_CUR) = outer_cur;
     *(uint32_t *)(vars + V_EAX) = (uint32_t)r;
     *(uint32_t *)(vars + V_EDX) = (uint32_t)(r >> 32);   /* edx:eax for a 64-bit result; scratch otherwise */
@@ -2724,6 +2841,13 @@ static void build_low(uint16_t cs64, uint16_t cs32)
         0x41, 0x89, 0x7e, V_EDI, 0x41, 0x89, 0x6e, V_EBP,               /* mov [r14+edi],edi; [r14+ebp],ebp */
         0x49, 0x8b, 0x66, V_STACK64,                                    /* mov rsp,[r14+stack64] */
         0x57, 0x56,                                                     /* push rdi; push rsi */
+        /* the program's x87 control word at [stack64-32] (a 32-bit program
+         * may lower the precision, as Direct3D 9 does); winrun's own code
+         * runs with Linux's, 64-bit precision for long double */
+        0x48, 0x83, 0xec, 0x10,                                         /* sub rsp,16 */
+        0xd9, 0x3c, 0x24,                                               /* fnstcw [rsp] */
+        0x66, 0xc7, 0x44, 0x24, 0x02, 0x7f, 0x03,                       /* mov word [rsp+2],0x37f */
+        0xd9, 0x6c, 0x24, 0x02,                                         /* fldcw [rsp+2] */
     };
     memcpy(p, a1, sizeof a1); p += sizeof a1;
     p = emit_fs(p, V_TLS64);                                               /* winrun's FS */
@@ -2734,6 +2858,14 @@ static void build_low(uint16_t cs64, uint16_t cs32)
     memcpy(p, a2, sizeof a2); p += sizeof a2;
     p = emit_fs(p, V_TEB32);                                               /* the program's FS */
     static const uint8_t a3[] = {
+        /* the result in st(0) first, loaded at full precision (an emulator
+         * may round a load to the precision the control word says) */
+        0x41, 0x80, 0xbe, V_FRET, 0, 0, 0, 0,                           /* cmp byte [r14+fret],0 */
+        0x74, 0x0f,                                                     /* je past the next two */
+        0x41, 0xdd, 0x86, V_FVAL, 0, 0, 0,                              /* fld qword [r14+fval]: st(0) */
+        0x41, 0xc6, 0x86, V_FRET, 0, 0, 0, 0,                           /* mov byte [r14+fret],0 */
+        0xd9, 0x2c, 0x24,                                               /* fldcw [rsp]: the program's */
+        0x48, 0x83, 0xc4, 0x10,                                         /* add rsp,16 */
         0x5e, 0x5f,                                                     /* pop rsi; pop rdi */
         0x41, 0x8b, 0x46, V_EAX,                                        /* mov eax,[r14+eax] */
         0x41, 0x8b, 0x56, V_EDX,                                        /* mov edx,[r14+edx] */
@@ -2844,9 +2976,18 @@ static uint8_t *thread_block(uint8_t *stk, uint32_t ssize, void **mem)
  * FS the user data selector (a null one faults there), FS's base the
  * thread's TEB.  From the selector load on, winrun's own thread-local
  * storage is out of reach: no C code. */
+/* back in winrun's own code for good (a 32-bit thread has ended): Linux's x87 control word */
+static void reset_fcw(void)
+{
+    static const uint16_t cw64 = 0x37f;
+    __asm__ volatile("fldcw %0" : : "m"(cw64));
+}
+
 static _Noreturn void enter32(uint8_t *vars)
 {
     void *pv = vars;
+    static const uint16_t cw32 = 0x27f;                /* Windows' x87 default: 53-bit precision */
+    __asm__ volatile("fldcw %0" : : "m"(cw32));
     if (fsgsbase)
         __asm__ volatile(
             "mov %%rsp, %%rax\n\t"
@@ -2911,6 +3052,10 @@ static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
     *(uint64_t *)(vars + V_CBESP) = esp;
     uint32_t r;
     void *pv = vars;
+    /* the callback runs with the program's x87 control word, and what it
+     * sets stays the program's */
+    uint16_t *fcw = pe32_fcw(), cw64 = 0x37f;
+    __asm__ volatile("fldcw %0" : : "m"(*fcw));
     if (fsgsbase)
         __asm__ volatile(
             "sub $128, %%rsp\n\t"               /* past the red zone */
@@ -2955,6 +3100,7 @@ static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
             : "=a"(r), "+D"(pv)
             :
             : "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
+    __asm__ volatile("fnstcw %0\n\tfldcw %1" : "=m"(*fcw) : "m"(cw64));
     vars = pv;
     w64_teb()->last_error = teb[0x34 / 4];
     if (rec >= 0) ncb = rec;
@@ -3085,6 +3231,7 @@ static _Noreturn void seh32_jump(const uint8_t *ctx)
     *(uint64_t *)(vars + V_CBESP) = esp;
     uint32_t *teb = (uint32_t *)(vars - TB_VARS);
     teb[0x34 / 4] = w64_teb()->last_error;
+    __asm__ volatile("fldcw %0" : : "m"(*pe32_fcw()));  /* the program's x87 control word */
     void *pv = vars;
     if (fsgsbase)
         __asm__ volatile(
@@ -3402,6 +3549,150 @@ static uint32_t W crt_local_unwind4(uint64_t cookie, uint64_t frame, uint64_t le
 }
 
 static uint32_t W crt_XcptFilter(uint64_t code, uint64_t ep) { return 0; }  /* EXCEPTION_CONTINUE_SEARCH */
+
+/* ---- setjmp and longjmp (32-bit) ----
+ * Visual C++'s x86 jmp_buf (_JUMP_BUFFER): ebp, ebx, edi, esi, esp and
+ * eip at the call, the SEH frame fs:[0] then pointed to (Registration)
+ * and its try level, a cookie ("VC20") and the function longjmp calls to
+ * unwind that frame (the compiler hands it to _setjmp3, with data for it).
+ * setjmp runs here: the dispatcher kept the program's registers at its
+ * call.  longjmp unwinds the SEH frames above the saved one (their
+ * __finally blocks and C++ destructors run), then the saved frame itself
+ * down to the saved try level, and goes on after the setjmp call with eax
+ * the value (1 for 0). */
+#define JB_REG 6
+#define JB_LEVEL 7
+#define JB_COOKIE 8
+#define JB_UNWIND 9
+#define JB_DATA 10
+#define JB_MAGIC 0x56433230u            /* "VC20" */
+
+static void jb_save(uint32_t *jb, uint32_t esp32)
+{
+    jb[0] = *(uint32_t *)(cur_vars + V_EBP);
+    jb[1] = *(uint32_t *)(cur_vars + V_EBX);
+    jb[2] = *(uint32_t *)(cur_vars + V_EDI);
+    jb[3] = *(uint32_t *)(cur_vars + V_ESI);
+    jb[4] = esp32;                                       /* at the return address, as Visual C++'s own */
+    jb[5] = *u32(esp32);
+    jb[JB_REG] = ((uint32_t *)(cur_vars - TB_VARS))[0];
+    jb[JB_COOKIE] = jb[JB_UNWIND] = 0;
+}
+
+/* _setjmp(jmp_buf) */
+static uint32_t W crt_setjmp32(uint64_t args)
+{
+    uint32_t *jb = u32(u32(args)[0]);
+    if (!jb) return 0;
+    jb_save(jb, (uint32_t)args - 4);
+    jb[JB_LEVEL] = jb[JB_REG] == 0xffffffffu ? 0xffffffffu : u32(jb[JB_REG])[3];
+    return 0;
+}
+
+/* _setjmp3(jmp_buf, count, [unwind function, try level, data...]) */
+static uint32_t W crt_setjmp3_32(uint64_t args)
+{
+    const uint32_t *ap = u32(args);
+    uint32_t *jb = u32(ap[0]);
+    if (!jb) return 0;
+    jb_save(jb, (uint32_t)args - 4);
+    jb[JB_COOKIE] = JB_MAGIC;
+    int n = (int)ap[1];
+    if (jb[JB_REG] == 0xffffffffu) jb[JB_LEVEL] = 0xffffffffu;
+    else {
+        if (n > 0) jb[JB_UNWIND] = ap[2];
+        jb[JB_LEVEL] = n > 1 ? ap[3] : u32(jb[JB_REG])[3];
+        for (int i = 0; i < 6 && i < n - 2; i++) jb[JB_DATA + i] = ap[4 + i];
+    }
+    return 0;
+}
+
+static uint32_t W crt_longjmp32(uint64_t jb_, uint64_t val)
+{
+    uint32_t *jb = u32(jb_), *teb = (uint32_t *)(cur_vars - TB_VARS);
+    if (!jb) return 0;
+    if (jb[JB_REG]) {
+        if (teb[0] != jb[JB_REG]) unwind32(jb[JB_REG], NULL, NULL);
+        if (jb[JB_REG] != 0xffffffffu && frame_ok(jb[JB_REG])) {
+            if (jb[JB_COOKIE] == JB_MAGIC && jb[JB_UNWIND]) {
+                uint32_t arg = p32a(jb);
+                call32(jb[JB_UNWIND], &arg, 1);          /* __stdcall (the jmp_buf) */
+            } else
+                local_unwind32(u32(jb[JB_REG]), u32(jb[JB_REG])[2], 0, jb[JB_LEVEL]);
+        }
+    }
+    uint8_t *jc = cur_vars + V_JUMPCTX;
+    memset(jc, 0, CTX32_SIZE);
+    ctx32_set(jc, 0, 0x10007);
+    ctx32_set(jc, C32_EBP, jb[0]);
+    ctx32_set(jc, C32_EBX, jb[1]);
+    ctx32_set(jc, C32_EDI, jb[2]);
+    ctx32_set(jc, C32_ESI, jb[3]);
+    ctx32_set(jc, C32_ESP, jb[4] + 4);                  /* past setjmp's return address */
+    ctx32_set(jc, C32_EIP, jb[5]);
+    ctx32_set(jc, C32_EAX, (uint32_t)val ? (uint32_t)val : 1);
+    ctx32_set(jc, C32_EFL, 0x202);
+    seh32_jump(jc);
+}
+
+/* GetThreadContext: the calling thread's registers at the call (another
+ * thread's are not to be had: it would have to be stopped in 32-bit code) */
+WINAPI DWORD k32_GetThreadId(HANDLE h);
+WINAPI DWORD k32_GetCurrentThreadId(void);
+
+static uint32_t W k32_GetThreadContext32(uint64_t h, uint64_t ctx_)
+{
+    uint8_t *ctx = (uint8_t *)u32(ctx_);
+    if (!ctx) {
+        set_error(87);                                  /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    if ((int32_t)h != -2 && k32_GetThreadId(h32(h)) != k32_GetCurrentThreadId()) {
+        set_error(50);                                  /* ERROR_NOT_SUPPORTED */
+        return 0;
+    }
+    uint32_t flags = ctx32_get(ctx, 0);
+    uint8_t *now = ctx32_of_call(8);
+    memcpy(ctx + 4, now + 4, CTX32_SIZE - 4);
+    ctx32_set(ctx, 0, flags);
+    return 1;
+}
+
+static uint32_t W k32_SetThreadContext32(uint64_t h, uint64_t ctx)
+{
+    set_error(50);                                      /* ERROR_NOT_SUPPORTED */
+    return 0;
+}
+
+/* for crt32.c (pe32.h) */
+uint32_t pe32_call32(uint32_t fn, const uint32_t *args, int n) { return call32(fn, args, n); }
+
+uint32_t pe32_vars_reg(int which)
+{
+    static const int off[] = { V_EBX, V_ESI, V_EDI, V_EBP };
+    return cur_vars && which >= 0 && which < 4 ? *(uint32_t *)(cur_vars + off[which]) : 0;
+}
+
+/* A stub for winrun's function, as for an import (a new entry, or the one made before). */
+uint32_t pe32_import_stub(const char *dll, const char *name)
+{
+    pthread_mutex_lock(&imports_lock);
+    for (int k = 0; k < nimports; k++)
+        if (!strcmp(imports[k].dll, dll) && !strcmp(imports[k].name, name)) {
+            pthread_mutex_unlock(&imports_lock);
+            return stub(k);
+        }
+    void *fn = fn_of(dll, name);
+    if (!fn || !low || nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+        pthread_mutex_unlock(&imports_lock);
+        return 0;
+    }
+    imports[nimports] = (struct import32){ dll, name, fn, sig_of(name), is_cdecl(dll) };
+    uint32_t at = stub(nimports);
+    __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&imports_lock);
+    return at;
+}
 
 /* ---- C++ exceptions (32-bit) ----
  * Visual C++'s x86 way: _CxxThrowException raises 0xE06D7363 with the
@@ -3983,6 +4274,7 @@ static WINAPI DWORD thread32_main(void *p)
     *(uint64_t *)(vars + V_STACK32) = (uint64_t)(uintptr_t)top;
     cur_thread32 = t;
     if (!setjmp(t->back)) enter32(vars);
+    reset_fcw();
     /* back from ExitThread, in 64-bit mode with winrun's FS (the dispatcher's doing) */
     cur_thread32 = NULL;
     DWORD code = t->code;
@@ -4106,6 +4398,7 @@ static uint32_t run32_here(uint32_t fn, const uint32_t *args, int n, void *inst)
     int outer_ncb = ncb;
     cur_thread32 = &t;
     if (!setjmp(t.back)) enter32(vars);
+    reset_fcw();
     /* back from ExitThread (the trampoline's return, or the callback's own call) */
     cur_thread32 = outer;
     cur_vars = outer_vars;
@@ -5054,11 +5347,6 @@ static uint32_t W crt_nothing(void) { return 0; }
 static uint32_t W crt_p_fmode(void) { return (uint32_t)(uintptr_t)(native + NAT_FMODE); }
 static uint32_t W crt_p_commode(void) { return (uint32_t)(uintptr_t)(native + NAT_COMMODE); }
 
-static uint32_t W crt_controlfp(uint64_t v, uint64_t mask)
-{
-    return 0x0009001f;                                  /* the x87 defaults: all masked, 53-bit, nearest */
-}
-
 /* __getmainargs: argc and argv (and the environment) as 32-bit arrays */
 static int g_argc;
 static char **g_argv;
@@ -5167,113 +5455,6 @@ WINAPI long crt_ftell(struct crt_file *f);
 WINAPI int *crt__errno(void);
 struct crt_file *crt_stdstream(int i);
 
-/* ---- FILE ---- */
-
-#define NF32 64
-static uint8_t *iob32;                  /* NF32 stand-ins of 32 bytes: msvcrt's _iob, stdin first */
-static struct crt_file *files64[NF32];
-static pthread_mutex_t files32_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void files32_init(void)
-{
-    if (iob32) return;
-    iob32 = h32_alloc(NF32 * 32, 1);
-    for (int i = 0; i < 3; i++) files64[i] = crt_stdstream(i);
-}
-
-static struct crt_file *file64(uint64_t f)
-{
-    pthread_mutex_lock(&files32_lock);
-    files32_init();
-    struct crt_file *r = NULL;
-    uint32_t a = (uint32_t)f, base = p32a(iob32);
-    if (iob32 && a >= base && a < base + NF32 * 32 && !((a - base) % 32)) r = files64[(a - base) / 32];
-    pthread_mutex_unlock(&files32_lock);
-    return r;
-}
-
-static uint32_t file32(struct crt_file *f)
-{
-    if (!f) return 0;
-    pthread_mutex_lock(&files32_lock);
-    files32_init();
-    uint32_t r = 0;
-    for (int i = 3; i < NF32 && !r; i++) {
-        if (!files64[i]) {
-            files64[i] = f;
-            r = p32a(iob32 + 32 * i);
-        }
-    }
-    pthread_mutex_unlock(&files32_lock);
-    if (!r) crt_fclose(f);
-    return r;
-}
-
-static uint32_t W u32_acrt_iob_func(uint64_t i)
-{
-    pthread_mutex_lock(&files32_lock);
-    files32_init();
-    pthread_mutex_unlock(&files32_lock);
-    return i < 3 ? p32a(iob32 + 32 * i) : 0;
-}
-
-static uint32_t W u32_iob_func(void) { return u32_acrt_iob_func(0); }
-static uint32_t W u32_fopen(uint64_t path, uint64_t mode) { return file32(crt_fopen(u32p(path), u32p(mode))); }
-static uint32_t W u32_wfopen(uint64_t path, uint64_t mode)
-{
-    return file32(crt__wfopen((const WCHAR *)u32p(path), (const WCHAR *)u32p(mode)));
-}
-
-static uint32_t W u32_fclose(uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    if (!c) return (uint32_t)-1;
-    pthread_mutex_lock(&files32_lock);
-    files64[((uint32_t)f - p32a(iob32)) / 32] = NULL;
-    pthread_mutex_unlock(&files32_lock);
-    return (uint32_t)crt_fclose(c);
-}
-
-static uint32_t W u32_fflush(uint64_t f) { return (uint32_t)crt_fflush((uint32_t)f ? file64(f) : NULL); }
-static uint32_t W u32_fwrite(uint64_t p, uint64_t s, uint64_t n, uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    return c ? (uint32_t)crt_fwrite(u32p(p), (uint32_t)s, (uint32_t)n, c) : 0;
-}
-static uint32_t W u32_fread(uint64_t p, uint64_t s, uint64_t n, uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    return c ? (uint32_t)crt_fread(u32p(p), (uint32_t)s, (uint32_t)n, c) : 0;
-}
-static uint32_t W u32_fputs(uint64_t s, uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    return c ? (uint32_t)crt_fputs(u32p(s), c) : (uint32_t)-1;
-}
-static uint32_t W u32_fgets(uint64_t buf, uint64_t n, uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    return c && crt_fgets(u32p(buf), (int)n, c) ? (uint32_t)buf : 0;
-}
-static uint32_t W u32_fputc(uint64_t ch, uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    return c ? (uint32_t)crt_fputc((int)ch, c) : (uint32_t)-1;
-}
-static uint32_t W u32_fgetc(uint64_t f)
-{
-    struct crt_file *c = file64(f);
-    return c ? (uint32_t)crt_fgetc(c) : (uint32_t)-1;
-}
-static uint32_t W u32_feof(uint64_t f) { struct crt_file *c = file64(f); return c ? (uint32_t)crt_feof(c) : 1; }
-static uint32_t W u32_ferror(uint64_t f) { struct crt_file *c = file64(f); return c ? (uint32_t)crt_ferror(c) : 1; }
-static uint32_t W u32_fseek(uint64_t f, uint64_t off, uint64_t wh)
-{
-    struct crt_file *c = file64(f);
-    return c ? (uint32_t)crt_fseek(c, (long)(int32_t)off, (int)wh) : (uint32_t)-1;
-}
-static uint32_t W u32_ftell(uint64_t f) { struct crt_file *c = file64(f); return c ? (uint32_t)crt_ftell(c) : (uint32_t)-1; }
-
 /* ---- printf: the 32-bit arguments, widened ---- */
 
 /* The arguments `fmt` reads from the 32-bit va_list ap, as winrun's
@@ -5334,14 +5515,14 @@ static void widen32(const void *fmt, int wide, const uint32_t *ap, uint64_t *out
 
 static uint32_t W u32_common_vfprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va)
 {
-    struct crt_file *c = file64(f);
+    struct crt_file *c = crt32_file64((uint32_t)f);
     if (!c) return (uint32_t)-1;
     WIDEN(fmt, 0, va);
     return (uint32_t)crt___stdio_common_vfprintf(opts, c, u32p(fmt), NULL, (char *)wa);
 }
 static uint32_t W u32_common_vfwprintf(uint64_t opts, uint64_t f, uint64_t fmt, uint64_t loc, uint64_t va)
 {
-    struct crt_file *c = file64(f);
+    struct crt_file *c = crt32_file64((uint32_t)f);
     if (!c) return (uint32_t)-1;
     WIDEN(fmt, 1, va);
     return (uint32_t)crt___stdio_common_vfwprintf(opts, c, (const WCHAR *)u32p(fmt), NULL, (char *)wa);
@@ -5396,7 +5577,7 @@ static uint32_t W u32_wprintf(uint64_t args)
 static uint32_t W u32_fprintf(uint64_t args)
 {
     const uint32_t *a = (const uint32_t *)u32p(args);
-    struct crt_file *c = file64(a[0]);
+    struct crt_file *c = crt32_file64((uint32_t)a[0]);
     if (!c) return (uint32_t)-1;
     WIDEN(a[1], 0, args + 8);
     return (uint32_t)crt_vfprintf(c, u32p(a[1]), (char *)wa);
@@ -5404,7 +5585,7 @@ static uint32_t W u32_fprintf(uint64_t args)
 static uint32_t W u32_fwprintf(uint64_t args)
 {
     const uint32_t *a = (const uint32_t *)u32p(args);
-    struct crt_file *c = file64(a[0]);
+    struct crt_file *c = crt32_file64((uint32_t)a[0]);
     if (!c) return (uint32_t)-1;
     WIDEN(a[1], 1, args + 8);
     return (uint32_t)crt_vfwprintf(c, (const WCHAR *)u32p(a[1]), (char *)wa);
@@ -5435,7 +5616,7 @@ static uint32_t W u32_swprintf(uint64_t args)          /* swprintf(buf, n, fmt, 
 }
 static uint32_t W u32_vfprintf(uint64_t f, uint64_t fmt, uint64_t va)
 {
-    struct crt_file *c = file64(f);
+    struct crt_file *c = crt32_file64((uint32_t)f);
     if (!c) return (uint32_t)-1;
     WIDEN(fmt, 0, va);
     return (uint32_t)crt_vfprintf(c, u32p(fmt), (char *)wa);
@@ -5614,20 +5795,6 @@ static uint32_t W u32_exit(uint64_t code)
     k32_ExitProcess((UINT)code);
 }
 
-static uint32_t W u32_errno(void)
-{
-    static __thread uint32_t *cell;
-    if (!cell) cell = h32_alloc(16, 1);
-    if (!cell) return 0;
-    *cell = (uint32_t)*crt__errno();
-    return p32a(cell);
-}
-
-static uint32_t W u32_controlfp_s(uint64_t cur, uint64_t v, uint64_t mask)
-{
-    if ((uint32_t)cur) *(uint32_t *)u32p(cur) = 0x0009001f;
-    return 0;
-}
 
 static uint32_t W u32_seh_filter_exe(uint64_t code, uint64_t ep) { return 0; }    /* EXCEPTION_CONTINUE_SEARCH */
 static uint32_t W u32_zero(void) { return 0; }
@@ -9372,4 +9539,13 @@ static uint32_t link32_create(uint64_t iid, uint64_t out)
         h32_free(o);
     }
     return r;
+}
+
+/* for crt32.c (pe32.h): the startup cells (argc, argv, wargv, environ,
+ * wenviron) and printf's widening of a 32-bit va_list */
+uint32_t *pe32_arg_cell(int which) { return arg_cell(which); }
+
+void pe32_widen(const void *fmt, int wide, const uint32_t *ap, uint64_t *out, int max)
+{
+    widen32(fmt, wide, ap, out, max);
 }

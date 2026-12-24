@@ -544,7 +544,8 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 - **넘기는 법**: 함수마다 인자 하나에 글자 하나인 서명이 있습니다: `u`·`i`(32비트
   값), `p`(포인터), `h`(핸들, 부호 확장), `m`(모듈), `s`(SECURITY_ATTRIBUTES),
   `o`(포인터 크기 값을 써 주는 출력), `O`(OVERLAPPED), `q`(LARGE_INTEGER처럼 스택
-  두 칸을 쓰는 64비트 값). 64비트 결과는 edx:eax로 돌아갑니다. 포인터나 핸들이 든
+  두 칸을 쓰는 64비트 값), 그리고 C 런타임의 `d`·`f`(실수), `S`(FILE), `P`(읽고 옮기는
+  `char **`). 64비트 결과는 edx:eax로, 실수 결과는 x87의 st(0)로 돌아갑니다(아래 "C 런타임"). 포인터나 핸들이 든
   구조체는 함수마다 32비트 배치로 바꿉니다: 프로세스·모듈 목록(Toolhelp),
   `MEMORY_BASIC_INFORMATION`, 프로세서·메모리 정보, 절대형 보안 기술자, `fd_set`,
   `hostent`, `addrinfo`, `WSADATA`, 아이콘 정보 등. 돌려주는 메모리(`FormatMessage`,
@@ -603,9 +604,55 @@ vcruntime140.dll에서 가져옵니다. 프로그램에 링크된 시작 코드�
 `_iob`)이고 `fopen`, `fwrite`, `fgets`, `fclose` 등이 그것을 받습니다. `t32ucrt.c`(18가지)가
 시험합니다.
 
-아직 없는 것: 실수를 돌려주는 C 런타임 함수(`strtod`, `sqrt` 같은 것은 32비트에서 x87의
-st(0)로 돌려줘야 함), 32비트 완료 포트(겹친 입출력의 `OVERLAPPED`가 호출 동안만
-옮겨짐), 32비트 프로그램의 겹친 소켓 입출력.
+**C 런타임** (`user/w64/crt32.c`): msvcrt와 UCRT의 함수 약 1,000개가 32비트에서 됩니다. 대부분은
+값과 포인터만 받고 돌려주는 함수라 서명대로 winrun의 64비트 함수로 넘어가고, 32비트에서
+다른 것만 따로 했습니다.
+
+- **실수**: `double` 인자는 스택 두 칸이고 64비트 쪽에서는 xmm 레지스터로 가야 하며(`d`,
+  `float`는 `f`), 결과는 x87의 st(0)로 돌아가야 합니다. 서명 앞의 `>d`·`>f`가 그 표시이고,
+  넘기는 곳이 돌아가는 길에 값을 st(0)에 올립니다(`sqrt`, `pow`, `floor`, `fmaxf`, `strtod`,
+  `atof`, `frexp`, `ldexp` 등 약 160개). Visual C++ 2010까지 쓰던, 인자를 x87 스택으로
+  받는 `_CIpow`·`_CIsqrt`·`_CIsin` 같은 도우미와 `_ftol`·`_ftol2`는 winrun이 만든 작은
+  32비트 코드입니다.
+- **x87 제어 워드**: Direct3D 9는 x87의 정밀도를 24비트로 낮춥니다(윈도우에서처럼). 넘기는
+  곳은 32비트 프로그램의 제어 워드를 64비트 스택에 맡겨 두고 winrun의 코드는 리눅스의 것으로
+  돌린 뒤 되돌려 놓습니다. 그래서 winrun의 printf와 수학 함수는 늘 정확하고, `_controlfp`,
+  `_control87`, `__control87_2`, `_statusfp`, `_clearfp`, `_fpreset`, `fesetround` 등은
+  맡겨 둔 프로그램의 제어 워드와 SSE의 MXCSR를 윈도우의 방식으로 읽고 씁니다. 32비트
+  프로그램은 윈도우의 기본값(53비트 정밀도)으로 시작하고, 콜백도 프로그램의 제어 워드로
+  돕니다.
+- **C 런타임이 간직하는 것**: `strerror`의 버퍼, `setlocale`의 이름, `localeconv`의 구조체,
+  `localtime`·`gmtime`의 `struct tm`, `asctime`·`ctime`의 글자는 64비트 쪽에서는 4GiB 위에
+  있습니다. 프로그램은 4GiB 아래의 사본을 받는데(`>z`·`>w`·`>T`), 사본은 스레드와 함수마다
+  하나이고 다음 호출이 덮어씁니다. C 런타임의 버퍼와 같은 수명입니다. `_getcwd(NULL)`,
+  `_fullpath`, `_tempnam`, `_dupenv_s`처럼 만들어 주는 글자는 32비트 힙으로 옮겨서 프로그램이
+  `free`할 수 있습니다(`>Z`·`>W`).
+- **FILE**: msvcrt의 배치(32바이트: `_ptr`, `_cnt`, `_base`, `_flag`, `_file`...)로 4GiB 아래에
+  512개를 두고, 각각을 winrun의 FILE에 짝짓습니다(`S`). `_iob`, `__iob_func`,
+  `__acrt_iob_func`는 stdin, stdout, stderr부터입니다. 호출마다 `_file`과 `_flag`의 파일 끝·
+  오류 비트를 맞춰 두고 `_cnt`는 0이라서, 옛 msvcrt 헤더의 매크로(`getc`, `putc`, `feof`,
+  `ferror`, `_fileno`)도 `_filbuf`·`_flsbuf`를 거쳐 맞게 돕니다.
+- **time_t**: msvcrt의 `time`, `localtime`, `mktime`, `difftime`, `_stat`, `_findfirst` 같은
+  이름은 32비트 `time_t`의 것(`_time32`, `_localtime32`, `_stat32`...)입니다.
+- **errno**: 프로그램이 `_errno()`로 받는 칸은 4GiB 아래의 스레드별 칸이고, C 런타임을
+  부를 때마다 winrun의 errno와 맞춥니다(프로그램이 `errno = 0`을 써도 그대로).
+- **setjmp/longjmp**: `_setjmp3`, `_setjmp`, `longjmp`는 Visual C++의 x86 `jmp_buf`를 씁니다.
+  `longjmp`는 그 사이의 SEH 프레임을 되감고(`__finally`와 소멸자가 돎), `setjmp` 때의
+  프레임을 그 try 단계까지 되감은 뒤(컴파일러가 준 되감기 함수가 있으면 그것으로) `setjmp`
+  다음으로 갑니다. 콜백(예: `qsort`의 비교 함수) 밖으로 뛰어도 됩니다.
+- **콜백과 그 밖에**: `bsearch`, `qsort_s`, `_lfind`, `signal`과 `raise`, `__dllonexit`는
+  프로그램의 함수를 32비트로 부릅니다. `scanf` 계열은 인자(포인터)를 8바이트로 넓히고,
+  `_aligned_malloc`과 `_recalloc`은 32비트 힙에서 합니다. `_pctype`, `__mb_cur_max`,
+  `_timezone`, `_tzname`, `_environ`, `_HUGE` 같은 변수도 4GiB 아래에 있습니다.
+
+`t32clib.c`(35가지)가 실수 결과를 비트 하나까지(`sqrt(2)`, `atan2(1, 1)`, UCRT의 `fmaxf`,
+`_CIpow`, `_ftol`), `_controlfp(_PC_24)`이 winrun 호출을 건너 유지되는지와 그동안 winrun의
+printf가 정확한지, 간직하는 글자와 구조체, FILE과 옛 `getc` 매크로, `fscanf`·`sscanf`, errno,
+네 프레임 아래·SEH 프레임 안·`qsort` 비교 함수 안에서의 `longjmp`를 시험합니다.
+
+아직 없는 것: `_create_locale`과 `_l` 함수의 로캘 인자(4GiB 위의 객체), `_spawn`·`_exec`
+계열(32비트 포인터 배열), `at_quick_exit`, msvcp(C++ 표준 라이브러리), 32비트 완료 포트(겹친
+입출력의 `OVERLAPPED`가 호출 동안만 옮겨짐), 32비트 프로그램의 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
 

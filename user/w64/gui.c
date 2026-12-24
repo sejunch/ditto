@@ -1322,6 +1322,15 @@ WINAPI BOOL user32_IsWindow(HANDLE hwnd)
     return r;
 }
 
+WINAPI BOOL user32_IsWindowUnicode(HANDLE hwnd)
+{
+    gui_lock();
+    wnd *w = W(hwnd);
+    BOOL r = w && w->unicode;
+    gui_unlock();
+    return r;
+}
+
 WINAPI BOOL user32_IsWindowVisible(HANDLE hwnd)
 {
     gui_lock();
@@ -5251,6 +5260,29 @@ WINAPI BOOL user32_EnumDisplayDevicesW(const WCHAR *dev, DWORD i, DISPLAY_DEVICE
         d->flags = 0x1 | 0x2;       /* DISPLAY_DEVICE_ACTIVE | ATTACHED */
         wput(d->id, "MONITOR\\DIT0001", 128);
     }
+    return TRUE;
+}
+
+/* the same in ANSI: DISPLAY_DEVICEA (its strings are chars) */
+WINAPI BOOL user32_EnumDisplayDevicesA(const char *dev, DWORD i, uint8_t *d, DWORD flags)
+{
+    enum { A_SIZE = 4 + 32 + 128 + 4 + 128 + 128 };
+    if (!d || *(DWORD *)d < A_SIZE) return FALSE;
+    WCHAR wdev[64];
+    if (dev) {
+        int k = 0;
+        for (; dev[k] && k < 63; k++) wdev[k] = (unsigned char)dev[k];
+        wdev[k] = 0;
+    }
+    DISPLAY_DEVICEW w;
+    w.cb = sizeof w;
+    if (!user32_EnumDisplayDevicesW(dev ? wdev : NULL, i, &w, flags)) return FALSE;
+    memset(d + 4, 0, A_SIZE - 4);
+    for (int k = 0; k < 32 && w.name[k]; k++) d[4 + k] = (uint8_t)w.name[k];
+    for (int k = 0; k < 128 && w.string[k]; k++) d[36 + k] = (uint8_t)w.string[k];
+    memcpy(d + 164, &w.flags, 4);
+    for (int k = 0; k < 128 && w.id[k]; k++) d[168 + k] = (uint8_t)w.id[k];
+    for (int k = 0; k < 128 && w.key[k]; k++) d[296 + k] = (uint8_t)w.key[k];
     return TRUE;
 }
 

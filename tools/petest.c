@@ -391,6 +391,12 @@ static bool build_pe32(const char *tmp, const char *root)
     ok = ok && sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32ucrt.c' -o '%s/t32ucrt.o'", d32, b32) &&
          sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32ucrt.exe' "
                "'%s/t32ucrt.o'%s", root, b32, libs);
+    /* the C runtime where 32 bits differ: msvcrt, and the UCRT's math DLL */
+    ok = ok && sh_ok("llvm-dlltool -m i386 -d '%s/clib.def' -l '%s/clib.lib'", d32, b32) &&
+         sh_ok("llvm-dlltool -m i386 -d '%s/ucrt/math.def' -l '%s/u_math.lib'", d32, b32) &&
+         sh_ok("clang --target=i686-pc-windows-msvc -O1 -fno-builtin -c '%s/t32clib.c' -o '%s/t32clib.o'", d32, b32) &&
+         sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32clib.exe' "
+               "'%s/t32clib.o' '%s/k32.lib' '%s/clib.lib' '%s/u_math.lib'", root, b32, b32, b32, b32);
     free(d32), free(b32);
     return ok;
 }
@@ -501,6 +507,11 @@ static void check_pe32(void)
          "32-bit C++ exceptions in a program loaded away from its base"},
         {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",
          "32-bit callbacks: APCs between threads, timer and ReadFileEx routines, thread pool work, timers, waits"},
+        {"cd /tmp && winrun /mnt/t32clib.exe; cd /", "t32clib: 35 passed, 0 failed",
+         "32-bit C runtime: x87 results and control word, kept strings and structures, FILE, scanf, errno, "
+         "setjmp and longjmp"},
+        {"cd /tmp && WINRUN_PE32_MOVE=1 winrun /mnt/t32clib.exe; cd /", "t32clib: 35 passed, 0 failed",
+         "32-bit C runtime in a program loaded away from its base"},
     };
     for (size_t i = 0; i < sizeof runs3 / sizeof *runs3; i++) {
         out = run(runs3[i].cmd, 300, &st);
