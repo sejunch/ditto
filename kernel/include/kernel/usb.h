@@ -116,6 +116,8 @@ int usb_interrupt_start(struct usb_dev *d, uint8_t ep_addr, uint16_t len, usb_in
 bool usb_hid_probe(struct usb_dev *d, const struct usb_iface *intf);
 bool usb_storage_probe(struct usb_dev *d, const struct usb_iface *intf);
 void usb_hid_gone(struct usb_dev *d);
+bool usb_pad_probe(struct usb_dev *d, const struct usb_iface *intf);
+void usb_pad_gone(struct usb_dev *d);
 void usb_storage_gone(struct usb_dev *d);
 
 void xhci_init(void);

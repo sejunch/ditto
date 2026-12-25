@@ -388,6 +388,7 @@ static void start_thread(void)
 
 bool usb_hid_probe(struct usb_dev *d, const struct usb_iface *intf)
 {
+    if (usb_pad_probe(d, intf)) return true;                /* joysticks and pads (usb_pad.c) */
     const struct usb_interface_desc *id = intf->desc;
     if (id->bInterfaceClass != 3) return false;
     const struct usb_endpoint_desc *ep = find_in_ep(intf, 3);
@@ -462,6 +463,7 @@ bool usb_hid_probe(struct usb_dev *d, const struct usb_iface *intf)
 
 void usb_hid_gone(struct usb_dev *d)
 {
+    usb_pad_gone(d);
     uint64_t fl = spin_lock_irqsave(&hid_lock);
     for (int i = 0; i < MAX_KBDS; i++)
         if (kbds[i] && kbds[i]->d == d) {

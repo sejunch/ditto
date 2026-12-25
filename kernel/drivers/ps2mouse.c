@@ -24,6 +24,7 @@
 #include <kernel/deck.h>
 #include <kernel/errno.h>
 #include <kernel/fbcon.h>
+#include <kernel/input.h>
 #include <kernel/irq.h>
 #include <kernel/multiboot.h>
 #include <kernel/printk.h>
@@ -40,7 +41,7 @@
 #define ST_IN_FULL   0x02
 #define ST_AUX       0x20
 
-#define INPUT_MAJOR 13
+
 #define MICE_MINOR  63
 
 static bool wait_write(void)
@@ -328,7 +329,7 @@ static uint32_t mice_poll(struct file *f, struct poll_table *pt)
     return POLLOUT | (r ? POLLIN | POLLRDNORM : 0);
 }
 
-static const struct file_ops mice_fops = {
+const struct file_ops mice_fops = {
     .open = mice_open,
     .release = mice_release,
     .read = mice_read,
@@ -342,8 +343,7 @@ void mice_register(void)
     static bool done;
     if (done) return;
     done = true;
-    chrdev_register(INPUT_MAJOR, "input", &mice_fops);
-    vfs_mkdir_at(vfs_root(), "/dev/input", 0755);
+    input_core_init();                          /* major 13, and /dev/input (input.c) */
     devfs_add("input/mice", S_IFCHR | 0660, MKDEV(INPUT_MAJOR, MICE_MINOR));
     devfs_set_owner("input/mice", 0660, GID_INPUT);
 }

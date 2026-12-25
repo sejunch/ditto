@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -76,7 +76,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := vktest screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
-TEST_NAMES := fusetest boottest pamtest updatetest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
+TEST_NAMES := gameiotest fusetest boottest pamtest updatetest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -1011,6 +1011,14 @@ check-boot: kernel $(DITTO_CPIO) $(TOOLS_DIR)/boottest
 # /test/sound, and measure the tones it played.  See tools/soundtest.c.
 check-sound: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/soundtest
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 $(TOOLS_DIR)/soundtest $(BUILD)/ditto.bin \
+	    $(BUILD)/test-initramfs.cpio
+
+# Game controllers: two USB pads (HID and Xbox 360) that the host plays
+# through QEMU's usb-redir (tools/gameiotest.c), read by /test/gamepad
+# through evdev and joydev, and by Windows programs through XInput and
+# DirectInput.
+check-gameio: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/gameiotest
+	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 $(TOOLS_DIR)/gameiotest $(BUILD)/ditto.bin \
 	    $(BUILD)/test-initramfs.cpio
 
 # Type on the screen console through the QEMU monitor and read the screen
