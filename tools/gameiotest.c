@@ -1,7 +1,7 @@
 /*
  * gameiotest: game controllers on Ditto, played from outside.
  *
- *   gameiotest KERNEL TEST_INITRD   (QEMU and QEMU_FLAGS from the environment)
+ *   gameiotest KERNEL TEST_INITRD [IMAGE]   (QEMU and QEMU_FLAGS from the environment)
  *
  * QEMU gets an xHCI controller with two USB devices that are this
  * program: usb-redir passes everything a device would see (its control
@@ -15,6 +15,12 @@
  * programs padcheck.exe and padcheck32.exe (user/w64/test/padcheck.c),
  * which check XInput and DirectInput.  Each says "pad: 단계 N" when it is
  * ready for the pads' state N, and this program sets it.
+ *
+ * With IMAGE (the full image) it boots again, with the window system,
+ * and runs kbcheck.exe and kbcheck32.exe (user/w64/test/kbcheck.c) in a
+ * window: DirectInput's keyboard and exclusive mouse, raw input and the
+ * pointer kept, hidden and moved.  When they say "kb: 단계 N" this program
+ * presses keys and moves the mouse through QEMU's monitor.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -383,11 +389,112 @@ static int listen_on(const char *path)
     return fd;
 }
 
+
+/* ---- the keyboard and the mouse, for a Windows program in a window ---- */
+
+static int hmp_fd = -1;
+
+static void hmp(const char *cmd)
+{
+    char line[128];
+    int n = snprintf(line, sizeof line, "%s\n", cmd);
+    if (hmp_fd >= 0 && write(hmp_fd, line, (size_t)n) < 0) {}
+    char junk[4096];
+    while (hmp_fd >= 0) {                                    /* what it answers, so it never fills up */
+        struct pollfd pf = { hmp_fd, POLLIN, 0 };
+        if (poll(&pf, 1, 50) <= 0 || read(hmp_fd, junk, sizeof junk) <= 0) break;
+    }
+}
+
+static void kb_phase(int n)
+{
+    switch (n) {
+    case 1:
+        hmp("sendkey a");
+        sleep_s(0.3);
+        hmp("mouse_move 40 30");
+        break;
+    case 2:
+        hmp("mouse_button 1");
+        sleep_s(0.2);
+        hmp("mouse_button 0");
+        break;
+    case 3:
+        hmp("mouse_move 150 150");
+        break;
+    case 4:
+        hmp("mouse_move 8 8");
+        break;
+    }
+}
+
+/* kbcheck.exe and kbcheck32.exe under dwin, typed at and moved through the monitor */
+static void keyboard_and_mouse(const char *kernel, const char *image, const char *tmp)
+{
+    char *sock = xasprintf("%s/hmp.sock", tmp);
+    struct argv x = {0};
+    argv_add(&x, "-chardev"), argv_addf(&x, "socket,id=hmp,path=%s,server=on,wait=off", sock);
+    argv_add(&x, "-mon"), argv_add(&x, "chardev=hmp,mode=readline");
+    struct ditto_opts o = {.kernel = kernel, .initrd = image, .mem = "1024M", .extra = (const char *const *)argv_get(&x)};
+    struct vm vm;
+    printf("gameiotest: 창 안의 윈도우 프로그램, 키보드와 마우스 (QEMU 모니터로)\n");
+    if (!ditto_boot(&vm, &o)) {
+        check("Ditto boots with its window system", false, NULL);
+        return;
+    }
+    hmp_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", sock);
+    if (connect(hmp_fd, (struct sockaddr *)&a, sizeof a)) die("%s: no monitor", sock);
+    hmp("info status");
+    static const char *const lines[] = {
+        "#!/bin/sh",
+        "for p in kbcheck kbcheck32; do [ -e /bin/$p.exe ] && { winrun /bin/$p.exe > /dev/ttyS0 2>&1; echo \"kb-exit $p $?\" > /dev/ttyS0; }; done",
+        "echo kb-done > /dev/ttyS0",
+    };
+    for (size_t i = 0; i < sizeof lines / sizeof *lines; i++) {
+        char *c = xasprintf("echo '%s' >> /tmp/k.sh", lines[i]);
+        free(ditto_run(&vm, c, 30, NULL));
+        free(c);
+    }
+    free(ditto_run(&vm, "chmod +x /tmp/k.sh", 30, NULL));
+    free(ditto_run(&vm, "DWIN_USER=root dwin -e /tmp/k.sh > /dev/ttyS0 2>&1 & true", 30, NULL));
+    struct vm_match m;
+    size_t from = vm.pos;
+    int phases = 0;
+    while (vm_wait_re(&vm, "kb: 단계 ([0-9]+)|kb-exit ([a-z0-9]+) ([0-9]+)|kb-done", 180, &m)) {
+        char *ph = vm_group(&vm, &m, 1), *prog = vm_group(&vm, &m, 2), *st = vm_group(&vm, &m, 3);
+        if (*ph) {
+            sleep_s(0.3);
+            kb_phase(atoi(ph));
+            phases++;
+        } else if (*prog) {
+            char *nm = xasprintf("%s.exe: DirectInput's keyboard and mouse, raw input, the pointer (%d states)", prog, phases);
+            check(nm, atoi(st) == 0, NULL);
+            phases = 0;
+        } else {
+            free(ph), free(prog), free(st);
+            break;
+        }
+        free(ph), free(prog), free(st);
+    }
+    char *out = xstrndup((const char *)vm.seen.data + from, vm.seen.len - from);
+    for (char *line = out, *next; line && *line; line = next) {
+        next = strpbrk(line, "\r\n");
+        if (next)
+            while (*next == '\r' || *next == '\n') *next++ = 0;
+        if (starts_with(line, "통과") || starts_with(line, "실패") || starts_with(line, "kbcheck")) printf("    %s\n", line);
+    }
+    close(hmp_fd);
+    hmp_fd = -1;
+    vm_close(&vm);
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "gameiotest";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 3) die("usage: gameiotest KERNEL TEST_INITRD");
+    if (argc < 3) die("usage: gameiotest KERNEL TEST_INITRD [IMAGE]");
     char *tmp = make_temp_dir("gameiotest-");
     struct argv a = {0};
     argv_add(&a, env_or("QEMU", "qemu-system-x86_64"));
@@ -450,6 +557,7 @@ int main(int argc, char **argv)
           re_find("게임 컨트롤러 준비됨 \\(Ditto Xbox Pad, 축 8개, 버튼 11개, event[0-9]+, js\\)", log, NULL, 0), NULL);
     char *nm = xasprintf("/test/gamepad passed (%d states asked for)", phases);
     check(nm, done && has(summary, " 0개 실패") && !has(log, "  FAIL"), summary);
+    if (argc > 3) keyboard_and_mouse(argv[1], argv[3], tmp);
     for (int i = 0; i < 2; i++) {
         pads[i].stop = 1;
         if (pads[i].fd > 0) shutdown(pads[i].fd, SHUT_RDWR);

@@ -432,11 +432,13 @@ PE_DLLTOOL ?= llvm-dlltool
 HAVE_PE    := $(and $(shell command -v $(PE_CC)),$(shell command -v $(PE_LINK)),$(shell command -v $(PE_DLLTOOL)))
 ifneq ($(HAVE_PE),)
 IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe $(BUILD)/pe/wavecheck.exe \
-	      $(BUILD)/pe/gamesnd.exe $(BUILD)/pe/pe32/gamesnd32.exe $(BUILD)/pe/padcheck.exe $(BUILD)/pe/pe32/padcheck32.exe
+	      $(BUILD)/pe/gamesnd.exe $(BUILD)/pe/pe32/gamesnd32.exe $(BUILD)/pe/padcheck.exe $(BUILD)/pe/pe32/padcheck32.exe \
+	      $(BUILD)/pe/kbcheck.exe $(BUILD)/pe/pe32/kbcheck32.exe
 WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe bin/dcave_gl.exe=$(BUILD)/pe/dcave_gl.exe \
 	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe bin/wavecheck.exe=$(BUILD)/pe/wavecheck.exe \
 	      bin/gamesnd.exe=$(BUILD)/pe/gamesnd.exe bin/gamesnd32.exe=$(BUILD)/pe/pe32/gamesnd32.exe \
-	      bin/padcheck.exe=$(BUILD)/pe/padcheck.exe bin/padcheck32.exe=$(BUILD)/pe/pe32/padcheck32.exe
+	      bin/padcheck.exe=$(BUILD)/pe/padcheck.exe bin/padcheck32.exe=$(BUILD)/pe/pe32/padcheck32.exe \
+	      bin/kbcheck.exe=$(BUILD)/pe/kbcheck.exe bin/kbcheck32.exe=$(BUILD)/pe/pe32/kbcheck32.exe
 endif
 
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
@@ -1017,10 +1019,11 @@ check-sound: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/soundtest
 # Game controllers: two USB pads (HID and Xbox 360) that the host plays
 # through QEMU's usb-redir (tools/gameiotest.c), read by /test/gamepad
 # through evdev and joydev, and by Windows programs through XInput and
-# DirectInput.
-check-gameio: kernel $(BUILD)/test-initramfs.cpio $(TOOLS_DIR)/gameiotest
+# DirectInput; then Windows programs in a window read the keyboard and the
+# mouse (DirectInput, raw input, the pointer) typed through the monitor.
+check-gameio: kernel $(BUILD)/test-initramfs.cpio $(DITTO_CPIO) $(TOOLS_DIR)/gameiotest
 	@QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" timeout 900 $(TOOLS_DIR)/gameiotest $(BUILD)/ditto.bin \
-	    $(BUILD)/test-initramfs.cpio
+	    $(BUILD)/test-initramfs.cpio $(DITTO_CPIO)
 
 # Type on the screen console through the QEMU monitor and read the screen
 # back by matching each cell against the font (Hangul input end to end).
@@ -1335,6 +1338,31 @@ $(PE_DIR)/pe32/padcheck32.obj: user/w64/test/padcheck.c $(wildcard user/w64/test
 	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_PADCHECK32): $(PE_DIR)/pe32/padcheck32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)/pe32/gsk32.lib $(PE_DIR)/pe32/gsxi.lib \
+	    $(PE_DIR)/pe32/gsdi.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+
+# kbcheck.exe and kbcheck32.exe: the keyboard and mouse through
+# DirectInput 8 and raw input in a window, x64 and 32-bit (check-gameio)
+# (user/w64/test/kbcheck.c)
+PE_KBCHECK := $(PE_DIR)/kbcheck.exe
+PE_KBCHECK32 := $(PE_DIR)/pe32/kbcheck32.exe
+$(PE_DIR)/kbcheck.obj: user/w64/test/kbcheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/crt32.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_KBCHECK): $(PE_DIR)/kbcheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/user32.lib $(PE_DIR)/dinput8.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+$(PE_DIR)/pe32/kbcheck32.obj: user/w64/test/kbcheck.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/crt32.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_KBCHECK32): $(PE_DIR)/pe32/kbcheck32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)/pe32/gsk32.lib $(PE_DIR)/pe32/gsu32.lib \
 	    $(PE_DIR)/pe32/gsdi.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^

@@ -71,3 +71,7 @@ MessageBoxA
 GetClassNameW
 IsWindowEnabled
 WindowFromDC
+RegisterRawInputDevices
+GetRawInputData
+ClipCursor
+SetForegroundWindow

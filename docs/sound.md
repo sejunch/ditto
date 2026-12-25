@@ -114,12 +114,14 @@ AC'97 컨트롤러는 두 부분입니다. **믹서**(BAR0)는 코덱의 레지�
 
 ## 윈도우 프로그램
 
-winrun의 winmm은 `waveOutOpen`마다 `/dev/dsp`를 열어, 프로그램의 형식(8·16·24·32비트
-정수, 32비트 실수, `WAVEFORMATEXTENSIBLE`, 1~8채널)을 16비트 스테레오로 바꾸고
-`waveOutSetVolume`의 크기를 곱해 보냅니다. 버퍼는 카드에 넘겼을 때가 아니라
-실제로 들린 때(`GETODELAY`로 셈) 돌려주므로, 버퍼가 돌아오는 박자에 맞춰 소리를
-섞는 게임의 소리가 화면과 어긋나지 않습니다. 자세한 것은
-[windows.md](windows.md)에 있습니다. GLQuake는 `waveOut`으로, Quake III는 Win32
+winrun은 `/dev/dsp`를 프로세스마다 한 번 열고, 그 안의 믹서가 `waveOut`,
+DirectSound, XAudio2 2.7~2.9, WASAPI의 소리를 모두 섞어(48000 Hz 16비트 스테레오,
+21 ms 대기열) 보냅니다. 형식(8·16·24·32비트 정수, 32비트 실수,
+`WAVEFORMATEXTENSIBLE`, 1~8채널)과 빠르기는 믹서가 바꿉니다. 버퍼와 위치는 카드에
+넘겼을 때가 아니라 실제로 들린 때(`GETODELAY`로 셈)를 기준으로 하므로, 버퍼가
+돌아오는 박자에 맞춰 소리를 섞는 게임의 소리가 화면과 어긋나지 않습니다. 쓰고
+나서 들릴 때까지 21~25 ms입니다. 자세한 것은 [windows.md](windows.md)의 "게임의
+소리와 입력"에 있습니다. GLQuake는 `waveOut`으로, Quake III는 Win32
 위에 쓴 작은 SDL 층의 소리 스레드가 `waveOut`으로 소리를 냅니다.
 
 ## 시험
@@ -127,7 +129,8 @@ winrun의 winmm은 `waveOutOpen`마다 `/dev/dsp`를 열어, 프로그램의 형
 `make check-sound`는 QEMU에 출력을 WAV 파일로 녹음하는 AC'97 카드를 붙여
 Ditto를 부팅하고, `/test/sound`가 OSS 호출을 하나씩 확인한 뒤 음을 일곱 개
 냅니다(`tone`, `play`, 크기를 50으로 줄인 음, 윈도우 `wavecheck.exe`가 `waveOut`으로
-낸 두 음). 그다음 `tools/soundtest.c`가 녹음을 조용한 곳에서 잘라 음마다
+낸 두 음), 이어서 `gamesnd.exe`와 `gamesnd32.exe`가 `waveOut`, DirectSound 두 가지, XAudio2 2.9와
+2.7, WASAPI로 낸 음을 하나씩(각 프로그램이 낸 음의 높이를 `소리 왼쪽/오른쪽:` 줄로 알림). 그다음 `tools/soundtest.c`가 녹음을 조용한 곳에서 잘라 음마다
 높이(채널별로 0을 지나는 횟수), 길이, 중간에 끊긴 곳이 없는지, 크기를 잽니다.
 네 번 돌립니다: AC'97이 빠르기를 바꾸는 경우(VRA), `ac97=novra`로 드라이버가
 빠르기를 바꾸는 경우, HD Audio(명령 고리, 코덱의 증폭기로 크기), 그리고 증폭기
@@ -147,6 +150,6 @@ Ditto를 부팅하고, `/test/sound`가 OSS 호출을 하나씩 확인한 뒤 �
   출력, 디지털(HDMI·S/PDIF) 출력. 이상한 연결을 가진 노트북 코덱은 리눅스처럼
   기종별 고침표가 없어서 소리가 안 나는 단자가 있을 수 있습니다.
 - 여러 프로그램의 소리를 섞기. 한 번에 한 프로그램만 카드를 씁니다(윈도우
-  프로그램은 카드가 바쁘면 시간만 맞추는 무음 장치로 갑니다).
+  프로그램 하나의 소리는 winrun이 섞고, 카드가 바쁘면 시간만 맞추는 시계로 갑니다).
 - 녹화·재생: 소리는 기록에 들어가지 않습니다. 재생할 때 `/dev/dsp`에 쓴 것은
   그대로 다시 카드로 갑니다.

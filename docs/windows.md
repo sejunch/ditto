@@ -504,8 +504,7 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   `SIO_KEEPALIVE_VALS`는 TCP keep-alive 시간입니다. 소켓을 닫으면 기다리던
   작업은 취소로 끝납니다.
 - **winmm**: `timeGetTime`, 주기 타이머(`timeSetEvent`), 그리고 소리 출력
-  `waveOut...`. 사운드 카드가 있으면([sound.md](sound.md)) 장치마다 `/dev/dsp`를
-  열어 16비트 스테레오로 바꿔 보냅니다. 8·16·24·32비트 정수, 32비트 실수,
+  `waveOut...`. 아래 "게임의 소리와 입력"의 믹서로 섞여 카드([sound.md](sound.md))로 갑니다. 8·16·24·32비트 정수, 32비트 실수,
   `WAVEFORMATEXTENSIBLE`, 1~8채널(가운데 채널은 양쪽에 반씩)을 받고,
   `waveOutSetVolume` 크기를 곱하고, 카드가 못 내는 빠르기는 바꿔서 냅니다.
   버퍼는 카드에 보냈을 때가 아니라 *실제로 소리가 난* 때(`GETODELAY`로 셈)
@@ -513,7 +512,7 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
   게임의 소리 위치가 들리는 소리와 맞습니다. 카드가 없거나 다른 프로그램이 쓰고
   있거나 `DITTO_NO_SOUND`가 있으면, 버퍼를 실제 시간에 맞춰 "재생한" 것으로
   처리하는 무음 장치가 대신해서 소리 버퍼가 비기를 기다리는 게임도 멈추지
-  않습니다. 조이스틱과 CD 음악(MCI)은 "없음"으로 답합니다.
+  않습니다. winmm의 조이스틱(`joyGetPos`)과 CD 음악(MCI)은 "없음"으로 답합니다.
 - **콘솔 입력 레코드**: `ReadConsoleInput`, `PeekConsoleInput`,
   `GetNumberOfConsoleInputEvents`, `WriteConsoleInput`. 터미널에서 온 바이트를
   해석해(화살표, F1~F12, Ctrl 조합, UTF-8 한글) 키 누름과 뗌 두 레코드로
@@ -526,6 +525,82 @@ winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 
 WinHTTP(청크, 리디렉션, POST, 비동기), 타이머, 소리 버퍼, 콘솔 입력 레코드를 73가지로 확인합니다.
 HTTPS는 빌드 머신에서 시험 루트로 서명한 OpenSSL `s_server`에 대어 TLS 1.3과 1.2, 모르는 루트의
 거절을 손으로 확인했습니다.
+
+## 게임의 소리와 입력
+
+윈도우 게임이 소리를 내고 입력을 읽는 API들을 winrun이 직접 갖고 있습니다
+(Wine 없이). 64비트와 32비트 프로그램 모두 됩니다.
+
+### 소리: 믹서 하나
+
+`waveOut`, DirectSound, XAudio2, WASAPI는 모두 winrun 안의 **믹서 하나**
+(`user/w64/audio.c`)의 흐름(stream)입니다. 믹서가 프로세스의 `/dev/dsp`를
+48000 Hz 16비트 스테레오, 256프레임 조각 네 개(21 ms)로 열고, 한 번 돌 때마다
+모든 흐름의 프레임을 실수로 더해 카드에 씁니다. 그래서 음악은 XAudio2로,
+효과음은 DirectSound로 내는 게임도 함께 들리고, 모든 API의 "지금 어디"는 같은
+두 수(섞은 프레임, 카드가 실제로 낸 프레임 `GETODELAY`)에서 옵니다. 형식은
+8·16·24·32비트 정수, 32비트 실수, `WAVEFORMATEXTENSIBLE`, 1~8채널(스피커 마스크로
+스테레오로 접음)이고, 빠르기는 선형 보간으로 바꿉니다. 아무 소리가 없으면 1초
+동안 조용함을 쓰다가 카드를 닫습니다. 카드가 없으면 시계가 대신합니다.
+
+- **DirectSound 8**(`dsound.c`): 주 버퍼(형식, 크기, 팬, 3D 청취자)와 보조 버퍼.
+  `Lock`/`Unlock`은 버퍼 메모리 그대로(32비트 프로그램은 4 GiB 아래),
+  `Play`(한 번, 반복), `Stop`, `GetCurrentPosition`(재생 커서는 카드가 낸 곳,
+  쓰기 커서는 믹서가 읽은 곳), 위치·정지 알림(`IDirectSoundNotify`), 크기, 팬,
+  빠르기, `DuplicateSoundBuffer`, 간단한 3D(거리와 방향), `DirectSoundEnumerate`,
+  `CoCreateInstance`. 녹음(`DirectSoundCapture`)과 효과(`SetFX`)는 없습니다.
+- **XAudio2 2.7~2.9**(`xaudio2.c`): 엔진 하나가 믹서의 흐름 하나이고, 믹서가 한 번
+  돌 때가 XAudio2의 처리 한 번입니다. 소스 목소리(버퍼 대기열, 재생·반복 구간,
+  반복 횟수, `ExitLoop`, `FlushSourceBuffers`, `Discontinuity`, 빠르기 비율), 처리
+  단계 순서의 서브믹스 목소리, 마스터링 목소리, 보내기마다의 행렬, 크기와 채널
+  크기. 콜백(처리 시작·끝, 버퍼 시작·끝, 반복 끝, 흐름 끝, 엔진 콜백)은 믹서
+  스레드에서 엔진의 재진입 잠금을 쥔 채 불러서, 콜백 안에서 다음 버퍼를 넣을 수
+  있습니다. 2.8·2.9는 `XAudio2Create`, 2.5~2.7은 `CoCreateInstance`(2.7의 표:
+  `Initialize`, `GetDeviceDetails`, 플래그 없는 `GetState`). 효과(XAPO, 잔향)와
+  필터는 받기만 하고 적용하지 않으며(소리는 그대로), ADPCM·xWMA·XMA 형식은
+  없습니다. X3DAudio(`X3DAudioCalculate`)는 거리 곡선(없으면 거리에 반비례)과
+  가장 가까운 두 스피커 사이의 팬, 도플러 비율을 셉니다.
+- **WASAPI**(`mmdev.c`): 재생 끝점 하나(`IMMDeviceEnumerator`, 모음, `IMMDevice`와
+  속성 저장소, `IMMEndpoint`)와 공유 모드 `IAudioClient`1~3. 믹스 형식은 32비트
+  실수 스테레오지만 믹서가 내는 어떤 형식으로든 초기화됩니다
+  (`AUTOCONVERTPCM`을 준 것처럼). 프로그램이 `IAudioRenderClient`로 채우는 고리를
+  믹서가 한 번 돌 때마다 읽고, 이벤트 방식이면 그때마다 이벤트를 켭니다(약
+  5 ms). 패딩, 들린 곳을 주는 `IAudioClock`, `ISimpleAudioVolume`,
+  `IAudioStreamVolume`, avrt.dll의 스레드 특성. 독점 모드는 거절해서(게임은 공유
+  모드로 물러남) 쓰지 않습니다.
+
+쓰고 나서 들릴 때까지 약 21~25 ms입니다(`check-sound`가 잼).
+
+### 입력
+
+- **XInput**(xinput1_1~1_4, 9_1_0; `xinput.c`): 커널의 `/dev/input/event*` 게임
+  컨트롤러([usb.md](usb.md)) 가운데 네 개, Xbox 패드가 먼저. 리눅스 xpad의
+  코드를 가진 패드는 그대로, 다른 HID 패드는 자리로(앞의 네 버튼이 A B X Y, 다음이
+  어깨 버튼, 트리거, Back, Start, 스틱 버튼; Rx·Ry가 없으면 Z·Rz가 오른쪽 스틱).
+  `XInputGetStateEx`(번호 100, 가이드 버튼), `GetCapabilities`, 배터리.
+  진동(`XInputSetState`)은 받기만 합니다.
+- **DirectInput 8과 3~7**(dinput8.dll, dinput.dll, A와 W; `dinput.c`): 시스템
+  키보드와 마우스, 그리고 패드마다 조이스틱. 키와 마우스의 움직임은 창 시스템이
+  준 그대로 오고(마우스는 움직인 양 자체), 패드는 물을 때 읽습니다.
+  `SetDataFormat`은 어떤 형식이든 종류·순번·GUID로 장치의 개체에 맞춰서
+  `c_dfDIKeyboard`, `c_dfDIMouse(2)`, `c_dfDIJoystick(2)`, 프로그램이 직접 만든
+  형식이 모두 됩니다. `GetDeviceState`, 버퍼에 쌓는 `GetDeviceData`,
+  `EnumDevices`·`EnumObjects`, 속성(버퍼 크기, 축 방식, 범위, 데드존, 이름,
+  VID/PID), 이벤트 알림, `Poll`. 독점(exclusive) 마우스는 포인터를 잠급니다.
+  힘 되먹임과 액션 맵은 없습니다.
+- **원시 입력**(raw input): `RegisterRawInputDevices`, `WM_INPUT`과
+  `GetRawInputData`(프로그램의 비트 수에 맞는 배치), 장치 목록과 정보. 마우스는
+  움직인 양을, 키보드는 스캔 코드와 가상 키를 줍니다.
+- **포인터**: `ShowCursor`의 횟수가 0 아래면 창 위에서 숨기고, `ClipCursor`는
+  창 시스템이 포인터를 그 사각형 안에 두게 하고, `SetCursorPos`는 포인터를 정말
+  그리로 옮깁니다(가운데로 되돌리는 마우스 시점). 창 시스템(dwin)에 이를 위한
+  요청(`DW_POINTER`: 숨김, 잠금, 가둠; `DW_WARP`)이 있고, 마우스 사건마다 마우스가
+  움직인 양(`dx`, `dy`)이 같이 옵니다. 잠기면 포인터는 그 자리에 있고 움직인
+  양만 옵니다.
+
+32비트 프로그램에는 `gameio32.c`가 인터페이스마다 4 GiB 아래의 대리 개체를
+주고, 구조체가 다른 메서드만 옮깁니다(나머지는 표의 자리대로 넘김). 포인터가
+든 구조체는 각 API가 32비트 배치로 직접 읽고, 콜백은 32비트 코드로 부릅니다.
 
 ## 32비트 프로그램
 
@@ -734,12 +809,15 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
   프로그램은 됩니다).
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는
   함수가 많지 않고, `CoCreateInstance`로 만들 수 있는 개체는 셸의 ShellLink(.lnk 바로
-  가기를 쓰고 읽음, `IShellLinkW`·`IShellLinkA`·`IPersistFile`) 하나뿐입니다.
+  가기를 쓰고 읽음, `IShellLinkW`·`IShellLinkA`·`IPersistFile`)와 게임의 소리·입력
+  개체(DirectSound, XAudio2 2.5~2.7, MMDeviceEnumerator, DirectInput)뿐입니다.
   소켓은 IPv4 위주이고
   `WSAAsyncSelect`, 겹친 입출력(`WSARecv`의 overlapped)은 없습니다.
-- **소리**: `waveOut`만 있습니다. DirectSound(dsound.dll), 녹음(`waveIn`),
-  MIDI(`midiOut`)는 없습니다. 한 번에 한 프로그램만 카드를 쓰고, 둘째부터는
-  무음 장치로 갑니다.
+- **소리**: 녹음(`waveIn`, `DirectSoundCapture`, WASAPI 녹음), MIDI(`midiOut`),
+  XAudio2의 효과와 ADPCM·xWMA, WASAPI 독점 모드가 없습니다. 한 번에 한
+  프로세스만 카드를 쓰고(그 안의 소리는 모두 섞임), 둘째부터는 무음 시계로 갑니다.
+- **게임 입력**: 진동과 힘 되먹임, Xbox One 패드, DirectInput 액션 맵, winmm의
+  조이스틱이 없습니다.
 - **다른 프로세스의 메모리**: `ReadProcessMemory`, `WriteProcessMemory`,
   `VirtualAllocEx`, `CreateRemoteThread`는 자기 프로세스에만 됩니다. 그래서
   Chromium·Firefox의 샌드박스 브로커처럼 자식의 메모리를 고치는 것은 아직 안 되고,
@@ -782,6 +860,16 @@ WINRUN_HEADLESS=1 WINRUN_FONT=build/ditto-16.font build/user/w64/winrun build/pe
 Vulkan 드라이버가 있는 루트 디스크에서 시험합니다. 호스트에서도 Vulkan 로더와
 lavapipe가 있으면 `build/user/w64/winrun-linux build/pe/vkcheck.exe`로 돌려 볼 수
 있습니다.
+
+게임의 소리는 `make check-sound`가 시험합니다. `gamesnd.exe`와 `gamesnd32.exe`
+(`user/w64/test/gamesnd.c`)가 `waveOut`, DirectSound(한 번, 반복하며 채우기), XAudio2 2.9(서브믹스 목소리,
+좌우를 바꾸는 행렬, 콜백이 있는 버퍼 넷), XAudio2 2.7, WASAPI(이벤트 방식)로 음을 하나씩 내며 각 API가
+말하는 것(위치, 상태, 콜백, 패딩, 시계)을 확인하고, 녹음에서 음마다 높이와 길이를 잽니다.
+게임 입력은 `make check-gameio`(`tools/gameiotest.c`)가 시험합니다. QEMU의 usb-redir로 호스트가
+흉내 내는 HID 게임패드와 Xbox 360 패드를 꽂고, `padcheck.exe`·`padcheck32.exe`가 XInput과
+DirectInput 8로 읽는 동안 패드의 상태를 바꿉니다. 그다음 창 시스템 안에서 `kbcheck.exe`·`kbcheck32.exe`가
+DirectInput의 키보드와 독점 마우스, 원시 입력, `ClipCursor`·`ShowCursor`·`SetCursorPos`를 쓰는 동안
+QEMU 모니터로 키를 누르고 마우스를 움직입니다.
 
 32비트 프로그램은 `make check-pe32`(`tools/pe32test.c`)가 시험합니다. 호스트에서는
 `build/user/w64/winrun build/pe/pe32/t32api.exe`로 돌려 볼 수 있습니다.

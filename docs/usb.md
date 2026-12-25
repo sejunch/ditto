@@ -73,6 +73,29 @@ PS/2 마우스의 2:1 스케일링(0xE7)을 켜 달라고 해서, 빠른 움직�
 `run.sh`·`run.bat`과 `make run`은 QEMU에 USB 태블릿을 붙여 켜서, 마우스가
 QEMU 창에 잡히지 않습니다.
 
+## 게임 컨트롤러
+
+조이스틱과 게임패드는 리눅스와 같은 `/dev/input/eventN`(evdev)과
+`/dev/input/jsN`(joydev)으로 나옵니다(`kernel/drivers/input.c`,
+`kernel/drivers/usb_pad.c`). SDL, 리눅스용 Steam 게임, winrun의 XInput과
+DirectInput([windows.md](windows.md))이 이것을 읽습니다.
+
+- **HID 조이스틱과 게임패드**: 보고서 설명에서 응용이 Joystick, Game Pad,
+  Multi-axis인 것을 받아, 버튼·축·햇 스위치가 보고서의 어디에 있는지 읽습니다
+  (보고서 ID, 부호 있는·없는 범위). 코드는 리눅스 hid-input과 같습니다: 버튼은
+  `BTN_GAMEPAD`나 `BTN_JOYSTICK`부터, 17번째부터는 `BTN_TRIGGER_HAPPY`; X~Wheel은
+  `ABS_X`~`ABS_WHEEL`; 햇은 `ABS_HAT0X`·`ABS_HAT0Y`; 시뮬레이션 페이지의 스로틀,
+  러더, 가속, 브레이크.
+- **Xbox 360 패드**(와 그것을 흉내 내는 패드): 제조사 전용 인터페이스(5d/01)의
+  20바이트 보고서를 리눅스 xpad의 코드로(`BTN_A`~`BTN_THUMBR`, 스틱은
+  `ABS_X/Y/RX/RY`에 위가 음수, 트리거는 `ABS_Z`·`ABS_RZ`, 십자 패드는 햇).
+
+evdev는 바뀐 것만, 보고서 끝마다 `SYN_REPORT`와 함께 시각을 찍어 줍니다
+(`EVIOCSCLOCKID`로 단조 시계도). `EVIOCGRAB`, 이름·ID·phys·능력 비트·키 상태·축
+범위를 읽는 ioctl이 있습니다. joydev는 축과 버튼을 코드 순으로 번호 매기고 축을
+-32767~32767로 바꾸며, 열 때마다 지금 상태를 `JS_EVENT_INIT`로 먼저 줍니다.
+진동(힘 되먹임)은 아직 없습니다.
+
 ## 저장 장치
 
 USB 메모리, SD 카드 리더, 외장 하드와 외장 SSD 케이스는 거의 모두 bulk-only
@@ -113,13 +136,19 @@ transport(BOT)로 SCSI 명령을 주고받습니다.
 
 를 시험합니다. 실제 PC로는 아직 확인하지 못했습니다.
 
+`make check-gameio`는 QEMU의 usb-redir에 호스트가 usbredir 프로토콜의 장치 쪽을
+직접 말해서 HID 게임패드와 Xbox 360 패드를 꽂고(`tools/gameiotest.c`),
+`/test/gamepad`가 evdev와 joydev로 장치 설명과, 호스트가 바꾸는 상태의 사건을
+확인합니다.
+
 ## 아직 없는 것
 
 - xHCI가 없는 옛 PC의 USB 컨트롤러(EHCI, UHCI, OHCI). 이런 PC에서는 펌웨어의
   키보드 흉내로 키보드만 됩니다.
 - USB Attached SCSI(UAS, 빠른 외장 SSD가 쓰는 방식; 대부분 BOT로도 동작),
-  등시성(isochronous) 전송이 필요한 USB 소리·카메라, USB 랜카드, 블루투스,
-  게임 패드.
+  등시성(isochronous) 전송이 필요한 USB 소리·카메라, USB 랜카드, 블루투스.
+- 게임 패드의 진동, Xbox One 패드(OUT 끝점으로 시작 신호가 필요), 키보드와
+  마우스의 evdev 장치(지금은 `/dev/input/mice`와 콘솔로만).
 - MSI/MSI-X 인터럽트, 이벤트 링 여러 개, 링크 전원 관리.
 
 ## In English
@@ -136,6 +165,10 @@ scaling (acceleration) a reader asks for. `run.sh`, `run.bat` and `make run`
 give QEMU a USB tablet, so the mouse is never grabbed. USB mass storage (bulk-only
 transport, SCSI, 512- or 4096-byte blocks, READ/WRITE(16) for big disks)
 appears as `/dev/sdX`. `usb=off` leaves the controller to the firmware.
+Joysticks and game pads (HID by their report descriptors, and Xbox 360 pads)
+are Linux-compatible `/dev/input/event*` (evdev) and `/dev/input/js*` (joydev)
+devices; `make check-gameio` plugs two into QEMU through usb-redir, the host
+speaking the usbredir protocol's device side itself.
 `make check-usb` tests all of this in QEMU with no PS/2 controller, plus
 NEC's controller on q35 with four CPUs. Not yet: EHCI/UHCI/OHCI, UAS,
 isochronous devices, MSI-X. USB 3 hubs have code but no test (QEMU has none).
