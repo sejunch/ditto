@@ -49,6 +49,10 @@ dw_window *dw_create_at(int x, int y, int w, int h, const char *title, uint32_t 
 void dw_damage(dw_window *w, rect r);
 void dw_set_title(dw_window *w, const char *title);
 void dw_set_cursor(dw_window *w, uint32_t shape);   /* DW_CURSOR_* */
+/* for games: the pointer hidden, locked or kept inside x, y, w, h (DW_PTR_*),
+ * and moved to a place in the picture (when the window has the focus) */
+void dw_set_pointer(dw_window *w, uint32_t mode, int x, int y, int ww, int wh);
+void dw_warp(dw_window *w, int x, int y);
 void dw_destroy(dw_window *w);
 
 /* Wait up to timeout_ms (-1 forever) for an event: 1 got one, 0 timed

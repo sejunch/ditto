@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "dwin.h"
+#include "gameinput.h"
 #include "gui.h"
 
 /* ---- constants (winuser.h) ---- */
@@ -2473,9 +2474,17 @@ WINAPI BOOL user32_GetPhysicalCursorPos(POINT *p) { return user32_GetCursorPos(p
 
 WINAPI BOOL user32_SetCursorPos(int x, int y)
 {
-    /* the window system moves the pointer itself; the program's idea of
-     * where it is follows, so mouse look that re-centres still works */
+    /* the program's idea of where the pointer is moves at once, and the
+     * window system moves the pointer there (mouse look that re-centres) */
+    gui_lock();
     cursor = (POINT){ x, y };
+    wnd *t = W(active_wnd) ? top_of(W(active_wnd)) : NULL;
+    if (t && t->dw) {
+        int sx, sy;
+        screen_origin(t, &sx, &sy);
+        dw_warp(t->dw, x - sx, y - sy);
+    }
+    gui_unlock();
     return TRUE;
 }
 
@@ -2623,6 +2632,12 @@ static void focus_changed(HANDLE top, int focused)
     }
 }
 
+static int clip_on, mouse_locked;
+static RECT clip_rect;
+static void pointer_mode(void);
+static void raw_mouse(int dx, int dy, int kind, int button, int wheel);
+static void raw_key(unsigned vk, unsigned scan, int ext, int down);
+
 static void handle_dw(dw_event *ev)
 {
     HANDLE top = ev->win ? ev->win->user : NULL;
@@ -2637,12 +2652,25 @@ static void handle_dw(dw_event *ev)
         if (!vk) break;
         unsigned s = scan_of_code(code);
         DWORD text = ev->u.key.down ? keep_text(ev->u.key.text) : 0;
+        gui_lock();
+        raw_key(vk, s & 0xff, (s & 0x100) != 0, ev->u.key.down);
+        gui_unlock();
+        dinput_key((s & 0x7f) | (s & 0x100 ? 0x80 : 0), ev->u.key.down);
         key_event(vk, code, s & 0xff, (s & 0x100) != 0, ev->u.key.down, text);
         break;
     }
     case DW_EV_MOUSE: {
         const struct dw_ev_mouse *m = &ev->u.mouse;
         int button = m->button == DW_BUTTON_LEFT ? 1 : m->button == DW_BUTTON_RIGHT ? 2 : 4;
+        int kind = m->kind == DW_MOUSE_DOWN ? 1 : m->kind == DW_MOUSE_UP ? 2 : m->kind == DW_MOUSE_WHEEL ? 3 : 0;
+        if (m->kind != DW_MOUSE_LEAVE) {        /* the game APIs' share: raw input, DirectInput */
+            gui_lock();
+            raw_mouse(m->dx, m->dy, kind, button, m->wheel);
+            gui_unlock();
+            if (kind == 1 || kind == 2) dinput_mouse(0, 0, 0, button == 1 ? 0 : button == 2 ? 1 : 2, kind == 1);
+            else dinput_mouse(m->dx, m->dy, kind == 3 ? m->wheel : 0, -1, 0);
+        }
+        if (mouse_locked && m->kind == DW_MOUSE_MOVE) break;    /* locked: the pointer stays */
         switch (m->kind) {
         case DW_MOUSE_MOVE: mouse_event_in(top, m->x, m->y, 0, 0, 0); break;
         case DW_MOUSE_DOWN: mouse_event_in(top, m->x, m->y, 1, button, 0); break;
@@ -2659,6 +2687,9 @@ static void handle_dw(dw_event *ev)
     }
     case DW_EV_FOCUS:
         focus_changed(top, ev->u.focus.focused);
+        gui_lock();
+        pointer_mode();
+        gui_unlock();
         break;
     case DW_EV_RESIZE: {
         gui_lock();
@@ -3786,11 +3817,63 @@ WINAPI HANDLE user32_SetCursor(HANDLE c)
     return old;
 }
 WINAPI HANDLE user32_GetCursor(void) { return cur_cursor; }
-WINAPI int user32_ShowCursor(BOOL show) { return cursor_shown += show ? 1 : -1; }
-WINAPI BOOL user32_ClipCursor(const RECT *r) { return TRUE; }
+/* What a game asks of the pointer, for the active window: hidden
+ * (ShowCursor's count below 0), kept inside ClipCursor's rectangle, or
+ * locked (DirectInput's exclusive mouse).  Gui lock held. */
+
+static void pointer_mode(void)
+{
+    static dw_window *last_dw;
+    static uint32_t last_mode;
+    static RECT last_rect;
+    wnd *t = W(active_wnd) ? top_of(W(active_wnd)) : NULL;
+    if (!t || !t->dw) return;
+    uint32_t mode = (cursor_shown < 0 ? DW_PTR_HIDE : 0) | (mouse_locked ? DW_PTR_LOCK | DW_PTR_HIDE : 0);
+    RECT r = { 0, 0, 0, 0 };
+    if (clip_on) {
+        int sx, sy;
+        screen_origin(t, &sx, &sy);
+        r = (RECT){ clip_rect.left - sx, clip_rect.top - sy, clip_rect.right - sx, clip_rect.bottom - sy };
+        mode |= DW_PTR_CONFINE;
+    }
+    if (t->dw == last_dw && mode == last_mode && !memcmp(&r, &last_rect, sizeof r)) return;
+    last_dw = t->dw;
+    last_mode = mode;
+    last_rect = r;
+    dw_set_pointer(t->dw, mode, r.left, r.top, r.right - r.left, r.bottom - r.top);
+}
+
+void gui_mouse_lock(int on)
+{
+    gui_lock();
+    mouse_locked = on;
+    pointer_mode();
+    gui_unlock();
+}
+
+WINAPI int user32_ShowCursor(BOOL show)
+{
+    gui_lock();
+    int r = cursor_shown += show ? 1 : -1;
+    pointer_mode();
+    gui_unlock();
+    return r;
+}
+
+WINAPI BOOL user32_ClipCursor(const RECT *r)
+{
+    gui_lock();
+    clip_on = r != NULL;
+    if (r) clip_rect = *r;
+    pointer_mode();
+    gui_unlock();
+    return TRUE;
+}
+
 WINAPI BOOL user32_GetClipCursor(RECT *r)
 {
-    *r = (RECT){ 0, 0, screen_w, screen_h };
+    if (!r) return FALSE;
+    *r = clip_on ? clip_rect : (RECT){ 0, 0, screen_w, screen_h };
     return TRUE;
 }
 WINAPI BOOL user32_DestroyCursor(HANDLE c) { return TRUE; }
@@ -5089,21 +5172,256 @@ WINAPI HANDLE user32_RegisterSuspendResumeNotification(HANDLE to, DWORD flags)
 }
 WINAPI BOOL user32_UnregisterSuspendResumeNotification(HANDLE h) { return TRUE; }
 
-WINAPI BOOL user32_RegisterRawInputDevices(const void *devs, UINT n, UINT size) { return TRUE; }
+/* ---- raw input (WM_INPUT): the mouse's own movements and the keys ----
+ * One mouse and one keyboard.  Each event a registration asks for is kept
+ * in a ring of 256 and posted as WM_INPUT to the registration's window
+ * (or the one with the focus); GetRawInputData reads it back, in the
+ * layout of the program's bitness (the header is 16 bytes in 32 bits). */
+
+#define WM_INPUT 0x00FF
+#define RIDEV_REMOVE 0x1
+#define RIM_TYPEMOUSE 0
+#define RIM_TYPEKEYBOARD 1
+#define RID_INPUT 0x10000003
+#define RID_HEADER 0x10000005
+#define RIDI_PREPARSEDDATA 0x20000005
+#define RIDI_DEVICENAME 0x20000007
+#define RIDI_DEVICEINFO 0x2000000b
+#define RAW_MOUSE ((HANDLE)(uintptr_t)0x52494d01)
+#define RAW_KEYBOARD ((HANDLE)(uintptr_t)0x52494b01)
+#define NRAW 256
+
+static struct { uint16_t page, usage; DWORD flags; HANDLE target; } rid[8];
+static int nrid;
+
+struct rawrec {
+    DWORD type;
+    union {
+        struct { uint16_t flags, bflags, bdata; uint32_t raw_buttons; int32_t x, y; } m;
+        struct { uint16_t make, flags, vkey; uint32_t msg; } k;
+    } u;
+};
+static struct rawrec raws[NRAW];
+static unsigned nraw;
+
+static HANDLE raw_target(uint16_t usage)
+{
+    for (int i = 0; i < nrid; i++)
+        if (rid[i].page == 1 && rid[i].usage == usage) {
+            if (rid[i].target && W(rid[i].target)) return rid[i].target;
+            return focus_wnd && W(focus_wnd) ? focus_wnd : active_wnd && W(active_wnd) ? active_wnd : NULL;
+        }
+    return NULL;
+}
+
+static void raw_post(HANDLE to, const struct rawrec *r)
+{
+    unsigned i = nraw++ % NRAW;
+    raws[i] = *r;
+    q_put(queue_of(to), to, WM_INPUT, 0, (LPARAM)(0x52490000u | i), 0, 0);
+}
+
+/* the mouse (gui lock held): a movement, a button (kind 1 down, 2 up; 1 2 4 left right middle), the wheel */
+static void raw_mouse(int dx, int dy, int kind, int button, int wheel)
+{
+    HANDLE to = raw_target(2);
+    if (!to) return;
+    struct rawrec r = { RIM_TYPEMOUSE, { .m = { 0, 0, 0, 0, dx, dy } } };
+    if (kind == 1 || kind == 2) {
+        int b = button == 1 ? 0 : button == 2 ? 1 : 2;
+        r.u.m.bflags = (uint16_t)(1u << (2 * b + (kind == 2)));
+    } else if (kind == 3) {
+        r.u.m.bflags = 0x400;                           /* RI_MOUSE_WHEEL */
+        r.u.m.bdata = (uint16_t)(int16_t)(wheel * 120);
+    } else if (!dx && !dy) return;
+    raw_post(to, &r);
+}
+
+static void raw_key(unsigned vk, unsigned scan, int ext, int down)
+{
+    HANDLE to = raw_target(6);
+    if (!to) return;
+    int sys = (keys[0x12] & 0x80) && vk != 0x12;
+    struct rawrec r = { RIM_TYPEKEYBOARD, { .k = { (uint16_t)scan, (uint16_t)((down ? 0 : 1) | (ext ? 2 : 0)), (uint16_t)vk,
+                                                   down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYDOWN + 1 : WM_KEYDOWN + 1) } } };
+    raw_post(to, &r);
+}
+
+WINAPI BOOL user32_RegisterRawInputDevices(const void *devs, UINT n, UINT size)
+{
+    int w32 = w64_low_dibs;
+    if (!devs || size != (w32 ? 12u : 16u)) {
+        set_error(87);
+        return FALSE;
+    }
+    gui_lock();
+    for (UINT i = 0; i < n; i++) {
+        const uint8_t *d = (const uint8_t *)devs + (size_t)i * size;
+        uint16_t page, usage;
+        DWORD flags;
+        memcpy(&page, d, 2);
+        memcpy(&usage, d + 2, 2);
+        memcpy(&flags, d + 4, 4);
+        HANDLE target = w32 ? (HANDLE)(uintptr_t)(int64_t)*(const int32_t *)(d + 8) : *(HANDLE const *)(const void *)(d + 8);
+        int k = 0;
+        while (k < nrid && !(rid[k].page == page && rid[k].usage == usage)) k++;
+        if (flags & RIDEV_REMOVE) {
+            if (k < nrid) rid[k] = rid[--nrid];
+            continue;
+        }
+        if (k == nrid) {
+            if (nrid == 8) continue;
+            nrid++;
+        }
+        rid[k].page = page;
+        rid[k].usage = usage;
+        rid[k].flags = flags;
+        rid[k].target = target;
+    }
+    gui_unlock();
+    return TRUE;
+}
+
+WINAPI UINT user32_GetRegisteredRawInputDevices(void *devs, UINT *n, UINT size)
+{
+    UINT es = w64_low_dibs ? 12u : 16u;
+    if (!n || size != es) {
+        set_error(87);
+        return (UINT)-1;
+    }
+    gui_lock();
+    UINT have = (UINT)nrid;
+    if (!devs || *n < have) {
+        *n = have;
+        gui_unlock();
+        if (devs) set_error(ERROR_INSUFFICIENT_BUFFER);
+        return devs ? (UINT)-1 : 0;
+    }
+    for (UINT i = 0; i < have; i++) {
+        uint8_t *d = (uint8_t *)devs + (size_t)i * es;
+        memset(d, 0, es);
+        memcpy(d, &rid[i].page, 2);
+        memcpy(d + 2, &rid[i].usage, 2);
+        memcpy(d + 4, &rid[i].flags, 4);
+        if (es == 12) *(uint32_t *)(d + 8) = (uint32_t)(uintptr_t)rid[i].target;
+        else memcpy(d + 8, &rid[i].target, 8);
+    }
+    gui_unlock();
+    return have;
+}
+
 WINAPI UINT user32_GetRawInputDeviceList(void *list, UINT *n, UINT size)
 {
-    if (n) *n = 0;
-    return 0;
+    UINT es = w64_low_dibs ? 8u : 16u;
+    if (!n || size != es) {
+        set_error(87);
+        return (UINT)-1;
+    }
+    if (!list || *n < 2) {
+        int asked = list != NULL;
+        *n = 2;
+        if (asked) set_error(ERROR_INSUFFICIENT_BUFFER);
+        return asked ? (UINT)-1 : 0;
+    }
+    HANDLE h[2] = { RAW_MOUSE, RAW_KEYBOARD };
+    for (int i = 0; i < 2; i++) {
+        uint8_t *d = (uint8_t *)list + (size_t)i * es;
+        DWORD type = (DWORD)i;
+        if (es == 8) *(uint32_t *)d = (uint32_t)(uintptr_t)h[i];
+        else memcpy(d, &h[i], 8);
+        memcpy(d + es - 4 - (es == 16 ? 4 : 0), &type, 4);
+    }
+    return 2;
 }
+
 WINAPI UINT user32_GetRawInputData(HANDLE raw, UINT cmd, void *data, UINT *size, UINT header)
 {
-    set_error(ERROR_INVALID_HANDLE);
-    return (UINT)-1;
+    int w32 = w64_low_dibs;
+    UINT hs = w32 ? 16u : 24u;
+    uintptr_t v = (uintptr_t)raw;
+    if (!size || header != hs || (v >> 16) != 0x5249 || (cmd != RID_INPUT && cmd != RID_HEADER)) {
+        set_error(ERROR_INVALID_HANDLE);
+        return (UINT)-1;
+    }
+    gui_lock();
+    struct rawrec r = raws[v & (NRAW - 1)];
+    gui_unlock();
+    UINT body = r.type == RIM_TYPEMOUSE ? 24u : 16u, need = cmd == RID_HEADER ? hs : hs + body;
+    if (!data) {
+        *size = need;
+        return 0;
+    }
+    if (*size < need) {
+        *size = need;
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return (UINT)-1;
+    }
+    uint8_t *p = data;
+    memset(p, 0, need);
+    DWORD total = hs + body;
+    HANDLE dev = r.type == RIM_TYPEMOUSE ? RAW_MOUSE : RAW_KEYBOARD;
+    memcpy(p, &r.type, 4);
+    memcpy(p + 4, &total, 4);
+    if (w32) *(uint32_t *)(p + 8) = (uint32_t)(uintptr_t)dev;      /* hDevice, then wParam: 0 */
+    else memcpy(p + 8, &dev, 8);
+    if (cmd == RID_INPUT) {
+        uint8_t *b = p + hs;
+        if (r.type == RIM_TYPEMOUSE) {
+            memcpy(b, &r.u.m.flags, 2);                                 /* usFlags: relative */
+            memcpy(b + 4, &r.u.m.bflags, 2);
+            memcpy(b + 6, &r.u.m.bdata, 2);
+            memcpy(b + 12, &r.u.m.x, 4);
+            memcpy(b + 16, &r.u.m.y, 4);
+        } else {
+            memcpy(b, &r.u.k.make, 2);
+            memcpy(b + 2, &r.u.k.flags, 2);
+            memcpy(b + 6, &r.u.k.vkey, 2);
+            memcpy(b + 8, &r.u.k.msg, 4);
+        }
+    }
+    return need;
 }
+
+WINAPI UINT user32_GetRawInputBuffer(void *data, UINT *size, UINT header)
+{
+    if (size && !data) *size = 0;
+    return 0;                                   /* everything comes as WM_INPUT */
+}
+
 WINAPI UINT user32_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, UINT *size)
 {
-    set_error(ERROR_INVALID_HANDLE);
-    return (UINT)-1;
+    if (!size || (dev != RAW_MOUSE && dev != RAW_KEYBOARD)) {
+        set_error(ERROR_INVALID_HANDLE);
+        return (UINT)-1;
+    }
+    int mouse = dev == RAW_MOUSE;
+    if (cmd == RIDI_DEVICENAME) {
+        static const char *const names[2] = { "\\\\?\\HID#VID_DD00&PID_0002#ditto-mouse",
+                                              "\\\\?\\HID#VID_DD00&PID_0001#ditto-keyboard" };
+        const char *s = names[!mouse];
+        UINT n = (UINT)strlen(s) + 1;
+        if (!data || *size < n) {
+            *size = n;
+            if (data) set_error(ERROR_INSUFFICIENT_BUFFER);
+            return data ? (UINT)-1 : 0;
+        }
+        for (UINT i = 0; i < n; i++) ((WCHAR *)data)[i] = (WCHAR)s[i];
+        return n;
+    }
+    if (cmd == RIDI_DEVICEINFO) {
+        if (!data || *size < 32) {
+            *size = 32;
+            if (data) set_error(ERROR_INSUFFICIENT_BUFFER);
+            return data ? (UINT)-1 : 0;
+        }
+        DWORD d[8] = { 32, mouse ? 0u : 1u };
+        if (mouse) d[2] = 1, d[3] = 5, d[4] = 60;                   /* id, buttons, sample rate */
+        else d[2] = 4, d[3] = 0, d[4] = 1, d[5] = 12, d[6] = 3, d[7] = 101;
+        memcpy(data, d, 32);
+        return 32;
+    }
+    *size = 0;
+    return 0;
 }
 WINAPI UINT user32_GetRawInputDeviceInfoA(HANDLE dev, UINT cmd, void *data, UINT *size)
 {

@@ -9,7 +9,7 @@
 #ifndef CRT32_H
 #define CRT32_H
 #ifndef _WIN64
-static float sin_(float x)
+static __attribute__((unused)) float sin_(float x)
 {
     const float pi = 3.14159265f;
     while (x > pi) x -= 2 * pi;

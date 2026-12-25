@@ -220,3 +220,15 @@ int dw_next(dw_event *ev, int timeout_ms)
         if (p.revents & (POLLHUP | POLLERR)) return -1;
     }
 }
+
+void dw_set_pointer(dw_window *w, uint32_t mode, int x, int y, int ww, int wh)
+{
+    struct dw_pointer m = { { DW_POINTER, w->id }, mode, x, y, ww, wh };
+    send_with_fd(&m, sizeof m, -1);
+}
+
+void dw_warp(dw_window *w, int x, int y)
+{
+    struct dw_warp m = { { DW_WARP, w->id }, x, y };
+    send_with_fd(&m, sizeof m, -1);
+}

@@ -344,6 +344,11 @@ static const struct {
     {"ws2_32", 52, "gethostbyname"}, {"ws2_32", 57, "gethostname"}, {"ws2_32", 111, "WSAGetLastError"},
     {"ws2_32", 112, "WSASetLastError"}, {"ws2_32", 115, "WSAStartup"}, {"ws2_32", 116, "WSACleanup"},
     {"ws2_32", 151, "__WSAFDIsSet"},
+    {"xinput1_3", 100, "XInputGetStateEx"}, {"xinput1_3", 101, "XInputWaitForGuideButton"},
+    {"xinput1_3", 102, "XInputCancelGuideButtonWait"}, {"xinput1_3", 103, "XInputPowerOffController"},
+    {"xinput1_4", 100, "XInputGetStateEx"}, {"xinput1_4", 101, "XInputWaitForGuideButton"},
+    {"xinput1_4", 102, "XInputCancelGuideButtonWait"}, {"xinput1_4", 103, "XInputPowerOffController"},
+    {"xinput1_4", 108, "XInputGetCapabilitiesEx"},
 };
 
 /* "#N" for a DLL with numbered functions: the function's name */

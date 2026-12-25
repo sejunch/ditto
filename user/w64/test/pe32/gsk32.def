@@ -8,3 +8,4 @@ SetEvent@4
 CloseHandle@4
 WaitForSingleObject@8
 WaitForMultipleObjects@16
+GetModuleHandleW@4

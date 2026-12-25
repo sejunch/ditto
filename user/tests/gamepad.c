@@ -13,6 +13,7 @@
  *      trigger full, the pad up
  *   2. both let go
  *   3. the HID pad: button 3; the Xbox pad: B and the right stick left
+ *   4-6. padcheck.exe's and padcheck32.exe's (XInput, DirectInput)
  *
  * SPDX-License-Identifier: MIT
  */
@@ -290,7 +291,25 @@ T(joydev_reads_the_pads)
     close(xbox);
 }
 
+/* Windows programs read them through XInput and DirectInput (padcheck.exe
+ * and padcheck32.exe, user/w64/test/padcheck.c), asking for states 4-6 */
+T(windows_programs_read_the_pads)
+{
+    if (!have_pads()) return;
+    const char *exes[2] = { "/bin/padcheck.exe", "/bin/padcheck32.exe" };
+    for (int i = 0; i < 2; i++) {
+        if (access(exes[i], F_OK) != 0) continue;
+        char cmd[96];
+        snprintf(cmd, sizeof cmd, "winrun %s", exes[i]);
+        fflush(stdout);
+        int st = system(cmd);
+        printf("    %s: %s\n", exes[i] + 5, st == 0 ? "XInput, DirectInput 통과" : "실패");
+        CHECK_EQ(st, 0);
+    }
+}
+
 T_MAIN("gamepad",
        TCASE(evdev_describes_the_pads),
        TCASE(pads_report_their_changes),
-       TCASE(joydev_reads_the_pads))
+       TCASE(joydev_reads_the_pads),
+       TCASE(windows_programs_read_the_pads))

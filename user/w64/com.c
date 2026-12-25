@@ -46,10 +46,11 @@ ULONG com_release(void *iface)
 HRESULT dsound_class(const void *clsid, const void *iid, void **out);
 HRESULT xaudio2_class(const void *clsid, const void *iid, void **out);
 HRESULT mmdev_class(const void *clsid, const void *iid, void **out);
+HRESULT dinput_class(const void *clsid, const void *iid, void **out);
 
 HRESULT gameio_create(const void *clsid, const void *iid, void **out)
 {
-    HRESULT (*const classes[])(const void *, const void *, void **) = { dsound_class, xaudio2_class, mmdev_class };
+    HRESULT (*const classes[])(const void *, const void *, void **) = { dsound_class, xaudio2_class, mmdev_class, dinput_class };
     for (size_t i = 0; i < sizeof classes / sizeof *classes; i++) {
         HRESULT r = classes[i](clsid, iid, out);
         if (r != REGDB_E_CLASSNOTREG) return r;

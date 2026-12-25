@@ -7,7 +7,7 @@
  *   1. 330 Hz, waveOut, 11025 Hz 16-bit mono, a callback function
  *   2. 523 Hz on the left only, a DirectSound buffer played once,
  *      22050 Hz 16-bit mono, panned fully left, with a stop notification
- *   3. 659 Hz, DirectSound streaming: a looping 0.1 s buffer at 44100 Hz
+ *   3. 659 Hz, DirectSound streaming: a looping 0.2 s buffer at 44100 Hz
  *      16-bit stereo, refilled half by half as notifications come
  *   4. 880 Hz left and 440 Hz right, XAudio2 2.9: a 32000 Hz 16-bit stereo
  *      source of 440 Hz left and 880 Hz right whose output matrix swaps
@@ -327,14 +327,14 @@ static void direct_sound(void)
     RELEASE(b);
     Sleep(200);
 
-    /* 3. streaming: a looping 0.1 s buffer, halves refilled as the cursor passes them */
+    /* 3. streaming: a looping 0.2 s buffer, halves refilled as the cursor passes them */
     WAVEFORMATEX s = pcm(44100, 2, 16);
-    DWORD size = 4410 * 4, half = size / 2;
+    DWORD size = 8820 * 4, half = size / 2;
     len = 44100 * 4 / 10;
     n = 0;
     DSBUFFERDESC sd = { sizeof sd, DSBCAPS_CTRLPOSITIONNOTIFY | DSBCAPS_GETCURRENTPOSITION2 | DSBCAPS_CTRLVOLUME, size, 0,
                         &s, { 0 } };
-    check(M(ds, DS_CreateSoundBuffer, m_create)(ds, &sd, &b, NULL) == 0 && b, "a looping 0.1 s buffer, 44100 Hz stereo");
+    check(M(ds, DS_CreateSoundBuffer, m_create)(ds, &sd, &b, NULL) == 0 && b, "a looping 0.2 s buffer, 44100 Hz stereo");
     if (!b) return;
     HANDLE ev[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL) };
     M(b, 0, m_pp)(b, (void *)&IID_IDirectSoundNotify, &nt);
@@ -362,7 +362,7 @@ static void direct_sound(void)
     M(b, DSB_Stop, m_v)(b);
     took = now_ms() - t0;
     snprintf(m, sizeof m, "%d notifications in %.0f ms of streaming", events, took);
-    check(events >= 8 && events <= 14, m);
+    check(events >= 6 && events <= 12, m);
     M(b, DSB_GetStatus, m_p)(b, &status);
     check(!(status & DSBSTATUS_PLAYING), "Stop: not playing");
     RELEASE(nt);

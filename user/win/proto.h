@@ -40,6 +40,27 @@ enum {
     DW_TITLE,
     DW_DESTROY,
     DW_CURSOR,                  /* the pointer's shape over the picture */
+    DW_POINTER,                 /* hidden, locked or kept inside, for games */
+    DW_WARP,                    /* move the pointer to a place in the picture */
+};
+
+/* DW_POINTER: while the window has the focus, the pointer is hidden over
+ * its picture (HIDE); it stays where it is and only the movements come,
+ * as dx and dy (LOCK); or it stays inside the rectangle x, y, w, h of the
+ * picture (CONFINE). */
+#define DW_PTR_HIDE    0x1
+#define DW_PTR_LOCK    0x2
+#define DW_PTR_CONFINE 0x4
+
+struct dw_pointer {
+    struct dw_head hd;
+    uint32_t mode;
+    int32_t x, y, w, h;
+};
+
+struct dw_warp {
+    struct dw_head hd;
+    int32_t x, y;               /* in the picture; done only for the focused window */
 };
 
 #define DW_CURSOR_ARROW 0
@@ -129,6 +150,7 @@ struct dw_ev_mouse {
     uint32_t buttons;           /* held now */
     uint32_t button;            /* the one that went down or up */
     int32_t wheel;              /* steps, positive away from the user */
+    int32_t dx, dy;             /* how far the mouse itself moved (locked too) */
 };
 
 struct dw_ev_focus {

@@ -199,6 +199,8 @@ struct window {
     bool minimized, maximized;
     rect saved;                 /* where it was before maximizing */
     uint32_t cursor;            /* DW_CURSOR_* over its picture */
+    uint32_t ptr_mode;          /* DW_PTR_*: what a game asked of the pointer */
+    rect confine;               /* DW_PTR_CONFINE's rectangle, in the picture */
 };
 
 static struct deck clients = DECK_INIT(clients);
@@ -1027,9 +1029,12 @@ static void convert_rect(rect r)
     }
 }
 
+static bool pointer_hidden(void);
+
 /* Draw the pointer into the back picture, within r (at most 32x32). */
 static void draw_pointer(rect r)
 {
+    if (pointer_hidden()) return;
     const struct shape *s = &shapes[shape_now];
     rect all = pointer_rect();
     rect p = rect_and(all, r);
@@ -1785,10 +1790,23 @@ static bool in_picture(struct window *w, int x, int y)
     return rect_has(mkrect(w->x, w->y, w->w, w->h), x, y);
 }
 
+/* the focused window, when it has asked something of the pointer and the
+ * pointer is over its picture */
+static struct window *game_window(uint32_t mode)
+{
+    struct window *f = focused();
+    if (!f || !(f->ptr_mode & mode) || drag_mode != NONE || menu_open || !in_picture(f, px_, py_)) return NULL;
+    return f;
+}
+
+static bool pointer_hidden(void) { return game_window(DW_PTR_HIDE | DW_PTR_LOCK) != NULL; }
+
+static int mouse_dx, mouse_dy;  /* the movement being passed on (DW_MOUSE_MOVE's dx, dy) */
+
 static void send_mouse(struct window *w, uint32_t kind, uint32_t button, int wheel)
 {
     struct dw_ev_mouse e = { { DW_EV_MOUSE, w->id }, kind, px_ - w->x, py_ - w->y, buttons_held,
-                             button, wheel };
+                             button, wheel, kind == DW_MOUSE_MOVE ? mouse_dx : 0, kind == DW_MOUSE_MOVE ? mouse_dy : 0 };
     send_to(w->c, &e, sizeof e);
 }
 
@@ -2139,9 +2157,29 @@ static void mouse_packet(const uint8_t *p)
         fy -= dy * 10;
     }
     if (cfg.natural) dz = -dz;
+    mouse_dx = dx;
+    mouse_dy = dy;
+    struct window *lk = game_window(DW_PTR_LOCK), *cf = lk ? NULL : game_window(DW_PTR_CONFINE);
     int ox = px_, oy = py_;
-    move_pointer(px_ + dx, py_ + dy);
-    if (px_ != ox || py_ != oy) pointer_moved();
+    if (lk) {                                   /* the pointer stays; the game gets the movement */
+        if (dx || dy) send_mouse(grab ? grab : lk, DW_MOUSE_MOVE, 0, 0);
+    } else if (cf) {                            /* inside the rectangle the game keeps it in */
+        rect c = rect_and(mkrect(cf->x + cf->confine.x, cf->y + cf->confine.y, cf->confine.w, cf->confine.h),
+                          mkrect(cf->x, cf->y, cf->w, cf->h));
+        int nx = px_ + dx, ny = py_ + dy;
+        if (!rect_empty(c)) {
+            if (nx < c.x) nx = c.x;
+            if (ny < c.y) ny = c.y;
+            if (nx > c.x + c.w - 1) nx = c.x + c.w - 1;
+            if (ny > c.y + c.h - 1) ny = c.y + c.h - 1;
+        }
+        move_pointer(nx, ny);
+        if (px_ != ox || py_ != oy || dx || dy) pointer_moved();
+    } else {
+        move_pointer(px_ + dx, py_ + dy);
+        if (px_ != ox || py_ != oy) pointer_moved();
+    }
+    mouse_dx = mouse_dy = 0;
     uint32_t now = p[0] & 7, was = buttons_held;
     if (cfg.left_handed) now = (now & 4) | (now & 1) << 1 | (now & 2) >> 1;
     for (uint32_t b = 1; b <= 4; b <<= 1) {
@@ -2269,6 +2307,20 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
         w->title[sizeof w->title - 1] = 0;
         damage_add(title_of(w));
         damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+        break;
+    }
+    case DW_POINTER: {
+        const struct dw_pointer *m = buf;
+        if (n < sizeof *m || !w) break;
+        w->ptr_mode = m->mode;
+        w->confine = mkrect(m->x, m->y, m->w, m->h);
+        damage_add(pointer_rect());
+        break;
+    }
+    case DW_WARP: {
+        const struct dw_warp *m = buf;
+        if (n < sizeof *m || !w || w != focused()) break;
+        move_pointer(w->x + m->x, w->y + m->y);
         break;
     }
     case DW_CURSOR: {

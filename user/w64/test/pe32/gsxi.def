@@ -1,0 +1,4 @@
+LIBRARY xinput1_4.dll
+EXPORTS
+XInputGetState@8
+XInputGetCapabilities@12

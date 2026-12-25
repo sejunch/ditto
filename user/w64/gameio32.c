@@ -717,6 +717,77 @@ static const struct m32 m_aclock[] = { UNK32, { "pp", NULL }, { "ppp", NULL }, {
 static const struct m32 m_asimple[] = { UNK32, { "pfp", NULL }, { "pp", NULL }, { "pup", NULL }, { "pp", NULL } };
 static const struct m32 m_astream[] = { UNK32, { "pp", NULL }, { "puf", NULL }, { "pup", NULL }, { "pup", NULL }, { "pup", NULL } };
 
+/* ---- DirectInput ----
+ * The structures with pointers are read by dinput.c itself in 32-bit
+ * layout, and its callbacks are called as 32-bit code; here only the
+ * interfaces written back. */
+
+WINAPI HRESULT dinput8_DirectInput8Create(HANDLE inst, DWORD ver, const void *iid, void **out, void *outer);
+WINAPI HRESULT dinput_DirectInputCreateEx(HANDLE inst, DWORD ver, const void *iid, void **out, void *outer);
+WINAPI HRESULT dinput_DirectInputCreateA(HANDLE inst, DWORD ver, void **out, void *outer);
+WINAPI HRESULT dinput_DirectInputCreateW(HANDLE inst, DWORD ver, void **out, void *outer);
+
+static uint32_t W di32_create8(uint64_t inst, uint64_t ver, uint64_t iid, uint64_t out, uint64_t outer)
+{
+    void *r = NULL;
+    HRESULT h = dinput8_DirectInput8Create(NULL, (DWORD)ver, p32(iid), &r, NULL);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W di32_createex(uint64_t inst, uint64_t ver, uint64_t iid, uint64_t out, uint64_t outer)
+{
+    void *r = NULL;
+    HRESULT h = dinput_DirectInputCreateEx(NULL, (DWORD)ver, p32(iid), &r, NULL);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W di32_createA(uint64_t inst, uint64_t ver, uint64_t out, uint64_t outer)
+{
+    void *r = NULL;
+    HRESULT h = dinput_DirectInputCreateA(NULL, (DWORD)ver, &r, NULL);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W di32_createW(uint64_t inst, uint64_t ver, uint64_t out, uint64_t outer)
+{
+    void *r = NULL;
+    HRESULT h = dinput_DirectInputCreateW(NULL, (DWORD)ver, &r, NULL);
+    return put_iface(out, h, r);
+}
+
+typedef HRESULT (WINAPI *cdev_fn)(void *, const void *, void **, void *);
+typedef HRESULT (WINAPI *cdevex_fn)(void *, const void *, const void *, void **, void *);
+
+static uint64_t W di32_createdevice(uint64_t t, uint64_t guid, uint64_t out, uint64_t outer)
+{
+    void *o = unwrap(t), *r = NULL;
+    if (!o) return (uint32_t)E_POINTER;
+    HRESULT h = ((cdev_fn)VTFN(o, 3))(o, p32(guid), &r, NULL);
+    return put_iface(out, h, r);
+}
+
+static uint64_t W di32_createdeviceex(uint64_t t, uint64_t guid, uint64_t iid, uint64_t out, uint64_t outer)
+{
+    void *o = unwrap(t), *r = NULL;
+    if (!o) return (uint32_t)E_POINTER;
+    HRESULT h = ((cdevex_fn)VTFN(o, 9))(o, p32(guid), p32(iid), &r, NULL);
+    return put_iface(out, h, r);
+}
+
+#define DI32_COMMON                                                                                              \
+    UNK32, { "pppp", (void *)di32_createdevice }, { "puppu", NULL }, { "pp", NULL }, { "phu", NULL },            \
+        { "phu", NULL }, { "pppp", NULL }
+
+static const struct m32 m_di8[] = { DI32_COMMON, { "pppppu", NULL }, { "pppup", NULL } };
+static const struct m32 m_di7[] = { DI32_COMMON, { "ppppp", (void *)di32_createdeviceex } };
+static const struct m32 m_didev[] = {
+    UNK32, { "pp", NULL }, { "pppu", NULL }, { "ppp", NULL }, { "ppp", NULL }, { "p", NULL }, { "p", NULL },
+    { "pup", NULL }, { "puppu", NULL }, { "pp", NULL }, { "ph", NULL }, { "phu", NULL }, { "ppuu", NULL },
+    { "pp", NULL }, { "phu", NULL }, { "phup", NULL }, { "ppppp", NULL }, { "pppu", NULL }, { "ppp", NULL },
+    { "pp", NULL }, { "pu", NULL }, { "pppu", NULL }, { "pp", NULL }, { "p", NULL }, { "puppu", NULL },
+    { "ppppu", NULL }, { "ppupu", NULL }, { "pppu", NULL }, { "pppu", NULL }, { "pp", NULL },
+};
+
 #define IFACE(name, m) { name, m, (int)(sizeof m / sizeof *m), 0 }
 
 static struct iface32 ifaces[] = {
@@ -744,6 +815,9 @@ static struct iface32 ifaces[] = {
     IFACE("IAudioClock", m_aclock),
     IFACE("ISimpleAudioVolume", m_asimple),
     IFACE("IAudioStreamVolume", m_astream),
+    IFACE("IDirectInput8", m_di8),
+    IFACE("IDirectInput7", m_di7),
+    IFACE("IDirectInputDevice8", m_didev),
 };
 
 static struct iface32 *iface_named(const char *name)
@@ -820,6 +894,33 @@ static const struct { const char *name, *sig; void *fn; } table[] = {
     { "CreateFX", "pppu", (void *)xa32_createfx },
     { "X3DAudioInitialize", "ufp", (void *)x3d32_init },
     { "X3DAudioCalculate", "pppup", (void *)x3d32_calc },
+    /* DirectInput */
+    { "DirectInput8Create", "puppp", (void *)di32_create8 },
+    { "DirectInputCreateEx", "puppp", (void *)di32_createex },
+    { "DirectInputCreateA", "pupp", (void *)di32_createA },
+    { "DirectInputCreateW", "pupp", (void *)di32_createW },
+    { "DllCanUnloadNow", "", NULL },
+    /* XInput */
+    { "XInputGetState", "up", NULL },
+    { "XInputGetStateEx", "up", NULL },
+    { "XInputSetState", "up", NULL },
+    { "XInputGetCapabilities", "uup", NULL },
+    { "XInputGetCapabilitiesEx", "uuup", NULL },
+    { "XInputEnable", "u", NULL },
+    { "XInputGetBatteryInformation", "uup", NULL },
+    { "XInputGetKeystroke", "uup", NULL },
+    { "XInputGetDSoundAudioDeviceGuids", "upp", NULL },
+    { "XInputGetAudioDeviceIds", "upppp", NULL },
+    { "XInputWaitForGuideButton", "uup", NULL },
+    { "XInputCancelGuideButtonWait", "u", NULL },
+    { "XInputPowerOffController", "u", NULL },
+    /* raw input: gui.c writes the 32-bit layouts itself */
+    { "GetRawInputData", "hupup", NULL },
+    { "GetRawInputDeviceList", "ppu", NULL },
+    { "GetRawInputDeviceInfoA", "hupp", NULL },
+    { "GetRawInputDeviceInfoW", "hupp", NULL },
+    { "GetRegisteredRawInputDevices", "ppu", NULL },
+    { "GetRawInputBuffer", "ppu", NULL },
     /* avrt */
     { "AvSetMmThreadCharacteristicsA", "pp", NULL },
     { "AvSetMmThreadCharacteristicsW", "pp", NULL },
