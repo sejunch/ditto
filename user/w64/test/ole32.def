@@ -4,3 +4,4 @@ CreateStreamOnHGlobal
 StringFromCLSID
 CoCreateInstance
 CoTaskMemFree
+CoInitializeEx

@@ -372,6 +372,314 @@ static void direct_sound(void)
     Sleep(200);
 }
 
+/* ---- 4, 5. XAudio2 ---- */
+
+#pragma pack(push, 1)
+typedef struct {
+    DWORD Flags, AudioBytes;
+    const BYTE *pAudioData;
+    DWORD PlayBegin, PlayLength, LoopBegin, LoopLength, LoopCount;
+    void *pContext;
+} XAUDIO2_BUFFER;
+typedef struct { void *pCurrentBufferContext; DWORD BuffersQueued; ULONGLONG SamplesPlayed; } XAUDIO2_VOICE_STATE;
+typedef struct { DWORD Flags; void *pOutputVoice; } XAUDIO2_SEND_DESCRIPTOR;
+typedef struct { DWORD SendCount; XAUDIO2_SEND_DESCRIPTOR *pSends; } XAUDIO2_VOICE_SENDS;
+#pragma pack(pop)
+#define XAUDIO2_END_OF_STREAM 0x40
+IMP HRESULT WINAPI XAudio2Create(void **xa, DWORD flags, DWORD processor);
+IMP HRESULT WINAPI CoInitializeEx(void *reserved, DWORD flags);
+
+/* IXAudio2 (2.9), and 2.7's three more at the start */
+enum { XA_Register = 3, XA_Unregister, XA_CreateSourceVoice, XA_CreateSubmixVoice, XA_CreateMasteringVoice,
+       XA_StartEngine };
+/* IXAudio2Voice, and IXAudio2SourceVoice after it */
+enum { V_GetVoiceDetails = 0, V_SetOutputVoices, V_SetVolume = 12, V_GetVolume, V_SetOutputMatrix = 16,
+       V_GetOutputMatrix, V_DestroyVoice, S_Start, S_Stop, S_SubmitSourceBuffer, S_Flush, S_Discontinuity,
+       S_ExitLoop, S_GetState };
+typedef HRESULT (WINAPI *m_csrc)(void *, void **, const WAVEFORMATEX *, DWORD, float, void *, const XAUDIO2_VOICE_SENDS *, const void *);
+typedef HRESULT (WINAPI *m_csub)(void *, void **, DWORD, DWORD, DWORD, DWORD, const XAUDIO2_VOICE_SENDS *, const void *);
+typedef HRESULT (WINAPI *m_cmaster)(void *, void **, DWORD, DWORD, DWORD, const WCHAR *, const void *, DWORD);
+typedef HRESULT (WINAPI *m_cmaster27)(void *, void **, DWORD, DWORD, DWORD, DWORD, const void *);
+typedef HRESULT (WINAPI *m_matrix)(void *, void *, DWORD, DWORD, const float *, DWORD);
+typedef void (WINAPI *m_getmatrix)(void *, void *, DWORD, DWORD, float *);
+typedef HRESULT (WINAPI *m_submit)(void *, const XAUDIO2_BUFFER *, const void *);
+typedef void (WINAPI *m_getstate)(void *, XAUDIO2_VOICE_STATE *, DWORD);
+typedef void (WINAPI *m_getstate27)(void *, XAUDIO2_VOICE_STATE *);
+typedef HRESULT (WINAPI *m_fu)(void *, float, DWORD);
+typedef void (WINAPI *m_vp)(void *, void *);
+typedef void (WINAPI *m_vv)(void *);
+
+/* IXAudio2VoiceCallback: what was called, by a voice's own object */
+struct vcb {
+    void **vt;
+    volatile LONG pass_start, pass_end, buf_start, buf_end, loop_end, stream_end, order_ok;
+    volatile LONG next_ctx;
+    HANDLE done;
+};
+#define VCB(t) ((struct vcb *)(t))
+static void WINAPI c_pass_start(void *t, DWORD bytes) { VCB(t)->pass_start++; }
+static void WINAPI c_pass_end(void *t) { VCB(t)->pass_end++; }
+static void WINAPI c_stream_end(void *t) { VCB(t)->stream_end++; SetEvent(VCB(t)->done); }
+static void WINAPI c_buf_start(void *t, void *ctx)
+{
+    VCB(t)->buf_start++;
+    if ((LONG)(ULONG_PTR)ctx != VCB(t)->next_ctx) VCB(t)->order_ok = 0;
+}
+static void WINAPI c_buf_end(void *t, void *ctx)
+{
+    VCB(t)->buf_end++;
+    if ((LONG)(ULONG_PTR)ctx != VCB(t)->next_ctx) VCB(t)->order_ok = 0;
+    VCB(t)->next_ctx++;
+}
+static void WINAPI c_loop_end(void *t, void *ctx) { VCB(t)->loop_end++; }
+static void WINAPI c_error(void *t, void *ctx, HRESULT h) {}
+static void *vcb_vt[] = { (void *)c_pass_start, (void *)c_pass_end, (void *)c_stream_end, (void *)c_buf_start,
+                          (void *)c_buf_end, (void *)c_loop_end, (void *)c_error };
+
+/* IXAudio2EngineCallback */
+struct ecb { void **vt; volatile LONG passes; };
+static void WINAPI e_pass_start(void *t) { ((struct ecb *)t)->passes++; }
+static void WINAPI e_pass_end(void *t) {}
+static void WINAPI e_error(void *t, HRESULT h) {}
+static void *ecb_vt[] = { (void *)e_pass_start, (void *)e_pass_end, (void *)e_error };
+
+static short xa_stereo[32000 * 4 / 10 * 2];
+static float xa_mono[44100 * 4 / 10];
+
+static void xaudio2_9(void)
+{
+    void *xa = NULL;
+    check(XAudio2Create(&xa, 0, 1) == 0 && xa, "XAudio2Create (2.9)");
+    if (!xa) return;
+    struct ecb ec = { ecb_vt, 0 };
+    check(M(xa, XA_Register, m_p)(xa, &ec) == 0, "RegisterForCallbacks");
+    void *master = NULL, *sub = NULL, *src = NULL;
+    check(M(xa, XA_CreateMasteringVoice, m_cmaster)(xa, &master, 0, 0, 0, NULL, NULL, 0) == 0 && master,
+          "CreateMasteringVoice");
+    if (!master) return;
+    DWORD det[4] = { 0 };
+    M(master, V_GetVoiceDetails, m_vp)(master, det);
+    check(det[2] == 2 && det[3] >= 44100, "the mastering voice: two channels, 44.1 kHz or more");
+    check(M(xa, XA_CreateSubmixVoice, m_csub)(xa, &sub, 2, 48000, 0, 0, NULL, NULL) == 0 && sub, "CreateSubmixVoice");
+    if (!sub) return;
+    XAUDIO2_SEND_DESCRIPTOR sd = { 0, sub };
+    XAUDIO2_VOICE_SENDS sends = { 1, &sd };
+    WAVEFORMATEX f = pcm(32000, 2, 16);
+    struct vcb cb = { vcb_vt, 0, 0, 0, 0, 0, 0, 1, 0, CreateEventW(NULL, FALSE, FALSE, NULL) };
+    check(M(xa, XA_CreateSourceVoice, m_csrc)(xa, &src, &f, 0, 2.0f, &cb, &sends, NULL) == 0 && src,
+          "CreateSourceVoice 32000 Hz 16-bit stereo, to the submix voice");
+    if (!src) return;
+    /* 440 Hz left and 880 Hz right, swapped by the matrix */
+    int len = 32000 * 4 / 10;
+    for (int i = 0; i < len; i++) {
+        xa_stereo[2 * i] = s16(tone_at(440, 32000, i, len));
+        xa_stereo[2 * i + 1] = s16(tone_at(880, 32000, i, len));
+    }
+    static const float swap[4] = { 0, 1, 1, 0 };
+    float got[4] = { 9, 9, 9, 9 };
+    check(M(src, V_SetOutputMatrix, m_matrix)(src, sub, 2, 2, swap, 0) == 0, "SetOutputMatrix: the sides swapped");
+    M(src, V_GetOutputMatrix, m_getmatrix)(src, sub, 2, 2, got);
+    check(!memcmp(got, swap, sizeof swap), "GetOutputMatrix reads it back");
+    check(M(src, V_SetVolume, m_fu)(src, 1.0f, 0) == 0, "SetVolume");
+    int ok = 1;
+    for (int k = 0; k < 4; k++) {
+        XAUDIO2_BUFFER b = { k == 3 ? XAUDIO2_END_OF_STREAM : 0, (DWORD)(len / 4 * 4),
+                             (const BYTE *)(xa_stereo + k * (len / 4) * 2), 0, 0, 0, 0, 0, (void *)(ULONG_PTR)k };
+        ok &= M(src, S_SubmitSourceBuffer, m_submit)(src, &b, NULL) == 0;
+    }
+    check(ok, "SubmitSourceBuffer, four buffers");
+    XAUDIO2_VOICE_STATE st;
+    M(src, S_GetState, m_getstate)(src, &st, 0);
+    check(st.BuffersQueued == 4 && st.SamplesPlayed == 0 && st.pCurrentBufferContext == 0, "GetState before Start");
+    double t0 = now_ms();
+    check(M(src, S_Start, m_uu)(src, 0, 0) == 0, "Start");
+    played(880, 440, "XAudio2 2.9, through a submix voice, sides swapped");
+    check(WaitForSingleObject(cb.done, 3000) == 0, "OnStreamEnd");
+    double took = now_ms() - t0;
+    char m[128];
+    snprintf(m, sizeof m, "0.4 s of buffers played out in %.0f ms", took);
+    check(took >= 340 && took < 1000, m);
+    Sleep(30);
+    M(src, S_GetState, m_getstate)(src, &st, 0);
+    snprintf(m, sizeof m, "GetState: none queued, %u samples played", (unsigned)st.SamplesPlayed);
+    check(st.BuffersQueued == 0 && st.SamplesPlayed == (ULONGLONG)(len / 4 * 4), m);
+    snprintf(m, sizeof m, "callbacks: %d buffer starts, %d ends, in order; %d passes", (int)cb.buf_start,
+             (int)cb.buf_end, (int)cb.pass_start);
+    check(cb.buf_start == 4 && cb.buf_end == 4 && cb.order_ok && cb.stream_end == 1 && cb.pass_start >= 40 &&
+              cb.pass_end >= 40,
+          m);
+    check(ec.passes >= cb.pass_start, "the engine's callback: a pass start for each pass");
+    M(src, S_Stop, m_uu)(src, 0, 0);
+    M(src, V_DestroyVoice, m_vv)(src);
+    M(sub, V_DestroyVoice, m_vv)(sub);
+    M(master, V_DestroyVoice, m_vv)(master);
+    M(xa, XA_Unregister, m_vp)(xa, &ec);
+    RELEASE(xa);
+    Sleep(200);
+}
+
+static const GUID CLSID_XAudio27 = { 0x5a508685, 0xa254, 0x4fba, { 0x9b, 0x82, 0x9a, 0x24, 0xb0, 0x03, 0x06, 0xaf } };
+static const GUID IID_IXAudio27 = { 0x8bcf1f58, 0x9fe7, 0x4583, { 0x8a, 0xc6, 0xe2, 0xad, 0xc4, 0x65, 0xc8, 0xbb } };
+
+static void xaudio2_7(void)
+{
+    void *xa = NULL;
+    CoInitializeEx(NULL, 0);
+    check(CoCreateInstance(&CLSID_XAudio27, NULL, 1, &IID_IXAudio27, &xa) == 0 && xa, "CoCreateInstance XAudio2 2.7");
+    if (!xa) return;
+    DWORD n = 0;
+    check(M(xa, 3, m_p)(xa, &n) == 0 && n == 1, "GetDeviceCount");
+    check(M(xa, 5, m_uu)(xa, 0, 1) == 0, "Initialize");
+    void *master = NULL, *src = NULL;
+    check(M(xa, XA_CreateMasteringVoice + 3, m_cmaster27)(xa, &master, 0, 0, 0, 0, NULL) == 0 && master,
+          "CreateMasteringVoice (2.7)");
+    if (!master) return;
+    WAVEFORMATEX f = { 3, 1, 44100, 44100 * 4, 4, 32, 0 };
+    check(M(xa, XA_CreateSourceVoice + 3, m_csrc)(xa, &src, &f, 0, 2.0f, NULL, NULL, NULL) == 0 && src,
+          "CreateSourceVoice 44100 Hz float mono");
+    if (!src) return;
+    int len = (int)(sizeof xa_mono / sizeof *xa_mono);
+    for (int i = 0; i < len; i++) xa_mono[i] = tone_at(587, 44100, i, len);
+    XAUDIO2_BUFFER b = { XAUDIO2_END_OF_STREAM, sizeof xa_mono, (const BYTE *)xa_mono, 0, 0, 0, 0, 0, NULL };
+    check(M(src, S_SubmitSourceBuffer, m_submit)(src, &b, NULL) == 0, "SubmitSourceBuffer");
+    M(master, V_SetVolume, m_fu)(master, 1.0f, 0);
+    double t0 = now_ms();
+    M(src, S_Start, m_uu)(src, 0, 0);
+    played(587, 587, "XAudio2 2.7");
+    XAUDIO2_VOICE_STATE st = { 0 };
+    do {
+        Sleep(5);
+        M(src, S_GetState, m_getstate27)(src, &st);
+    } while (st.BuffersQueued && now_ms() - t0 < 3000);
+    double took = now_ms() - t0;
+    char m[96];
+    snprintf(m, sizeof m, "GetState (2.7): played out in %.0f ms, %u samples", took, (unsigned)st.SamplesPlayed);
+    check(!st.BuffersQueued && took >= 340 && took < 1000 && st.SamplesPlayed == (ULONGLONG)len, m);
+    Sleep(50);
+    M(src, V_DestroyVoice, m_vv)(src);
+    M(master, V_DestroyVoice, m_vv)(master);
+    RELEASE(xa);
+    Sleep(200);
+}
+
+/* ---- 6. WASAPI ---- */
+
+static const GUID CLSID_MMDeviceEnumerator = { 0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e } };
+static const GUID IID_IMMDeviceEnumerator = { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
+static const GUID IID_IAudioClient = { 0x1cb9ad4c, 0xdbfa, 0x4c32, { 0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2 } };
+static const GUID IID_IAudioRenderClient = { 0xf294acfc, 0x3146, 0x4483, { 0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2 } };
+static const GUID IID_IAudioClock = { 0xcd63314f, 0x3fba, 0x4a1b, { 0x81, 0x2c, 0xef, 0x96, 0x35, 0x87, 0x28, 0xe7 } };
+static const GUID PKEY_Device_FriendlyName = { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } };
+typedef struct { GUID fmtid; DWORD pid; } PROPERTYKEY;
+typedef struct { WORD vt, r1, r2, r3; union { WCHAR *pwszVal; ULONGLONG pad[2]; } u; } PROPVARIANT;
+#define AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x40000
+typedef HRESULT (WINAPI *m_default)(void *, DWORD, DWORD, void **);
+typedef HRESULT (WINAPI *m_activate)(void *, const GUID *, DWORD, void *, void **);
+typedef HRESULT (WINAPI *m_init)(void *, DWORD, DWORD, LONGLONG, LONGLONG, const void *, const GUID *);
+typedef HRESULT (WINAPI *m_getbuf)(void *, DWORD, BYTE **);
+typedef HRESULT (WINAPI *m_getprop)(void *, const PROPERTYKEY *, PROPVARIANT *);
+typedef HRESULT (WINAPI *m_props)(void *, DWORD, void **);
+typedef HRESULT (WINAPI *m_period)(void *, LONGLONG *, LONGLONG *);
+/* IAudioClient */
+enum { AC_Initialize = 3, AC_GetBufferSize, AC_GetStreamLatency, AC_GetCurrentPadding, AC_IsFormatSupported,
+       AC_GetMixFormat, AC_GetDevicePeriod, AC_Start, AC_Stop, AC_Reset, AC_SetEventHandle, AC_GetService };
+
+static void wasapi(void)
+{
+    void *en = NULL, *dev = NULL, *ac = NULL, *rc = NULL, *clk = NULL, *ps = NULL;
+    CoInitializeEx(NULL, 0);
+    check(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, 1, &IID_IMMDeviceEnumerator, &en) == 0 && en,
+          "CoCreateInstance MMDeviceEnumerator");
+    if (!en) return;
+    check(M(en, 4, m_default)(en, 0, 0, &dev) == 0 && dev, "GetDefaultAudioEndpoint (eRender, eConsole)");
+    if (!dev) return;
+    void *cap = NULL;
+    check(M(en, 4, m_default)(en, 1, 0, &cap) != 0 && !cap, "no capture endpoint");
+    WCHAR *id = NULL;
+    check(M(dev, 5, m_p)(dev, &id) == 0 && id && id[0] == '{', "IMMDevice::GetId");
+    if (id) CoTaskMemFree(id);
+    if (M(dev, 4, m_props)(dev, 0, &ps) == 0 && ps) {
+        PROPERTYKEY k = { PKEY_Device_FriendlyName, 14 };
+        PROPVARIANT v;
+        memset(&v, 0, sizeof v);
+        check(M(ps, 5, m_getprop)(ps, &k, &v) == 0 && v.vt == 31 && v.u.pwszVal && v.u.pwszVal[0],
+              "the device's friendly name");
+        if (v.vt == 31) CoTaskMemFree(v.u.pwszVal);
+        RELEASE(ps);
+    }
+    check(M(dev, 3, m_activate)(dev, &IID_IAudioClient, 0x17, NULL, &ac) == 0 && ac, "Activate IAudioClient");
+    if (!ac) return;
+    WAVEFORMATEXTENSIBLE *mf = NULL;
+    check(M(ac, AC_GetMixFormat, m_p)(ac, &mf) == 0 && mf && mf->Format.nChannels == 2 &&
+              mf->Format.wBitsPerSample == 32 && mf->Format.nSamplesPerSec >= 44100,
+          "GetMixFormat: 32-bit stereo");
+    if (!mf) return;
+    LONGLONG def = 0, min = 0;
+    check(M(ac, AC_GetDevicePeriod, m_period)(ac, &def, &min) == 0 && def >= min && min > 0, "GetDevicePeriod");
+    check(M(ac, AC_Initialize, m_init)(ac, 0, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mf, NULL) == 0,
+          "Initialize, shared, event-driven, in the mix format");
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    check(M(ac, AC_SetEventHandle, m_p)(ac, ev) == 0, "SetEventHandle");
+    DWORD frames = 0, pad = 0;
+    M(ac, AC_GetBufferSize, m_p)(ac, &frames);
+    check(frames > 0 && frames < mf->Format.nSamplesPerSec, "GetBufferSize");
+    check(M(ac, AC_GetService, m_pp)(ac, (void *)&IID_IAudioRenderClient, &rc) == 0 && rc, "GetService IAudioRenderClient");
+    M(ac, AC_GetService, m_pp)(ac, (void *)&IID_IAudioClock, &clk);
+    if (!rc) return;
+    int rate = (int)mf->Format.nSamplesPerSec, len = rate * 4 / 10, n = 0, writes = 0;
+    BYTE *data = NULL;
+    /* prefill, start, then fill what was played each time the event comes */
+    double t0 = now_ms(), t_end = 0;
+    int started = 0, ok = 1;
+    while (now_ms() - t0 < 4000) {
+        M(ac, AC_GetCurrentPadding, m_p)(ac, &pad);
+        if (n >= len + rate / 10) {             /* 0.1 s of silence after it, then until played out */
+            if (!pad) break;
+        } else {
+            DWORD room = frames - pad;
+            if (room && M(rc, 3, m_getbuf)(rc, room, &data) == 0 && data) {
+                float *f = (float *)data;
+                for (DWORD i = 0; i < room; i++) f[2 * i] = f[2 * i + 1] = tone_at(698, rate, n++, len);
+                ok &= M(rc, 4, m_uu)(rc, room, 0) == 0;
+                writes++;
+            }
+        }
+        if (!started) {
+            check(M(ac, AC_Start, m_v)(ac) == 0, "Start");
+            played(698, 698, "WASAPI shared mode, event-driven");
+            started = 1;
+            t0 = now_ms();
+        }
+        if (WaitForSingleObject(ev, 1000) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    t_end = now_ms() - t0;
+    char m[128];
+    snprintf(m, sizeof m, "%d writes through IAudioRenderClient, played out in %.0f ms", writes, t_end);
+    check(ok && writes >= 20 && t_end >= 450 && t_end < 1500, m);
+    if (clk) {
+        ULONGLONG freq = 0, pos = 0, qpc = 0;
+        M(clk, 3, m_p)(clk, &freq);
+        Sleep(60);
+        M(clk, 4, m_pp)(clk, &pos, &qpc);
+        double secs = freq ? (double)pos / (double)freq : 0;
+        snprintf(m, sizeof m, "IAudioClock: %.3f s heard of %.3f s written", secs, (double)n / rate);
+        check(secs > (double)n / rate - 0.03 && secs <= (double)n / rate + 0.001, m);
+        RELEASE(clk);
+    }
+    LONGLONG lat = 0;
+    M(ac, AC_GetStreamLatency, m_p)(ac, &lat);
+    printf("    %s: WASAPI 지연 %.1f ms, 버퍼 %.1f ms\n", NAME, lat / 10000.0, frames * 1000.0 / rate);
+    check(M(ac, AC_Stop, m_v)(ac) == 0, "Stop");
+    CoTaskMemFree(mf);
+    RELEASE(rc);
+    RELEASE(ac);
+    RELEASE(dev);
+    RELEASE(en);
+}
+
 void start(void)
 {
     int argc;
@@ -380,6 +688,9 @@ void start(void)
     __getmainargs(&argc, &argv, &envp, 0, &si);
     wave_out();
     direct_sound();
+    xaudio2_9();
+    xaudio2_7();
+    wasapi();
     printf("%s: %d개 통과, %d개 실패\n", NAME, checks - failures, failures);
     exit(failures);
 }

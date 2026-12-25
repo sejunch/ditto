@@ -2364,11 +2364,12 @@ static uint32_t res_rva, res_size;   /* its resources */
 static const char *exe_path;         /* and its file */
 
 /* The C runtime's functions are cdecl (the caller pops the arguments);
- * the system DLLs' are stdcall. */
-static int is_cdecl(const char *dll)
+ * the system DLLs' are stdcall, but for X3DAudio's. */
+static int is_cdecl(const char *dll, const char *name)
 {
     char b[64];
     w64_dll_base(dll, b, sizeof b);
+    if (name && !strncmp(name, "X3DAudio", 8)) return 1;
     return !strncmp(b, "msvcr", 5) || !strncmp(b, "msvcp", 5) || !strcmp(b, "ucrtbase") ||
            !strncmp(b, "vcruntime", 9) || !strncmp(b, "api-ms-win-crt-", 15);
 }
@@ -3691,7 +3692,7 @@ uint32_t pe32_import_stub(const char *dll, const char *name)
         pthread_mutex_unlock(&imports_lock);
         return 0;
     }
-    imports[nimports] = (struct import32){ dll, name, fn, sig_of(name), is_cdecl(dll) };
+    imports[nimports] = (struct import32){ dll, name, fn, sig_of(name), is_cdecl(dll, name) };
     uint32_t at = stub(nimports);
     __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&imports_lock);
@@ -4205,7 +4206,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
                     continue;
                 }
                 imports[nimports] = (struct import32){ dll, name, (v & 0x80000000u) ? NULL : fn_of(dll, name),
-                                                       sig_of(name), is_cdecl(dll) || (sig_of(name) && sig_of(name)[0] == 'V') };
+                                                       sig_of(name), is_cdecl(dll, name) || (sig_of(name) && sig_of(name)[0] == 'V') };
                 if (!imports[nimports].fn && !(v & 0x80000000u) && beside(dll)) imports[nimports].sig = "L";
                 *(uint32_t *)(img + im->first_thunk + 4 * k) = (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * nimports);
                 nimports++;
@@ -4875,7 +4876,7 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
         set_error(8);
         return 0;
     }
-    imports[nimports] = (struct import32){ dll, keep, fn, sig_of(fname), is_cdecl(dll) || (sig_of(fname) && sig_of(fname)[0] == 'V') };
+    imports[nimports] = (struct import32){ dll, keep, fn, sig_of(fname), is_cdecl(dll, fname) || (sig_of(fname) && sig_of(fname)[0] == 'V') };
     uint32_t at = stub(nimports);
     __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);   /* the entry first, then the count */
     pthread_mutex_unlock(&imports_lock);
@@ -6941,7 +6942,7 @@ static uint32_t dll32_load(const char *name)
                 }
                 int named = strcmp(fname, "(번호)") != 0;
                 imports[nimports] = (struct import32){ dll, fname, named ? fn_of(dll, fname) : NULL, sig_of(fname),
-                                                       is_cdecl(dll) || (sig_of(fname) && sig_of(fname)[0] == 'V') };
+                                                       is_cdecl(dll, fname) || (sig_of(fname) && sig_of(fname)[0] == 'V') };
                 *slot = stub(nimports);
                 __atomic_store_n(&nimports, nimports + 1, __ATOMIC_RELEASE);
                 pthread_mutex_unlock(&imports_lock);

@@ -355,6 +355,368 @@ static const struct m32 m_ds3dl[] = {
     { "pfu", NULL }, { "pfffu", NULL }, { "p", NULL },
 };
 
+/* ---- XAudio2 ----
+ * Its structures are packed; in 32 bits their pointers are 4 bytes, and
+ * a voice (not a COM object, but a stand-in like one) is turned back
+ * into the 64-bit one wherever it is passed. */
+
+#pragma pack(push, 1)
+struct xsd64 { uint32_t flags; void *voice; };
+struct xsends64 { uint32_t n; const struct xsd64 *p; };
+struct xchain64 { uint32_t n; const void *p; };
+struct xbuf64 { uint32_t flags, bytes; const void *data; uint32_t pb, pl, lb, ll, lc; void *ctx; };
+struct xstate64 { void *ctx; uint32_t queued; uint64_t samples; };
+#pragma pack(pop)
+
+#define VTFN(o, i) ((*(void *const *const *)(o))[i])
+
+/* XAUDIO2_VOICE_SENDS {count, pointer} of {flags, voice}: into s and d */
+static const struct xsends64 *sends64(uint64_t p, struct xsends64 *s, struct xsd64 *d)
+{
+    const uint32_t *x = p32(p);
+    if (!x) return NULL;
+    const uint32_t *e = p32(x[1]);
+    for (uint32_t i = 0; e && i < x[0] && i < 16; i++) d[i] = (struct xsd64){ e[2 * i], unwrap(e[2 * i + 1]) };
+    *s = (struct xsends64){ x[0], e ? d : NULL };
+    return s;
+}
+
+/* XAUDIO2_EFFECT_CHAIN: only its count is read */
+static const struct xchain64 *chain64(uint64_t p, struct xchain64 *c)
+{
+    const uint32_t *x = p32(p);
+    if (!x) return NULL;
+    *c = (struct xchain64){ x[0], NULL };
+    return c;
+}
+
+static float f32(uint64_t bits)
+{
+    float f;
+    uint32_t b = (uint32_t)bits;
+    memcpy(&f, &b, 4);
+    return f;
+}
+
+typedef HRESULT (WINAPI *xsrc_fn)(void *, void **, const void *, uint32_t, float, void *, const void *, const void *);
+typedef HRESULT (WINAPI *xsub_fn)(void *, void **, uint32_t, uint32_t, uint32_t, uint32_t, const void *, const void *);
+typedef HRESULT (WINAPI *xmaster_fn)(void *, void **, uint32_t, uint32_t, uint32_t, const void *, const void *, uint32_t);
+typedef HRESULT (WINAPI *xmaster27_fn)(void *, void **, uint32_t, uint32_t, uint32_t, uint32_t, const void *);
+
+static uint32_t xa32_source(int at, uint64_t t, uint64_t out, uint64_t wfx, uint64_t flags, uint64_t ratio, uint64_t cb,
+                            uint64_t sends, uint64_t chain)
+{
+    void *o = unwrap(t), *r = NULL;
+    struct xsends64 s;
+    struct xsd64 d[16];
+    struct xchain64 c;
+    HRESULT h = ((xsrc_fn)VTFN(o, at))(o, &r, p32(wfx), (uint32_t)flags, f32(ratio), p32(cb), sends64(sends, &s, d),
+                                      chain64(chain, &c));
+    return put_iface(out, h, r);
+}
+static uint64_t W xa32_source29(uint64_t t, uint64_t out, uint64_t wfx, uint64_t flags, uint64_t ratio, uint64_t cb,
+                                uint64_t sends, uint64_t chain)
+{
+    return xa32_source(5, t, out, wfx, flags, ratio, cb, sends, chain);
+}
+static uint64_t W xa32_source27(uint64_t t, uint64_t out, uint64_t wfx, uint64_t flags, uint64_t ratio, uint64_t cb,
+                                uint64_t sends, uint64_t chain)
+{
+    return xa32_source(8, t, out, wfx, flags, ratio, cb, sends, chain);
+}
+
+static uint32_t xa32_submix(int at, uint64_t t, uint64_t out, uint64_t ch, uint64_t rate, uint64_t flags,
+                            uint64_t stage, uint64_t sends, uint64_t chain)
+{
+    void *o = unwrap(t), *r = NULL;
+    struct xsends64 s;
+    struct xsd64 d[16];
+    struct xchain64 c;
+    HRESULT h = ((xsub_fn)VTFN(o, at))(o, &r, (uint32_t)ch, (uint32_t)rate, (uint32_t)flags, (uint32_t)stage,
+                                      sends64(sends, &s, d), chain64(chain, &c));
+    return put_iface(out, h, r);
+}
+static uint64_t W xa32_submix29(uint64_t t, uint64_t out, uint64_t ch, uint64_t rate, uint64_t flags, uint64_t stage,
+                                uint64_t sends, uint64_t chain)
+{
+    return xa32_submix(6, t, out, ch, rate, flags, stage, sends, chain);
+}
+static uint64_t W xa32_submix27(uint64_t t, uint64_t out, uint64_t ch, uint64_t rate, uint64_t flags, uint64_t stage,
+                                uint64_t sends, uint64_t chain)
+{
+    return xa32_submix(9, t, out, ch, rate, flags, stage, sends, chain);
+}
+
+static uint64_t W xa32_master29(uint64_t t, uint64_t out, uint64_t ch, uint64_t rate, uint64_t flags, uint64_t dev,
+                                uint64_t chain, uint64_t cat)
+{
+    void *o = unwrap(t), *r = NULL;
+    struct xchain64 c;
+    HRESULT h = ((xmaster_fn)VTFN(o, 7))(o, &r, (uint32_t)ch, (uint32_t)rate, (uint32_t)flags, p32(dev),
+                                        chain64(chain, &c), (uint32_t)cat);
+    return put_iface(out, h, r);
+}
+
+static uint64_t W xa32_master27(uint64_t t, uint64_t out, uint64_t ch, uint64_t rate, uint64_t flags, uint64_t index,
+                                uint64_t chain)
+{
+    void *o = unwrap(t), *r = NULL;
+    struct xchain64 c;
+    HRESULT h = ((xmaster27_fn)VTFN(o, 10))(o, &r, (uint32_t)ch, (uint32_t)rate, (uint32_t)flags, (uint32_t)index,
+                                           chain64(chain, &c));
+    return put_iface(out, h, r);
+}
+
+typedef HRESULT (WINAPI *xp_fn)(void *, const void *);
+typedef HRESULT (WINAPI *xpp_fn)(void *, const void *, const void *);
+typedef HRESULT (WINAPI *xmatrix_fn)(void *, void *, uint32_t, uint32_t, const void *, uint32_t);
+typedef HRESULT (WINAPI *xfilter_fn)(void *, void *, const void *, uint32_t);
+
+static uint64_t W xv32_setoutputs(uint64_t t, uint64_t sends)
+{
+    void *o = unwrap(t);
+    struct xsends64 s;
+    struct xsd64 d[16];
+    return (uint32_t)((xp_fn)VTFN(o, 1))(o, sends64(sends, &s, d));
+}
+
+static uint64_t W xv32_seteffects(uint64_t t, uint64_t chain)
+{
+    void *o = unwrap(t);
+    struct xchain64 c;
+    return (uint32_t)((xp_fn)VTFN(o, 2))(o, chain64(chain, &c));
+}
+
+static uint64_t W xv32_setoutfilter(uint64_t t, uint64_t dest, uint64_t p, uint64_t op)
+{
+    void *o = unwrap(t);
+    return (uint32_t)((xfilter_fn)VTFN(o, 10))(o, unwrap(dest), p32(p), (uint32_t)op);
+}
+
+static uint64_t W xv32_getoutfilter(uint64_t t, uint64_t dest, uint64_t p)
+{
+    void *o = unwrap(t);
+    ((xfilter_fn)VTFN(o, 11))(o, unwrap(dest), p32(p), 0);
+    return 0;
+}
+
+static uint64_t W xv32_setmatrix(uint64_t t, uint64_t dest, uint64_t src, uint64_t dst, uint64_t m, uint64_t op)
+{
+    void *o = unwrap(t);
+    return (uint32_t)((xmatrix_fn)VTFN(o, 16))(o, unwrap(dest), (uint32_t)src, (uint32_t)dst, p32(m), (uint32_t)op);
+}
+
+static uint64_t W xv32_getmatrix(uint64_t t, uint64_t dest, uint64_t src, uint64_t dst, uint64_t m)
+{
+    void *o = unwrap(t);
+    ((xmatrix_fn)VTFN(o, 17))(o, unwrap(dest), (uint32_t)src, (uint32_t)dst, p32(m), 0);
+    return 0;
+}
+
+/* XAUDIO2_BUFFER: 36 bytes in 32 bits, its data and context pointers 4 */
+static uint64_t W xs32_submit(uint64_t t, uint64_t buf, uint64_t wma)
+{
+    void *o = unwrap(t);
+    const uint32_t *b = p32(buf);
+    if (!b) return (uint32_t)E_INVALIDARG;
+    struct xbuf64 x = { b[0], b[1], p32(b[2]), b[3], b[4], b[5], b[6], b[7], p32(b[8]) };
+    return (uint32_t)((xpp_fn)VTFN(o, 21))(o, &x, NULL);
+}
+
+typedef void (WINAPI *xstate_fn)(void *, struct xstate64 *, uint32_t);
+
+/* XAUDIO2_VOICE_STATE: { context, queued, samples (at 8) } in 32 bits */
+static void put_state(uint64_t out, const struct xstate64 *s)
+{
+    uint8_t *p = p32(out);
+    if (!p) return;
+    uint32_t c = (uint32_t)(uintptr_t)s->ctx;
+    memcpy(p, &c, 4);
+    memcpy(p + 4, &s->queued, 4);
+    memcpy(p + 8, &s->samples, 8);
+}
+
+static uint64_t W xs32_getstate(uint64_t t, uint64_t out, uint64_t flags)
+{
+    void *o = unwrap(t);
+    struct xstate64 s = { 0 };
+    const uint8_t *p = p32(out);
+    if (p) memcpy(&s.samples, p + 8, 8);
+    ((xstate_fn)VTFN(o, 25))(o, &s, (uint32_t)flags);
+    put_state(out, &s);
+    return 0;
+}
+
+static uint64_t W xs32_getstate27(uint64_t t, uint64_t out) { return xs32_getstate(t, out, 0); }
+
+WINAPI HRESULT xaudio2_XAudio2Create(void **out, uint32_t flags, uint32_t processor);
+WINAPI HRESULT xaudio2_CreateAudioVolumeMeter(void **out);
+WINAPI HRESULT xaudio2_CreateAudioReverb(void **out);
+WINAPI HRESULT xapofx_CreateFX(const void *clsid, void **out, const void *init, uint32_t n);
+WINAPI HRESULT x3daudio_X3DAudioInitialize(uint32_t mask, float speed, uint8_t *h);
+void x3d_calc32(const uint8_t *h, const uint8_t *ls, const uint8_t *em, uint32_t flags, uint8_t *dsp);
+
+static uint32_t W xa32_create(uint64_t out, uint64_t flags, uint64_t proc)
+{
+    void *r = NULL;
+    HRESULT h = xaudio2_XAudio2Create(&r, (uint32_t)flags, (uint32_t)proc);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W xa32_create4(uint64_t out, uint64_t flags, uint64_t proc, uint64_t ntddi)
+{
+    return xa32_create(out, flags, proc);
+}
+
+static uint32_t W xa32_meter(uint64_t out)
+{
+    void *r = NULL;
+    HRESULT h = xaudio2_CreateAudioVolumeMeter(&r);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W xa32_reverb(uint64_t out)
+{
+    void *r = NULL;
+    HRESULT h = xaudio2_CreateAudioReverb(&r);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W xa32_createfx(uint64_t clsid, uint64_t out, uint64_t init, uint64_t n)
+{
+    void *r = NULL;
+    HRESULT h = xapofx_CreateFX(p32(clsid), &r, NULL, 0);
+    return put_iface(out, h, r);
+}
+
+static uint32_t W x3d32_init(uint64_t mask, uint64_t speed, uint64_t h)
+{
+    return (uint32_t)x3daudio_X3DAudioInitialize((uint32_t)mask, f32(speed), p32(h));
+}
+
+static uint32_t W x3d32_calc(uint64_t h, uint64_t ls, uint64_t em, uint64_t flags, uint64_t dsp)
+{
+    x3d_calc32(p32(h), p32(ls), p32(em), (uint32_t)flags, p32(dsp));
+    return 0;
+}
+
+#define XVOICE32                                                                                                 \
+    { "pp", NULL }, { "pp", (void *)xv32_setoutputs }, { "pp", (void *)xv32_seteffects }, { "puu", NULL },        \
+        { "puu", NULL }, { "pup", NULL }, { "pupuu", NULL }, { "pupu", NULL }, { "ppu", NULL }, { "pp", NULL },  \
+        { "pppu", (void *)xv32_setoutfilter }, { "ppp", (void *)xv32_getoutfilter }, { "pfu", NULL },            \
+        { "pp", NULL }, { "pupu", NULL }, { "pup", NULL }, { "ppuupu", (void *)xv32_setmatrix },                 \
+        { "ppuup", (void *)xv32_getmatrix }, { "p", NULL }
+#define XSOURCE32(gsig, gfn)                                                                                    \
+    { "puu", NULL }, { "puu", NULL }, { "ppp", (void *)xs32_submit }, { "p", NULL }, { "p", NULL },               \
+        { "pu", NULL }, { gsig, (void *)gfn }, { "pfu", NULL }, { "pp", NULL }, { "pu", NULL }
+
+static const struct m32 m_xa29[] = {
+    UNK32, { "pp", NULL }, { "pp", NULL }, { "pppufppp", (void *)xa32_source29 },
+    { "ppuuuupp", (void *)xa32_submix29 }, { "ppuuuppu", (void *)xa32_master29 }, { "p", NULL }, { "p", NULL },
+    { "pu", NULL }, { "pp", NULL }, { "ppp", NULL },
+};
+static const struct m32 m_xa27[] = {
+    UNK32, { "pp", NULL }, { "pup", NULL }, { "puu", NULL }, { "pp", NULL }, { "pp", NULL },
+    { "pppufppp", (void *)xa32_source27 }, { "ppuuuupp", (void *)xa32_submix27 },
+    { "ppuuuup", (void *)xa32_master27 }, { "p", NULL }, { "p", NULL }, { "pu", NULL }, { "pp", NULL },
+    { "ppp", NULL },
+};
+static const struct m32 m_xsrc[] = { XVOICE32, XSOURCE32("ppu", xs32_getstate) };
+static const struct m32 m_xsrc27[] = { XVOICE32, XSOURCE32("pp", xs32_getstate27) };
+static const struct m32 m_xsub[] = { XVOICE32 };
+static const struct m32 m_xmaster[] = { XVOICE32, { "pp", NULL } };
+static const struct m32 m_xapo[] = {
+    UNK32, { "pp", NULL }, { "pppp", NULL }, { "pppp", NULL }, { "ppu", NULL }, { "p", NULL }, { "pupup", NULL },
+    { "p", NULL }, { "pupupu", NULL }, { "pu", NULL }, { "pu", NULL }, { "p", NULL }, { "p", NULL },
+};
+
+/* ---- MMDevice and WASAPI ----
+ * Interfaces and memory written back are 4 bytes; the memory itself is
+ * below 4 GiB already (audio_alloc).  REFERENCE_TIME arguments are 64-bit
+ * ('q'). */
+
+typedef HRESULT (WINAPI *m1o_fn)(void *, void **);
+typedef HRESULT (WINAPI *m2o_fn)(void *, uint64_t, void **);
+typedef HRESULT (WINAPI *m3o_fn)(void *, uint64_t, uint64_t, void **);
+typedef HRESULT (WINAPI *m4o_fn)(void *, uint64_t, uint64_t, uint64_t, void **);
+
+/* method at of t, its last argument an interface written back */
+static uint32_t iface_out(uint64_t t, int at, int n, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t out)
+{
+    void *o = unwrap(t), *r = NULL;
+    if (!o) return (uint32_t)E_POINTER;
+    HRESULT h = n == 0 ? ((m1o_fn)VTFN(o, at))(o, &r) :
+                n == 1 ? ((m2o_fn)VTFN(o, at))(o, a1, &r) :
+                n == 2 ? ((m3o_fn)VTFN(o, at))(o, a1, a2, &r) : ((m4o_fn)VTFN(o, at))(o, a1, a2, a3, &r);
+    return put_iface(out, h, r);
+}
+
+/* the same with a pointer to memory written back */
+static uint32_t ptr_out(uint64_t t, int at, int n, uint64_t a1, uint64_t a2, uint64_t out)
+{
+    void *o = unwrap(t), *r = NULL;
+    if (!o) return (uint32_t)E_POINTER;
+    HRESULT h = n == 0 ? ((m1o_fn)VTFN(o, at))(o, (uint32_t)out ? &r : NULL) :
+                n == 1 ? ((m2o_fn)VTFN(o, at))(o, a1, (uint32_t)out ? &r : NULL) :
+                ((m3o_fn)VTFN(o, at))(o, a1, a2, (uint32_t)out ? &r : NULL);
+    if ((uint32_t)out) *(uint32_t *)p32(out) = (uint32_t)(uintptr_t)r;
+    return (uint32_t)h;
+}
+
+static uint64_t W mm32_enum(uint64_t t, uint64_t flow, uint64_t mask, uint64_t out) { return iface_out(t, 3, 2, flow, mask, 0, out); }
+static uint64_t W mm32_default(uint64_t t, uint64_t flow, uint64_t role, uint64_t out) { return iface_out(t, 4, 2, flow, role, 0, out); }
+static uint64_t W mm32_getdevice(uint64_t t, uint64_t id, uint64_t out) { return iface_out(t, 5, 1, (uintptr_t)p32(id), 0, 0, out); }
+static uint64_t W mm32_item(uint64_t t, uint64_t i, uint64_t out) { return iface_out(t, 4, 1, (uint32_t)i, 0, 0, out); }
+static uint64_t W mm32_activate(uint64_t t, uint64_t iid, uint64_t ctx, uint64_t params, uint64_t out)
+{
+    return iface_out(t, 3, 3, (uintptr_t)p32(iid), (uint32_t)ctx, (uintptr_t)p32(params), out);
+}
+static uint64_t W mm32_openprops(uint64_t t, uint64_t access, uint64_t out) { return iface_out(t, 4, 1, (uint32_t)access, 0, 0, out); }
+static uint64_t W mm32_getid(uint64_t t, uint64_t out) { return ptr_out(t, 5, 0, 0, 0, out); }
+static uint64_t W ac32_getservice(uint64_t t, uint64_t iid, uint64_t out) { return iface_out(t, 14, 1, (uintptr_t)p32(iid), 0, 0, out); }
+static uint64_t W ac32_mixformat(uint64_t t, uint64_t out) { return ptr_out(t, 8, 0, 0, 0, out); }
+static uint64_t W ac32_isformat(uint64_t t, uint64_t mode, uint64_t wfx, uint64_t out)
+{
+    return ptr_out(t, 7, 2, (uint32_t)mode, (uintptr_t)p32(wfx), out);
+}
+static uint64_t W rc32_getbuffer(uint64_t t, uint64_t n, uint64_t out) { return ptr_out(t, 3, 1, (uint32_t)n, 0, out); }
+
+typedef HRESULT (WINAPI *curperiod_fn)(void *, void **, uint32_t *);
+static uint64_t W ac32_curperiod(uint64_t t, uint64_t wfx, uint64_t p)
+{
+    void *o = unwrap(t), *r = NULL;
+    HRESULT h = ((curperiod_fn)VTFN(o, 19))(o, (uint32_t)wfx ? &r : NULL, p32(p));
+    if ((uint32_t)wfx) *(uint32_t *)p32(wfx) = (uint32_t)(uintptr_t)r;
+    return (uint32_t)h;
+}
+
+HRESULT mmdev_property(const uint8_t *key, uint8_t *pv, int ps);
+static uint64_t W ps32_getvalue(uint64_t t, uint64_t key, uint64_t pv) { return (uint32_t)mmdev_property(p32(key), p32(pv), 4); }
+
+static const struct m32 m_mmenum[] = {
+    UNK32, { "puup", (void *)mm32_enum }, { "puup", (void *)mm32_default }, { "ppp", (void *)mm32_getdevice },
+    { "pp", NULL }, { "pp", NULL },
+};
+static const struct m32 m_mmcoll[] = { UNK32, { "pp", NULL }, { "pup", (void *)mm32_item } };
+static const struct m32 m_mmdev[] = {
+    UNK32, { "ppupp", (void *)mm32_activate }, { "pup", (void *)mm32_openprops }, { "pp", (void *)mm32_getid },
+    { "pp", NULL },
+};
+static const struct m32 m_mmendpoint[] = { UNK32, { "pp", NULL } };
+static const struct m32 m_props[] = {
+    UNK32, { "pp", NULL }, { "pup", NULL }, { "ppp", (void *)ps32_getvalue }, { "ppp", NULL }, { "p", NULL },
+};
+static const struct m32 m_aclient[] = {
+    UNK32, { "puuqqpp", NULL }, { "pp", NULL }, { "pp", NULL }, { "pp", NULL }, { "pupp", (void *)ac32_isformat },
+    { "pp", (void *)ac32_mixformat }, { "ppp", NULL }, { "p", NULL }, { "p", NULL }, { "p", NULL },
+    { "ph", NULL }, { "ppp", (void *)ac32_getservice }, { "pup", NULL }, { "pp", NULL }, { "ppupp", NULL },
+    { "pppppp", NULL }, { "ppp", (void *)ac32_curperiod }, { "puupp", NULL },
+};
+static const struct m32 m_arender[] = { UNK32, { "pup", (void *)rc32_getbuffer }, { "puu", NULL } };
+static const struct m32 m_aclock[] = { UNK32, { "pp", NULL }, { "ppp", NULL }, { "pp", NULL } };
+static const struct m32 m_asimple[] = { UNK32, { "pfp", NULL }, { "pp", NULL }, { "pup", NULL }, { "pp", NULL } };
+static const struct m32 m_astream[] = { UNK32, { "pp", NULL }, { "puf", NULL }, { "pup", NULL }, { "pup", NULL }, { "pup", NULL } };
+
 #define IFACE(name, m) { name, m, (int)(sizeof m / sizeof *m), 0 }
 
 static struct iface32 ifaces[] = {
@@ -363,6 +725,25 @@ static struct iface32 ifaces[] = {
     IFACE("IDirectSoundNotify", m_dsn),
     IFACE("IDirectSound3DBuffer", m_ds3db),
     IFACE("IDirectSound3DListener", m_ds3dl),
+    IFACE("IXAudio2", m_xa29),
+    IFACE("IXAudio27", m_xa27),
+    IFACE("IXAudio2SourceVoice", m_xsrc),
+    IFACE("IXAudio27SourceVoice", m_xsrc27),
+    IFACE("IXAudio2SubmixVoice", m_xsub),
+    IFACE("IXAudio27SubmixVoice", m_xsub),
+    IFACE("IXAudio2MasteringVoice", m_xmaster),
+    IFACE("IXAudio27MasteringVoice", m_xsub),
+    IFACE("IXAPO", m_xapo),
+    IFACE("IMMDeviceEnumerator", m_mmenum),
+    IFACE("IMMDeviceCollection", m_mmcoll),
+    IFACE("IMMDevice", m_mmdev),
+    IFACE("IMMEndpoint", m_mmendpoint),
+    IFACE("IPropertyStore", m_props),
+    IFACE("IAudioClient", m_aclient),
+    IFACE("IAudioRenderClient", m_arender),
+    IFACE("IAudioClock", m_aclock),
+    IFACE("ISimpleAudioVolume", m_asimple),
+    IFACE("IAudioStreamVolume", m_astream),
 };
 
 static struct iface32 *iface_named(const char *name)
@@ -431,6 +812,21 @@ static const struct { const char *name, *sig; void *fn; } table[] = {
     { "DirectSoundCaptureCreate8", "ppp", (void *)ds32_nocapture },
     { "DirectSoundCaptureEnumerateA", "pp", NULL },
     { "DirectSoundCaptureEnumerateW", "pp", NULL },
+    /* XAudio2 2.8 and 2.9, X3DAudio (cdecl, see pe32.c's is_cdecl), XAPOFX */
+    { "XAudio2Create", "ppu", (void *)xa32_create },
+    { "XAudio2CreateWithVersionInfo", "ppuu", (void *)xa32_create4 },
+    { "CreateAudioVolumeMeter", "p", (void *)xa32_meter },
+    { "CreateAudioReverb", "p", (void *)xa32_reverb },
+    { "CreateFX", "pppu", (void *)xa32_createfx },
+    { "X3DAudioInitialize", "ufp", (void *)x3d32_init },
+    { "X3DAudioCalculate", "pppup", (void *)x3d32_calc },
+    /* avrt */
+    { "AvSetMmThreadCharacteristicsA", "pp", NULL },
+    { "AvSetMmThreadCharacteristicsW", "pp", NULL },
+    { "AvSetMmMaxThreadCharacteristicsA", "ppp", NULL },
+    { "AvSetMmMaxThreadCharacteristicsW", "ppp", NULL },
+    { "AvRevertMmThreadCharacteristics", "h", NULL },
+    { "AvSetMmThreadPriority", "hi", NULL },
 };
 
 const char *gio32_sig(const char *name, void **fn)

@@ -20,7 +20,7 @@
 
 #include "w64.h"
 
-#define COM_NV 4
+#define COM_NV 6
 
 struct comobj {
     const void *const *vt[COM_NV];
