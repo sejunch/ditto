@@ -47,6 +47,14 @@ static const char *const prefix[][2] = {
     {"winhttp", "winhttp"},
     {"gdiplus", "gdiplus"},
     {"vulkan", "vulkan-1"},
+    {"dsound", "dsound"},
+    {"xaudio2", "xaudio2"},
+    {"x3daudio", "x3daudio"},
+    {"xapofx", "xapofx"},
+    {"avrt", "avrt"},
+    {"xinput", "xinput"},
+    {"dinput8", "dinput8"},
+    {"dinput", "dinput"},
     {"vcr", "vcruntime140"},
     {"crt", "crt"},     /* the C runtime: msvcrt, ucrtbase, api-ms-win-crt-*, vcruntime140 */
     {"mscrt", "mscrt"}, /* where old msvcrt.dll differs from ucrt (searched first for msvcrt) */

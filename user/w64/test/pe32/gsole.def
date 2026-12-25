@@ -1,0 +1,5 @@
+LIBRARY ole32.dll
+EXPORTS
+CoInitializeEx@8
+CoCreateInstance@20
+CoTaskMemFree@4

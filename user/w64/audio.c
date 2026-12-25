@@ -121,29 +121,22 @@ static void sweep(void)
     }
 }
 
-static void deadline_after(struct timespec *ts, uint64_t ns_from_now)
-{
-    clock_gettime(CLOCK_REALTIME, ts);
-    uint64_t r = (uint64_t)ts->tv_sec * 1000000000u + ts->tv_nsec + ns_from_now;
-    ts->tv_sec = r / 1000000000u;
-    ts->tv_nsec = r % 1000000000u;
-}
-
 static WINAPI DWORD mixer_thread(void *arg)
 {
     (void)arg;
     in_mixer = 1;
+    uint64_t last_live = 0;
     static float buf[MIX_MAX_PERIOD * 2];
     static int16_t out[MIX_MAX_PERIOD * 2];
     pthread_mutex_lock(&mlock);
     for (;;) {
-        /* nothing to play: close the card after a second, then sleep */
-        if (!live_streams()) {
+        /* nothing to play: silence for a second (the card keeps time
+         * through a game's short pauses and goes on without a click),
+         * then close the card and sleep */
+        if (live_streams()) last_live = mixed;
+        else if (dsp >= 0 && mixed - last_live < (uint64_t)rate) sweep();
+        else {
             sweep();
-            struct timespec ts;
-            deadline_after(&ts, 1000000000u);
-            while (!streams && pthread_cond_timedwait(&mcond, &mlock, &ts) != ETIMEDOUT)
-                ;
             if (streams) continue;
             int fd = dsp;
             __atomic_store_n(&dsp, -1, __ATOMIC_RELAXED);

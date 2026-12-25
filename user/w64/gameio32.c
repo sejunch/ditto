@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "com.h"
 #include "pe32.h"
 #include "w64.h"
 
@@ -96,6 +97,281 @@ static uint32_t W w32_timeSetEvent(uint64_t delay, uint64_t res, uint64_t cb, ui
     return id;
 }
 
+
+/* ---- objects for 32-bit programs ----
+ * A 32-bit program's interface pointer is a 16-byte stand-in below
+ * 4 GiB: its vtable (32-bit stubs), a mark, and the 64-bit interface.
+ * Each object keeps its stand-ins (com.h), so the same interface gives
+ * the same pointer and they go with the object.  A method without a
+ * function of its own here is passed on by its place in the vtable: the
+ * 32-bit arguments as they are (pointers below 4 GiB are good 64-bit
+ * pointers too; floats go in both registers, see pe32_callms). */
+
+uint64_t pe32_callms(void *fn, const uint64_t *a, uint64_t *x0);
+
+struct o32 {
+    uint32_t vt, mark;
+    void *iface;
+};
+
+#define O32_MARK 0x4f43334au
+
+struct m32 {
+    const char *sig;
+    void *fn;               /* NULL: passed on */
+};
+
+struct iface32 {
+    const char *name;
+    const struct m32 *m;
+    int n;
+    uint32_t vt;            /* made the first time */
+};
+
+static pthread_mutex_t o32_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void *unwrap(uint64_t p)
+{
+    const struct o32 *w = p32(p);
+    return w && w->mark == O32_MARK ? w->iface : NULL;
+}
+
+#define FWD(i)                                                                                                       \
+    static uint64_t W fwd##i(uint64_t t, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, \
+                             uint64_t a7, uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,          \
+                             uint64_t a13)                                                                           \
+    {                                                                                                                \
+        void *o = unwrap(t);                                                                                         \
+        uint64_t a[14] = { (uint64_t)(uintptr_t)o, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13 }, x0;     \
+        return o ? pe32_callms((*(void *const *const *)o)[i], a, &x0) : 0x80004003u;                                \
+    }
+FWD(0) FWD(1) FWD(2) FWD(3) FWD(4) FWD(5) FWD(6) FWD(7) FWD(8) FWD(9) FWD(10) FWD(11) FWD(12) FWD(13) FWD(14)
+FWD(15) FWD(16) FWD(17) FWD(18) FWD(19) FWD(20) FWD(21) FWD(22) FWD(23) FWD(24) FWD(25) FWD(26) FWD(27) FWD(28)
+FWD(29) FWD(30) FWD(31) FWD(32) FWD(33) FWD(34) FWD(35) FWD(36) FWD(37) FWD(38) FWD(39)
+static void *const fwds[] = {
+    fwd0, fwd1, fwd2, fwd3, fwd4, fwd5, fwd6, fwd7, fwd8, fwd9, fwd10, fwd11, fwd12, fwd13, fwd14, fwd15, fwd16,
+    fwd17, fwd18, fwd19, fwd20, fwd21, fwd22, fwd23, fwd24, fwd25, fwd26, fwd27, fwd28, fwd29, fwd30, fwd31, fwd32,
+    fwd33, fwd34, fwd35, fwd36, fwd37, fwd38, fwd39,
+};
+
+static struct iface32 *iface_named(const char *name);
+
+/* the stand-in for a 64-bit interface of one of com.h's objects */
+static uint32_t wrap(void *iface)
+{
+    if (!iface) return 0;
+    struct comobj *o = com_obj(iface);
+    int k = com_index(iface);
+    pthread_mutex_lock(&o32_lock);
+    if (!o->wrap32[k]) {
+        struct iface32 *d = iface_named(com_name32(iface));
+        if (!d) w64_die("32비트 인터페이스 %s를 모릅니다", "no 32-bit interface %s", com_name32(iface));
+        if (!d->vt) {
+            uint32_t *vt = h32_alloc(4u * (uint32_t)d->n, 1);
+            for (int i = 0; vt && i < d->n; i++)
+                if (!(vt[i] = pe32_stub(d->name, d->m[i].sig, d->m[i].fn ? d->m[i].fn : fwds[i])))
+                    w64_die("32비트 메서드를 만들 자리가 없습니다 (%s)", "no room for 32-bit methods (%s)", d->name);
+            d->vt = (uint32_t)(uintptr_t)vt;
+        }
+        struct o32 *w = h32_alloc(sizeof *w, 1);
+        if (w && d->vt) {
+            w->vt = d->vt;
+            w->mark = O32_MARK;
+            w->iface = iface;
+            o->wrap32[k] = (uint32_t)(uintptr_t)w;
+        }
+    }
+    uint32_t r = o->wrap32[k];
+    pthread_mutex_unlock(&o32_lock);
+    return r;
+}
+
+/* an interface written back: the 64-bit one in, the stand-in out */
+static uint32_t put_iface(uint64_t out, HRESULT r, void *iface)
+{
+    if ((uint32_t)out) *(uint32_t *)p32(out) = r >= 0 ? wrap(iface) : 0;
+    return (uint32_t)r;
+}
+
+typedef HRESULT (WINAPI *qi_fn)(void *, const void *, void **);
+
+static uint64_t W o32_qi(uint64_t t, uint64_t iid, uint64_t out)
+{
+    void *o = unwrap(t), *r = NULL;
+    if (!o) return (uint32_t)E_POINTER;
+    if (!(uint32_t)out) return (uint32_t)E_POINTER;
+    HRESULT h = ((qi_fn)(*(void *const *const *)o)[0])(o, p32(iid), &r);
+    return put_iface(out, h, r);
+}
+
+/* the methods of IUnknown, first in every vtable */
+#define UNK32 { "ppp", (void *)o32_qi }, { "p", NULL }, { "p", NULL }
+
+/* CoCreateInstance for 32-bit programs (pe32.c) */
+uint32_t gio32_create(uint64_t clsid, uint64_t iid, uint64_t out)
+{
+    void *r = NULL;
+    HRESULT h = gameio_create(p32(clsid), p32(iid), &r);
+    return put_iface(out, h, r);
+}
+
+/* ---- DirectSound ---- */
+
+struct dsbdesc {
+    DWORD size, flags, bytes, reserved;
+    const void *wfx;
+    struct guid algo;
+};
+
+struct dsnotify {
+    DWORD off;
+    HANDLE ev;
+};
+
+HRESULT dsound_create_buffer(void *t, const struct dsbdesc *desc, void **out, void *outer);
+HRESULT dsound_set_notify(void *t, DWORD n, const struct dsnotify *pos);
+WINAPI HRESULT dsound_DirectSoundCreate8(const void *guid, void **out, void *outer);
+extern const struct guid dsound_device_guid;
+
+static uint32_t W ds32_create(uint64_t guid, uint64_t out, uint64_t outer)
+{
+    void *r = NULL;
+    HRESULT h = dsound_DirectSoundCreate8(p32(guid), &r, p32(outer));
+    return put_iface(out, h, r);
+}
+
+/* DSBUFFERDESC: the format pointer at 16, the 3D algorithm at 20 (36 bytes) */
+static uint64_t W ds32_createbuffer(uint64_t t, uint64_t desc, uint64_t out, uint64_t outer)
+{
+    const uint32_t *d = p32(desc);
+    if (!d) return (uint32_t)E_INVALIDARG;
+    struct dsbdesc d64 = { d[0] == 36 ? (DWORD)sizeof d64 : d[0], d[1], d[2], d[3], p32(d[4]), { 0 } };
+    if (d[0] >= 36) memcpy(&d64.algo, d + 5, 16);
+    void *r = NULL;
+    HRESULT h = dsound_create_buffer(unwrap(t), &d64, &r, p32(outer));
+    return put_iface(out, h, r);
+}
+
+typedef HRESULT (WINAPI *dup_fn)(void *, void *, void **);
+
+static uint64_t W ds32_duplicate(uint64_t t, uint64_t orig, uint64_t out)
+{
+    void *o = unwrap(t), *r = NULL;
+    HRESULT h = ((dup_fn)(*(void *const *const *)o)[5])(o, unwrap(orig), &r);
+    return put_iface(out, h, r);
+}
+
+typedef HRESULT (WINAPI *lock_fn)(void *, DWORD, DWORD, void **, DWORD *, void **, DWORD *, DWORD);
+
+static uint64_t W dsb32_lock(uint64_t t, uint64_t off, uint64_t bytes, uint64_t pp1, uint64_t pn1, uint64_t pp2,
+                             uint64_t pn2, uint64_t flags)
+{
+    void *o = unwrap(t), *a = NULL, *b = NULL;
+    HRESULT h = ((lock_fn)(*(void *const *const *)o)[11])(o, (DWORD)off, (DWORD)bytes, (uint32_t)pp1 ? &a : NULL,
+                                                         p32(pn1), (uint32_t)pp2 ? &b : NULL, p32(pn2), (DWORD)flags);
+    if ((uint32_t)pp1) *(uint32_t *)p32(pp1) = (uint32_t)(uintptr_t)a;
+    if ((uint32_t)pp2) *(uint32_t *)p32(pp2) = (uint32_t)(uintptr_t)b;
+    return (uint32_t)h;
+}
+
+static uint64_t W dsb32_getobject(uint64_t t, uint64_t guid, uint64_t i, uint64_t iid, uint64_t out)
+{
+    if ((uint32_t)out) *(uint32_t *)p32(out) = 0;
+    return 0x88781161u;                                 /* DSERR_OBJECTNOTFOUND */
+}
+
+/* DSBPOSITIONNOTIFY: 8 bytes, the event a 32-bit handle */
+static uint64_t W dsn32_set(uint64_t t, uint64_t n, uint64_t pos)
+{
+    const uint32_t *p = p32(pos);
+    uint32_t k = (uint32_t)n;
+    if (k > 100000) return (uint32_t)E_INVALIDARG;
+    struct dsnotify *a = k ? malloc(k * sizeof *a) : NULL;
+    if (k && (!a || !p)) {
+        free(a);
+        return (uint32_t)E_INVALIDARG;
+    }
+    for (uint32_t i = 0; i < k; i++) a[i] = (struct dsnotify){ p[2 * i], (HANDLE)(uintptr_t)sx(p[2 * i + 1]) };
+    HRESULT h = dsound_set_notify(unwrap(t), k, a);
+    free(a);
+    return (uint32_t)h;
+}
+
+/* DirectSoundEnumerate: the callback is the program's, with its strings below 4 GiB */
+static uint32_t W ds32_enumerate(uint64_t cb, uint64_t ctx, int wide)
+{
+    static uint8_t *low;
+    if (!(uint32_t)cb) return (uint32_t)E_INVALIDARG;
+    pthread_mutex_lock(&o32_lock);
+    if (!low && (low = h32_alloc(256, 1))) {
+        memcpy(low, &dsound_device_guid, 16);
+        const char *s[3] = { "Primary Sound Driver", "Ditto sound", "ditto.drv" };
+        for (int i = 0; i < 3; i++) {
+            memcpy(low + 16 + 32 * i, s[i], strlen(s[i]) + 1);
+            WCHAR *w = (WCHAR *)(low + 112 + 48 * i);
+            for (int j = 0; s[i][j]; j++) w[j] = (WCHAR)s[i][j];
+        }
+    }
+    pthread_mutex_unlock(&o32_lock);
+    if (!low) return (uint32_t)E_OUTOFMEMORY;
+    uint32_t base = (uint32_t)(uintptr_t)low, str = wide ? base + 112 : base + 16, step = wide ? 48 : 32;
+    uint32_t none = wide ? base + 112 + 46 : base + 16 + 31;     /* an empty string */
+    uint32_t a[4] = { 0, str, none, (uint32_t)ctx };
+    if (pe32_run32((uint32_t)cb, a, 4)) {
+        uint32_t b[4] = { base, str + step, str + 2 * step, (uint32_t)ctx };
+        pe32_run32((uint32_t)cb, b, 4);
+    }
+    return 0;
+}
+
+static uint32_t W ds32_enumerateA(uint64_t cb, uint64_t ctx) { return ds32_enumerate(cb, ctx, 0); }
+static uint32_t W ds32_enumerateW(uint64_t cb, uint64_t ctx) { return ds32_enumerate(cb, ctx, 1); }
+
+static uint32_t W ds32_nocapture(uint64_t guid, uint64_t out, uint64_t outer)
+{
+    if ((uint32_t)out) *(uint32_t *)p32(out) = 0;
+    return 0x88780078u;                                 /* DSERR_NODRIVER */
+}
+
+static const struct m32 m_ds8[] = {
+    UNK32, { "pppp", (void *)ds32_createbuffer }, { "pp", NULL }, { "ppp", (void *)ds32_duplicate }, { "phu", NULL },
+    { "p", NULL }, { "pp", NULL }, { "pu", NULL }, { "pp", NULL }, { "pp", NULL },
+};
+static const struct m32 m_dsb8[] = {
+    UNK32, { "pp", NULL }, { "ppp", NULL }, { "ppup", NULL }, { "pp", NULL }, { "pp", NULL }, { "pp", NULL },
+    { "pp", NULL }, { "ppp", NULL }, { "puuppppu", (void *)dsb32_lock }, { "puuu", NULL }, { "pu", NULL },
+    { "pp", NULL }, { "pi", NULL }, { "pi", NULL }, { "pu", NULL }, { "p", NULL }, { "ppupu", NULL }, { "p", NULL },
+    { "pupp", NULL }, { "puup", NULL }, { "ppupp", (void *)dsb32_getobject },
+};
+static const struct m32 m_dsn[] = { UNK32, { "pup", (void *)dsn32_set } };
+static const struct m32 m_ds3db[] = {
+    UNK32, { "pp", NULL }, { "ppp", NULL }, { "pp", NULL }, { "pp", NULL }, { "pp", NULL }, { "pp", NULL },
+    { "pp", NULL }, { "pp", NULL }, { "pp", NULL }, { "ppu", NULL }, { "puuu", NULL }, { "pfffu", NULL },
+    { "piu", NULL }, { "pfu", NULL }, { "pfu", NULL }, { "puu", NULL }, { "pfffu", NULL }, { "pfffu", NULL },
+};
+static const struct m32 m_ds3dl[] = {
+    UNK32, { "pp", NULL }, { "pp", NULL }, { "pp", NULL }, { "ppp", NULL }, { "pp", NULL }, { "pp", NULL },
+    { "pp", NULL }, { "ppu", NULL }, { "pfu", NULL }, { "pfu", NULL }, { "pffffffu", NULL }, { "pfffu", NULL },
+    { "pfu", NULL }, { "pfffu", NULL }, { "p", NULL },
+};
+
+#define IFACE(name, m) { name, m, (int)(sizeof m / sizeof *m), 0 }
+
+static struct iface32 ifaces[] = {
+    IFACE("IDirectSound8", m_ds8),
+    IFACE("IDirectSoundBuffer8", m_dsb8),
+    IFACE("IDirectSoundNotify", m_dsn),
+    IFACE("IDirectSound3DBuffer", m_ds3db),
+    IFACE("IDirectSound3DListener", m_ds3dl),
+};
+
+static struct iface32 *iface_named(const char *name)
+{
+    for (size_t i = 0; i < sizeof ifaces / sizeof *ifaces; i++)
+        if (!strcmp(ifaces[i].name, name)) return &ifaces[i];
+    return NULL;
+}
+
 /* ---- the table ---- */
 
 static const struct { const char *name, *sig; void *fn; } table[] = {
@@ -145,6 +421,16 @@ static const struct { const char *name, *sig; void *fn; } table[] = {
     { "mciSendStringW", "ppuh", NULL },
     { "mciGetErrorStringA", "upu", NULL },
     { "mciGetErrorStringW", "upu", NULL },
+    /* DirectSound */
+    { "DirectSoundCreate", "ppp", (void *)ds32_create },
+    { "DirectSoundCreate8", "ppp", (void *)ds32_create },
+    { "DirectSoundEnumerateA", "pp", (void *)ds32_enumerateA },
+    { "DirectSoundEnumerateW", "pp", (void *)ds32_enumerateW },
+    { "GetDeviceID", "pp", NULL },
+    { "DirectSoundCaptureCreate", "ppp", (void *)ds32_nocapture },
+    { "DirectSoundCaptureCreate8", "ppp", (void *)ds32_nocapture },
+    { "DirectSoundCaptureEnumerateA", "pp", NULL },
+    { "DirectSoundCaptureEnumerateW", "pp", NULL },
 };
 
 const char *gio32_sig(const char *name, void **fn)

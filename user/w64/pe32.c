@@ -6538,6 +6538,7 @@ static uint32_t W ole_CoCreateInstance(uint64_t clsid, uint64_t outer, uint64_t 
     if ((uint32_t)clsid && (uint32_t)iid && (uint32_t)out && !(uint32_t)outer &&
         !memcmp((const void *)(uintptr_t)(uint32_t)clsid, shlink_clsid, 16))
         return link32_create(iid, out);
+    if ((uint32_t)clsid && (uint32_t)iid && (uint32_t)out && !(uint32_t)outer) return gio32_create(clsid, iid, out);
     return 0x80040154u;                                 /* REGDB_E_CLASSNOTREG */
 }
 

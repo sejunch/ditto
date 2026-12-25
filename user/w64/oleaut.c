@@ -12,6 +12,7 @@
 
 #include "w64.h"
 #include "shlink.h"
+int32_t gameio_create(const void *clsid, const void *iid, void **out);   /* com.c */
 
 #define VT_EMPTY 0
 #define VT_BSTR 8
@@ -174,12 +175,14 @@ WINAPI void *ole32_CoTaskMemAlloc(SIZE_T n) { return malloc(n ? n : 1); }
 WINAPI void *ole32_CoTaskMemRealloc(void *p, SIZE_T n) { return realloc(p, n ? n : 1); }
 WINAPI void ole32_CoTaskMemFree(void *p) { free(p); }
 
-/* The shell's ShellLink (shlink.c) is the one class there is; for the
- * rest programs fall back or report it */
+/* The shell's ShellLink (shlink.c) and the game APIs' classes (com.c:
+ * DirectSound, WASAPI's device enumerator, XAudio2 2.7, DirectInput); for
+ * the rest programs fall back or report it */
 WINAPI int32_t ole32_CoCreateInstance(const void *clsid, void *outer, DWORD ctx, const void *iid, void **out)
 {
     if (out) *out = NULL;
     if (clsid && iid && out && !outer && !memcmp(clsid, shlink_clsid, 16)) return shlink_create64(iid, out);
+    if (clsid && iid && out && !outer) return gameio_create(clsid, iid, out);   /* sound and input (com.c) */
     return (int32_t)0x80040154;                     /* REGDB_E_CLASSNOTREG */
 }
 

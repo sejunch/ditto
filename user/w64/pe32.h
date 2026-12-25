@@ -23,6 +23,7 @@ uint32_t pe32_stub(const char *name, const char *sig, void *fn); /* a 32-bit add
 /* gameio32.c: game sound and input; its signature (and in *fn its own
  * function, or NULL for winrun's 64-bit one), or NULL */
 const char *gio32_sig(const char *name, void **fn);
+uint32_t gio32_create(uint64_t clsid, uint64_t iid, uint64_t out);    /* CoCreateInstance of its classes */
 
 /* crt32.c */
 const char *crt32_sig(const char *name);                        /* NULL: not one of its own */

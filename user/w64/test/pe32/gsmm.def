@@ -1,0 +1,9 @@
+LIBRARY winmm.dll
+EXPORTS
+timeGetTime@0
+waveOutOpen@24
+waveOutPrepareHeader@12
+waveOutUnprepareHeader@12
+waveOutWrite@12
+waveOutClose@4
+waveOutGetPosition@12

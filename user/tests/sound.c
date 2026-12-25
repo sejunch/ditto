@@ -17,6 +17,8 @@
  *   7. 600 Hz, a 48000 Hz 24-bit mono WAV by play
  *   8. 784 Hz and 9. 392 Hz, by the Windows program wavecheck.exe through
  *      winmm (when the image has it: the build machine had clang)
+ *   then a tone through each game sound API, by gamesnd.exe and
+ *   gamesnd32.exe (x64 and 32-bit), each saying what it played
  *
  * Each is 0.4 s long with silence after it.
  *
@@ -339,6 +341,25 @@ static bool make_wav_as(const char *path, int rate, int bits, bool is_float, int
     return fclose(fp) == 0;
 }
 
+/* A Windows program of game sounds (user/w64/test/gamesnd.c): run it and
+ * pass on its indented lines (the tones it played, its latency); all of
+ * its output when it fails.  True when it is not in the image. */
+static bool game_sounds(const char *exe)
+{
+    if (access(exe, F_OK) != 0) return true;
+    char cmd[160];
+    snprintf(cmd, sizeof cmd, "winrun %s >/tmp/gamesnd.log 2>&1", exe);
+    int st = system(cmd);
+    FILE *f = fopen("/tmp/gamesnd.log", "r");
+    char line[256];
+    while (f && fgets(line, sizeof line, f))
+        if (st != 0 || !strncmp(line, "    ", 4)) fputs(line, stdout);
+    if (f) fclose(f);
+    unlink("/tmp/gamesnd.log");
+    printf("    %s: %s\n", strrchr(exe, '/') + 1, st == 0 ? "게임 소리 API 재생" : "실패");
+    return st == 0;
+}
+
 T(tones_for_the_host_to_measure)
 {
     if (!have_card()) return;
@@ -409,6 +430,12 @@ T(tones_for_the_host_to_measure)
         CHECK_EQ(st, 0);
         unlink("/tmp/wavecheck.log");
     }
+
+    /* then a tone through each game sound API, from x64 and 32-bit
+     * programs; each says what it played in a "소리 L/R: what" line, which
+     * the host reads (with the latency lines) to know what to expect */
+    CHECK(game_sounds("/bin/gamesnd.exe"));
+    CHECK(game_sounds("/bin/gamesnd32.exe"));
 }
 
 T(the_commands_say_when_there_is_no_card)

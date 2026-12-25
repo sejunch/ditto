@@ -431,9 +431,11 @@ PE_LINK    ?= lld-link
 PE_DLLTOOL ?= llvm-dlltool
 HAVE_PE    := $(and $(shell command -v $(PE_CC)),$(shell command -v $(PE_LINK)),$(shell command -v $(PE_DLLTOOL)))
 ifneq ($(HAVE_PE),)
-IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe $(BUILD)/pe/wavecheck.exe
+IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe $(BUILD)/pe/wavecheck.exe \
+	      $(BUILD)/pe/gamesnd.exe $(BUILD)/pe/pe32/gamesnd32.exe
 WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe bin/dcave_gl.exe=$(BUILD)/pe/dcave_gl.exe \
-	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe bin/wavecheck.exe=$(BUILD)/pe/wavecheck.exe
+	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe bin/wavecheck.exe=$(BUILD)/pe/wavecheck.exe \
+	      bin/gamesnd.exe=$(BUILD)/pe/gamesnd.exe bin/gamesnd32.exe=$(BUILD)/pe/pe32/gamesnd32.exe
 endif
 
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
@@ -1270,6 +1272,36 @@ $(PE_DIR)/wavecheck.obj: user/w64/test/wavecheck.c $(wildcard user/w64/test/inc/
 	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
 $(PE_WAVECHECK): $(PE_DIR)/wavecheck.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/winmm.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+
+# gamesnd.exe and gamesnd32.exe: a tone through each sound API games use
+# (waveOut, DirectSound, XAudio2 2.9 and 2.7, WASAPI), for x64 and 32-bit
+# Windows, which check-sound hears (user/w64/test/gamesnd.c)
+PE_GAMESND := $(PE_DIR)/gamesnd.exe
+PE_GAMESND32 := $(PE_DIR)/pe32/gamesnd32.exe
+$(PE_DIR)/gamesnd.obj: user/w64/test/gamesnd.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_GAMESND): $(PE_DIR)/gamesnd.obj $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE_DIR)/winmm.lib $(PE_DIR)/dsound.lib \
+	    $(PE_DIR)/xaudio2_9.lib $(PE_DIR)/ole32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+$(PE_DIR)/pe32/gs%.lib: user/w64/test/pe32/gs%.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE_DIR)/pe32/gamesnd32.obj: user/w64/test/gamesnd.c $(wildcard user/w64/test/inc/*.h) user/w64/test/win.h user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_GAMESND32): $(PE_DIR)/pe32/gamesnd32.obj $(PE_DIR)/pe32/vkcrt.lib $(PE_DIR)/pe32/gsk32.lib $(PE_DIR)/pe32/gsmm.lib \
+	    $(PE_DIR)/pe32/gsds.lib $(PE_DIR)/pe32/gsxa.lib $(PE_DIR)/pe32/gsole.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
 

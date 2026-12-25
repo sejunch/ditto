@@ -8,7 +8,9 @@
  * output codec (-device intel-hda -device hda-output).  Ditto boots the
  * test image and runs /test/sound, which checks the /dev/dsp and
  * /dev/mixer calls and plays seven tones, and two more from a Windows
- * program through winmm when the image has wavecheck.exe
+ * program through winmm when the image has wavecheck.exe, then those of
+ * the game sound programs (gamesnd.exe, gamesnd32.exe), whose "소리" lines
+ * in the log say what to expect
  * (user/tests/sound.c says which).  Then this program reads the
  * recording, cuts it at the silences and measures each tone: its length,
  * the pitch of each channel (by counting zero crossings) and how loud it
@@ -104,10 +106,14 @@ static const struct {
     {"hda-plain", "hda: 8086:2668 HD Audio", {"-device", "intel-hda", "-device", "hda-output,audiodev=snd0,mixer=off"}},
 };
 
-static const struct {
+struct tone {
     int fl, fr;
     const char *what;
-} EXPECT[] = {
+};
+
+/* the tones /test/sound plays itself, then wavecheck.exe's; the game
+ * sound programs' follow, as their lines in the log say */
+static const struct tone BASE[] = {
     {440, 440, "48000 Hz 16-bit stereo"},
     {300, 900, "22050 Hz stereo, channels apart"},
     {660, 660, "11025 Hz 8-bit mono WAV by play"},
@@ -118,6 +124,29 @@ static const struct {
     {784, 784, "Windows waveOut, 44100 Hz float"},
     {392, 392, "Windows waveOut, 8000 Hz 8-bit"},
 };
+
+/* the expected tones: BASE, then one for each "소리 L/R: what" line of
+ * the log (0 Hz: that side is silent) */
+static size_t expected(const char *log, struct tone *t, size_t max)
+{
+    static const char mark[] = "    소리 ";
+    size_t n = 0, base = has(log, "wavecheck.exe:") ? 9 : 7;
+    for (size_t i = 0; i < base; i++) t[n++] = BASE[i];
+    for (const char *p = log; n < max && (p = strstr(p, mark)); p++) {
+        const char *s = p + strlen(mark);
+        int l, r, k = 0;
+        if (sscanf(s, "%d/%d: %n", &l, &r, &k) < 2 || !k) continue;
+        size_t len = strcspn(s + k, "\r\n");
+        t[n++] = (struct tone){ l, r, xstrndup(s + k, len) };
+    }
+    return n;
+}
+
+/* a measured pitch against the expected one (0: a silent side) */
+static bool pitch_ok(double got, int want)
+{
+    return want ? fabs(got - want) <= want * 0.02 : got < 5;
+}
 
 static void run(int card, const char *mode, const char *title)
 {
@@ -228,7 +257,8 @@ static void run(int card, const char *mode, const char *title)
     for (size_t i = 0; i < nt; i++)        /* ignore clicks */
         if (tones[i][1] - tones[i][0] > (size_t)(rate / 20)) tones[k][0] = tones[i][0], tones[k++][1] = tones[i][1];
     nt = k;
-    size_t want = has(log, "wavecheck.exe:") ? 9 : 7;
+    struct tone exp[64];
+    size_t want = expected(log, exp, sizeof exp / sizeof *exp);
     {
         struct buf b = {0};
         buf_printf(&b, "found %zu: ", nt);
@@ -237,24 +267,24 @@ static void run(int card, const char *mode, const char *title)
         char *nm = xasprintf("%zu tones in the recording", want);
         check(nm, nt == want, (char *)b.data);
     }
-    double levels[16];
+    double levels[64];
     size_t nl = 0;
-    for (size_t t = 0; t < nt && t < sizeof EXPECT / sizeof EXPECT[0]; t++) {
+    for (size_t t = 0; t < nt && t < want; t++) {
         size_t a0 = tones[t][0], b0 = tones[t][1];
         double secs = (double)(b0 - a0) / rate;
         /* measure away from the edges, where the tone fades in and out */
         size_t m = rate / 50;
         size_t lo = a0 + m, hi = b0 > m ? b0 - m : 0, len = hi > lo ? hi - lo : 0;
         double pl = len ? pitch(left + lo, len, rate) : 0, pr = len ? pitch(right + lo, len, rate) : 0;
-        levels[nl++] = len ? rms(left + lo, len) : 0;
-        char *nm = xasprintf("tone %zu (%s): %.0f/%.0f Hz, %.3f s", t + 1, EXPECT[t].what, pl, pr, secs);
-        check(nm, fabs(pl - EXPECT[t].fl) <= EXPECT[t].fl * 0.02 && fabs(pr - EXPECT[t].fr) <= EXPECT[t].fr * 0.02 &&
-                      fabs(secs - 0.4) <= 0.03,
+        const int16_t *side = exp[t].fl ? left : right;     /* a side that sounds */
+        levels[nl++] = len ? rms(side + lo, len) : 0;
+        char *nm = xasprintf("tone %zu (%s): %.0f/%.0f Hz, %.3f s", t + 1, exp[t].what, pl, pr, secs);
+        check(nm, pitch_ok(pl, exp[t].fl) && pitch_ok(pr, exp[t].fr) && fabs(secs - 0.4) <= 0.03,
               NULL);
         /* no hole inside: every 10 ms window carries sound */
         size_t win = rate / 100, holes = 0;
         for (size_t i = a0; i + win < b0; i += win)
-            if (rms(left + i, win) < 0.2 * levels[nl - 1]) holes++;
+            if (rms(side + i, win) < 0.2 * levels[nl - 1]) holes++;
         nm = xasprintf("tone %zu has no gaps", t + 1);
         char *dd = xasprintf("%zu quiet 10 ms windows", holes);
         check(nm, holes == 0, dd);
@@ -272,10 +302,13 @@ int main(int argc, char **argv)
     if (argc < 3) die("usage: soundtest KERNEL TEST_INITRD");
     kernel = argv[1], initrd = argv[2];
     out_dir = dir_of(kernel);
-    run(0, "", "AC'97, 카드가 샘플레이트를 바꿈");
-    run(0, "ac97=novra", "AC'97, 가변 샘플레이트 없이 드라이버가 48000 Hz로 맞춤");
-    run(1, "", "HD Audio");
-    run(2, "hda=imm", "HD Audio, 증폭기 없는 코덱, 즉시 명령");
+    /* SOUND_ONLY=N runs only the N-th (1-4), while working on one */
+    const char *only = getenv("SOUND_ONLY");
+    int o = only ? atoi(only) : 0;
+    if (!o || o == 1) run(0, "", "AC'97, 카드가 샘플레이트를 바꿈");
+    if (!o || o == 2) run(0, "ac97=novra", "AC'97, 가변 샘플레이트 없이 드라이버가 48000 Hz로 맞춤");
+    if (!o || o == 3) run(1, "", "HD Audio");
+    if (!o || o == 4) run(2, "hda=imm", "HD Audio, 증폭기 없는 코덱, 즉시 명령");
     printf("check-sound: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }
