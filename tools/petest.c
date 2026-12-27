@@ -417,6 +417,10 @@ static bool build_pe32(const char *tmp, const char *root)
         /* the same against msvcp100, in Visual C++ 2010's layouts (-DMSVCP=100) */
         {"t32io100", "100", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
         {"t64io100", "100", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
+        /* and against msvcp90, msvcp80 and msvcp71 in their x86 layouts (streamsize an int), on the UCRT */
+        {"t32io90", "90", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
+        {"t32io80", "80", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
+        {"t32io71", "71", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
     };
     ok = ok && sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/../kernel32.def' -l '%s/k64.lib'", d32, b32);
     for (size_t i = 0; ok && i < sizeof io / sizeof *io; i++) {
@@ -579,6 +583,13 @@ static void check_pe32(void)
          "facets without virtual _Incref)"},
         {"cd /tmp && echo 21 | winrun /mnt/t64io100.exe; cd /", "t64io100: 38 passed, 0 failed",
          "64-bit msvcp100 iostreams: the same in Visual C++ 2010's layouts"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io90.exe; cd /", "t32io90: 39 passed, 0 failed",
+         "32-bit msvcp90 iostreams: Visual C++ 2008's x86 layouts (streamsize an int, no 8-byte alignment) and "
+         "names (H and J for streamsize and streamoff)"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io80.exe; cd /", "t32io80: 39 passed, 0 failed",
+         "32-bit msvcp80 iostreams: Visual C++ 2005's x86 layouts and names"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io71.exe; cd /", "t32io71: 38 passed, 0 failed",
+         "32-bit msvcp71 iostreams: Visual C++ 2003's x86 layouts (no _Xsgetn_s; mbstate_t an int)"},
         {"winrun /mnt/t32str71.exe", "t32str71: 48 passed, 0 failed",
          "32-bit msvcp71: std::string and its wide string (unsigned short) from the DLL, in its layout"},
         {"winrun /mnt/t32str80.exe", "t32str80: 48 passed, 0 failed",

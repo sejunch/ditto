@@ -1,6 +1,7 @@
 /*
- * msvcpio.c: msvcp100 to msvcp140's iostreams and locale, for 64-bit and
- * 32-bit programs alike: std::cout, cerr, clog and cin, ios_base,
+ * msvcpio.c: msvcp71 to msvcp140's iostreams and locale (71 to 90 for
+ * x86 only so far), for 64-bit and 32-bit programs alike: std::cout,
+ * cerr, clog and cin, ios_base,
  * basic_ios, basic_streambuf, basic_ostream, basic_istream and
  * basic_iostream for char, their sentries and manipulators, and the
  * locale under them (locale, _Locimp, locale::id, facet, ctype<char>,
@@ -17,9 +18,11 @@
  * back into 32-bit code (msvcp32.c: msvcp32_thiscall), and the vtables
  * here hold the 32-bit entries msvcp32.c makes for the members.
  *
- * The names are listed once, as Visual C++ mangles them for x86;
- * to64() writes the x64 form (pointers and references take E, member
- * functions are __cdecl, size_t is unsigned __int64, written ~ here).
+ * The names are listed once, as Visual C++ mangles them for x86, with ^
+ * for streamsize, ! for streamoff and * for fpos's state type (expand()
+ * spells them as the DLL's version has them); to64() writes the x64 form
+ * (pointers and references take E, member functions are __cdecl,
+ * size_t is unsigned __int64, written ~ here).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -71,6 +74,9 @@ static void put32(u64 a, int32_t v) { *(int32_t *)AT(a) = v; }
 static int64_t get64(u64 a) { int64_t v; memcpy(&v, AT(a), 8); return v; }
 static void put64(u64 a, int64_t v) { memcpy(AT(a), &v, 8); }
 static u64 ptr(u64 v) { return ps == 4 ? (uint32_t)v : v; }      /* an argument or result used as an address */
+/* a streamsize or streamoff in an object (o32: four bytes) */
+#define getsz(a) (o32 ? (int64_t)get32(a) : get64(a))
+#define putsz(a, v) (o32 ? put32((a), (int32_t)(v)) : put64((a), (v)))
 
 static u64 alloc(size_t n)
 {
@@ -94,32 +100,41 @@ static u64 keep_str(const char *s)
 
 /* ---- the layouts ---- */
 
+/* msvcp71 to 90 on x86 (o32): streamsize is an int and streamoff a long, so
+ * ios_base has no 8-byte member and nothing in the stream classes is
+ * aligned to 8; their x64 layouts are msvcp100's */
+static int o32;
+#define SSZ (o32 ? 4 : 8)               /* a streamsize or streamoff */
 /* ios_base: vtable, _Stdstr, _Mystate, _Except, _Fmtfl, _Prec, _Wide, _Arr, _Calls, _Ploc */
-#define IOS_STDSTR 8                    /* on x86 too: the vtable pointer takes the class's 8-byte alignment */
-#define IOS_STATE (8 + ps)
-#define IOS_EXCEPT (12 + ps)
-#define IOS_FMTFL (16 + ps)
-#define IOS_PREC (ps == 4 ? 24 : 32)
-#define IOS_WIDE (IOS_PREC + 8)
-#define IOS_ARR (IOS_PREC + 16)
+#define IOS_STDSTR (o32 ? 4 : 8)        /* x86 from msvcp100: the vtable pointer takes the class's 8-byte alignment */
+#define IOS_STATE (IOS_STDSTR + ps)
+#define IOS_EXCEPT (IOS_STATE + 4)
+#define IOS_FMTFL (IOS_STATE + 8)
+#define IOS_PREC (o32 ? 20 : ps == 4 ? 24 : 32)
+#define IOS_WIDE (IOS_PREC + SSZ)
+#define IOS_ARR (IOS_PREC + 2 * SSZ)
 #define IOS_CALLS (IOS_ARR + ps)
 #define IOS_PLOC (IOS_ARR + 2 * ps)
-#define IOS_SIZE (ps == 4 ? 56 : 72)
+#define IOS_SIZE (o32 ? 40 : ps == 4 ? 56 : 72)
 /* basic_ios<char>: then _Mystrbuf, _Tiestr, _Fillch */
 #define BIOS_SB IOS_SIZE
 #define BIOS_TIE (IOS_SIZE + ps)
 #define BIOS_FILL (IOS_SIZE + 2 * ps)
-#define BIOS_SIZE (ps == 4 ? 72 : 96)
-/* basic_ostream<char>: vbptr, the virtual base at 8; basic_istream<char>: vbptr,
- * _Chcount, the base at 16; basic_iostream<char>: the istream, the ostream at 16,
- * the base at 24 */
-#define OS_SIZE (8 + BIOS_SIZE)
-#define IS_COUNT 8
-#define IS_SIZE (16 + BIOS_SIZE)
+#define BIOS_SIZE (o32 ? 52 : ps == 4 ? 72 : 96)
+/* basic_ostream<char>: vbptr, the virtual base at OSB; basic_istream<char>: vbptr,
+ * _Chcount, the base at ISB; basic_iostream<char>: the istream, the ostream at IOS_OS,
+ * the base at IOSB */
+#define OSB (o32 ? 4 : 8)
+#define ISB (o32 ? 8 : 16)
+#define IOS_OS ISB
+#define IOSB (o32 ? 12 : 24)
+#define OS_SIZE (OSB + BIOS_SIZE)
+#define IS_COUNT (o32 ? 4 : 8)
+#define IS_SIZE (ISB + BIOS_SIZE)
 /* The version whose layouts the objects have: one for the process, the
- * first msvcp DLL whose iostreams it imports (110 to 140 share theirs, and
- * msvcp71 to 90, which this file does not have the layouts of yet, get
- * theirs too).  msvcp100 (Visual C++ 2010) differs in three places, all
+ * first msvcp DLL whose iostreams it imports (110 to 140 share theirs; 71 to
+ * 90 share msvcp100's, with o32 on x86, and msvcp71 has no _Xsgetn_s).
+ * msvcp100 (Visual C++ 2010) differs in three places, all
  * of which the program's inline code sees: basic_streambuf has a lock
  * (std::_Mutex, one pointer) before _Gfirst (sbl: its size), its vtable
  * has _Xsgetn_s after xsgetn (sbx: 1), and facet::_Incref and _Decref are
@@ -188,7 +203,8 @@ enum { ID_CTYPE = 1, ID_NUMPUNCT, ID_CODECVT, ID_NUMPUT, ID_NUMGET, NIDS };
 /* ---- virtual calls ---- */
 
 /* fn(object, ...) through slot of the object's vtable.  sig: one letter an
- * argument (p, i: one 32-bit slot on x86; q: a 64-bit value, two; F: an
+ * argument (p, i: one 32-bit slot on x86; q: a 64-bit value, two; z: a streamsize
+ * or streamoff, one with o32, else two; F: an
  * fpos<_Mbstatet> by value, given by its address: six slots on x86, the
  * address on x64; I: an 8-byte iterator by value, given by its address) */
 static u64 vcall(u64 obj, int slot, const char *sig, ...)
@@ -207,7 +223,10 @@ static u64 vcall(u64 obj, int slot, const char *sig, ...)
     uint32_t s[24];
     int k = 0;
     for (int i = 0; i < n && i < 8; i++) switch (sig[i]) {
-        case 'q': s[k++] = (uint32_t)a[i], s[k++] = (uint32_t)(a[i] >> 32); break;
+        case 'z': case 'q':
+            s[k++] = (uint32_t)a[i];
+            if (sig[i] == 'q' || !o32) s[k++] = (uint32_t)(a[i] >> 32);
+            break;
         case 'F': memcpy(s + k, AT(a[i]), 24), k += 6; break;
         case 'I': memcpy(s + k, AT(a[i]), 8), k += 2; break;
         default: s[k++] = (uint32_t)a[i]; break;
@@ -292,7 +311,7 @@ static int snextc(u64 sb)
     }
     return sbumpc(sb) == EOF_ ? EOF_ : sgetc(sb);
 }
-static int64_t sputn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, SV(V_XSPUTN), "pq", p, (u64)n); }
+static int64_t sputn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, SV(V_XSPUTN), "pz", p, (u64)n); }
 /* sputn of winrun's own text: a 32-bit program's xsputn needs it below 4 GiB */
 static int64_t sputn_c(u64 sb, const void *p, int64_t n)
 {
@@ -303,7 +322,7 @@ static int64_t sputn_c(u64 sb, const void *p, int64_t n)
     release(low);
     return r;
 }
-static int64_t sgetn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, V_XSGETN, "pq", p, (u64)n); }
+static int64_t sgetn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, V_XSGETN, "pz", p, (u64)n); }
 static int pubsync(u64 sb) { return (int)vcall(sb, SV(V_SYNC), ""); }
 static int sputbackc(u64 sb, int c)
 {
@@ -377,11 +396,14 @@ static void free_locale(u64 l)
     release(l);
 }
 
-/* a std::string by value: _Bx (16 bytes or a pointer), _Mysize, _Myres */
+/* a std::string by value: _Bx (16 bytes or a pointer), _Mysize, _Myres; msvcp71 to
+ * 90 (msvcpstr.c) have the allocator first, padded to a pointer */
+#define STR_BX (ver && ver < 100 ? (u64)ps : 0)
 static void make_string(u64 s, const char *t)
 {
     size_t n = strlen(t);
-    memset(AT(s), 0, 16);
+    memset(AT(s), 0, 16 + STR_BX);
+    s += STR_BX;
     if (n < 16) memcpy(AT(s), t, n + 1);
     else {
         u64 p = alloc(n + 1);
@@ -424,8 +446,8 @@ static void ios_init(u64 ios)
     put32(ios + IOS_STATE, 0);
     put32(ios + IOS_EXCEPT, 0);
     put32(ios + IOS_FMTFL, F_SKIPWS | F_DEC);
-    put64(ios + IOS_PREC, 6);
-    put64(ios + IOS_WIDE, 0);
+    putsz(ios + IOS_PREC, 6);
+    putsz(ios + IOS_WIDE, 0);
     putp(ios + IOS_ARR, 0);
     putp(ios + IOS_CALLS, 0);
     putp(ios + IOS_PLOC, new_locale(global_imp));
@@ -511,7 +533,7 @@ static u64 make_stdbuf(int which)
 
 static u64 make_ostream(u64 sb, u64 tie, int fl)
 {
-    u64 o = alloc((size_t)OS_SIZE), ios = o + 8;
+    u64 o = alloc((size_t)OS_SIZE), ios = o + OSB;
     putp(o, vbt_os);
     putp(ios, vt[VT_OS]);
     bios_init(ios, sb, 1);
@@ -545,7 +567,8 @@ static int np_text(u64 ios, int kind, int64_t iv, double dv, char *b, size_t cap
             if (np && np != facets[ID_NUMPUNCT]) {                /* the program's own numpunct */
                 u64 str = alloc(48);
                 vcall(np, FV(iv ? 7 : 6), "p", str);
-                snprintf(b, cap, "%s", getp(str + 16 + ps) > 15 ? (char *)AT(getp(str)) : (char *)AT(str));
+                u64 bx = str + STR_BX;
+                snprintf(b, cap, "%s", getp(bx + 16 + ps) > 15 ? (char *)AT(getp(bx)) : (char *)AT(bx));
                 release(str);
                 return (int)strlen(b);
             }
@@ -556,7 +579,7 @@ static int np_text(u64 ios, int kind, int64_t iv, double dv, char *b, size_t cap
     if (kind == N_PTR) return snprintf(b, cap, "%0*llX", 2 * ps, (unsigned long long)iv);
     if (kind == N_DOUBLE) {
         int ff = fl & F_FLOAT;
-        long long prec = get64(ios + IOS_PREC);
+        long long prec = getsz(ios + IOS_PREC);
         if (prec <= 0 && ff != F_FIXED) prec = 6;
         if (prec > 100) prec = 100;
         if (fl & F_SHOWPOS) *p++ = '+';
@@ -587,9 +610,9 @@ static int np_text(u64 ios, int kind, int64_t iv, double dv, char *b, size_t cap
 /* writes the field padded to the stream's width (which goes back to 0); 0: failed */
 static int put_field(u64 sb, u64 ios, int fill, const char *b, int n, int pre)
 {
-    int64_t w = get64(ios + IOS_WIDE), pad = w > n ? w - n : 0;
+    int64_t w = getsz(ios + IOS_WIDE), pad = w > n ? w - n : 0;
     int adj = flags(ios) & F_ADJUST, ok = 1;
-    put64(ios + IOS_WIDE, 0);
+    putsz(ios + IOS_WIDE, 0);
     if (adj != F_INTERNAL) pre = adj == F_LEFT ? n : 0;
     for (int i = 0; i < pre; i++) ok &= sputc(sb, b[i]) != EOF_;
     for (; pad > 0 && ok; pad--) ok &= sputc(sb, fill) != EOF_;
@@ -843,18 +866,18 @@ static u64 W ib_unsetf(u64 s, u64 f)
     put32(s + IOS_FMTFL, flags(s) & ~(int)f);
     return 0;
 }
-static u64 W ib_prec(u64 s) { return (u64)get64(s + IOS_PREC); }
+static u64 W ib_prec(u64 s) { return (u64)getsz(s + IOS_PREC); }
 static u64 W ib_prec_set(u64 s, u64 v)
 {
-    u64 o = (u64)get64(s + IOS_PREC);
-    put64(s + IOS_PREC, (int64_t)v);
+    u64 o = (u64)getsz(s + IOS_PREC);
+    putsz(s + IOS_PREC, (int64_t)v);
     return o;
 }
-static u64 W ib_width(u64 s) { return (u64)get64(s + IOS_WIDE); }
+static u64 W ib_width(u64 s) { return (u64)getsz(s + IOS_WIDE); }
 static u64 W ib_width_set(u64 s, u64 v)
 {
-    u64 o = (u64)get64(s + IOS_WIDE);
-    put64(s + IOS_WIDE, (int64_t)v);
+    u64 o = (u64)getsz(s + IOS_WIDE);
+    putsz(s + IOS_WIDE, (int64_t)v);
     return o;
 }
 static u64 W ib_rdstate(u64 s) { return (uint32_t)rdstate(s); }
@@ -917,8 +940,8 @@ static u64 W ib_copyfmt(u64 s, u64 o)
 {
     if (s == o) return s;
     put32(s + IOS_FMTFL, flags(o));
-    put64(s + IOS_PREC, get64(o + IOS_PREC));
-    put64(s + IOS_WIDE, get64(o + IOS_WIDE));
+    putsz(s + IOS_PREC, getsz(o + IOS_PREC));
+    putsz(s + IOS_WIDE, getsz(o + IOS_WIDE));
     put32(s + IOS_EXCEPT, get32(o + IOS_EXCEPT));
     ios_clear(s, rdstate(s), 0);
     return s;
@@ -1110,7 +1133,7 @@ static u64 W sb_xsgetn_s(u64 s, u64 p, u64 room, u64 n)
 }
 static u64 W sb_sgetn_s(u64 s, u64 p, u64 room, u64 n)
 {
-    return sbx ? vcall(s, V_XSGETN + 1, "ppq", p, room, n) : (u64)sgetn(s, p, (int64_t)n);
+    return sbx ? vcall(s, V_XSGETN + 1, "ppz", p, room, n) : (u64)sgetn(s, p, (int64_t)n);
 }
 /* msvcp100's std::_Mutex, basic_streambuf's lock: winrun's _Lock and _Unlock do not use it */
 static u64 W mtx_nothing(u64 s) { return s; }
@@ -1123,10 +1146,10 @@ static u64 W sb_in_avail(u64 s)
     return (u64)(n > 0 ? n : (int64_t)vcall(s, V_SHOWMANYC, ""));
 }
 static u64 W sb_pubsync(u64 s) { return (uint32_t)pubsync(s); }
-static u64 W sb_pubsetbuf(u64 s, u64 p, u64 n) { return vcall(s, SV(V_SETBUF), "pq", p, n); }
+static u64 W sb_pubsetbuf(u64 s, u64 p, u64 n) { return vcall(s, SV(V_SETBUF), "pz", p, n); }
 static u64 W sb_pubseekoff(u64 s, u64 ret, u64 off, u64 way, u64 mode)
 {
-    vcall(s, SV(V_SEEKOFF), "pqii", ret, off, way, mode);
+    vcall(s, SV(V_SEEKOFF), "pzii", ret, off, way, mode);
     return ret;
 }
 static u64 W sb_getloc(u64 s, u64 ret)
@@ -1230,7 +1253,7 @@ static u64 W os_ctor(u64 s, u64 sb, u64 isstd, u64 vb)
 {
     if ((int)vb) {
         putp(s, vbt_os);
-        ib_ctor(s + 8);
+        ib_ctor(s + OSB);
     }
     u64 ios = os_ios(s);
     putp(ios, vt[VT_OS]);
@@ -1242,7 +1265,7 @@ static u64 W os_ctor_noinit(u64 s, u64 how, u64 addit, u64 vb)
     (void)how, (void)addit;
     if ((int)vb) {
         putp(s, vbt_os);
-        ib_ctor(s + 8);
+        ib_ctor(s + OSB);
     }
     putp(os_ios(s), vt[VT_OS]);
     return s;
@@ -1252,7 +1275,7 @@ static u64 W os_vbdtor(u64 s) { ios_dtor(os_ios(s)); return 0; }
 static u64 W os_deleting_dtor(u64 ios, u64 fl)          /* from the virtual base */
 {
     ios_dtor(ios);
-    if (fl & 1) release(ios - 8);
+    if (fl & 1) release(ios - OSB);
     return ios;
 }
 
@@ -1360,7 +1383,7 @@ static u64 W os_tellp(u64 s, u64 ret)
 {
     u64 ios = os_ios(s);
     if (rdstate(ios) & (S_FAIL | S_BAD)) make_pos(ret, -1);
-    else vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", ret, (u64)0, (u64)1, (u64)2);
+    else vcall(rdbuf(ios), SV(V_SEEKOFF), "pzii", ret, (u64)0, (u64)1, (u64)2);
     return ret;
 }
 static u64 W os_seekp(u64 s, u64 off, u64 way)
@@ -1368,8 +1391,8 @@ static u64 W os_seekp(u64 s, u64 off, u64 way)
     u64 ios = os_ios(s);
     u64 pos = alloc(24);
     if (!(rdstate(ios) & (S_FAIL | S_BAD))) {
-        vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", pos, off, way, (u64)2);
-        if (get64(pos) == -1) ios_setstate(ios, S_FAIL);
+        vcall(rdbuf(ios), SV(V_SEEKOFF), "pzii", pos, off, way, (u64)2);
+        if (getsz(pos) == -1) ios_setstate(ios, S_FAIL);
     }
     release(pos);
     return s;
@@ -1388,7 +1411,7 @@ static u64 W f_flush(u64 o) { return os_flush_m(ptr(o)); }
 static u64 put_text(u64 o, const char *t, int64_t n)
 {
     u64 ios = os_ios(o), sb = rdbuf(ios);
-    int64_t w = get64(ios + IOS_WIDE), pad = w <= 0 || w <= n ? 0 : w - n;
+    int64_t w = getsz(ios + IOS_WIDE), pad = w <= 0 || w <= n ? 0 : w - n;
     int st = 0, fill = *AT(ios + BIOS_FILL);
     sb_lock(sb, 1);
     if (!os_prefix(o)) st = S_BAD;
@@ -1397,7 +1420,7 @@ static u64 put_text(u64 o, const char *t, int64_t n)
         for (; !left && pad > 0 && !st; pad--) st = sputc(sb, fill) == EOF_ ? S_BAD : 0;
         if (!st && sputn_c(sb, t, n) != n) st = S_BAD;
         for (; pad > 0 && !st; pad--) st = sputc(sb, fill) == EOF_ ? S_BAD : 0;
-        put64(ios + IOS_WIDE, 0);
+        putsz(ios + IOS_WIDE, 0);
     }
     ios_setstate(ios, st);
     os_osfx(o);
@@ -1417,27 +1440,27 @@ static u64 W is_ctor(u64 s, u64 sb, u64 isstd, u64 vb)
 {
     if ((int)vb) {
         putp(s, vbt_is);
-        ib_ctor(s + 16);
+        ib_ctor(s + ISB);
     }
     u64 ios = os_ios(s);
     putp(ios, vt[VT_IS]);
     bios_init(ios, sb, (uint8_t)isstd);
-    put64(s + IS_COUNT, 0);
+    putsz(s + IS_COUNT, 0);
     return s;
 }
 static u64 W is_dtor(u64 s) { (void)s; return 0; }
 static u64 W is_deleting_dtor(u64 ios, u64 fl)
 {
     ios_dtor(ios);
-    if (fl & 1) release(ios - 16);
+    if (fl & 1) release(ios - ISB);
     return ios;
 }
 static u64 W iost_ctor(u64 s, u64 sb, u64 vb)
 {
     if ((int)vb) {
         putp(s, vbt_iosi);
-        putp(s + 16, vbt_ioso);
-        ib_ctor(s + 24);
+        putp(s + IOS_OS, vbt_ioso);
+        ib_ctor(s + IOSB);
     }
     is_ctor(s, sb, 0, 0);
     putp(os_ios(s), vt[VT_IOSTREAM]);
@@ -1446,7 +1469,7 @@ static u64 W iost_ctor(u64 s, u64 sb, u64 vb)
 static u64 W iost_deleting_dtor(u64 ios, u64 fl)
 {
     ios_dtor(ios);
-    if (fl & 1) release(ios - 24);
+    if (fl & 1) release(ios - IOSB);
     return ios;
 }
 
@@ -1495,7 +1518,7 @@ static u64 W is_manip_ios(u64 s, u64 fn)
     call1(fn, os_ios(s));
     return s;
 }
-static void set_count(u64 i, int64_t n) { put64(i + IS_COUNT, n); }
+static void set_count(u64 i, int64_t n) { putsz(i + IS_COUNT, n); }
 
 /* unformatted input: the sentry with noskip, the count back to 0 */
 static u64 begin_unf(u64 i, u64 *sb)
@@ -1574,7 +1597,7 @@ static u64 W is_ignore(u64 s, u64 n, u64 delim)
     int64_t got = 0, left = (int64_t)n;
     if (ios && left > 0) {
         for (;;) {
-            if (left != INT64_MAX && --left < 0) break;
+            if (left != (o32 ? INT_MAX : INT64_MAX) && --left < 0) break;
             int c = sbumpc(sb);
             if (c == EOF_) {
                 st = S_EOF;
@@ -1604,7 +1627,7 @@ static u64 W is_readsome(u64 s, u64 p, u64 n)
     int64_t av = sb ? (int64_t)sb_in_avail(sb) : -1, got = 0;
     set_count(s, 0);
     if (av < 0) ios_setstate(ios, S_EOF);
-    else if (av > 0) is_read(s, p, av < (int64_t)n ? (u64)av : n), got = get64(s + IS_COUNT);
+    else if (av > 0) is_read(s, p, av < (int64_t)n ? (u64)av : n), got = getsz(s + IS_COUNT);
     return (u64)got;
 }
 static u64 W is_peek(u64 s)
@@ -1625,7 +1648,7 @@ static u64 putback(u64 s, int c, int un)
 }
 static u64 W is_putback(u64 s, u64 c) { return putback(s, (uint8_t)c, 0); }
 static u64 W is_unget(u64 s) { return putback(s, 0, 1); }
-static u64 W is_gcount(u64 s) { return (u64)get64(s + IS_COUNT); }
+static u64 W is_gcount(u64 s) { return (u64)getsz(s + IS_COUNT); }
 static u64 W is_sync(u64 s)
 {
     u64 ios = os_ios(s), sb = rdbuf(ios);
@@ -1640,7 +1663,7 @@ static u64 W is_tellg(u64 s, u64 ret)
 {
     u64 ios = os_ios(s);
     if (rdstate(ios) & (S_FAIL | S_BAD)) make_pos(ret, -1);
-    else vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", ret, (u64)0, (u64)1, (u64)1);
+    else vcall(rdbuf(ios), SV(V_SEEKOFF), "pzii", ret, (u64)0, (u64)1, (u64)1);
     return ret;
 }
 static u64 W is_seekg(u64 s, u64 off, u64 way)
@@ -1649,8 +1672,8 @@ static u64 W is_seekg(u64 s, u64 off, u64 way)
     u64 pos = alloc(24);
     ios_clear(ios, rdstate(ios) & ~S_EOF, 0);
     if (!(rdstate(ios) & (S_FAIL | S_BAD))) {
-        vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", pos, off, way, (u64)1);
-        if (get64(pos) == -1) ios_setstate(ios, S_FAIL);
+        vcall(rdbuf(ios), SV(V_SEEKOFF), "pzii", pos, off, way, (u64)1);
+        if (getsz(pos) == -1) ios_setstate(ios, S_FAIL);
     }
     release(pos);
     return s;
@@ -1676,7 +1699,7 @@ static u64 W f_get_word(u64 i, u64 out)
     out = ptr(out);
     u64 ios = os_ios(i), sb = rdbuf(ios);
     int st = 0;
-    int64_t n = 0, w = get64(ios + IOS_WIDE), max = w > 0 ? w - 1 : INT64_MAX;
+    int64_t n = 0, w = getsz(ios + IOS_WIDE), max = w > 0 ? w - 1 : INT64_MAX;
     sb_lock(sb, 1);
     if (is_prefix(i, 0)) {
         u64 ct = ios_facet(ios, ID_CTYPE);
@@ -1692,7 +1715,7 @@ static u64 W f_get_word(u64 i, u64 out)
         }
     }
     *AT(out + (u64)n) = 0;
-    put64(ios + IOS_WIDE, 0);
+    putsz(ios + IOS_WIDE, 0);
     ios_setstate(ios, n ? st : st | S_FAIL);
     sb_lock(sb, 0);
     return i;
@@ -2137,7 +2160,7 @@ static u64 W f_wfiopen(u64 name, u64 mode, u64 prot) { (void)prot; return fiopen
 #define ISTR C_("basic_istream")
 #define IOST C_("basic_iostream")
 #define OSREF "AAV01@"                      /* basic_ostream & as the result of one of its members */
-#define FPOS "?AV?$fpos@U_Mbstatet@@@2@"
+#define FPOS "?AV?$fpos@*@2@"
 #define STR "?AV?$basic_string@D" CT "V?$allocator@D@2@@2@"
 #define NPUT_C "?$num_put@DV?$ostreambuf_iterator@D" CT "@std@@@std@@"
 #define NGET_C "?$num_get@DV?$istreambuf_iterator@D" CT "@std@@@std@@"
@@ -2171,21 +2194,21 @@ static const struct entry table[] = {
     D("?_Ptr_cout@std@@3PAV?$basic_ostream@D" CT "@1@A", D_PCOUT), D("?_Ptr_cerr@std@@3PAV?$basic_ostream@D" CT "@1@A", D_PCERR),
     D("?_Ptr_clog@std@@3PAV?$basic_ostream@D" CT "@1@A", D_PCLOG), D("?_Ptr_cin@std@@3PAV?$basic_istream@D" CT "@1@A", D_PCIN),
     D("?id@?$ctype@D@std@@2V0locale@2@A", D_ID_CT), D("?id@?$numpunct@D@std@@2V0locale@2@A", D_ID_NP),
-    D("?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", D_ID_CV), D("?id@" NPUT_C "2V0locale@2@A", D_ID_NPUT),
+    D("?id@?$codecvt@DD*@std@@2V0locale@2@A", D_ID_CV), D("?id@" NPUT_C "2V0locale@2@A", D_ID_NPUT),
     D("?id@" NGET_C "2V0locale@2@A", D_ID_NGET), D("?_Id_cnt@id@locale@std@@0HA", D_IDCNT),
     D("?_Init_cnt@Init@ios_base@std@@0HA", D_INITCNT), D("?_Index@ios_base@std@@0HA", D_INDEX),
     D("??_7ios_base@std@@6B@", D_VT_IOS), D("??_7" BIOS "6B@", D_VT_BIOS), D("??_7" SBUF "6B@", D_VT_SB),
     D("??_7" OSTR "6B@", D_VT_OS), D("??_7" ISTR "6B@", D_VT_IS), D("??_7" IOST "6B@", D_VT_IOSTREAM),
     D("??_7?$ctype@D@std@@6B@", D_VT_CT), D("??_7?$numpunct@D@std@@6B@", D_VT_NP),
-    D("??_7?$codecvt@DDU_Mbstatet@@@std@@6B@", D_VT_CV), D("??_7" NPUT_C "6B@", D_VT_NPUT),
+    D("??_7?$codecvt@DD*@std@@6B@", D_VT_CV), D("??_7" NPUT_C "6B@", D_VT_NPUT),
     D("??_7" NGET_C "6B@", D_VT_NGET), D("??_8" OSTR "7B@", D_VBT_OS), D("??_8" ISTR "7B@", D_VBT_IS),
 
     /* ios_base */
     M("?flags@ios_base@std@@QBEHXZ", "p", ib_flags), M("?flags@ios_base@std@@QAEHH@Z", "pi", ib_flags_set),
     M("?setf@ios_base@std@@QAEHH@Z", "pi", ib_setf), M("?setf@ios_base@std@@QAEHHH@Z", "pii", ib_setf2),
     M("?unsetf@ios_base@std@@QAEXH@Z", "pi", ib_unsetf),
-    M("?precision@ios_base@std@@QBE_JXZ", "p", ib_prec), M("?precision@ios_base@std@@QAE_J_J@Z", "pq", ib_prec_set),
-    M("?width@ios_base@std@@QBE_JXZ", "p", ib_width), M("?width@ios_base@std@@QAE_J_J@Z", "pq", ib_width_set),
+    M("?precision@ios_base@std@@QBE^XZ", "p", ib_prec), M("?precision@ios_base@std@@QAE^^@Z", "pz", ib_prec_set),
+    M("?width@ios_base@std@@QBE^XZ", "p", ib_width), M("?width@ios_base@std@@QAE^^@Z", "pz", ib_width_set),
     M("?rdstate@ios_base@std@@QBEHXZ", "p", ib_rdstate), M("?clear@ios_base@std@@QAEXH_N@Z", "pii", ib_clear2),
     M("?clear@ios_base@std@@QAEXH@Z", "pi", ib_clear), M("?clear@ios_base@std@@QAEXI@Z", "pi", ib_clear),
     M("?setstate@ios_base@std@@QAEXH_N@Z", "pii", ib_setstate2), M("?setstate@ios_base@std@@QAEXH@Z", "pi", ib_setstate),
@@ -2227,24 +2250,24 @@ static const struct entry table[] = {
     M("?_Init@" SBUF "IAEXXZ", "p", sb_init0), M("?_Init@" SBUF "IAEXPAPAD0PAH001@Z", "ppppppp", sb_init6),
     M("?_Lock@" SBUF "UAEXXZ", "p", sb_nothing), M("?_Unlock@" SBUF "UAEXXZ", "p", sb_nothing),
     M("?overflow@" SBUF "MAEHH@Z", "pi", sb_eof1), M("?pbackfail@" SBUF "MAEHH@Z", "pi", sb_eof1),
-    M("?showmanyc@" SBUF "MAE_JXZ", "p", sb_zero), M("?underflow@" SBUF "MAEHXZ", "p", sb_eof0),
-    M("?uflow@" SBUF "MAEHXZ", "p", sb_uflow), M("?xsgetn@" SBUF "MAE_JPAD_J@Z", "ppq", sb_xsgetn),
-    M("?xsputn@" SBUF "MAE_JPBD_J@Z", "ppq", sb_xsputn),
-    M("?seekoff@" SBUF "MAE" FPOS "_JHH@Z", "ppqii", sb_seekoff),
+    M("?showmanyc@" SBUF "MAE^XZ", "p", sb_zero), M("?underflow@" SBUF "MAEHXZ", "p", sb_eof0),
+    M("?uflow@" SBUF "MAEHXZ", "p", sb_uflow), M("?xsgetn@" SBUF "MAE^PAD^@Z", "ppz", sb_xsgetn),
+    M("?xsputn@" SBUF "MAE^PBD^@Z", "ppz", sb_xsputn),
+    M("?seekoff@" SBUF "MAE" FPOS "!HH@Z", "ppzii", sb_seekoff),
     M2("?seekpos@" SBUF "MAE" FPOS "V32@H@Z", "ppiiiiiii", sb_seekpos, sb_seekpos),
-    M("?setbuf@" SBUF "MAEPAV12@PAD_J@Z", "ppq", sb_setbuf), M("?sync@" SBUF "MAEHXZ", "p", sb_zero),
+    M("?setbuf@" SBUF "MAEPAV12@PAD^@Z", "ppz", sb_setbuf), M("?sync@" SBUF "MAEHXZ", "p", sb_zero),
     M("?imbue@" SBUF "MAEXABVlocale@2@@Z", "pp", sb_imbue),
     M("?sputc@" SBUF "QAEHD@Z", "pi", sb_sputc), M("?sgetc@" SBUF "QAEHXZ", "p", sb_sgetc),
     M("?sbumpc@" SBUF "QAEHXZ", "p", sb_sbumpc), M("?snextc@" SBUF "QAEHXZ", "p", sb_snextc),
-    M("?sputn@" SBUF "QAE_JPBD_J@Z", "ppq", sb_sputn), M("?sgetn@" SBUF "QAE_JPAD_J@Z", "ppq", sb_sgetn),
+    M("?sputn@" SBUF "QAE^PBD^@Z", "ppz", sb_sputn), M("?sgetn@" SBUF "QAE^PAD^@Z", "ppz", sb_sgetn),
     /* msvcp100's */
-    M("?_Xsgetn_s@" SBUF "MAE_JPAD~_J@Z", "pppq", sb_xsgetn_s), M("?_Sgetn_s@" SBUF "QAE_JPAD~_J@Z", "pppq", sb_sgetn_s),
+    M("?_Xsgetn_s@" SBUF "MAE^PAD~^@Z", "pppz", sb_xsgetn_s), M("?_Sgetn_s@" SBUF "QAE^PAD~^@Z", "pppz", sb_sgetn_s),
     M("??0_Mutex@std@@QAE@XZ", "p", mtx_nothing), M("??1_Mutex@std@@QAE@XZ", "p", mtx_nothing),
     M("?_Lock@_Mutex@std@@QAEXXZ", "p", mtx_nothing), M("?_Unlock@_Mutex@std@@QAEXXZ", "p", mtx_nothing),
     M("?sputbackc@" SBUF "QAEHD@Z", "pi", sb_sputbackc), M("?sungetc@" SBUF "QAEHXZ", "p", sb_sungetc),
-    M("?stossc@" SBUF "QAEXXZ", "p", sb_stossc), M("?in_avail@" SBUF "QAE_JXZ", "p", sb_in_avail),
-    M("?pubsync@" SBUF "QAEHXZ", "p", sb_pubsync), M("?pubsetbuf@" SBUF "QAEPAV12@PAD_J@Z", "ppq", sb_pubsetbuf),
-    M("?pubseekoff@" SBUF "QAE" FPOS "_JHH@Z", "ppqii", sb_pubseekoff),
+    M("?stossc@" SBUF "QAEXXZ", "p", sb_stossc), M("?in_avail@" SBUF "QAE^XZ", "p", sb_in_avail),
+    M("?pubsync@" SBUF "QAEHXZ", "p", sb_pubsync), M("?pubsetbuf@" SBUF "QAEPAV12@PAD^@Z", "ppz", sb_pubsetbuf),
+    M("?pubseekoff@" SBUF "QAE" FPOS "!HH@Z", "ppzii", sb_pubseekoff),
     M("?getloc@" SBUF "QBE?AVlocale@2@XZ", "pp", sb_getloc),
     M("?pubimbue@" SBUF "QAE?AVlocale@2@ABV32@@Z", "ppp", sb_pubimbue),
     M("?eback@" SBUF "IBEPADXZ", "p", sb_eback), M("?gptr@" SBUF "IBEPADXZ", "p", sb_gptr),
@@ -2253,12 +2276,12 @@ static const struct entry table[] = {
     M("?gbump@" SBUF "IAEXH@Z", "pi", sb_gbump), M("?pbump@" SBUF "IAEXH@Z", "pi", sb_pbump),
     M("?setg@" SBUF "IAEXPAD00@Z", "pppp", sb_setg), M("?setp@" SBUF "IAEXPAD0@Z", "ppp", sb_setp),
     M("?setp@" SBUF "IAEXPAD00@Z", "pppp", sb_setp3),
-    M("?_Gnavail@" SBUF "IBE_JXZ", "p", sb_gnavail), M("?_Pnavail@" SBUF "IBE_JXZ", "p", sb_pnavail),
+    M("?_Gnavail@" SBUF "IBE^XZ", "p", sb_gnavail), M("?_Pnavail@" SBUF "IBE^XZ", "p", sb_pnavail),
     M("?_Gninc@" SBUF "IAEPADXZ", "p", sb_gninc), M("?_Gndec@" SBUF "IAEPADXZ", "p", sb_gndec),
     M("?_Gnpreinc@" SBUF "IAEPADXZ", "p", sb_gnpreinc), M("?_Pninc@" SBUF "IAEPADXZ", "p", sb_pninc),
-    M("#stdio overflow", "pi", std_overflow), M("#stdio xsputn", "ppq", std_xsputn), M("#stdio sync", "p", std_sync),
+    M("#stdio overflow", "pi", std_overflow), M("#stdio xsputn", "ppz", std_xsputn), M("#stdio sync", "p", std_sync),
     M("#stdio uflow", "p", std_uflow), M("#stdio underflow", "p", std_underflow),
-    M("#stdio pbackfail", "pi", std_pbackfail), M("#stdio xsgetn", "ppq", std_xsgetn),
+    M("#stdio pbackfail", "pi", std_pbackfail), M("#stdio xsgetn", "ppz", std_xsgetn),
     M("#stream deleting destructor", "pi", keep_dtor),
 
     /* basic_ostream<char> */
@@ -2282,9 +2305,9 @@ static const struct entry table[] = {
     M("??6" OSTR "QAE" OSREF "P6A" OSREF "AAV01@@Z@Z", "pp", os_manip),
     M("??6" OSTR "QAE" OSREF "P6AAAVios_base@1@AAV21@@Z@Z", "pp", os_manip_ios),
     M("??6" OSTR "QAE" OSREF "P6AAAV?$basic_ios@D" CT "@1@AAV21@@Z@Z", "pp", os_manip_ios),
-    M("?put@" OSTR "QAEAAV12@D@Z", "pi", os_put), M("?write@" OSTR "QAEAAV12@PBD_J@Z", "ppq", os_write),
+    M("?put@" OSTR "QAEAAV12@D@Z", "pi", os_put), M("?write@" OSTR "QAEAAV12@PBD^@Z", "ppz", os_write),
     M("?flush@" OSTR "QAEAAV12@XZ", "p", os_flush_m), M("?tellp@" OSTR "QAE" FPOS "XZ", "pp", os_tellp),
-    M("?seekp@" OSTR "QAEAAV12@_JH@Z", "pqi", os_seekp),
+    M("?seekp@" OSTR "QAEAAV12@!H@Z", "pzi", os_seekp),
     F("??$endl@D" CT FREEOS "@Z", "p", f_endl), F("??$ends@D" CT FREEOS "@Z", "p", f_ends),
     F("??$flush@D" CT FREEOS "@Z", "p", f_flush),
     F("?endl@std@@YAAAV?$basic_ostream@D" CT "@1@AAV21@@Z", "p", f_endl),
@@ -2318,14 +2341,14 @@ static const struct entry table[] = {
     M("??5" ISTR "QAEAAV01@P6AAAVios_base@1@AAV21@@Z@Z", "pp", is_manip_ios),
     M("??5" ISTR "QAEAAV01@P6AAAV?$basic_ios@D" CT "@1@AAV21@@Z@Z", "pp", is_manip_ios),
     M("?get@" ISTR "QAEHXZ", "p", is_get), M("?get@" ISTR "QAEAAV12@AAD@Z", "pp", is_get_ch),
-    M("?get@" ISTR "QAEAAV12@PAD_J@Z", "ppq", is_get_str), M("?get@" ISTR "QAEAAV12@PAD_JD@Z", "ppqi", is_get_str_d),
-    M("?getline@" ISTR "QAEAAV12@PAD_J@Z", "ppq", is_getline),
-    M("?getline@" ISTR "QAEAAV12@PAD_JD@Z", "ppqi", is_getline_d),
-    M("?ignore@" ISTR "QAEAAV12@_JH@Z", "pqi", is_ignore), M("?read@" ISTR "QAEAAV12@PAD_J@Z", "ppq", is_read),
-    M("?readsome@" ISTR "QAE_JPAD_J@Z", "ppq", is_readsome), M("?peek@" ISTR "QAEHXZ", "p", is_peek),
+    M("?get@" ISTR "QAEAAV12@PAD^@Z", "ppz", is_get_str), M("?get@" ISTR "QAEAAV12@PAD^D@Z", "ppzi", is_get_str_d),
+    M("?getline@" ISTR "QAEAAV12@PAD^@Z", "ppz", is_getline),
+    M("?getline@" ISTR "QAEAAV12@PAD^D@Z", "ppzi", is_getline_d),
+    M("?ignore@" ISTR "QAEAAV12@^H@Z", "pzi", is_ignore), M("?read@" ISTR "QAEAAV12@PAD^@Z", "ppz", is_read),
+    M("?readsome@" ISTR "QAE^PAD^@Z", "ppz", is_readsome), M("?peek@" ISTR "QAEHXZ", "p", is_peek),
     M("?putback@" ISTR "QAEAAV12@D@Z", "pi", is_putback), M("?unget@" ISTR "QAEAAV12@XZ", "p", is_unget),
-    M("?gcount@" ISTR "QBE_JXZ", "p", is_gcount), M("?sync@" ISTR "QAEHXZ", "p", is_sync),
-    M("?tellg@" ISTR "QAE" FPOS "XZ", "pp", is_tellg), M("?seekg@" ISTR "QAEAAV12@_JH@Z", "pqi", is_seekg),
+    M("?gcount@" ISTR "QBE^XZ", "p", is_gcount), M("?sync@" ISTR "QAEHXZ", "p", is_sync),
+    M("?tellg@" ISTR "QAE" FPOS "XZ", "pp", is_tellg), M("?seekg@" ISTR "QAEAAV12@!H@Z", "pzi", is_seekg),
     F("??$?5D" CT FREEIS "AAD@Z", "pp", f_get_char), F("??$?5D" CT FREEIS "PAD@Z", "pp", f_get_word),
     F("??$?5" CT FREEIS "AAD@Z", "pp", f_get_char), F("??$?5" CT FREEIS "PAD@Z", "pp", f_get_word),
     F("??$ws@D" CT FREEIS "@Z", "p", f_ws), F("?ws@std@@YAAAV?$basic_istream@D" CT "@1@AAV21@@Z", "p", f_ws),
@@ -2349,6 +2372,7 @@ static const struct entry table[] = {
     M("??0facet@locale@std@@IAE@~@Z", "pp", fa_ctor), M("??1facet@locale@std@@MAE@XZ", "p", fa_dtor),
     M("#facet deleting destructor", "pi", fa_deleting_dtor),
     F("?_Getcat@facet@locale@std@@SA~PAPBV123@PBV23@@Z", "pp", fa_getcat),
+    F("?_Getcat@facet@locale@std@@SA~PAPBV123@@Z", "p", fa_getcat), /* msvcp71, msvcp80 */
     F("?_Facet_Register@std@@YAXPAV_Facet_base@1@@Z", "p", fa_register),
     F("?_Facet_Register@std@@YAXPAVfacet@locale@1@@Z", "p", fa_register),
     F("?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z", "p", li_new),
@@ -2357,6 +2381,7 @@ static const struct entry table[] = {
 
     /* ctype<char> */
     F("?_Getcat@?$ctype@D@std@@SA~PAPBVfacet@locale@2@PBV42@@Z", "pp", ct_getcat),
+    F("?_Getcat@?$ctype@D@std@@SA~PAPBVfacet@locale@2@@Z", "p", ct_getcat), /* msvcp71, msvcp80 */
     M("??0?$ctype@D@std@@QAE@PBF_N~@Z", "pppp", ct_ctor), M("??1?$ctype@D@std@@MAE@XZ", "p", fa_dtor),
     M("?is@?$ctype@D@std@@QBE_NFD@Z", "pii", ct_is), M("?table@?$ctype@D@std@@IBEPBFXZ", "p", ct_table),
     M("?table@?$ctype@D@std@@QBEPBFXZ", "p", ct_table), F("?classic_table@?$ctype@D@std@@SAPBFXZ", "", ct_classic_table),
@@ -2375,6 +2400,7 @@ static const struct entry table[] = {
 
     /* numpunct<char> */
     F("?_Getcat@?$numpunct@D@std@@SA~PAPBVfacet@locale@2@PBV42@@Z", "pp", np_getcat),
+    F("?_Getcat@?$numpunct@D@std@@SA~PAPBVfacet@locale@2@@Z", "p", np_getcat), /* msvcp71, msvcp80 */
     M("?decimal_point@?$numpunct@D@std@@QBEDXZ", "p", npv_dp), M("?thousands_sep@?$numpunct@D@std@@QBEDXZ", "p", npv_ksep),
     M("?grouping@?$numpunct@D@std@@QBE" STR "XZ", "pp", npv_grouping),
     M("?falsename@?$numpunct@D@std@@QBE" STR "XZ", "pp", npv_falsename),
@@ -2387,21 +2413,24 @@ static const struct entry table[] = {
     M("??1?$numpunct@D@std@@MAE@XZ", "p", fa_dtor),
 
     /* codecvt<char, char, _Mbstatet> */
-    F("?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA~PAPBVfacet@locale@2@PBV42@@Z", "pp", cv_getcat),
+    F("?_Getcat@?$codecvt@DD*@std@@SA~PAPBVfacet@locale@2@PBV42@@Z", "pp", cv_getcat),
+    F("?_Getcat@?$codecvt@DD*@std@@SA~PAPBVfacet@locale@2@@Z", "p", cv_getcat), /* msvcp71, msvcp80 */
     M("?always_noconv@codecvt_base@std@@QBE_NXZ", "p", cvv_noconv),
     M("?max_length@codecvt_base@std@@QBEHXZ", "p", cvv_max_length),
     M("?encoding@codecvt_base@std@@QBEHXZ", "p", cvv_encoding),
     M("?do_always_noconv@codecvt_base@std@@MBE_NXZ", "p", cv_false),
     M("?do_max_length@codecvt_base@std@@MBEHXZ", "p", cv_one), M("?do_encoding@codecvt_base@std@@MBEHXZ", "p", cv_one),
-    M("?do_always_noconv@?$codecvt@DDU_Mbstatet@@@std@@MBE_NXZ", "p", cv_true),
-    M("?do_max_length@?$codecvt@DDU_Mbstatet@@@std@@MBEHXZ", "p", cv_one),
-    M("?do_encoding@?$codecvt@DDU_Mbstatet@@@std@@MBEHXZ", "p", cv_one),
+    M("?do_always_noconv@?$codecvt@DD*@std@@MBE_NXZ", "p", cv_true),
+    M("?do_max_length@?$codecvt@DD*@std@@MBEHXZ", "p", cv_one),
+    M("?do_encoding@?$codecvt@DD*@std@@MBEHXZ", "p", cv_one),
     M("#codecvt do_in", "pppppppp", cv_inout), M("#codecvt do_out", "pppppppp", cv_inout),
     M("#codecvt do_unshift", "ppppp", cv_unshift), M("#codecvt do_length", "ppppp", cv_length),
 
     /* num_put<char>, num_get<char> */
     F("?_Getcat@" NPUT_C "SA~PAPBVfacet@locale@2@PBV42@@Z", "pp", nput_getcat),
+    F("?_Getcat@" NPUT_C "SA~PAPBVfacet@locale@2@@Z", "p", nput_getcat), /* msvcp71, msvcp80 */
     F("?_Getcat@" NGET_C "SA~PAPBVfacet@locale@2@PBV42@@Z", "pp", nget_getcat),
+    F("?_Getcat@" NGET_C "SA~PAPBVfacet@locale@2@@Z", "p", nget_getcat), /* msvcp71, msvcp80 */
     M2("?put@" NPUT_C "QBE" OSBI "_N@Z", "ppippii", npv4_bool, npv8_bool),
     M2("?put@" NPUT_C "QBE" OSBI "J@Z", "ppippii", npv4_long, npv8_long),
     M2("?put@" NPUT_C "QBE" OSBI "K@Z", "ppippii", npv4_ulong, npv8_ulong),
@@ -2433,6 +2462,7 @@ static const struct entry table[] = {
     /* _Fiopen */
     F("?_Fiopen@std@@YAPAU_iobuf@@PBDHH@Z", "pii", f_fiopen), F("?_Fiopen@std@@YAPAU_iobuf@@PB_WHH@Z", "pii", f_wfiopen),
     F("?_Fiopen@std@@YAPAU_iobuf@@PBGHH@Z", "pii", f_wfiopen),
+    F("?_Fiopen@std@@YAPAU_iobuf@@PBDH@Z", "pi", f_fiopen), /* msvcp71: no protection */
 };
 #define NENTRIES ((int)(sizeof table / sizeof *table))
 
@@ -2483,12 +2513,30 @@ static void to64(const char *s, char *o, size_t cap)
 #undef OUT
 }
 
-static int find(const char *name)
+/* A name as the DLL of version v spells it: ^ is streamsize, ! streamoff
+ * (msvcp71 to 90 on x86: int and long, else __int64), * the state type
+ * of fpos and codecvt (msvcp71: int, else _Mbstatet) */
+static void expand(const char *s, char *o, size_t cap, int v)
 {
-    char buf[512];
+    size_t n = 0;
+    int old = ps == 4 && v && v < 100;
+    for (; *s && n + 16 < cap; s++) {
+        const char *r = *s == '^' ? (old ? "H" : "_J") : *s == '!' ? (old ? "J" : "_J") :
+                        *s == '*' ? (v == 71 ? "H" : "U_Mbstatet@@") : NULL;
+        if (!r) o[n++] = *s;
+        else while (*r) o[n++] = *r++;
+    }
+    o[n] = 0;
+}
+
+static int find(const char *name, int v)
+{
+    char buf[512], e[512];
     for (int i = 0; i < NENTRIES; i++) {
         const char *s = table[i].name;
         if (s[0] == '#') continue;
+        expand(s, e, sizeof e, v);
+        s = e;
         if (ps == 8) {
             to64(s, buf, sizeof buf);
             if (!strcmp(buf, name)) return i;
@@ -2502,15 +2550,30 @@ static int find(const char *name)
     return -1;
 }
 
-static int find_hash(const char *name);
+static int find_hash(const char *name, int v);
 
 /* the 32-bit entry of each member function (made once) */
 static uint32_t *ent32;
 static void *fn_for(int i) { return ps == 8 && table[i].fn64 ? table[i].fn64 : table[i].fn; }
+/* a 32-bit signature with z (a streamsize or streamoff) as the version has it */
+static const char *sig32(const char *sig)
+{
+    if (!sig || !strchr(sig, 'z')) return sig;
+    static const char *made[64][2];
+    static int nmade;
+    for (int i = 0; i < nmade; i++)
+        if (made[i][0] == sig) return made[i][1];
+    char *s = strdup(sig);
+    if (!s) w64_die("C++ 라이브러리에 쓸 메모리가 없습니다", "no memory for the C++ library");
+    for (char *p = s; *p; p++)
+        if (*p == 'z') *p = o32 ? 'i' : 'q';
+    if (nmade < 64) made[nmade][0] = sig, made[nmade++][1] = s;
+    return s;
+}
 static u64 entry_of(int i)
 {
     if (ps == 8) return (u64)(uintptr_t)fn_for(i);
-    if (!ent32[i]) ent32[i] = msvcp32_entry(table[i].name, table[i].sig, table[i].fn);
+    if (!ent32[i]) ent32[i] = msvcp32_entry(table[i].name, sig32(table[i].sig), table[i].fn);
     return ent32[i];
 }
 static int by_fn(void *fn)
@@ -2622,7 +2685,7 @@ static void build(void)
     /* the vbtables: the offset of the virtual base from the vbptr */
     u64 vb = alloc(32);
     vbt_os = vb, vbt_is = vb + 8, vbt_iosi = vb + 16, vbt_ioso = vb + 24;
-    put32(vbt_os + 4, 8), put32(vbt_is + 4, 16), put32(vbt_iosi + 4, 24), put32(vbt_ioso + 4, 8);
+    put32(vbt_os + 4, OSB), put32(vbt_is + 4, ISB), put32(vbt_iosi + 4, IOSB), put32(vbt_ioso + 4, IOSB - IOS_OS);
     /* the locale and its facets */
     make_ctype_table();
     u64 ct = make_facet(ID_CTYPE, vt[VT_CTYPE], (size_t)(6 * ps));
@@ -2658,9 +2721,9 @@ static void build(void)
     std_log = make_ostream(stdbuf[2], std_out, 0);
     std_in = alloc((size_t)IS_SIZE);
     putp(std_in, vbt_is);
-    putp(std_in + 16, vt[VT_IS]);
-    bios_init(std_in + 16, stdbuf[0], 1);
-    putp(std_in + 16 + BIOS_TIE, std_out);
+    putp(std_in + ISB, vt[VT_IS]);
+    bios_init(std_in + ISB, stdbuf[0], 1);
+    putp(std_in + ISB + BIOS_TIE, std_out);
     u64 objs[4] = { std_out, std_err, std_log, std_in };
     for (int i = 0; i < 4; i++) {
         ptr_cell[i] = alloc((size_t)ps);
@@ -2710,7 +2773,7 @@ static u64 data_of(int d)
     return 0;
 }
 
-static int find_hash(const char *name) { return find(name); }
+static int find_hash(const char *name, int v) { return find(name, v); }
 
 /* ---- for the loaders ---- */
 
@@ -2730,13 +2793,15 @@ static void choose(const char *dll)
 {
     int v = msvcp_version(dll);
     if (!v) return;
-    int want = v == 100 ? 100 : 140;
+    /* the layout families: 110 to 140 (and msvcp60, for now), 100, 80 and 90, 71 */
+    int want = v == 71 || v == 100 ? v : v == 80 || v == 90 ? 90 : 140;
     pthread_mutex_lock(&lock);
     if (!ver && !built) {
         ver = want;
-        sbl = ver == 100 ? ps : 0;
-        sbx = ver == 100;
-        fsh = ver == 100 ? 2 : 0;
+        sbl = ver <= 100 ? ps : 0;                      /* 71 to 100: the lock */
+        sbx = ver == 100 || ver == 90;                  /* 80 to 100: _Xsgetn_s */
+        fsh = ver <= 100 ? 2 : 0;
+        o32 = ver < 100 && ps == 4;
     } else if (want != (ver ? ver : 140)) {
         static int said;
         if (!said++)
@@ -2751,12 +2816,12 @@ const char *msvcpio_sig(const char *dll, const char *name, void **fn)
 {
     if (name[0] != '?') return NULL;
     ps = 4;
-    int i = find_hash(name);
+    int i = find_hash(name, msvcp_version(dll));
     if (i < 0) return msvcpstr_sig(name, fn);              /* msvcp71 to 90's basic_string */
     if (table[i].kind != K_FN) return NULL;
     choose(dll);
     if (fn) *fn = table[i].fn;
-    return table[i].sig;
+    return sig32(table[i].sig);
 }
 
 /* 32 bits: a member function's entry or an object's address (make 0: only whether) */
@@ -2764,7 +2829,7 @@ uint32_t msvcpio_native32(const char *dll, const char *name, int make)
 {
     if (name[0] != '?') return 0;
     ps = 4;
-    int i = find_hash(name);
+    int i = find_hash(name, msvcp_version(dll));
     if (i < 0) return msvcpstr_native32(name, make);
     if (table[i].kind == K_FN) return 0;
     if (!make) return 1;
@@ -2781,7 +2846,7 @@ void *msvcpio_lookup64(const char *dll, const char *name)
 {
     if (name[0] != '?' || ps == 4) return NULL;
     ps = 8;
-    int i = find_hash(name);
+    int i = find_hash(name, msvcp_version(dll));
     if (i < 0) return msvcpstr_lookup64(name);
     choose(dll);
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)data_of(table[i].data);

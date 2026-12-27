@@ -9,17 +9,24 @@
  * (and, through cout with another buffer, to a string), to a file and to string
  * streams, reads them back and checks the text; it reads a number from cin (petest
  * pipes one in).  Each check prints a line; the last line, "t32cppio: N passed, M
- * failed", is written with std::cout.
+ * failed", is written with std::cout.  With -DMSVCP=100, 90, 80 or 71 the classes take
+ * that Visual C++'s layouts and names (t32io100 ...; 71 to 90 for x86 only).
  * SPDX-License-Identifier: MIT */
 #define IMP __declspec(dllimport)
 #ifndef MSVCP
 #define MSVCP 140
 #endif
-#if MSVCP == 100
+/* the Visual C++ 2003 to 2010 layouts: a lock in basic_streambuf, facets without
+ * _Facet_base; and from 2005, _Xsgetn_s */
+#define LOCKED (MSVCP <= 100)
+#define XSGETN_S (MSVCP >= 80 && MSVCP <= 100)
+#if MSVCP <= 100
+#define STR_(v) #v
+#define STR(v) STR_(v)
 #ifdef _M_IX86
-#define NAME "t32io100"
+#define NAME "t32io" STR(MSVCP)
 #else
-#define NAME "t64io100"
+#define NAME "t64io" STR(MSVCP)
 #endif
 #elif defined _M_IX86
 #define NAME "t32cppio"
@@ -28,7 +35,14 @@
 #endif
 
 typedef decltype(sizeof 0) size_t;
+#if MSVCP < 100 && defined _M_IX86
+/* Visual C++ 2003 to 2008 on x86: streamsize is an int, streamoff a long */
+typedef int streamsize;
+typedef long streamoff;
+#else
 typedef long long streamsize;
+typedef long long streamoff;
+#endif
 
 extern "C" {
 IMP void __stdcall ExitProcess(unsigned);
@@ -75,7 +89,11 @@ void operator delete(void *p, size_t) noexcept { free(p); }
 __asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.long 0, 0\n.text\n");
 #endif
 
+#if MSVCP == 71
+typedef int _Mbstatet;                  /* Visual C++ 2003: mbstate_t is an int */
+#else
 struct _Mbstatet { unsigned long _Wchar; unsigned short _Byte, _State; };
+#endif
 
 /* ---- <xstring>, <iosfwd>, <xlocale>, <xiosbase>, <streambuf>, <ios>, <ostream>, <istream> ---- */
 
@@ -97,6 +115,9 @@ template <class _Ty> class allocator {};
 template <class _Elem, class _Traits, class _Alloc> class basic_string {
 public:
     const char *c_str() const { return _Myres > 15 ? _Bx._Ptr : _Bx._Buf; }
+#if MSVCP < 100
+    allocator<char> _Alval;             /* Visual C++ 2003 to 2008: the allocator first */
+#endif
     union { char _Buf[16]; char *_Ptr; } _Bx;
     size_t _Mysize, _Myres;
 };
@@ -104,9 +125,10 @@ typedef basic_string<char, char_traits<char>, allocator<char>> string;
 
 template <class _Statetype> class fpos {
 public:
-    fpos(long long off = 0) : _Myoff(off), _Fpos(0), _Mystate() {}
-    operator long long() const { return _Myoff + _Fpos; }
-    long long _Myoff, _Fpos;
+    fpos(streamoff off = 0) : _Myoff(off), _Fpos(0), _Mystate() {}
+    operator streamoff() const { return (streamoff)(_Myoff + _Fpos); }
+    streamoff _Myoff;
+    long long _Fpos;
     _Statetype _Mystate;
 };
 typedef fpos<_Mbstatet> streampos;
@@ -125,7 +147,7 @@ public:
     bool _DoFree;
 };
 
-#if MSVCP != 100
+#if !LOCKED
 class IMP _Facet_base {
 public:
     virtual ~_Facet_base() {}
@@ -146,8 +168,8 @@ public:
         size_t _Id;
     };
     class _Locimp;
-#if MSVCP == 100
-    /* Visual C++ 2010: no _Facet_base; _Incref and _Decref are not virtual */
+#if LOCKED
+    /* Visual C++ 2003 to 2010: no _Facet_base; _Incref and _Decref are not virtual */
     class IMP facet {
     public:
         static size_t __cdecl _Getcat(const facet ** = 0, const locale * = 0);
@@ -171,7 +193,11 @@ public:
         ~facet() override;
     };
 #endif
+#if MSVCP < 100
+    locale() : _Ptr(_Init()) {}
+#else
     locale() : _Ptr(_Init(true)) {}
+#endif
     locale(const locale &);
     ~locale();
     bool operator==(const locale &) const;
@@ -180,7 +206,11 @@ public:
     string name() const;
     /* as <xlocale> has it, inline: the facet at that id, else the global locale's */
     const facet *_Getfacet(size_t id) const;
+#if MSVCP < 100
+    static _Locimp *__cdecl _Init();
+#else
     static _Locimp *__cdecl _Init(bool = false);
+#endif
     static _Locimp *__cdecl _Getgloballocale();
     _Locimp *_Ptr;
 };
@@ -319,7 +349,7 @@ public:
     virtual ~basic_streambuf();
     streamsize sputn(const char *, streamsize);
     streamsize sgetn(char *, streamsize);
-#if MSVCP == 100
+#if XSGETN_S
     streamsize _Sgetn_s(char *, size_t, streamsize);
 #endif
     int pubsync();
@@ -352,17 +382,17 @@ protected:
     virtual int underflow();
     virtual int uflow();
     virtual streamsize xsgetn(char *, streamsize);
-#if MSVCP == 100
+#if XSGETN_S
     virtual streamsize _Xsgetn_s(char *, size_t, streamsize);
 #endif
     virtual streamsize xsputn(const char *, streamsize);
-    virtual streampos seekoff(long long, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out);
+    virtual streampos seekoff(streamoff, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out);
     virtual streampos seekpos(streampos, ios_base::openmode = ios_base::in | ios_base::out);
     virtual basic_streambuf *setbuf(char *, streamsize);
     virtual int sync();
     virtual void imbue(const locale &);
 public:
-#if MSVCP == 100
+#if LOCKED
     void *_Mylock;                      /* std::_Mutex */
 #endif
     char *_Gfirst, *_Pfirst, **_IGfirst, **_IPfirst, *_Gnext, *_Pnext, **_IGnext, **_IPnext;
@@ -485,7 +515,11 @@ template <class _Traits> basic_ostream<char, _Traits> &__cdecl my_endl(basic_ost
     return s;
 }
 
+#if MSVCP == 71
+IMP FILE *__cdecl _Fiopen(const char *, ios_base::openmode);
+#else
 IMP FILE *__cdecl _Fiopen(const char *, ios_base::openmode, int);
+#endif
 
 extern IMP ostream cout, cerr, clog;
 extern IMP istream cin;
@@ -531,7 +565,11 @@ public:
     bool open(const char *name, int mode)
     {
         if (_Myfile) return false;
+        #if MSVCP == 71
+        FILE *f = std::_Fiopen(name, mode);
+#else
         FILE *f = std::_Fiopen(name, mode, 0x40);
+#endif
         if (!f) return false;
         _Initf(f);
         _Closef = true;
@@ -950,16 +988,21 @@ static void failures()
 #endif
 }
 
-#if MSVCP == 100
-/* what is msvcp100's own: _Sgetn_s through the vtable's _Xsgetn_s, a stream buffer's
- * lock before its pointers, the facets' count kept by non-virtual members */
+#if LOCKED
+/* what is msvcp71 to msvcp100's own: _Sgetn_s through the vtable's _Xsgetn_s (from
+ * msvcp80), a stream buffer's lock before its pointers, the facets' count kept by
+ * non-virtual members */
 static void v100()
 {
     istringstream_t is("abcdef");
     char b[4] = { 0 };
     std::streambuf *sb = is.rdbuf();
+#if XSGETN_S
     check(sb->_Sgetn_s(b, sizeof b, 3) == 3 && same(b, "abc") && sb->sgetc() == 'd',
           "_Sgetn_s: three characters through _Xsgetn_s, then sgetc inline");
+#else
+    (void)b;
+#endif
     check(sb->_Mylock == 0 && sb->_IGfirst == &sb->_Gfirst && sb->_IPnext == &sb->_Pnext,
           "basic_streambuf: its lock, then the pointers where the constructor put them");
     std::locale c = std::locale::classic();
@@ -974,7 +1017,7 @@ static void v100()
 
 extern "C" void start()
 {
-#if MSVCP == 100
+#if LOCKED
     v100();
 #endif
     objects();

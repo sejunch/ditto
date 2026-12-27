@@ -589,8 +589,8 @@ Visual C++ 2003·2005·2008은 `std::basic_string`을 DLL 안에서 미리 만�
 문자열, 보호 멤버, 던지는 예외를 봅니다. def 파일은 tcppio처럼 그 프로그램이 가져오는
 이름 그대로입니다.
 
-아직 없는 것: 이 DLL들의 iostream(`basic_filebuf`·`basic_stringbuf`·`basic_ostringstream`까지
-DLL에서 내보내고, `streamsize`가 x86에서 `int`라 이름과 배치가 msvcp100 이후와 다름),
+아직 없는 것: 이 DLL들이 내보내는 `basic_filebuf`·`basic_stringbuf`·문자열 스트림·파일 스트림(아래
+"msvcp71·80·90의 iostream"), 64비트 msvcp90의 iostream,
 `begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자),
 msvcp60의 문자열(Visual C++ 6: 버퍼 앞 1바이트의 참조 수로 나눠 쓰는 다른 배치).
 
@@ -654,12 +654,8 @@ filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호�
 `collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
 "C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
 `seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
-프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기, Visual C++ 2003~2008(msvcp71·80·90)의
-iostream, msvcp60. msvcp71·80·90은 `basic_filebuf`·`basic_stringbuf`·문자열 스트림까지 DLL에서
-내보내고, x86에서 `streamsize`·`streamoff`가 `int`·`long`이라(`ios_base`의 `_Prec`·`_Wide`가 4바이트,
-`sputn`·`xsgetn`의 이름이 `_J` 대신 `H`) 이름과 배치가 다르고, msvcp80·90의 `basic_streambuf`에는
-`_Xsgetn_s`도 있어 그 판의 이름과 배치로 따로 짜야 합니다. 지금 그 DLL에서 가져온 iostream의
-이름은 msvcp140의 배치로 갑니다. msvcp60은 Visual C++ 6의 옛 배치라 더 다릅니다.
+프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기, msvcp71·80·90이 내보내는 파일·문자열
+버퍼와 스트림(아래), msvcp60(Visual C++ 6의 옛 배치라 더 다름).
 
 #### msvcp100 (Visual C++ 2010)
 
@@ -683,6 +679,33 @@ msvcp100의 배치는 헤더가 프로그램에 두는 코드가 보는 세 곳�
 가상 함수로 선언) x86과 x64로 지어(`t32io100.exe` 39가지, `t64io100.exe` 38가지) msvcp100의 이름으로
 돌립니다. 위의 시험 모두에 더해 `_Sgetn_s`(vtable의 `_Xsgetn_s`로), 잠금 다음의 버퍼 포인터,
 가상이 아닌 `_Incref`·`_Decref`와 그 없이 vtable로 부르는 `do_widen`을 봅니다.
+
+#### msvcp71·80·90의 iostream (Visual C++ 2003~2008)
+
+이 판들은 msvcp100의 배치(스트림 버퍼의 잠금, 가상이 아닌 `_Incref`·`_Decref`)를 함께 쓰고,
+msvcp80·90에는 `_Xsgetn_s`가 있습니다(msvcp71에는 없음). x86에서는 `streamsize`가 `int`, `streamoff`가
+`long`이라 이름과 배치가 다릅니다.
+
+- 이름: `streamsize`가 `_J` 대신 `H`, `streamoff`가 `J`입니다(`sputn`, `sgetn`, `xsgetn`, `xsputn`,
+  `_Sgetn_s`·`_Xsgetn_s`, `setbuf`, `seekoff`, `width`, `precision`, `write`, `read`, `ignore`,
+  `readsome`, `gcount`, `seekg`, `seekp` ...). `msvcpio.c`의 표는 그 자리를 `^`(streamsize)와
+  `!`(streamoff)로 적고, 가져온 DLL의 판에 따라 펼칩니다. 32비트 인자도 그 자리는 한 칸입니다.
+- 배치: `ios_base`에 8바이트 멤버가 없어 `_Stdstr`이 4, `_Prec`·`_Wide`가 4바이트씩(20, 24),
+  `ios_base`가 40바이트, `basic_ios`가 52바이트입니다. 가상 기반 클래스는 `basic_ostream`에서 4,
+  `basic_istream`에서 8(`_Chcount`가 4바이트), `basic_iostream`에서 12에 있습니다. `fpos`의 `_Myoff`가
+  4바이트(그 뒤에 4바이트를 비우고 `_Fpos`)입니다.
+- `std::string`은 `msvcpstr.c`의 배치(할당자가 맨 앞)라 `numpunct`의 `truename` 같은 값도 그 꼴로 돌려줍니다.
+- msvcp71: `mbstate_t`가 `int`라 `fpos`·`codecvt`의 이름에 `U_Mbstatet@@` 대신 `H`가 들어가고,
+  `_Fiopen`에 보호 인자가 없고, facet의 `_Getcat`은 인자가 하나입니다(msvcp80도).
+
+`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=90`·`80`·`71`로 x86에서 지어(`t32io90.exe`·`t32io80.exe`
+39가지, `t32io71.exe` 38가지) 돌립니다. C 런타임은 아직 UCRT입니다(프로그램 쪽 파일 버퍼가
+`_get_stream_buffer_pointers`를 씀).
+
+아직 없는 것: 이 DLL들이 내보내는 `basic_filebuf<char>`·`basic_stringbuf<char>`(`str()`은
+`msvcpstr.c`의 문자열)·`basic_istringstream`·`ostringstream`·`stringstream`·`ifstream`·`ofstream`·
+`fstream`의 생성자·소멸자·멤버·vtable·vbtable(지금 시험은 그것들을 Visual C++ 2015 이후처럼 프로그램
+안에 둠), 그래서 그 버퍼 위에서 msvcr90을 C 런타임으로 쓰는 시험, 64비트 msvcp90의 iostream.
 
 ## 구조적 예외
 
@@ -1021,7 +1044,8 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
   막대, 대화상자 리소스(`DialogBox`)가 없습니다.
 - **C++ 표준 라이브러리 DLL(msvcp)**: msvcp100~140의 스레드·잠금·시계·예외를 던지는 함수와
   `char`의 iostream·로캘, msvcp71~90의 `std::string`·`std::wstring`이 있습니다(위의 "C++ 표준
-  라이브러리 DLL"). 넓은 문자 iostream, msvcp71~90의 iostream, msvcp60의 `std::string`을
+  라이브러리 DLL"), 32비트 msvcp71~90의 iostream도 있음). 넓은 문자 iostream, msvcp71~90이 내보내는
+  `basic_filebuf`·`basic_stringbuf`와 그 스트림, msvcp60의 `std::string`을
   DLL에서 가져다 쓰는 프로그램은 그 함수를 부를 때
   멈춥니다. 자기 msvcp*.dll을 함께 가져온
   프로그램은 그것을 씁니다.
