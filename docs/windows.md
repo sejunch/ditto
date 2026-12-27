@@ -555,9 +555,76 @@ Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그
 시간 초과, 재귀 잠금, `_Lockit`, 예외마다 잡히는 클래스와 `what()`, 다중 상속을 건너는
 `dynamic_cast`, 실패한 참조 캐스트의 `std::bad_cast`, 널 포인터의 `typeid`)로 시험합니다.
 
-아직 없는 것: iostream(`std::cout` 같은 객체와 `basic_ostream`의 멤버), 로캘(`std::locale`,
-`ctype`·`numpunct` 같은 facet), `std::basic_string`을 DLL에서 내보내던 Visual C++ 2003~2008
-(msvcp71·80·90)의 문자열 멤버, msvcp60, 64비트의 예외를 던지는 함수.
+아직 없는 것: `std::basic_string`을 DLL에서 내보내던 Visual C++ 2003~2008(msvcp71·80·90)의
+문자열 멤버, msvcp60, 64비트의 예외를 던지는 함수.
+
+### iostream과 로캘
+
+Visual C++ 2015 이후의 msvcp140(같은 꼴인 msvcp110·120도)이 내보내는 iostream과 로캘을
+`msvcpio.c`가 64비트와 32비트에 함께 짰습니다. Visual C++의 헤더는 iostream의 많은 부분을
+프로그램 안에 둡니다. `basic_filebuf`와 `basic_stringbuf`는 통째로, `sputc`·`sgetc`는 버퍼
+포인터를 직접 만지고, `use_facet`은 로캘의 facet 표를 직접 읽고, 스트림 클래스의 생성자는
+가상 기반 클래스(`basic_ios`)를 직접 배치합니다. 그래서 객체는 모두 Visual C++의 배치
+그대로(프로그램의 포인터 크기에 따라 x86과 x64의 오프셋이 다름) 프로그램의 메모리에 있고,
+가상 함수는 늘 객체의 vtable로 부릅니다. 그 vtable은 프로그램 것일 수 있습니다(프로그램의
+filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호출이 32비트 코드로 돌아가고
+(`__thiscall`: 객체가 ecx로), winrun이 만든 vtable에는 멤버 함수의 32비트 입구가 들어 있습니다.
+
+- **객체**: `std::cout`·`cerr`·`clog`·`cin`과 `_Ptr_cout` 같은 포인터. C 런타임의 stdin·stdout·
+  stderr 위에 있어(버퍼는 FILE의 것) `printf`와 섞여도 차례가 맞습니다. `cin`과 `cerr`는
+  `cout`에 묶여(tie) 있고 `cerr`는 `unitbuf`입니다.
+- **`ios_base`·`basic_ios<char>`**: `flags`·`setf`·`unsetf`·`width`·`precision`·`fill`, 상태
+  (`clear`, `setstate`, `exceptions`; 32비트에서는 막은 상태가 생기면 `ios_base::failure`를
+  던짐), `rdbuf`·`tie`, `getloc`·`imbue`, `iword`·`pword`, `ios_base::Init`, `sync_with_stdio`.
+- **`basic_streambuf<char>`**: 생성자와 소멸자, `_Init`, 공개 멤버(`sputc`, `sputn`, `sgetc`,
+  `sbumpc`, `snextc`, `sgetn`, `sputbackc`, `pubsync`, `pubseekoff`, `getloc`, `pubimbue` ...),
+  보호 멤버(`setg`, `setp`, `gbump`, `_Gninc` ...), 가상 함수의 기본 동작과 vtable.
+- **`basic_ostream<char>`**: 생성자(가상 기반 클래스를 만들지 말지 알리는 숨은 인자까지),
+  `sentry`·`_Sentry_base`, 정수·실수·`bool`·포인터·`streambuf *`의 `operator<<`, 함수 포인터의
+  `operator<<`(조작자), `put`, `write`, `flush`, `tellp`, `seekp`, 그리고 `endl`·`ends`·`flush`,
+  `const char *`·`char`의 `operator<<`. 수는 스트림 로캘의 `num_put`으로 씁니다(winrun의 것이면
+  바로, 프로그램이 넣은 것이면 그 `do_put`으로). 진법, `showbase`·`showpos`·`uppercase`,
+  `fixed`·`scientific`·`hexfloat`, 너비와 채움(`left`, `internal`), `boolalpha`.
+- **`basic_istream<char>`·`basic_iostream<char>`**: `sentry`·`_Ipfx`(공백 건너뛰기는 `ctype`
+  표로), 정수·실수·`bool`·포인터의 `operator>>`(범위를 넘으면 `failbit`, basefield 0이면
+  `0x`·`0`으로 진법을 앎), `get`, `getline`, `ignore`, `read`, `readsome`, `peek`, `putback`,
+  `unget`, `gcount`, `sync`, `tellg`, `seekg`, `char`·`char *`의 `operator>>`, `ws`.
+- **로캘**: `locale::classic`·`global`·`_Init`·`_Getgloballocale`, 복사와 소멸(참조 수),
+  `==`, `name`, `_Getfacet`, `locale::id`(winrun의 facet은 1~5, 프로그램의 것은 `_Id_cnt` 다음
+  번호), `facet`의 `_Incref`·`_Decref`, `_Facet_Register`, `_Locimp`의 `_New_Locimp`·`_Addfac`.
+  facet: `ctype<char>`(C 런타임의 문자 분류 표; 헤더의 `is()`가 직접 읽음), `numpunct<char>`
+  (`.`, `,`, `true`·`false`를 `std::string`으로), `codecvt<char,char,_Mbstatet>`(변환 없음:
+  `basic_filebuf`가 묻는 `always_noconv`), `num_put<char>`, `num_get<char>`. 각 `_Getcat`과
+  vtable(Visual C++처럼 같은 이름의 가상 함수는 선언의 거꾸로 차례).
+- **`_Fiopen`**: `basic_filebuf::open`이 부르는 것. 열기 방식(`in`·`out`·`app`·`trunc`·`binary`·
+  `ate`·`_Nocreate`·`_Noreplace`)을 `fopen`의 모드로 바꿔 프로그램의 C 런타임과 같은 FILE을
+  돌려줍니다. 32비트 C 런타임에는 `basic_filebuf`가 쓰는 `_get_stream_buffer_pointers`도
+  생겼습니다.
+
+이름은 x86에서 Visual C++가 붙이는 꼴로 한 번만 적고, x64의 꼴은 규칙으로 만듭니다(포인터와
+참조에 `E`, 멤버 함수는 `__cdecl`, `size_t`는 `_K`).
+
+`make check-pe`가 `tcppio.cpp`를 x86과 x64로 지어(`t32cppio.exe` 36가지, `t64cppio.exe`
+35가지) 돌립니다. Visual C++의 헤더 없이 clang으로 짓기에, 클래스는 Visual C++의 이름과
+배치와 가상 함수 차례로 그 안에 선언되고, 헤더가 프로그램에 두는 부분(FILE 위의
+`basic_filebuf`, 문자열 버퍼, 그 위의 스트림 클래스, 인라인 `use_facet`·`sputc`·`sgetc`)도
+헤더처럼 그 안에 있습니다. msvcp140의 def 파일은 그 프로그램이 가져다 쓰는 이름 그대로
+만듭니다. `cout`(다른 버퍼로 바꿔 글자를 확인하고, 마지막 줄은 진짜 stdout으로), 파일,
+`ostringstream`·`istringstream`·`stringstream`, 형식 플래그, `ctype`·`numpunct`·`codecvt`·
+`num_put`, `locale::global`, 32비트의 `ios_base::failure`, 파이프로 받은 `cin >> int`를
+시험합니다.
+
+아직 없는 것: 넓은 문자(`wchar_t`)의 스트림(`wcout`, `basic_ostream<wchar_t>` ...)과 facet,
+`collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
+"C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
+`seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
+프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기. msvcp100은 `facet`에 가상
+`_Incref`·`_Decref`가 없고 `basic_streambuf`의 vtable에 `_Xsgetn_s`가 하나 더 있어, 프로그램이
+vtable을 덮어쓰는 경우 맞지 않습니다. Visual C++ 2003~2008(msvcp71·80·90)은 `basic_string`과
+`basic_filebuf`·`basic_stringbuf`까지 DLL에서 내보내고 배치와 vtable이 달라(msvcp80·90의
+`_Xsgetn_s`, 보안 검사가 붙은 반복자) 그 이름과 배치로 따로 짜야 하고, msvcp60은 Visual C++ 6의
+옛 배치라 더 다릅니다.
+
 
 ## 구조적 예외
 
@@ -816,7 +883,7 @@ printf가 정확한지, 간직하는 글자와 구조체, FILE과 옛 `getc` 매
 네 프레임 아래·SEH 프레임 안·`qsort` 비교 함수 안에서의 `longjmp`를 시험합니다.
 
 아직 없는 것: `_create_locale`과 `_l` 함수의 로캘 인자(4GiB 위의 객체), `_spawn`·`_exec`
-계열(32비트 포인터 배열), `at_quick_exit`, msvcp의 iostream과 로캘(위의 "C++ 표준 라이브러리 DLL"), 32비트 완료 포트(겹친
+계열(32비트 포인터 배열), `at_quick_exit`, msvcp의 넓은 문자 iostream(위의 "C++ 표준 라이브러리 DLL"), 32비트 완료 포트(겹친
 입출력의 `OVERLAPPED`가 호출 동안만 옮겨짐), 32비트 프로그램의 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
@@ -894,9 +961,10 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
   기울어진 글자, 사각형이 아닌 영역,
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
   막대, 대화상자 리소스(`DialogBox`)가 없습니다.
-- **C++ 표준 라이브러리 DLL(msvcp)**: 스레드·잠금·시계·예외를 던지는 함수만 있습니다(위의
-  "C++ 표준 라이브러리 DLL"). iostream, 로캘, msvcp60~90의 `std::string` 멤버를 DLL에서
-  가져다 쓰는 프로그램은 그 함수를 부를 때 멈춥니다. 자기 msvcp*.dll을 함께 가져온
+- **C++ 표준 라이브러리 DLL(msvcp)**: msvcp100~140의 스레드·잠금·시계·예외를 던지는 함수와
+  `char`의 iostream·로캘이 있습니다(위의 "C++ 표준 라이브러리 DLL"). 넓은 문자 iostream,
+  msvcp60~90의 `std::string`·iostream 멤버를 DLL에서 가져다 쓰는 프로그램은 그 함수를 부를 때
+  멈춥니다. 자기 msvcp*.dll을 함께 가져온
   프로그램은 그것을 씁니다.
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는
   함수가 많지 않고, `CoCreateInstance`로 만들 수 있는 개체는 셸의 ShellLink(.lnk 바로

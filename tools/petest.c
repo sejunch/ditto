@@ -407,6 +407,29 @@ static bool build_pe32(const char *tmp, const char *root)
          sh_ok("clang --target=i686-pc-windows-msvc -O1 -fno-builtin -c '%s/t32clib.c' -o '%s/t32clib.o'", d32, b32) &&
          sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32clib.exe' "
                "'%s/t32clib.o' '%s/k32.lib' '%s/clib.lib' '%s/u_math.lib'", root, b32, b32, b32, b32);
+    /* iostreams and the locale: one program for x86 and x64; its def file for msvcp140 is
+       the names it imports, as clang mangles Visual C++'s classes */
+    static const struct {
+        const char *name, *target, *machine, *libs, *flags;
+    } io[] = {
+        {"t32cppio", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
+        {"t64cppio", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
+    };
+    ok = ok && sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/../kernel32.def' -l '%s/k64.lib'", d32, b32);
+    for (size_t i = 0; ok && i < sizeof io / sizeof *io; i++) {
+        char k[512];
+        snprintf(k, sizeof k, io[i].libs, b32, b32);
+        ok = sh_ok("clang++ --target=%s-pc-windows-msvc -O1 -fms-extensions -fno-rtti %s -c '%s/tcppio.cpp' "
+                   "-o '%s/%s.o'", io[i].target, io[i].flags, d32, b32, io[i].name) &&
+             sh_ok("{ echo 'LIBRARY msvcp140.dll'; echo EXPORTS; llvm-nm -u '%s/%s.o' | awk '{print $2}' | "
+                   "sed 's/^__imp_//' | grep '@std@@' | sort -u; } > '%s/%s.def'", b32, io[i].name, b32, io[i].name) &&
+             sh_ok("llvm-dlltool -m %s -d '%s/%s.def' -l '%s/%s_cp.lib'", io[i].machine, b32, io[i].name, b32,
+                   io[i].name) &&
+             sh_ok("llvm-dlltool -m %s -d '%s/cppiocrt.def' -l '%s/%s_crt.lib'", io[i].machine, d32, b32, io[i].name) &&
+             sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/%s.exe' "
+                   "'%s/%s.o' %s '%s/%s_cp.lib' '%s/%s_crt.lib'", root, io[i].name, b32, io[i].name, k, b32, io[i].name,
+                   b32, io[i].name);
+    }
     free(d32), free(b32);
     return ok;
 }
@@ -518,6 +541,10 @@ static void check_pe32(void)
         {"winrun /mnt/t32msvcp.exe", "t32msvcp: 30 passed, 0 failed",
          "32-bit C++ runtime: msvcp140's mutexes, condition variables, clocks, _Lockit and throwers; typeid, "
          "dynamic_cast, type_info"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32cppio.exe; cd /", "t32cppio: 36 passed, 0 failed",
+         "32-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets, ios_base::failure"},
+        {"cd /tmp && echo 21 | winrun /mnt/t64cppio.exe; cd /", "t64cppio: 35 passed, 0 failed",
+         "64-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets"},
         {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",
          "32-bit callbacks: APCs between threads, timer and ReadFileEx routines, thread pool work, timers, waits"},
         {"cd /tmp && winrun /mnt/t32clib.exe; cd /", "t32clib: 35 passed, 0 failed",

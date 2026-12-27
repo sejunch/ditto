@@ -48,4 +48,19 @@ const char *msvcp_syserror_map(int e);
 const char *msvcp_cpp_error(int code);           /* _Throw_Cpp_error's words */
 unsigned msvcp_random_device(void);
 
+/* msvcpio.c: iostreams and the locale.  For 32-bit programs (msvcp32.c) the
+ * cdecl functions by signature, the members and objects by address; for
+ * 64-bit ones (exports.c) the function or the object */
+const char *msvcpio_sig(const char *name, void **fn);
+uint32_t msvcpio_native32(const char *name, int make);
+void *msvcpio_lookup64(const char *name);
+
+/* msvcp32.c, for msvcpio.c: a member function's 32-bit entry; a call of
+ * 32-bit code: a __thiscall one (the object in ecx) and a plain one, with
+ * their 4-byte argument slots; ios_base::failure thrown */
+uint32_t msvcp32_entry(const char *name, const char *sig, void *fn);
+uint32_t msvcp32_thiscall(uint32_t fn, uint32_t self, const uint32_t *slots, int n);
+uint32_t msvcp32_call(uint32_t fn, const uint32_t *slots, int n);
+_Noreturn void msvcp32_throw_failure(const char *what);
+
 #endif

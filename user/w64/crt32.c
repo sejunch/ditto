@@ -346,6 +346,24 @@ static uint32_t W c32_acrt_iob_func(uint64_t i)
 
 static uint32_t W c32_iob_func(void) { return c32_acrt_iob_func(0); }
 
+/* the UCRT's _get_stream_buffer_pointers (basic_filebuf reads and writes in place
+ * through them): cells of the stand-in's own, which the inline paths see empty */
+static uint32_t W c32_get_stream_buffer_pointers(uint64_t f, uint64_t base, uint64_t p, uint64_t cnt)
+{
+    static uint32_t *cells;
+    pthread_mutex_lock(&files_lock);
+    files_init();
+    if (!cells) cells = h32_alloc(NF32 * 12, 1);
+    int i = slot_of((uint32_t)f);
+    pthread_mutex_unlock(&files_lock);
+    if (i < 0 || !cells) return 22;                    /* EINVAL */
+    uint32_t *c = cells + 3 * i;
+    if ((uint32_t)base) *(uint32_t *)u32p(base) = p32a(c);
+    if ((uint32_t)p) *(uint32_t *)u32p(p) = p32a(c + 1);
+    if ((uint32_t)cnt) *(uint32_t *)u32p(cnt) = p32a(c + 2);
+    return 0;
+}
+
 /* ---- printf and scanf: the forms pe32.c doesn't have ---- */
 
 #define WIDEN(fmt, wide, va) uint64_t wa[64]; pe32_widen(u32p(fmt), wide, (const uint32_t *)u32p(va), wa, 64)
@@ -1799,6 +1817,7 @@ static const struct c32 {
     /* FILE */
     { "__acrt_iob_func", "u", (void *)c32_acrt_iob_func, NULL }, { "__iob_func", "", (void *)c32_iob_func, NULL },
     { "__p__iob", "", (void *)c32_iob_func, NULL },
+    { "_get_stream_buffer_pointers", "pppp", (void *)c32_get_stream_buffer_pointers, NULL },
     { "fopen", ">Spp", NULL, NULL }, { "_wfopen", ">Spp", NULL, NULL }, { "_fsopen", ">Sppi", NULL, NULL },
     { "_wfsopen", ">Sppi", NULL, NULL }, { "fopen_s", "ppp", (void *)c32_fopen_s, NULL },
     { "_wfopen_s", "ppp", (void *)c32_wfopen_s, NULL }, { "_fdopen", ">Sip", NULL, NULL },

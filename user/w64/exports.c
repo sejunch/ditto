@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "msvcp.h"
 #include "w64.h"
 #include "exports.inc"
 
@@ -389,6 +390,10 @@ static const char *by_ordinal(const char *dll, const char *name)
 void *w64_lookup(const char *dll, const char *name)
 {
     name = by_ordinal(dll, name);
+    if (!strncmp(dll, "msvcp", 5)) {                     /* iostreams and the locale (msvcpio.c) */
+        void *io = msvcpio_lookup64(name);
+        if (io) return io;
+    }
     if (name[0] == '?') {
         for (size_t i = 0; i < sizeof cxx_names / sizeof *cxx_names; i++)
             if (!strcmp(name, cxx_names[i][0])) {

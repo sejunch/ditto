@@ -1,0 +1,12 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+fputc
+fgetc
+ungetc
+fflush
+fclose
+fwrite
+_get_stream_buffer_pointers
+malloc
+realloc
+free

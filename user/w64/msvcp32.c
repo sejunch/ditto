@@ -152,7 +152,7 @@ static uint32_t W s_random_device(void) { return msvcp_random_device(); }
 
 enum {
     K_BAD_ALLOC, K_LENGTH, K_OUT_OF_RANGE, K_INVALID_ARG, K_OVERFLOW, K_RUNTIME, K_BAD_FUNCTION_CALL,
-    K_SYSTEM, K_BAD_CAST, K_BAD_TYPEID, K_REGEX, NKINDS
+    K_SYSTEM, K_BAD_CAST, K_BAD_TYPEID, K_REGEX, K_FAILURE, NKINDS
 };
 
 /* each class and its bases, most derived first */
@@ -168,6 +168,7 @@ static const char *const kinds[NKINDS][5] = {
     { "bad_cast", "exception" },
     { "bad_typeid", "exception" },
     { "regex_error", "runtime_error", "exception" },
+    { "failure@ios_base", "system_error", "_System_error", "runtime_error", "exception" },
 };
 
 /* x86 layouts: TypeDescriptor { vftable, spare, name }, CatchableType,
@@ -278,6 +279,8 @@ static uint32_t W x_invalid_arg(void) { throw32(K_INVALID_ARG, "invalid string a
 static uint32_t W x_cpp_error(uint64_t code) { throw32(K_SYSTEM, msvcp_cpp_error((int)code)); }
 
 /* _Throw_C_error: a _Thrd_result as std::system_error */
+_Noreturn void msvcp32_throw_failure(const char *what) { throw32(K_FAILURE, what); }
+
 static uint32_t W x_c_error(uint64_t code)
 {
     switch ((int)code) {
@@ -464,11 +467,11 @@ const char *msvcp32_sig(const char *name, void **fn)
             if (fn) *fn = table[i].fn;
             return table[i].sig;
         }
-    return NULL;
+    return msvcpio_sig(name, fn);                       /* iostreams and the locale */
 }
 
 /* A member function: push ecx under the return address, on to its stub */
-static uint32_t thiscall_entry(const char *name, const char *sig, void *fn)
+uint32_t msvcp32_entry(const char *name, const char *sig, void *fn)
 {
     uint32_t stub = pe32_stub(name, sig, fn);
     uint8_t *t = stub ? h32_alloc(16, 0) : NULL;
@@ -485,6 +488,8 @@ static uint32_t thiscall_entry(const char *name, const char *sig, void *fn)
 uint32_t msvcp32_native(const char *name, int make)
 {
     if (name[0] != '?') return 0;
+    uint32_t io = msvcpio_native32(name, make);          /* iostreams and the locale */
+    if (io) return io;
     int is_vt = !strcmp(name, "??_7type_info@@6B@"), is_dtor = !strcmp(name, "??1type_info@@UAE@XZ");
     int m = -1;
     for (size_t i = 0; i < sizeof members / sizeof *members && m < 0; i++)
@@ -497,8 +502,33 @@ uint32_t msvcp32_native(const char *name, int make)
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static uint32_t made[sizeof members / sizeof *members];
     pthread_mutex_lock(&lock);
-    if (!made[m]) made[m] = thiscall_entry(members[m].name, members[m].sig, members[m].fn);
+    if (!made[m]) made[m] = msvcp32_entry(members[m].name, members[m].sig, members[m].fn);
     uint32_t at = made[m];
     pthread_mutex_unlock(&lock);
     return at;
 }
+
+/* Calls into the program's 32-bit code for msvcpio.c: a virtual function
+ * (__thiscall) through a few bytes that take the function and the object
+ * off the stack (pop eax: the return address; pop edx: the function; pop
+ * ecx: the object; push eax; jmp edx), or a plain function */
+uint32_t msvcp32_thiscall(uint32_t fn, uint32_t self, const uint32_t *slots, int n)
+{
+    static uint32_t helper;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!helper) {
+        static const uint8_t code[] = { 0x58, 0x5a, 0x59, 0x50, 0xff, 0xe2 };
+        uint8_t *t = h32_alloc(sizeof code, 0);
+        if (t) memcpy(t, code, sizeof code), helper = a32(t);
+    }
+    pthread_mutex_unlock(&lock);
+    uint32_t a[32];
+    if (!helper || n > 30) w64_die("32비트 가상 함수를 부를 수 없습니다", "cannot call a 32-bit virtual function");
+    a[0] = fn;
+    a[1] = self;
+    memcpy(a + 2, slots, 4u * (unsigned)n);
+    return pe32_call32(helper, a, n + 2);
+}
+
+uint32_t msvcp32_call(uint32_t fn, const uint32_t *slots, int n) { return pe32_call32(fn, slots, n); }
