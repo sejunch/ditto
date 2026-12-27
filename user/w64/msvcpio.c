@@ -2657,7 +2657,8 @@ const char *msvcpio_sig(const char *name, void **fn)
     if (name[0] != '?') return NULL;
     ps = 4;
     int i = find_hash(name);
-    if (i < 0 || table[i].kind != K_FN) return NULL;
+    if (i < 0) return msvcpstr_sig(name, fn);              /* msvcp71 to 90's basic_string */
+    if (table[i].kind != K_FN) return NULL;
     if (fn) *fn = table[i].fn;
     return table[i].sig;
 }
@@ -2668,7 +2669,8 @@ uint32_t msvcpio_native32(const char *name, int make)
     if (name[0] != '?') return 0;
     ps = 4;
     int i = find_hash(name);
-    if (i < 0 || table[i].kind == K_FN) return 0;
+    if (i < 0) return msvcpstr_native32(name, make);
+    if (table[i].kind == K_FN) return 0;
     if (!make) return 1;
     make_objects();
     pthread_mutex_lock(&lock);
@@ -2683,7 +2685,7 @@ void *msvcpio_lookup64(const char *name)
     if (name[0] != '?' || ps == 4) return NULL;
     ps = 8;
     int i = find_hash(name);
-    if (i < 0) return NULL;
+    if (i < 0) return msvcpstr_lookup64(name);
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)data_of(table[i].data);
     return fn_for(i);
 }

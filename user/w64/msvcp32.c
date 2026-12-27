@@ -280,6 +280,11 @@ static uint32_t W x_cpp_error(uint64_t code) { throw32(K_SYSTEM, msvcp_cpp_error
 
 /* _Throw_C_error: a _Thrd_result as std::system_error */
 _Noreturn void msvcp32_throw_failure(const char *what) { throw32(K_FAILURE, what); }
+_Noreturn void msvcp32_throw_string(int range)
+{
+    if (range) throw32(K_OUT_OF_RANGE, "invalid string position");
+    throw32(K_LENGTH, "string too long");
+}
 
 static uint32_t W x_c_error(uint64_t code)
 {

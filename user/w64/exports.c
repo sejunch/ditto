@@ -110,6 +110,9 @@ static const char *const groups[][GROUP_MAX] = {
     {"msvcp120", "msvcp", NULL, NULL},
     {"msvcp110", "msvcp", NULL, NULL},
     {"msvcp100", "msvcp", NULL, NULL},
+    {"msvcp90", "msvcp", NULL, NULL},
+    {"msvcp80", "msvcp", NULL, NULL},
+    {"msvcp71", "msvcp", NULL, NULL},
     {"vcruntime140", "vcruntime140", "crt", "ntdll"},
     {"vcruntime140_1", "vcruntime140", "crt", "ntdll"},
     {"msvcrt", "mscrt", "crt", "ntdll", "vcruntime140"},
@@ -120,6 +123,7 @@ static const char *const groups[][GROUP_MAX] = {
     {"msvcr120", "mscrt", "crt", "ntdll", "vcruntime140"},
     {"msvcr90", "mscrt", "crt", "ntdll", "vcruntime140"},
     {"msvcr80", "mscrt", "crt", "ntdll", "vcruntime140"},
+    {"msvcr71", "mscrt", "crt", "ntdll", "vcruntime140"},
 };
 
 static const char *const *group(const char *dll)

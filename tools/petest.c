@@ -430,6 +430,31 @@ static bool build_pe32(const char *tmp, const char *root)
                    "'%s/%s.o' %s '%s/%s_cp.lib' '%s/%s_crt.lib'", root, io[i].name, b32, io[i].name, k, b32, io[i].name,
                    b32, io[i].name);
     }
+    /* the old runtimes' basic_string: one program for msvcp71, msvcp80 and msvcp90; each def file
+       the names it imports, the C runtime the one of its Visual C++ */
+    static const struct {
+        const char *name, *ver, *target, *machine, *k32, *flags;
+    } st[] = {
+        {"t32str71", "71", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
+        {"t32str80", "80", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
+        {"t32str90", "90", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
+        {"t64str90", "90", "x86_64", "i386:x86-64", "k64", "-fno-exceptions"},
+    };
+    for (size_t i = 0; ok && i < sizeof st / sizeof *st; i++)
+        ok = sh_ok("clang++ --target=%s-pc-windows-msvc -O1 -fms-extensions -fno-rtti %s -DMSVCP=%s "
+                   "-c '%s/tstrold.cpp' -o '%s/%s.o'", st[i].target, st[i].flags, st[i].ver, d32, b32, st[i].name) &&
+             sh_ok("{ echo 'LIBRARY msvcp%s.dll'; echo EXPORTS; llvm-nm -u '%s/%s.o' | awk '{print $2}' | "
+                   "sed 's/^__imp_//' | grep '@std@@' | sort -u; } > '%s/%s.def'", st[i].ver, b32, st[i].name, b32,
+                   st[i].name) &&
+             sh_ok("printf 'LIBRARY msvcr%s.dll\\nEXPORTS\\nmalloc\\nfree\\n__CxxFrameHandler3\\n' > '%s/%s_crt.def'", st[i].ver,
+                   b32, st[i].name) &&
+             sh_ok("llvm-dlltool -m %s -d '%s/%s.def' -l '%s/%s_cp.lib'", st[i].machine, b32, st[i].name, b32,
+                   st[i].name) &&
+             sh_ok("llvm-dlltool -m %s -d '%s/%s_crt.def' -l '%s/%s_crt.lib'", st[i].machine, b32, st[i].name, b32,
+                   st[i].name) &&
+             sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/%s.exe' "
+                   "'%s/%s.o' '%s/%s.lib' '%s/%s_cp.lib' '%s/%s_crt.lib'", root, st[i].name, b32, st[i].name, b32,
+                   st[i].k32, b32, st[i].name, b32, st[i].name);
     free(d32), free(b32);
     return ok;
 }
@@ -545,6 +570,14 @@ static void check_pe32(void)
          "32-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets, ios_base::failure"},
         {"cd /tmp && echo 21 | winrun /mnt/t64cppio.exe; cd /", "t64cppio: 35 passed, 0 failed",
          "64-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets"},
+        {"winrun /mnt/t32str71.exe", "t32str71: 48 passed, 0 failed",
+         "32-bit msvcp71: std::string and its wide string (unsigned short) from the DLL, in its layout"},
+        {"winrun /mnt/t32str80.exe", "t32str80: 48 passed, 0 failed",
+         "32-bit msvcp80: std::string and std::wstring from the DLL, in its layout"},
+        {"winrun /mnt/t32str90.exe", "t32str90: 48 passed, 0 failed",
+         "32-bit msvcp90: std::string and std::wstring from the DLL, their throwers"},
+        {"winrun /mnt/t64str90.exe", "t64str90: 45 passed, 0 failed",
+         "64-bit msvcp90: std::string and std::wstring from the DLL, in its layout"},
         {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",
          "32-bit callbacks: APCs between threads, timer and ReadFileEx routines, thread pool work, timers, waits"},
         {"cd /tmp && winrun /mnt/t32clib.exe; cd /", "t32clib: 35 passed, 0 failed",

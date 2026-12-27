@@ -555,8 +555,44 @@ Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그
 시간 초과, 재귀 잠금, `_Lockit`, 예외마다 잡히는 클래스와 `what()`, 다중 상속을 건너는
 `dynamic_cast`, 실패한 참조 캐스트의 `std::bad_cast`, 널 포인터의 `typeid`)로 시험합니다.
 
-아직 없는 것: `std::basic_string`을 DLL에서 내보내던 Visual C++ 2003~2008(msvcp71·80·90)의
-문자열 멤버, msvcp60, 64비트의 예외를 던지는 함수.
+아직 없는 것: msvcp60, 64비트의 예외를 던지는 함수.
+
+### 옛 Visual C++의 문자열 (msvcp71·msvcp80·msvcp90)
+
+Visual C++ 2003·2005·2008은 `std::basic_string`을 DLL 안에서 미리 만들어 두어, 그때의
+프로그램(옛 32비트 게임이 많음)은 문자열 멤버 대부분을 msvcp71·80·90에서 가져다 씁니다.
+`msvcpstr.c`가 `char`·`wchar_t`·`unsigned short`(Visual C++ 2003의 기본 `wchar_t`, `/Zc:wchar_t-`)
+세 가지를 32비트와 64비트에 짰습니다. 헤더가 프로그램 안에 남기는 멤버(소멸자, `size()`, 때로
+`c_str()`)가 객체를 직접 만지므로 배치는 그 헤더(반복자 디버깅이 없는 릴리스) 그대로입니다:
+할당자 1바이트(포인터 크기로 채움), 16바이트 버퍼 또는 포인터(`_Bx`), `_Mysize`, `_Myres`
+(x86 28바이트, x64 40바이트). 글자는 `_Myres`가 버퍼의 원소 수(16 / 원소 크기)보다 작을 때
+버퍼에, 아니면 프로그램의 C 런타임 메모리(프로그램의 소멸자가 `operator delete`로 풂)에
+있고, 늘리는 방식도 `_Grow`·`_Copy`를 따릅니다(16바이트 단위에서 하나 모자란 크기, 또는 1.5배).
+세 DLL의 배치가 같아 한 벌로 셋을 대신합니다.
+
+- 생성자(할당자를 받는 꼴까지)와 소멸자, `operator=`·`operator+=`·`operator[]`, `assign`·`append`·
+  `insert`·`replace`(문자열, 그 일부, 포인터, 포인터와 길이, 글자 n개)·`erase`·`push_back`,
+  `find`·`rfind`·`find_first_of`·`find_last_of`·`find_first_not_of`·`find_last_not_of`(네 꼴씩),
+  `compare`(여섯 꼴), `c_str`·`data`·`size`·`length`·`capacity`·`max_size`·`empty`·`reserve`·`resize`·
+  `swap`·`substr`·`copy`·`_Copy_s`·`at`, 보호 멤버 `_Tidy`·`_Grow`·`_Copy`·`_Eos`·`_Inside`·`_Myptr`,
+  `npos`, 자유 함수 `operator+`(문자열·포인터·글자)와 `==`·`!=`·`<`·`>`·`<=`·`>=`.
+- 자기 몸의 일부를 넣는 편집(`s.append(s.c_str() + 3)`, `s.replace(0, 3, s, 9, 4)`)도 맞습니다.
+- 범위를 넘으면 32비트에서는 `std::out_of_range`("invalid string position"), 너무 길면
+  `std::length_error`("string too long")를 던지고, 64비트에서는 그 말로 멈춥니다.
+
+이름은 원소를 `^`, `size_t`를 `~`로 둔 꼴로 한 번만 적고, x86과 x64의 이름(64비트의
+`QEAA`·`PEBD`·`_K`와 인자의 되풀이 번호)은 그것으로 만듭니다.
+
+`make check-pe`가 `tstrold.cpp`를 msvcp71·80·90에 맞춰 x86으로 세 번(`t32str71.exe`·
+`t32str80.exe`·`t32str90.exe`, 48가지), msvcp90의 x64로 한 번(`t64str90.exe`, 45가지) 지어
+돌립니다. 배치(짧은 문자열이 할당자 다음의 버퍼에 있는지), 모든 꼴의 편집과 찾기와 비교, 넓은
+문자열, 보호 멤버, 던지는 예외를 봅니다. def 파일은 tcppio처럼 그 프로그램이 가져오는
+이름 그대로입니다.
+
+아직 없는 것: 이 DLL들의 iostream(`basic_filebuf`·`basic_stringbuf`·`basic_ostringstream`까지
+DLL에서 내보내고, `streamsize`가 x86에서 `int`라 이름과 배치가 msvcp100 이후와 다름),
+`begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자),
+msvcp60의 문자열(Visual C++ 6: 버퍼 앞 1바이트의 참조 수로 나눠 쓰는 다른 배치).
 
 ### iostream과 로캘
 
@@ -618,9 +654,13 @@ filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호�
 `collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
 "C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
 `seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
-프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기. msvcp100은 `facet`에 가상
-`_Incref`·`_Decref`가 없고 `basic_streambuf`의 vtable에 `_Xsgetn_s`가 하나 더 있어, 프로그램이
-vtable을 덮어쓰는 경우 맞지 않습니다. Visual C++ 2003~2008(msvcp71·80·90)은 `basic_string`과
+프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기. msvcp100(Visual C++ 2010)은 헤더로 보아
+배치가 다릅니다: `facet`의 `_Incref`·`_Decref`가 가상이 아니라 facet의 vtable이 소멸자 하나로
+시작하고(그 뒤의 가상 함수가 둘씩 앞당겨짐), `basic_streambuf`는 `_Gfirst` 앞에 잠금(`_Mutex
+_Mylock`, 포인터 하나)을 두고 vtable의 `xsgetn` 뒤에 `_Xsgetn_s`가 있습니다. 그래서 지금의
+msvcp100 iostream은 프로그램이 객체를 직접 만지는 곳(인라인 `sputc`, `use_facet` 뒤의 가상 호출)에서
+맞지 않습니다. 고치려면 가져오는 DLL의 판에 따라 배치를 고르는 길(32비트 가져오기는 지금 이름만
+봄)이 먼저 있어야 합니다. Visual C++ 2003~2008(msvcp71·80·90)은 `basic_string`과
 `basic_filebuf`·`basic_stringbuf`까지 DLL에서 내보내고 배치와 vtable이 달라(msvcp80·90의
 `_Xsgetn_s`, 보안 검사가 붙은 반복자) 그 이름과 배치로 따로 짜야 하고, msvcp60은 Visual C++ 6의
 옛 배치라 더 다릅니다.
@@ -962,8 +1002,9 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
   막대, 대화상자 리소스(`DialogBox`)가 없습니다.
 - **C++ 표준 라이브러리 DLL(msvcp)**: msvcp100~140의 스레드·잠금·시계·예외를 던지는 함수와
-  `char`의 iostream·로캘이 있습니다(위의 "C++ 표준 라이브러리 DLL"). 넓은 문자 iostream,
-  msvcp60~90의 `std::string`·iostream 멤버를 DLL에서 가져다 쓰는 프로그램은 그 함수를 부를 때
+  `char`의 iostream·로캘, msvcp71~90의 `std::string`·`std::wstring`이 있습니다(위의 "C++ 표준
+  라이브러리 DLL"). 넓은 문자 iostream, msvcp71~90의 iostream, msvcp60의 `std::string`을
+  DLL에서 가져다 쓰는 프로그램은 그 함수를 부를 때
   멈춥니다. 자기 msvcp*.dll을 함께 가져온
   프로그램은 그것을 씁니다.
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는

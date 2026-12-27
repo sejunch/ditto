@@ -55,6 +55,12 @@ const char *msvcpio_sig(const char *name, void **fn);
 uint32_t msvcpio_native32(const char *name, int make);
 void *msvcpio_lookup64(const char *name);
 
+/* msvcpstr.c: the std::basic_string<char>, <wchar_t> and <unsigned short> that
+ * msvcp71, msvcp80 and msvcp90 export; reached through the three above */
+const char *msvcpstr_sig(const char *name, void **fn);
+uint32_t msvcpstr_native32(const char *name, int make);
+void *msvcpstr_lookup64(const char *name);
+
 /* msvcp32.c, for msvcpio.c: a member function's 32-bit entry; a call of
  * 32-bit code: a __thiscall one (the object in ecx) and a plain one, with
  * their 4-byte argument slots; ios_base::failure thrown */
@@ -62,5 +68,6 @@ uint32_t msvcp32_entry(const char *name, const char *sig, void *fn);
 uint32_t msvcp32_thiscall(uint32_t fn, uint32_t self, const uint32_t *slots, int n);
 uint32_t msvcp32_call(uint32_t fn, const uint32_t *slots, int n);
 _Noreturn void msvcp32_throw_failure(const char *what);
+_Noreturn void msvcp32_throw_string(int range);    /* std::out_of_range (range) or std::length_error */
 
 #endif
