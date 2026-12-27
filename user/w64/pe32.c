@@ -2438,11 +2438,11 @@ static void build_native(void)
 
 static uint32_t cxxfh_thunk(void);
 
-static uint32_t native_of(const char *name)
+static uint32_t native_of(const char *dll, const char *name)
 {
     uint32_t c = crt32_native(name, 1);                /* the C runtime's variables and x87 helpers */
     if (c) return c;
-    if ((c = msvcp32_native(name, low && sehnat))) return c;   /* member functions, type_info's vtable */
+    if ((c = msvcp32_native(dll, name, low && sehnat))) return c;   /* member functions, type_info's vtable */
     if (!strcmp(name, "__CxxFrameHandler3") || !strcmp(name, "__CxxFrameHandler") || !strcmp(name, "__CxxFrameHandler2"))
         return cxxfh_thunk();
     static const struct { const char *name; int off; } t[] = {
@@ -2551,7 +2551,7 @@ static const char *sig_of(const char *name)
     if (c) return c;
     if ((c = gio32_sig(name, NULL))) return c;           /* game sound and input (gameio32.c) */
     if ((c = gl32_sig(name, NULL))) return c;            /* OpenGL (gl32.c) */
-    if ((c = msvcp32_sig(name, NULL))) return c;         /* the C++ runtime (msvcp32.c) */
+    if ((c = msvcp32_sig(NULL, name, NULL))) return c;         /* the C++ runtime (msvcp32.c) */
     if (name[0] == 'v' && name[1] == 'k') {
         const char *s = vk32_sig(name);
         if (s) return s;
@@ -2563,10 +2563,10 @@ static const char *sig_of(const char *name)
 static int done_here(const char *name)
 {
     if (crt32_native(name, 0)) return 1;
-    if (gio32_sig(name, NULL) || gl32_sig(name, NULL) || msvcp32_sig(name, NULL)) return 1;
+    if (gio32_sig(name, NULL) || gl32_sig(name, NULL) || msvcp32_sig(NULL, name, NULL)) return 1;
     if (crt32_sig(name)) return crt32_fn(NULL, name) != NULL;
     int i = sig_at(name);
-    return (i >= 0 && sigs[i].fn) || native_of(name) || !strcmp(name, "_initterm") || !strcmp(name, "_EH_prolog") ||
+    return (i >= 0 && sigs[i].fn) || native_of(NULL, name) || !strcmp(name, "_initterm") || !strcmp(name, "_EH_prolog") ||
            !strcmp(name, "_acmdln") || !strcmp(name, "_adjust_fdiv") || !strcmp(name, "_fmode") ||
            !strcmp(name, "_commode") || !strcmp(name, "_initterm_e") || !strcmp(name, "_wcmdln");
 }
@@ -2580,7 +2580,7 @@ static void *fn_of(const char *dll, const char *name)
     void *g;
     if (gio32_sig(name, &g) && g) return g;     /* else winrun's 64-bit one, as for sigs */
     if (gl32_sig(name, &g) && g) return g;
-    if (msvcp32_sig(name, &g) && g) return g;
+    if (msvcp32_sig(dll, name, &g) && g) return g;
     if (crt32_sig(name)) return crt32_fn(dll, name);
     int i = sig_at(name);
     if (i >= 0 && sigs[i].fn) return sigs[i].fn;
@@ -4260,7 +4260,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
                     }
                 }
                 int theirs = own_cpp(dll);                /* the program's own C++ library, not winrun's */
-                uint32_t nat = (v & 0x80000000u) || theirs ? 0 : native_of(name);
+                uint32_t nat = (v & 0x80000000u) || theirs ? 0 : native_of(dll, name);
                 if (nat) {
                     *(uint32_t *)(img + im->first_thunk + 4 * k) = nat;
                     continue;
@@ -4905,7 +4905,7 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
         return 0;
     }
     const char *dll = mods[i], *fname = name >> 32 ? (const char *)(uintptr_t)name : str32(name);
-    uint32_t nat = native_of(fname);
+    uint32_t nat = native_of(dll, fname);
     if (nat) return nat;
     pthread_mutex_lock(&imports_lock);
     for (int k = 0; k < nimports; k++) {
@@ -7006,7 +7006,7 @@ static uint32_t dll32_load(const char *name)
                 const char *fname = (v & 0x80000000u) ? by_ordinal(dll, v & 0xffff) :
                                     in_image(size, v + 2, 1) ? (const char *)(img + v + 2) : NULL;
                 if (!fname) fname = "(번호)";
-                uint32_t nat = strcmp(fname, "(번호)") ? native_of(fname) : 0;
+                uint32_t nat = strcmp(fname, "(번호)") ? native_of(dll, fname) : 0;
                 if (nat) {
                     *slot = nat;
                     continue;

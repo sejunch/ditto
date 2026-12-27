@@ -654,17 +654,35 @@ filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호�
 `collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
 "C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
 `seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
-프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기. msvcp100(Visual C++ 2010)은 헤더로 보아
-배치가 다릅니다: `facet`의 `_Incref`·`_Decref`가 가상이 아니라 facet의 vtable이 소멸자 하나로
-시작하고(그 뒤의 가상 함수가 둘씩 앞당겨짐), `basic_streambuf`는 `_Gfirst` 앞에 잠금(`_Mutex
-_Mylock`, 포인터 하나)을 두고 vtable의 `xsgetn` 뒤에 `_Xsgetn_s`가 있습니다. 그래서 지금의
-msvcp100 iostream은 프로그램이 객체를 직접 만지는 곳(인라인 `sputc`, `use_facet` 뒤의 가상 호출)에서
-맞지 않습니다. 고치려면 가져오는 DLL의 판에 따라 배치를 고르는 길(32비트 가져오기는 지금 이름만
-봄)이 먼저 있어야 합니다. Visual C++ 2003~2008(msvcp71·80·90)은 `basic_string`과
-`basic_filebuf`·`basic_stringbuf`까지 DLL에서 내보내고 배치와 vtable이 달라(msvcp80·90의
-`_Xsgetn_s`, 보안 검사가 붙은 반복자) 그 이름과 배치로 따로 짜야 하고, msvcp60은 Visual C++ 6의
-옛 배치라 더 다릅니다.
+프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기, Visual C++ 2003~2008(msvcp71·80·90)의
+iostream, msvcp60. msvcp71·80·90은 `basic_filebuf`·`basic_stringbuf`·문자열 스트림까지 DLL에서
+내보내고, x86에서 `streamsize`·`streamoff`가 `int`·`long`이라(`ios_base`의 `_Prec`·`_Wide`가 4바이트,
+`sputn`·`xsgetn`의 이름이 `_J` 대신 `H`) 이름과 배치가 다르고, msvcp80·90의 `basic_streambuf`에는
+`_Xsgetn_s`도 있어 그 판의 이름과 배치로 따로 짜야 합니다. 지금 그 DLL에서 가져온 iostream의
+이름은 msvcp140의 배치로 갑니다. msvcp60은 Visual C++ 6의 옛 배치라 더 다릅니다.
 
+#### msvcp100 (Visual C++ 2010)
+
+가져오기는 이름만이 아니라 그 이름을 가져온 DLL도 봅니다(64비트는 `exports.c`, 32비트는 `pe32.c`가
+`msvcpio.c`에 넘김). 그래서 같은 이름이라도 DLL의 판에 따라 다른 배치를 쓸 수 있습니다. 배치는
+프로세스에 하나로, iostream을 처음 가져온 msvcp DLL이 정합니다(msvcp110~140은 같은 배치). 다른 배치의
+DLL에서 또 가져오면 먼저 정한 배치로 가고 stderr에 한 번 알립니다.
+
+msvcp100의 배치는 헤더가 프로그램에 두는 코드가 보는 세 곳에서 다릅니다.
+
+- `basic_streambuf`의 vtable 다음, `_Gfirst` 앞에 잠금(`std::_Mutex _Mylock`, 포인터 하나)이 있어 버퍼
+  포인터가 모두 포인터 하나만큼 뒤에 있습니다(인라인 `sputc`·`sgetc`가 읽는 곳).
+- `basic_streambuf`의 vtable에 `xsgetn` 다음 `_Xsgetn_s`가 있어 그 뒤의 가상 함수(`xsputn`, `seekoff`,
+  `seekpos`, `setbuf`, `sync`, `imbue`)가 한 칸씩 뒤에 있습니다. `_Sgetn_s`도 있습니다.
+- `facet`의 `_Incref`·`_Decref`가 가상이 아니라(`_Facet_base`가 없음) facet의 vtable이 소멸자 하나로
+  시작하고 그 facet의 가상 함수가 두 칸씩 앞에 있습니다. 프로그램의 facet은 참조 수(`_Refs`)를 직접
+  세고, 0이 되면 지웁니다. `facet::_Register`도 있습니다.
+
+`std::_Mutex`의 생성자·소멸자·`_Lock`·`_Unlock`은 아무 일도 하지 않습니다(winrun의 `_Lock`·`_Unlock`이
+잠그지 않듯). `make check-pe`가 `tcppio.cpp`를 `-DMSVCP=100`으로(클래스를 Visual C++ 2010의 배치와
+가상 함수로 선언) x86과 x64로 지어(`t32io100.exe` 39가지, `t64io100.exe` 38가지) msvcp100의 이름으로
+돌립니다. 위의 시험 모두에 더해 `_Sgetn_s`(vtable의 `_Xsgetn_s`로), 잠금 다음의 버퍼 포인터,
+가상이 아닌 `_Incref`·`_Decref`와 그 없이 vtable로 부르는 `do_widen`을 봅니다.
 
 ## 구조적 예외
 

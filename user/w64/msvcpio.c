@@ -116,18 +116,32 @@ static u64 keep_str(const char *s)
 #define OS_SIZE (8 + BIOS_SIZE)
 #define IS_COUNT 8
 #define IS_SIZE (16 + BIOS_SIZE)
-/* basic_streambuf<char>: vtable, _Gfirst, _Pfirst, _IGfirst, _IPfirst, _Gnext,
- * _Pnext, _IGnext, _IPnext, _Gcount, _Pcount, _IGcount, _IPcount, _Plocale */
-#define SB_GFIRST ps
-#define SB_IGFIRST (3 * ps)
-#define SB_IPFIRST (4 * ps)
-#define SB_IGNEXT (7 * ps)
-#define SB_IPNEXT (8 * ps)
-#define SB_GCOUNT (9 * ps)
-#define SB_IGCOUNT (9 * ps + 8)
-#define SB_IPCOUNT (10 * ps + 8)
-#define SB_PLOC (11 * ps + 8)
-#define SB_SIZE (12 * ps + 8)
+/* The version whose layouts the objects have: one for the process, the
+ * first msvcp DLL whose iostreams it imports (110 to 140 share theirs, and
+ * msvcp71 to 90, which this file does not have the layouts of yet, get
+ * theirs too).  msvcp100 (Visual C++ 2010) differs in three places, all
+ * of which the program's inline code sees: basic_streambuf has a lock
+ * (std::_Mutex, one pointer) before _Gfirst (sbl: its size), its vtable
+ * has _Xsgetn_s after xsgetn (sbx: 1), and facet::_Incref and _Decref are
+ * not virtual, so a facet's vtable is its destructor and then its own
+ * virtual functions (fsh: 2, the slots they come earlier by). */
+static int ver;                 /* 0: not chosen yet */
+static int sbl, sbx, fsh;
+static int built;               /* the objects are made: the version is fixed */
+
+/* basic_streambuf<char>: vtable, (msvcp100: _Mylock), _Gfirst, _Pfirst, _IGfirst,
+ * _IPfirst, _Gnext, _Pnext, _IGnext, _IPnext, _Gcount, _Pcount, _IGcount, _IPcount,
+ * _Plocale */
+#define SB_GFIRST (ps + sbl)
+#define SB_IGFIRST (3 * ps + sbl)
+#define SB_IPFIRST (4 * ps + sbl)
+#define SB_IGNEXT (7 * ps + sbl)
+#define SB_IPNEXT (8 * ps + sbl)
+#define SB_GCOUNT (9 * ps + sbl)
+#define SB_IGCOUNT (9 * ps + 8 + sbl)
+#define SB_IPCOUNT (10 * ps + 8 + sbl)
+#define SB_PLOC (11 * ps + 8 + sbl)
+#define SB_SIZE (12 * ps + 8 + sbl)
 /* facet: vtable, _Refs; _Locimp: then _Facetvec, _Facetcount, _Catmask, _Xparent, _Name */
 #define FAC_REFS ps
 #define LI_VEC (2 * ps)
@@ -216,6 +230,10 @@ static void vdelete(u64 obj) { vcall(obj, 0, "i", (u64)1); }
 
 enum { V_DTOR, V_LOCK, V_UNLOCK, V_OVERFLOW, V_PBACKFAIL, V_SHOWMANYC, V_UNDERFLOW, V_UFLOW, V_XSGETN, V_XSPUTN,
        V_SEEKOFF, V_SEEKPOS, V_SETBUF, V_SYNC, V_IMBUE, NSBV };
+/* a slot of basic_streambuf's vtable, as the version has it (msvcp100: _Xsgetn_s after xsgetn) */
+#define SV(v) ((v) > V_XSGETN ? (v) + sbx : (v))
+/* a facet's own virtual function, by its slot in msvcp110 to 140 */
+#define FV(n) ((n) - fsh)
 
 static u64 gnext(u64 sb) { return getp(getp(sb + SB_IGNEXT)); }
 static u64 pnext(u64 sb) { return getp(getp(sb + SB_IPNEXT)); }
@@ -236,13 +254,13 @@ static void padvance(u64 sb, int n)
 
 static void sb_init(u64 sb)
 {
-    for (int i = 1; i <= 8; i++) putp(sb + (u64)i * (u64)ps, 0);
+    for (int i = 1; i <= 8 + (sbl > 0); i++) putp(sb + (u64)i * (u64)ps, 0);   /* and _Mylock */
     put32(sb + SB_GCOUNT, 0);
     put32(sb + SB_GCOUNT + 4, 0);
     putp(sb + SB_IGFIRST, sb + SB_GFIRST);
-    putp(sb + SB_IPFIRST, sb + 2 * ps);
-    putp(sb + SB_IGNEXT, sb + 5 * ps);
-    putp(sb + SB_IPNEXT, sb + 6 * ps);
+    putp(sb + SB_IPFIRST, sb + SB_GFIRST + ps);
+    putp(sb + SB_IGNEXT, sb + SB_GFIRST + 4 * ps);
+    putp(sb + SB_IPNEXT, sb + SB_GFIRST + 5 * ps);
     putp(sb + SB_IGCOUNT, sb + SB_GCOUNT);
     putp(sb + SB_IPCOUNT, sb + SB_GCOUNT + 4);
 }
@@ -274,7 +292,7 @@ static int snextc(u64 sb)
     }
     return sbumpc(sb) == EOF_ ? EOF_ : sgetc(sb);
 }
-static int64_t sputn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, V_XSPUTN, "pq", p, (u64)n); }
+static int64_t sputn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, SV(V_XSPUTN), "pq", p, (u64)n); }
 /* sputn of winrun's own text: a 32-bit program's xsputn needs it below 4 GiB */
 static int64_t sputn_c(u64 sb, const void *p, int64_t n)
 {
@@ -286,7 +304,7 @@ static int64_t sputn_c(u64 sb, const void *p, int64_t n)
     return r;
 }
 static int64_t sgetn(u64 sb, u64 p, int64_t n) { return (int64_t)vcall(sb, V_XSGETN, "pq", p, (u64)n); }
-static int pubsync(u64 sb) { return (int)vcall(sb, V_SYNC, ""); }
+static int pubsync(u64 sb) { return (int)vcall(sb, SV(V_SYNC), ""); }
 static int sputbackc(u64 sb, int c)
 {
     u64 g = gnext(sb);
@@ -315,9 +333,12 @@ static u64 id_obj[NIDS], id_cnt;                     /* the exported locale::id 
 static u64 ctype_table;
 
 static int own_facet(u64 f);
+/* msvcp100's _Incref and _Decref are not virtual: the count is the facet's
+ * own (a size_t, whose low half counts here), and _Decref gives the facet
+ * back at 0 for its caller to delete */
 static void incref(u64 f)
 {
-    if (own_facet(f)) __atomic_add_fetch((uint32_t *)AT(f + FAC_REFS), 1, __ATOMIC_ACQ_REL);
+    if (own_facet(f) || fsh) __atomic_add_fetch((uint32_t *)AT(f + FAC_REFS), 1, __ATOMIC_ACQ_REL);
     else vcall(f, 1, "");
 }
 static void decref(u64 f)
@@ -326,7 +347,8 @@ static void decref(u64 f)
         __atomic_sub_fetch((uint32_t *)AT(f + FAC_REFS), 1, __ATOMIC_ACQ_REL);   /* ours stay */
         return;
     }
-    u64 r = ptr(vcall(f, 2, ""));
+    u64 r = fsh ? (__atomic_sub_fetch((uint32_t *)AT(f + FAC_REFS), 1, __ATOMIC_ACQ_REL) == 0 ? f : 0)
+                : ptr(vcall(f, 2, ""));
     if (r) vdelete(r);
 }
 
@@ -438,7 +460,7 @@ static int ct_widen(u64 ios, int c)
 {
     u64 f = ios_facet(ios, ID_CTYPE);
     if (!f || f == facets[ID_CTYPE]) return (char)c;
-    return (char)vcall(f, 8, "i", (u64)(uint8_t)c);
+    return (char)vcall(f, FV(8), "i", (u64)(uint8_t)c);
 }
 
 static void bios_init(u64 ios, u64 sb, int isstd)
@@ -522,7 +544,7 @@ static int np_text(u64 ios, int kind, int64_t iv, double dv, char *b, size_t cap
             const char *s = iv ? "true" : "false";
             if (np && np != facets[ID_NUMPUNCT]) {                /* the program's own numpunct */
                 u64 str = alloc(48);
-                vcall(np, iv ? 7 : 6, "p", str);
+                vcall(np, FV(iv ? 7 : 6), "p", str);
                 snprintf(b, cap, "%s", getp(str + 16 + ps) > 15 ? (char *)AT(getp(str)) : (char *)AT(str));
                 release(str);
                 return (int)strlen(b);
@@ -589,7 +611,7 @@ static int np_slot(int kind)
 {
     static const int slot[] = { [N_BOOL] = 10, [N_LONG] = 9, [N_ULONG] = 8, [N_LL] = 7, [N_ULL] = 6, [N_DOUBLE] = 5,
                                 [N_PTR] = 3 };
-    return slot[kind];
+    return FV(slot[kind]);
 }
 
 static int os_num(u64 ios, int kind, int64_t iv, double dv)
@@ -950,14 +972,14 @@ static u64 W bi_narrow(u64 s, u64 c, u64 d)
 {
     u64 f = ios_facet(s, ID_CTYPE);
     if (!f || f == facets[ID_CTYPE]) return (uint8_t)c;
-    return (uint8_t)vcall(f, 10, "ii", (u64)(uint8_t)c, (u64)(uint8_t)d);
+    return (uint8_t)vcall(f, FV(10), "ii", (u64)(uint8_t)c, (u64)(uint8_t)d);
 }
 static u64 W bi_imbue(u64 s, u64 ret, u64 loc)
 {
     ib_imbue(s, ret, loc);
     u64 sb = rdbuf(s);
     if (sb) {
-        vcall(sb, V_IMBUE, "p", loc);
+        vcall(sb, SV(V_IMBUE), "p", loc);
         u64 l = getp(sb + SB_PLOC), imp = getp(loc);
         if (l) {
             incref(imp);
@@ -1080,6 +1102,18 @@ static u64 W sb_sbumpc(u64 s) { return (uint32_t)sbumpc(s); }
 static u64 W sb_snextc(u64 s) { return (uint32_t)snextc(s); }
 static u64 W sb_sputn(u64 s, u64 p, u64 n) { return (u64)sputn(s, p, (int64_t)n); }
 static u64 W sb_sgetn(u64 s, u64 p, u64 n) { return (u64)sgetn(s, p, (int64_t)n); }
+/* msvcp100's _Xsgetn_s (virtual) and _Sgetn_s: xsgetn with the room at p, which it fills no more than */
+static u64 W sb_xsgetn_s(u64 s, u64 p, u64 room, u64 n)
+{
+    (void)room;
+    return (u64)sgetn(s, p, (int64_t)n);
+}
+static u64 W sb_sgetn_s(u64 s, u64 p, u64 room, u64 n)
+{
+    return sbx ? vcall(s, V_XSGETN + 1, "ppq", p, room, n) : (u64)sgetn(s, p, (int64_t)n);
+}
+/* msvcp100's std::_Mutex, basic_streambuf's lock: winrun's _Lock and _Unlock do not use it */
+static u64 W mtx_nothing(u64 s) { return s; }
 static u64 W sb_sputbackc(u64 s, u64 c) { return (uint32_t)sputbackc(s, (uint8_t)c); }
 static u64 W sb_sungetc(u64 s) { return (uint32_t)sungetc(s); }
 static u64 W sb_stossc(u64 s) { sbumpc(s); return 0; }
@@ -1089,10 +1123,10 @@ static u64 W sb_in_avail(u64 s)
     return (u64)(n > 0 ? n : (int64_t)vcall(s, V_SHOWMANYC, ""));
 }
 static u64 W sb_pubsync(u64 s) { return (uint32_t)pubsync(s); }
-static u64 W sb_pubsetbuf(u64 s, u64 p, u64 n) { return vcall(s, V_SETBUF, "pq", p, n); }
+static u64 W sb_pubsetbuf(u64 s, u64 p, u64 n) { return vcall(s, SV(V_SETBUF), "pq", p, n); }
 static u64 W sb_pubseekoff(u64 s, u64 ret, u64 off, u64 way, u64 mode)
 {
-    vcall(s, V_SEEKOFF, "pqii", ret, off, way, mode);
+    vcall(s, SV(V_SEEKOFF), "pqii", ret, off, way, mode);
     return ret;
 }
 static u64 W sb_getloc(u64 s, u64 ret)
@@ -1105,7 +1139,7 @@ static u64 W sb_getloc(u64 s, u64 ret)
 static u64 W sb_pubimbue(u64 s, u64 ret, u64 loc)
 {
     sb_getloc(s, ret);
-    vcall(s, V_IMBUE, "p", loc);
+    vcall(s, SV(V_IMBUE), "p", loc);
     u64 l = getp(s + SB_PLOC), imp = getp(loc);
     incref(imp);
     if (l) {
@@ -1326,7 +1360,7 @@ static u64 W os_tellp(u64 s, u64 ret)
 {
     u64 ios = os_ios(s);
     if (rdstate(ios) & (S_FAIL | S_BAD)) make_pos(ret, -1);
-    else vcall(rdbuf(ios), V_SEEKOFF, "pqii", ret, (u64)0, (u64)1, (u64)2);
+    else vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", ret, (u64)0, (u64)1, (u64)2);
     return ret;
 }
 static u64 W os_seekp(u64 s, u64 off, u64 way)
@@ -1334,7 +1368,7 @@ static u64 W os_seekp(u64 s, u64 off, u64 way)
     u64 ios = os_ios(s);
     u64 pos = alloc(24);
     if (!(rdstate(ios) & (S_FAIL | S_BAD))) {
-        vcall(rdbuf(ios), V_SEEKOFF, "pqii", pos, off, way, (u64)2);
+        vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", pos, off, way, (u64)2);
         if (get64(pos) == -1) ios_setstate(ios, S_FAIL);
     }
     release(pos);
@@ -1606,7 +1640,7 @@ static u64 W is_tellg(u64 s, u64 ret)
 {
     u64 ios = os_ios(s);
     if (rdstate(ios) & (S_FAIL | S_BAD)) make_pos(ret, -1);
-    else vcall(rdbuf(ios), V_SEEKOFF, "pqii", ret, (u64)0, (u64)1, (u64)1);
+    else vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", ret, (u64)0, (u64)1, (u64)1);
     return ret;
 }
 static u64 W is_seekg(u64 s, u64 off, u64 way)
@@ -1615,7 +1649,7 @@ static u64 W is_seekg(u64 s, u64 off, u64 way)
     u64 pos = alloc(24);
     ios_clear(ios, rdstate(ios) & ~S_EOF, 0);
     if (!(rdstate(ios) & (S_FAIL | S_BAD))) {
-        vcall(rdbuf(ios), V_SEEKOFF, "pqii", pos, off, way, (u64)1);
+        vcall(rdbuf(ios), SV(V_SEEKOFF), "pqii", pos, off, way, (u64)1);
         if (get64(pos) == -1) ios_setstate(ios, S_FAIL);
     }
     release(pos);
@@ -1897,12 +1931,12 @@ static u64 W ct_ctor(u64 s, u64 tab, u64 del, u64 refs)
     return s;
 }
 /* virtual calls on a ctype facet (the public members MSVC exports) */
-static u64 W ctv_tolower(u64 s, u64 c) { return (uint8_t)vcall(s, 4, "i", (u64)(uint8_t)c); }
-static u64 W ctv_toupper(u64 s, u64 c) { return (uint8_t)vcall(s, 6, "i", (u64)(uint8_t)c); }
-static u64 W ctv_tolower_r(u64 s, u64 f, u64 l) { return vcall(s, 3, "pp", f, l); }
-static u64 W ctv_toupper_r(u64 s, u64 f, u64 l) { return vcall(s, 5, "pp", f, l); }
-static u64 W ctv_widen(u64 s, u64 c) { return (uint8_t)vcall(s, 8, "i", (u64)(uint8_t)c); }
-static u64 W ctv_narrow(u64 s, u64 c, u64 d) { return (uint8_t)vcall(s, 10, "ii", (u64)(uint8_t)c, (u64)(uint8_t)d); }
+static u64 W ctv_tolower(u64 s, u64 c) { return (uint8_t)vcall(s, FV(4), "i", (u64)(uint8_t)c); }
+static u64 W ctv_toupper(u64 s, u64 c) { return (uint8_t)vcall(s, FV(6), "i", (u64)(uint8_t)c); }
+static u64 W ctv_tolower_r(u64 s, u64 f, u64 l) { return vcall(s, FV(3), "pp", f, l); }
+static u64 W ctv_toupper_r(u64 s, u64 f, u64 l) { return vcall(s, FV(5), "pp", f, l); }
+static u64 W ctv_widen(u64 s, u64 c) { return (uint8_t)vcall(s, FV(8), "i", (u64)(uint8_t)c); }
+static u64 W ctv_narrow(u64 s, u64 c, u64 d) { return (uint8_t)vcall(s, FV(10), "ii", (u64)(uint8_t)c, (u64)(uint8_t)d); }
 
 /* numpunct<char> */
 static u64 W np_dp(u64 s) { return *AT(s + NP_DP); }
@@ -1910,19 +1944,19 @@ static u64 W np_ksep(u64 s) { return *AT(s + NP_KSEP); }
 static u64 W np_grouping(u64 s, u64 ret) { make_string(ret, (const char *)AT(getp(s + NP_GROUPING))); return ret; }
 static u64 W np_falsename(u64 s, u64 ret) { make_string(ret, (const char *)AT(getp(s + NP_FALSE))); return ret; }
 static u64 W np_truename(u64 s, u64 ret) { make_string(ret, (const char *)AT(getp(s + NP_TRUE))); return ret; }
-static u64 W npv_dp(u64 s) { return (uint8_t)vcall(s, 3, ""); }
-static u64 W npv_ksep(u64 s) { return (uint8_t)vcall(s, 4, ""); }
-static u64 W npv_grouping(u64 s, u64 ret) { vcall(s, 5, "p", ret); return ret; }
-static u64 W npv_falsename(u64 s, u64 ret) { vcall(s, 6, "p", ret); return ret; }
-static u64 W npv_truename(u64 s, u64 ret) { vcall(s, 7, "p", ret); return ret; }
+static u64 W npv_dp(u64 s) { return (uint8_t)vcall(s, FV(3), ""); }
+static u64 W npv_ksep(u64 s) { return (uint8_t)vcall(s, FV(4), ""); }
+static u64 W npv_grouping(u64 s, u64 ret) { vcall(s, FV(5), "p", ret); return ret; }
+static u64 W npv_falsename(u64 s, u64 ret) { vcall(s, FV(6), "p", ret); return ret; }
+static u64 W npv_truename(u64 s, u64 ret) { vcall(s, FV(7), "p", ret); return ret; }
 
 /* codecvt<char, char, _Mbstatet>: no conversion */
 static u64 W cv_true(u64 s) { (void)s; return 1; }
 static u64 W cv_false(u64 s) { (void)s; return 0; }
 static u64 W cv_one(u64 s) { (void)s; return 1; }
-static u64 W cvv_noconv(u64 s) { return (uint8_t)vcall(s, 3, ""); }
-static u64 W cvv_max_length(u64 s) { return (uint32_t)vcall(s, 4, ""); }
-static u64 W cvv_encoding(u64 s) { return (uint32_t)vcall(s, 5, ""); }
+static u64 W cvv_noconv(u64 s) { return (uint8_t)vcall(s, FV(3), ""); }
+static u64 W cvv_max_length(u64 s) { return (uint32_t)vcall(s, FV(4), ""); }
+static u64 W cvv_encoding(u64 s) { return (uint32_t)vcall(s, FV(5), ""); }
 /* do_in, do_out (state, from, from_end, from_next&, to, to_end, to_next&): noconv */
 static u64 W cv_inout(u64 s, u64 st, u64 f, u64 fe, u64 fn, u64 t, u64 te, u64 tn)
 {
@@ -1990,9 +2024,9 @@ static u64 nput_call(u64 s, int slot, u64 ret, u64 a, u64 b, u64 ios, u64 fill, 
 {
     if (ps == 4) {
         uint32_t it[2] = { (uint32_t)a, (uint32_t)b };
-        return vcall(s, slot, q ? "pIpiq" : "pIpip", ret, (u64)(uintptr_t)it, ios, fill, v);
+        return vcall(s, FV(slot), q ? "pIpiq" : "pIpip", ret, (u64)(uintptr_t)it, ios, fill, v);
     }
-    return vcall(s, slot, "pppip", ret, a, ios, fill, v);
+    return vcall(s, FV(slot), "pppip", ret, a, ios, fill, v);
 }
 #define NPUTV(name, slot, q)                                                                                   \
     static u64 W npv4_##name(u64 s, u64 ret, u64 f, u64 sb, u64 ios, u64 fill, u64 v)                          \
@@ -2013,12 +2047,12 @@ static u64 W npv4_double(u64 s, u64 ret, u64 f, u64 sb, u64 ios, u64 fill, doubl
 {
     uint32_t sl[8] = { (uint32_t)ret, (uint32_t)f, (uint32_t)sb, (uint32_t)ios, (uint32_t)fill };
     memcpy(sl + 5, &v, 8);
-    msvcp32_thiscall((uint32_t)getp(getp(s) + 5 * 4), (uint32_t)s, sl, 7);
+    msvcp32_thiscall((uint32_t)getp(getp(s) + (u64)FV(5) * 4), (uint32_t)s, sl, 7);
     return ret;
 }
 static u64 W npv8_double(u64 s, u64 ret, u64 it, u64 ios, u64 fill, double v)
 {
-    u64 fn = getp(getp(s) + 5 * 8);
+    u64 fn = getp(getp(s) + (u64)FV(5) * 8);
     ((u64 (W *)(u64, u64, u64, u64, u64, double))(uintptr_t)fn)(s, ret, it, ios, fill, v);
     return ret;
 }
@@ -2203,6 +2237,10 @@ static const struct entry table[] = {
     M("?sputc@" SBUF "QAEHD@Z", "pi", sb_sputc), M("?sgetc@" SBUF "QAEHXZ", "p", sb_sgetc),
     M("?sbumpc@" SBUF "QAEHXZ", "p", sb_sbumpc), M("?snextc@" SBUF "QAEHXZ", "p", sb_snextc),
     M("?sputn@" SBUF "QAE_JPBD_J@Z", "ppq", sb_sputn), M("?sgetn@" SBUF "QAE_JPAD_J@Z", "ppq", sb_sgetn),
+    /* msvcp100's */
+    M("?_Xsgetn_s@" SBUF "MAE_JPAD~_J@Z", "pppq", sb_xsgetn_s), M("?_Sgetn_s@" SBUF "QAE_JPAD~_J@Z", "pppq", sb_sgetn_s),
+    M("??0_Mutex@std@@QAE@XZ", "p", mtx_nothing), M("??1_Mutex@std@@QAE@XZ", "p", mtx_nothing),
+    M("?_Lock@_Mutex@std@@QAEXXZ", "p", mtx_nothing), M("?_Unlock@_Mutex@std@@QAEXXZ", "p", mtx_nothing),
     M("?sputbackc@" SBUF "QAEHD@Z", "pi", sb_sputbackc), M("?sungetc@" SBUF "QAEHXZ", "p", sb_sungetc),
     M("?stossc@" SBUF "QAEXXZ", "p", sb_stossc), M("?in_avail@" SBUF "QAE_JXZ", "p", sb_in_avail),
     M("?pubsync@" SBUF "QAEHXZ", "p", sb_pubsync), M("?pubsetbuf@" SBUF "QAEPAV12@PAD_J@Z", "ppq", sb_pubsetbuf),
@@ -2307,6 +2345,7 @@ static const struct entry table[] = {
     M("?_Incref@facet@locale@std@@UAEXXZ", "p", fa_incref),
     M("?_Decref@facet@locale@std@@UAEPAV_Facet_base@3@XZ", "p", fa_decref),
     M("?_Incref@facet@locale@std@@QAEXXZ", "p", fa_incref), M("?_Decref@facet@locale@std@@QAEPAV123@XZ", "p", fa_decref),
+    M("?_Register@facet@locale@std@@QAEXXZ", "p", fa_register),
     M("??0facet@locale@std@@IAE@~@Z", "pp", fa_ctor), M("??1facet@locale@std@@MAE@XZ", "p", fa_dtor),
     M("#facet deleting destructor", "pi", fa_deleting_dtor),
     F("?_Getcat@facet@locale@std@@SA~PAPBV123@PBV23@@Z", "pp", fa_getcat),
@@ -2493,6 +2532,28 @@ static u64 make_vt(void *const *fns, int n)
     return v;
 }
 
+/* basic_streambuf's vtable from its NSBV functions, with msvcp100's _Xsgetn_s */
+static u64 make_sbvt(void *const *fns)
+{
+    void *v[NSBV + 1];
+    for (int i = 0, k = 0; i < NSBV; i++) {
+        v[k++] = fns[i];
+        if (i == V_XSGETN && sbx) v[k++] = (void *)sb_xsgetn_s;
+    }
+    return make_vt(v, NSBV + sbx);
+}
+
+/* a facet's vtable from msvcp140's order (the destructor, _Incref, _Decref,
+ * its own): msvcp100's has no _Incref and _Decref */
+static u64 make_fvt(void *const *fns, int n)
+{
+    if (!fsh) return make_vt(fns, n);
+    void *v[16];
+    v[0] = fns[0];
+    for (int i = 3; i < n; i++) v[i - 2] = fns[i];
+    return make_vt(v, n - 2);
+}
+
 /* the classic table of ctype<char>: the C runtime's character classes */
 static void make_ctype_table(void)
 {
@@ -2522,6 +2583,8 @@ static u64 make_facet(int id, u64 vtab, size_t size)
 
 static void build(void)
 {
+    built = 1;
+    if (!ver) ver = 140;
     ent32 = calloc(NENTRIES, sizeof *ent32);
     if (!ent32) w64_die("C++ 라이브러리에 쓸 메모리가 없습니다", "no memory for the C++ library");
     /* the vtables */
@@ -2530,32 +2593,32 @@ static void build(void)
                          sb_uflow, sb_xsgetn, sb_xsputn, sb_seekoff, sb_seekpos, sb_setbuf, sb_zero, sb_imbue };
     vt[VT_IOS] = make_vt(v_ios, 1);
     vt[VT_BIOS] = make_vt(v_ios, 1);
-    vt[VT_SB] = make_vt(v_sb, NSBV);
+    vt[VT_SB] = make_sbvt(v_sb);
     v_sb[V_DTOR] = keep_dtor;
     v_sb[V_OVERFLOW] = std_overflow, v_sb[V_PBACKFAIL] = std_pbackfail, v_sb[V_UNDERFLOW] = std_underflow;
     v_sb[V_UFLOW] = std_uflow, v_sb[V_XSGETN] = std_xsgetn, v_sb[V_XSPUTN] = std_xsputn, v_sb[V_SYNC] = std_sync;
-    vt[VT_STDBUF] = make_vt(v_sb, NSBV);
+    vt[VT_STDBUF] = make_sbvt(v_sb);
     void *v_os[] = { os_deleting_dtor }, *v_is[] = { is_deleting_dtor }, *v_iost[] = { iost_deleting_dtor };
     vt[VT_OS] = make_vt(v_os, 1);
     vt[VT_IS] = make_vt(v_is, 1);
     vt[VT_IOSTREAM] = make_vt(v_iost, 1);
     void *v_fac[] = { fa_deleting_dtor, fa_incref, fa_decref };
-    vt[VT_FACET] = make_vt(v_fac, 3);
-    vt[VT_LOCIMP] = make_vt(v_fac, 3);
+    vt[VT_FACET] = make_fvt(v_fac, 3);
+    vt[VT_LOCIMP] = make_fvt(v_fac, 3);
     void *v_ct[] = { fa_deleting_dtor, fa_incref, fa_decref, ct_tolower_r, ct_tolower, ct_toupper_r, ct_toupper,
                      ct_widen_r, ctf_widen, ct_narrow_r, ct_narrow };
-    vt[VT_CTYPE] = make_vt(v_ct, 11);
+    vt[VT_CTYPE] = make_fvt(v_ct, 11);
     void *v_np[] = { fa_deleting_dtor, fa_incref, fa_decref, np_dp, np_ksep, np_grouping, np_falsename, np_truename };
-    vt[VT_NUMPUNCT] = make_vt(v_np, 8);
+    vt[VT_NUMPUNCT] = make_fvt(v_np, 8);
     void *v_cv[] = { fa_deleting_dtor, fa_incref, fa_decref, cv_true, cv_one, cv_one, cv_inout, cv_inout, cv_unshift,
                      cv_length };
-    vt[VT_CODECVT] = make_vt(v_cv, 10);
+    vt[VT_CODECVT] = make_fvt(v_cv, 10);
     void *v_nput[] = { fa_deleting_dtor, fa_incref, fa_decref, np4_ptr, np4_double, np4_double, np4_ull, np4_ll,
                        np4_ulong, np4_long, np4_bool };
-    vt[VT_NUMPUT] = make_vt(v_nput, 11);
+    vt[VT_NUMPUT] = make_fvt(v_nput, 11);
     void *v_nget[] = { fa_deleting_dtor, fa_incref, fa_decref, ng4_ptr, ng4_ldouble, ng4_double, ng4_float,
                        ng4_ull, ng4_ll, ng4_ulong, ng4_long, ng4_uint, ng4_ushort, ng4_bool };
-    vt[VT_NUMGET] = make_vt(v_nget, 14);
+    vt[VT_NUMGET] = make_fvt(v_nget, 14);
     /* the vbtables: the offset of the virtual base from the vbptr */
     u64 vb = alloc(32);
     vbt_os = vb, vbt_is = vb + 8, vbt_iosi = vb + 16, vbt_ioso = vb + 24;
@@ -2651,20 +2714,53 @@ static int find_hash(const char *name) { return find(name); }
 
 /* ---- for the loaders ---- */
 
+int msvcp_version(const char *dll)
+{
+    char b[64];
+    if (!dll) return 0;
+    w64_dll_base(dll, b, sizeof b);
+    if (strncmp(b, "msvcp", 5) || b[5] < '0' || b[5] > '9') return 0;
+    return atoi(b + 5);
+}
+
+/* An import of one of this file's names from dll: the first such import
+ * chooses the layouts, before any object is made (a later import from a
+ * DLL of other layouts gets these, with a word on stderr) */
+static void choose(const char *dll)
+{
+    int v = msvcp_version(dll);
+    if (!v) return;
+    int want = v == 100 ? 100 : 140;
+    pthread_mutex_lock(&lock);
+    if (!ver && !built) {
+        ver = want;
+        sbl = ver == 100 ? ps : 0;
+        sbx = ver == 100;
+        fsh = ver == 100 ? 2 : 0;
+    } else if (want != (ver ? ver : 140)) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "winrun: %s의 iostream이 먼저 가져온 msvcp%d의 배치로 갑니다 (한 프로세스에 한 배치)\n",
+                    dll, ver ? ver : 140);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 /* 32 bits (msvcp32.c): a function's signature (the cdecl ones, static members included) */
-const char *msvcpio_sig(const char *name, void **fn)
+const char *msvcpio_sig(const char *dll, const char *name, void **fn)
 {
     if (name[0] != '?') return NULL;
     ps = 4;
     int i = find_hash(name);
     if (i < 0) return msvcpstr_sig(name, fn);              /* msvcp71 to 90's basic_string */
     if (table[i].kind != K_FN) return NULL;
+    choose(dll);
     if (fn) *fn = table[i].fn;
     return table[i].sig;
 }
 
 /* 32 bits: a member function's entry or an object's address (make 0: only whether) */
-uint32_t msvcpio_native32(const char *name, int make)
+uint32_t msvcpio_native32(const char *dll, const char *name, int make)
 {
     if (name[0] != '?') return 0;
     ps = 4;
@@ -2672,6 +2768,7 @@ uint32_t msvcpio_native32(const char *name, int make)
     if (i < 0) return msvcpstr_native32(name, make);
     if (table[i].kind == K_FN) return 0;
     if (!make) return 1;
+    choose(dll);
     make_objects();
     pthread_mutex_lock(&lock);
     u64 a = table[i].kind == K_DATA ? data_of(table[i].data) : entry_of(i);
@@ -2680,12 +2777,13 @@ uint32_t msvcpio_native32(const char *name, int make)
 }
 
 /* 64 bits (exports.c): the function or the object */
-void *msvcpio_lookup64(const char *name)
+void *msvcpio_lookup64(const char *dll, const char *name)
 {
     if (name[0] != '?' || ps == 4) return NULL;
     ps = 8;
     int i = find_hash(name);
     if (i < 0) return msvcpstr_lookup64(name);
+    choose(dll);
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)data_of(table[i].data);
     return fn_for(i);
 }

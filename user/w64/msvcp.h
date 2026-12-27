@@ -50,10 +50,14 @@ unsigned msvcp_random_device(void);
 
 /* msvcpio.c: iostreams and the locale.  For 32-bit programs (msvcp32.c) the
  * cdecl functions by signature, the members and objects by address; for
- * 64-bit ones (exports.c) the function or the object */
-const char *msvcpio_sig(const char *name, void **fn);
-uint32_t msvcpio_native32(const char *name, int make);
-void *msvcpio_lookup64(const char *name);
+ * 64-bit ones (exports.c) the function or the object.  dll is the DLL the
+ * name is imported from ("msvcp100", a path, or NULL for a question about
+ * the signature alone): its version picks the layouts (msvcp100 lays
+ * basic_streambuf and the facets out otherwise than msvcp110 to 140). */
+const char *msvcpio_sig(const char *dll, const char *name, void **fn);
+uint32_t msvcpio_native32(const char *dll, const char *name, int make);
+void *msvcpio_lookup64(const char *dll, const char *name);
+int msvcp_version(const char *dll);              /* "msvcp100" -> 100; 0 for another DLL or NULL */
 
 /* msvcpstr.c: the std::basic_string<char>, <wchar_t> and <unsigned short> that
  * msvcp71, msvcp80 and msvcp90 export; reached through the three above */

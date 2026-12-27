@@ -410,19 +410,23 @@ static bool build_pe32(const char *tmp, const char *root)
     /* iostreams and the locale: one program for x86 and x64; its def file for msvcp140 is
        the names it imports, as clang mangles Visual C++'s classes */
     static const struct {
-        const char *name, *target, *machine, *libs, *flags;
+        const char *name, *ver, *target, *machine, *libs, *flags;
     } io[] = {
-        {"t32cppio", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
-        {"t64cppio", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
+        {"t32cppio", "140", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
+        {"t64cppio", "140", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
+        /* the same against msvcp100, in Visual C++ 2010's layouts (-DMSVCP=100) */
+        {"t32io100", "100", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
+        {"t64io100", "100", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
     };
     ok = ok && sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/../kernel32.def' -l '%s/k64.lib'", d32, b32);
     for (size_t i = 0; ok && i < sizeof io / sizeof *io; i++) {
         char k[512];
         snprintf(k, sizeof k, io[i].libs, b32, b32);
-        ok = sh_ok("clang++ --target=%s-pc-windows-msvc -O1 -fms-extensions -fno-rtti %s -c '%s/tcppio.cpp' "
-                   "-o '%s/%s.o'", io[i].target, io[i].flags, d32, b32, io[i].name) &&
-             sh_ok("{ echo 'LIBRARY msvcp140.dll'; echo EXPORTS; llvm-nm -u '%s/%s.o' | awk '{print $2}' | "
-                   "sed 's/^__imp_//' | grep '@std@@' | sort -u; } > '%s/%s.def'", b32, io[i].name, b32, io[i].name) &&
+        ok = sh_ok("clang++ --target=%s-pc-windows-msvc -O1 -fms-extensions -fno-rtti %s -DMSVCP=%s -c '%s/tcppio.cpp' "
+                   "-o '%s/%s.o'", io[i].target, io[i].flags, io[i].ver, d32, b32, io[i].name) &&
+             sh_ok("{ echo 'LIBRARY msvcp%s.dll'; echo EXPORTS; llvm-nm -u '%s/%s.o' | awk '{print $2}' | "
+                   "sed 's/^__imp_//' | grep '@std@@' | sort -u; } > '%s/%s.def'", io[i].ver, b32, io[i].name, b32,
+                   io[i].name) &&
              sh_ok("llvm-dlltool -m %s -d '%s/%s.def' -l '%s/%s_cp.lib'", io[i].machine, b32, io[i].name, b32,
                    io[i].name) &&
              sh_ok("llvm-dlltool -m %s -d '%s/cppiocrt.def' -l '%s/%s_crt.lib'", io[i].machine, d32, b32, io[i].name) &&
@@ -570,6 +574,11 @@ static void check_pe32(void)
          "32-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets, ios_base::failure"},
         {"cd /tmp && echo 21 | winrun /mnt/t64cppio.exe; cd /", "t64cppio: 35 passed, 0 failed",
          "64-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io100.exe; cd /", "t32io100: 39 passed, 0 failed",
+         "32-bit msvcp100 iostreams: the same in Visual C++ 2010's layouts (the stream buffer's lock, _Xsgetn_s, "
+         "facets without virtual _Incref)"},
+        {"cd /tmp && echo 21 | winrun /mnt/t64io100.exe; cd /", "t64io100: 38 passed, 0 failed",
+         "64-bit msvcp100 iostreams: the same in Visual C++ 2010's layouts"},
         {"winrun /mnt/t32str71.exe", "t32str71: 48 passed, 0 failed",
          "32-bit msvcp71: std::string and its wide string (unsigned short) from the DLL, in its layout"},
         {"winrun /mnt/t32str80.exe", "t32str80: 48 passed, 0 failed",

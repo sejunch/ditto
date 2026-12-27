@@ -463,7 +463,7 @@ static const struct {
     { "?before@type_info@@QBEHABV1@@Z", "pp", (void *)ti_before },
 };
 
-const char *msvcp32_sig(const char *name, void **fn)
+const char *msvcp32_sig(const char *dll, const char *name, void **fn)
 {
     if (fn) *fn = NULL;
     if (name[0] != '_' && name[0] != '?' && name[0] != 'x') return NULL;
@@ -472,7 +472,7 @@ const char *msvcp32_sig(const char *name, void **fn)
             if (fn) *fn = table[i].fn;
             return table[i].sig;
         }
-    return msvcpio_sig(name, fn);                       /* iostreams and the locale */
+    return msvcpio_sig(dll, name, fn);                       /* iostreams and the locale */
 }
 
 /* A member function: push ecx under the return address, on to its stub */
@@ -490,10 +490,10 @@ uint32_t msvcp32_entry(const char *name, const char *sig, void *fn)
 
 /* What a program imports as an address: the member functions above and
  * type_info's vtable; 0 for anything else (make 0: only whether) */
-uint32_t msvcp32_native(const char *name, int make)
+uint32_t msvcp32_native(const char *dll, const char *name, int make)
 {
     if (name[0] != '?') return 0;
-    uint32_t io = msvcpio_native32(name, make);          /* iostreams and the locale */
+    uint32_t io = msvcpio_native32(dll, name, make);          /* iostreams and the locale */
     if (io) return io;
     int is_vt = !strcmp(name, "??_7type_info@@6B@"), is_dtor = !strcmp(name, "??1type_info@@UAE@XZ");
     int m = -1;

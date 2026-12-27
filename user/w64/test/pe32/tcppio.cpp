@@ -12,7 +12,16 @@
  * failed", is written with std::cout.
  * SPDX-License-Identifier: MIT */
 #define IMP __declspec(dllimport)
+#ifndef MSVCP
+#define MSVCP 140
+#endif
+#if MSVCP == 100
 #ifdef _M_IX86
+#define NAME "t32io100"
+#else
+#define NAME "t64io100"
+#endif
+#elif defined _M_IX86
 #define NAME "t32cppio"
 #else
 #define NAME "t64cppio"
@@ -116,6 +125,7 @@ public:
     bool _DoFree;
 };
 
+#if MSVCP != 100
 class IMP _Facet_base {
 public:
     virtual ~_Facet_base() {}
@@ -123,6 +133,7 @@ public:
     virtual _Facet_base *_Decref() = 0;
 };
 IMP void __cdecl _Facet_Register(_Facet_base *);
+#endif
 
 template <class _Dummy> class _Locbase {};
 
@@ -135,6 +146,20 @@ public:
         size_t _Id;
     };
     class _Locimp;
+#if MSVCP == 100
+    /* Visual C++ 2010: no _Facet_base; _Incref and _Decref are not virtual */
+    class IMP facet {
+    public:
+        static size_t __cdecl _Getcat(const facet ** = 0, const locale * = 0);
+        void _Incref();
+        facet *_Decref();
+        void _Register();
+        size_t _Refs;
+    protected:
+        explicit facet(size_t refs = 0);
+        virtual ~facet();
+    };
+#else
     class IMP facet : public _Facet_base {
     public:
         static size_t __cdecl _Getcat(const facet ** = 0, const locale * = 0);
@@ -145,6 +170,7 @@ public:
         explicit facet(size_t refs = 0);
         ~facet() override;
     };
+#endif
     locale() : _Ptr(_Init(true)) {}
     locale(const locale &);
     ~locale();
@@ -293,6 +319,9 @@ public:
     virtual ~basic_streambuf();
     streamsize sputn(const char *, streamsize);
     streamsize sgetn(char *, streamsize);
+#if MSVCP == 100
+    streamsize _Sgetn_s(char *, size_t, streamsize);
+#endif
     int pubsync();
     locale getloc() const;
     /* inline, as <streambuf> has them */
@@ -323,6 +352,9 @@ protected:
     virtual int underflow();
     virtual int uflow();
     virtual streamsize xsgetn(char *, streamsize);
+#if MSVCP == 100
+    virtual streamsize _Xsgetn_s(char *, size_t, streamsize);
+#endif
     virtual streamsize xsputn(const char *, streamsize);
     virtual streampos seekoff(long long, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out);
     virtual streampos seekpos(streampos, ios_base::openmode = ios_base::in | ios_base::out);
@@ -330,6 +362,9 @@ protected:
     virtual int sync();
     virtual void imbue(const locale &);
 public:
+#if MSVCP == 100
+    void *_Mylock;                      /* std::_Mutex */
+#endif
     char *_Gfirst, *_Pfirst, **_IGfirst, **_IPfirst, *_Gnext, *_Pnext, **_IGnext, **_IPnext;
     int _Gcount, _Pcount, *_IGcount, *_IPcount;
     locale *_Plocale;
@@ -915,8 +950,33 @@ static void failures()
 #endif
 }
 
+#if MSVCP == 100
+/* what is msvcp100's own: _Sgetn_s through the vtable's _Xsgetn_s, a stream buffer's
+ * lock before its pointers, the facets' count kept by non-virtual members */
+static void v100()
+{
+    istringstream_t is("abcdef");
+    char b[4] = { 0 };
+    std::streambuf *sb = is.rdbuf();
+    check(sb->_Sgetn_s(b, sizeof b, 3) == 3 && same(b, "abc") && sb->sgetc() == 'd',
+          "_Sgetn_s: three characters through _Xsgetn_s, then sgetc inline");
+    check(sb->_Mylock == 0 && sb->_IGfirst == &sb->_Gfirst && sb->_IPnext == &sb->_Pnext,
+          "basic_streambuf: its lock, then the pointers where the constructor put them");
+    std::locale c = std::locale::classic();
+    std::ctype<char> &ct = const_cast<std::ctype<char> &>(std::use_facet<std::ctype<char>>(c));
+    size_t r = ct._Refs;
+    ct._Incref();
+    bool up = ct._Refs == r + 1;
+    check(up && ct._Decref() == 0 && ct._Refs == r && ct.widen('x') == 'x' && ct.is(std::ctype_base::digit, '7'),
+          "facet: _Incref and _Decref on its count, do_widen by the vtable without them");
+}
+#endif
+
 extern "C" void start()
 {
+#if MSVCP == 100
+    v100();
+#endif
     objects();
     formatting();
     strings();

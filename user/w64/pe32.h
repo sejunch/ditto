@@ -27,9 +27,10 @@ uint32_t gio32_create(uint64_t clsid, uint64_t iid, uint64_t out);    /* CoCreat
 
 /* msvcp32.c: msvcp100 to msvcp140 and the RTTI of vcruntime140 and msvcrt: as gio32_sig;
  * msvcp32_native gives what is imported as an address (member functions,
- * type_info's vtable; make 0: only whether) */
-const char *msvcp32_sig(const char *name, void **fn);
-uint32_t msvcp32_native(const char *name, int make);
+ * type_info's vtable; make 0: only whether).  dll: the DLL it is imported from, which
+ * picks the iostreams' layouts (NULL: any, for the signature alone) */
+const char *msvcp32_sig(const char *dll, const char *name, void **fn);
+uint32_t msvcp32_native(const char *dll, const char *name, int make);
 /* pe32.c: throw a C++ exception (an object and its ThrowInfo, below 4 GiB)
  * from inside a call the program made */
 _Noreturn void pe32_cxx_throw(uint32_t obj, uint32_t ti);
