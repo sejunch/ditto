@@ -1,0 +1,23 @@
+LIBRARY user32.dll
+EXPORTS
+AdjustWindowRect@12
+BeginPaint@8
+CreateWindowExW@48
+DefWindowProcW@16
+DestroyWindow@4
+DispatchMessageW@4
+EndPaint@8
+GetClientRect@8
+GetDC@4
+LoadCursorW@8
+LoadIconW@8
+MsgWaitForMultipleObjects@20
+PeekMessageW@20
+PostQuitMessage@4
+RegisterClassExW@4
+ReleaseCapture@0
+ReleaseDC@8
+SetCapture@4
+SetFocus@4
+ShowWindow@8
+TranslateMessage@4

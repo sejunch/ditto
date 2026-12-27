@@ -297,6 +297,11 @@ static uint32_t W crt_msize(uint64_t p);
 static uint32_t W crt_strdup(uint64_t p);
 static uint32_t W crt_wcsdup(uint64_t p);
 static uint32_t W crt_nothing(void);
+static uint64_t W nt_alldiv(uint64_t a, uint64_t b);
+static uint64_t W nt_aulldiv(uint64_t a, uint64_t b);
+static uint64_t W nt_allrem(uint64_t a, uint64_t b);
+static uint64_t W nt_aullrem(uint64_t a, uint64_t b);
+static uint64_t W nt_allmul(uint64_t a, uint64_t b);
 static uint32_t W crt_p_fmode(void);
 static uint32_t W crt_p_commode(void);
 static uint32_t W crt_getmainargs(uint64_t argc, uint64_t argv, uint64_t envp, uint64_t glob, uint64_t si);
@@ -1239,6 +1244,10 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "__p__commode", "", (void *)crt_p_commode },
     { "__getmainargs", "ppppp", (void *)crt_getmainargs },
     { "__wgetmainargs", "ppppp", (void *)crt_wgetmainargs },
+    /* 64-bit arithmetic for 32-bit code (ntdll, msvcrt): the callee pops its arguments */
+    { "_alldiv", "qq", (void *)nt_alldiv }, { "_aulldiv", "qq", (void *)nt_aulldiv },
+    { "_allrem", "qq", (void *)nt_allrem }, { "_aullrem", "qq", (void *)nt_aullrem },
+    { "_allmul", "qq", (void *)nt_allmul },
     /* there for the exception machinery; stop the program if called */
     { "_except_handler3", "pppp", (void *)crt_except_handler3 },
     { "_except_handler4_common", "pppppp", (void *)crt_except_handler4_common },
@@ -2370,6 +2379,7 @@ static int is_cdecl(const char *dll, const char *name)
     char b[64];
     w64_dll_base(dll, b, sizeof b);
     if (name && !strncmp(name, "X3DAudio", 8)) return 1;
+    if (name && (!strncmp(name, "_all", 4) || !strncmp(name, "_aull", 5))) return 0;   /* _alldiv and kin: stdcall anywhere */
     return !strncmp(b, "msvcr", 5) || !strncmp(b, "msvcp", 5) || !strcmp(b, "ucrtbase") ||
            !strncmp(b, "vcruntime", 9) || !strncmp(b, "api-ms-win-crt-", 15);
 }
@@ -2450,7 +2460,27 @@ static const char *by_ordinal(const char *dll, uint32_t ord)
 {
     char b[64];
     w64_dll_base(dll, b, sizeof b);
-    if (!strcmp(b, "comctl32")) return ord == 17 ? "InitCommonControls" : NULL;
+    if (!strcmp(b, "comctl32")) {                       /* the numbers comctl32.lib imports by */
+        static const char *const cc[] = { NULL, NULL, "MenuHelp", "ShowHideMenuCtl", "GetEffectiveClientRect",
+            "DrawStatusTextA", "CreateStatusWindowA", "CreateToolbar", "CreateMappedBitmap", "DPA_LoadStream",
+            "DPA_SaveStream", "DPA_Merge", NULL, "MakeDragList", "LBItemFromPt", "DrawInsert", "CreateUpDownControl",
+            "InitCommonControls" };
+        if (ord < sizeof cc / sizeof *cc) return cc[ord];
+        switch (ord) {
+        case 410: return "SetWindowSubclass";
+        case 411: return "GetWindowSubclass";
+        case 412: return "RemoveWindowSubclass";
+        case 413: return "DefSubclassProc";
+        }
+        return NULL;
+    }
+    if (!strcmp(b, "dsound")) {                         /* dsound.lib imports these by number */
+        static const char *const ds[] = { NULL, "DirectSoundCreate", "DirectSoundEnumerateA", "DirectSoundEnumerateW",
+            "DllCanUnloadNow", "DllGetClassObject", "DirectSoundCaptureCreate", "DirectSoundCaptureEnumerateA",
+            "DirectSoundCaptureEnumerateW", "GetDeviceID", "DirectSoundFullDuplexCreate", "DirectSoundCreate8",
+            "DirectSoundCaptureCreate8" };
+        return ord < sizeof ds / sizeof *ds ? ds[ord] : NULL;
+    }
     if (!strcmp(b, "shlwapi")) return ord == 437 ? "IsOS" : NULL;
     if (!strcmp(b, "ws2_32") || !strcmp(b, "wsock32")) {      /* WinSock 1.1's numbers, kept by both */
         static const char *const ws[] = { NULL, "accept", "bind", "closesocket", "connect", "getpeername",
@@ -2460,13 +2490,29 @@ static const char *by_ordinal(const char *dll, uint32_t ord)
         switch (ord) {
         case 51: return "gethostbyaddr";
         case 52: return "gethostbyname";
+        case 53: return "getprotobyname";
+        case 54: return "getprotobynumber";
+        case 55: return "getservbyname";
+        case 56: return "getservbyport";
         case 57: return "gethostname";
+        case 101: return "WSAAsyncSelect";
+        case 102: return "WSAAsyncGetHostByAddr";
+        case 103: return "WSAAsyncGetHostByName";
+        case 104: return "WSAAsyncGetProtoByNumber";
+        case 105: return "WSAAsyncGetProtoByName";
+        case 106: return "WSAAsyncGetServByPort";
+        case 107: return "WSAAsyncGetServByName";
+        case 108: return "WSACancelAsyncRequest";
+        case 109: return "WSASetBlockingHook";
+        case 110: return "WSAUnhookBlockingHook";
         case 111: return "WSAGetLastError";
         case 112: return "WSASetLastError";
+        case 113: return "WSACancelBlockingCall";
         case 114: return "WSAIsBlocking";
         case 115: return "WSAStartup";
         case 116: return "WSACleanup";
         case 151: return "__WSAFDIsSet";
+        case 1107: return strcmp(b, "wsock32") ? NULL : "WSARecvEx";
         }
         return NULL;
     }
@@ -2504,6 +2550,7 @@ static const char *sig_of(const char *name)
     const char *c = crt32_sig(name);                   /* the C runtime's (crt32.c) first */
     if (c) return c;
     if ((c = gio32_sig(name, NULL))) return c;           /* game sound and input (gameio32.c) */
+    if ((c = gl32_sig(name, NULL))) return c;            /* OpenGL (gl32.c) */
     if (name[0] == 'v' && name[1] == 'k') {
         const char *s = vk32_sig(name);
         if (s) return s;
@@ -2515,7 +2562,7 @@ static const char *sig_of(const char *name)
 static int done_here(const char *name)
 {
     if (crt32_native(name, 0)) return 1;
-    if (gio32_sig(name, NULL)) return 1;
+    if (gio32_sig(name, NULL) || gl32_sig(name, NULL)) return 1;
     if (crt32_sig(name)) return crt32_fn(NULL, name) != NULL;
     int i = sig_at(name);
     return (i >= 0 && sigs[i].fn) || native_of(name) || !strcmp(name, "_initterm") || !strcmp(name, "_EH_prolog") ||
@@ -2531,6 +2578,7 @@ static void *fn_of(const char *dll, const char *name)
     if (!strcmp(base, "vulkan-1")) return vk32_fn(name);
     void *g;
     if (gio32_sig(name, &g) && g) return g;     /* else winrun's 64-bit one, as for sigs */
+    if (gl32_sig(name, &g) && g) return g;
     if (crt32_sig(name)) return crt32_fn(dll, name);
     int i = sig_at(name);
     if (i >= 0 && sigs[i].fn) return sigs[i].fn;
@@ -5350,6 +5398,14 @@ static uint32_t W crt_wcsdup(uint64_t p)
 }
 
 static uint32_t W crt_nothing(void) { return 0; }
+
+/* _alldiv and kin: what the compiler calls for 64-bit division and
+ * multiplication in 32-bit code (a divisor of 0 faults, as there) */
+static uint64_t W nt_alldiv(uint64_t a, uint64_t b) { return (uint64_t)((int64_t)a / (int64_t)b); }
+static uint64_t W nt_aulldiv(uint64_t a, uint64_t b) { return a / b; }
+static uint64_t W nt_allrem(uint64_t a, uint64_t b) { return (uint64_t)((int64_t)a % (int64_t)b); }
+static uint64_t W nt_aullrem(uint64_t a, uint64_t b) { return a % b; }
+static uint64_t W nt_allmul(uint64_t a, uint64_t b) { return a * b; }
 static uint32_t W crt_p_fmode(void) { return (uint32_t)(uintptr_t)(native + NAT_FMODE); }
 static uint32_t W crt_p_commode(void) { return (uint32_t)(uintptr_t)(native + NAT_COMMODE); }
 

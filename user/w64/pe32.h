@@ -25,6 +25,9 @@ uint32_t pe32_stub(const char *name, const char *sig, void *fn); /* a 32-bit add
 const char *gio32_sig(const char *name, void **fn);
 uint32_t gio32_create(uint64_t clsid, uint64_t iid, uint64_t out);    /* CoCreateInstance of its classes */
 
+/* gl32.c: opengl32 and glu32; as gio32_sig (*fn NULL: gl.c's own) */
+const char *gl32_sig(const char *name, void **fn);
+
 /* crt32.c */
 const char *crt32_sig(const char *name);                        /* NULL: not one of its own */
 void *crt32_fn(const char *dll, const char *name);          /* its function, or winrun's 64-bit one (dll: NULL any) */

@@ -1,0 +1,6 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleHandleW@4
+MultiByteToWideChar@24
+QueryPerformanceCounter@4
+QueryPerformanceFrequency@4

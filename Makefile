@@ -433,12 +433,13 @@ HAVE_PE    := $(and $(shell command -v $(PE_CC)),$(shell command -v $(PE_LINK)),
 ifneq ($(HAVE_PE),)
 IMAGE_EXES := $(BUILD)/pe/dcave.exe $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/glcheck.exe $(BUILD)/pe/wavecheck.exe \
 	      $(BUILD)/pe/gamesnd.exe $(BUILD)/pe/pe32/gamesnd32.exe $(BUILD)/pe/padcheck.exe $(BUILD)/pe/pe32/padcheck32.exe \
-	      $(BUILD)/pe/kbcheck.exe $(BUILD)/pe/pe32/kbcheck32.exe
+	      $(BUILD)/pe/kbcheck.exe $(BUILD)/pe/pe32/kbcheck32.exe $(BUILD)/pe/pe32/dcave_gl32.exe $(BUILD)/pe/pe32/glcheck32.exe
 WIN_CPIO   += bin/dcave.exe=$(BUILD)/pe/dcave.exe bin/dcave_gl.exe=$(BUILD)/pe/dcave_gl.exe \
 	      bin/glcheck.exe=$(BUILD)/pe/glcheck.exe bin/wavecheck.exe=$(BUILD)/pe/wavecheck.exe \
 	      bin/gamesnd.exe=$(BUILD)/pe/gamesnd.exe bin/gamesnd32.exe=$(BUILD)/pe/pe32/gamesnd32.exe \
 	      bin/padcheck.exe=$(BUILD)/pe/padcheck.exe bin/padcheck32.exe=$(BUILD)/pe/pe32/padcheck32.exe \
-	      bin/kbcheck.exe=$(BUILD)/pe/kbcheck.exe bin/kbcheck32.exe=$(BUILD)/pe/pe32/kbcheck32.exe
+	      bin/kbcheck.exe=$(BUILD)/pe/kbcheck.exe bin/kbcheck32.exe=$(BUILD)/pe/pe32/kbcheck32.exe \
+	      bin/dcave_gl32.exe=$(BUILD)/pe/pe32/dcave_gl32.exe bin/glcheck32.exe=$(BUILD)/pe/pe32/glcheck32.exe
 endif
 
 $(WIN_BINS): | $(USER_PROGRAMS_LINK_DEP)
@@ -453,7 +454,7 @@ win: $(WIN_BINS)
 # played in a window with the keyboard.  See tools/g3dtest.c.
 check-3d: kernel $(DITTO_CPIO) $(TOOLS_DIR)/g3dtest
 	@timeout 1500 $(TOOLS_DIR)/g3dtest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BUILD)/user/3d/r3dtest $(BUILD)/user/3d/dcave \
-	    $(if $(HAVE_PE),$(BUILD)/pe/dcave.exe $(WINRUN) $(BUILD)/pe/dcave_gl.exe)
+	    $(if $(HAVE_PE),$(BUILD)/pe/dcave.exe $(WINRUN) $(BUILD)/pe/dcave_gl.exe $(BUILD)/pe/pe32/dcave_gl32.exe)
 
 # GLQuake (id Software's GPL source with ports/quake's patch) built as a
 # Windows .exe and played on winrun and on Ditto: demos to the end on this
@@ -1393,6 +1394,42 @@ $(PE_DCAVE_GL): $(PE_3DGL_OBJS) $(PE_DIR)/msvcrt.lib $(PE_DIR)/kernel32.lib $(PE
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
+# glcheck32.exe and dcave_gl32.exe: the same two programs built for 32-bit
+# Windows, through the 32-bit opengl32.dll and glu32.dll (user/w64/gl32.c,
+# pe32.c's call layer).  The import lists of opengl32 and glu32 come from
+# tools/glheaders.c; check-pe32 runs glcheck32, check-3d dcave_gl32.  glcheck32 does
+# its arithmetic in SSE, as the x64 build does, so that its pictures are the
+# x64 one's to the bit; dcave_gl32 keeps the x87 of old games.
+PE_GLCHECK32  := $(PE_DIR)/pe32/glcheck32.exe
+PE_DCAVE_GL32 := $(PE_DIR)/pe32/dcave_gl32.exe
+PE_GL32_LIBS  := $(addprefix $(PE_DIR)/pe32/,opengl32.lib glu32.lib glcrt.lib glkern.lib gluser.lib glgdi.lib glnt.lib)
+PE_3DGL32_OBJS := $(patsubst user/3d/%.c,$(PE_DIR)/pe32/3d/%.obj,user/3d/dcave_gl.c user/3d/game.c user/3d/cave.c \
+	    user/3d/art.c user/3d/r3d.c)
+$(PE_GL32_LIBS): $(PE_DIR)/pe32/%.lib: user/w64/test/pe32/%.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE_DIR)/pe32/glcheck32.obj: user/w64/test/glcheck.c $(wildcard user/w64/test/inc/*.h user/w64/test/inc/GL/*.h) \
+	    user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -msse2 -mfpmath=sse -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_GLCHECK32): $(PE_DIR)/pe32/glcheck32.obj $(PE_GL32_LIBS)
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+$(PE_DIR)/pe32/3d/%.obj: user/3d/%.c $(wildcard user/3d/*.h) $(wildcard user/w64/test/inc/*.h user/w64/test/inc/GL/*.h) \
+	    user/w64/test/win.h user/w64/test/wingui.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -Iuser/w64/test/inc -Iuser/w64/test -Iuser/3d -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_DCAVE_GL32): $(PE_3DGL32_OBJS) $(PE_GL32_LIBS)
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
 $(PE_CHECK): $(PE_DIR)/pecheck.obj $(PE_LIBS)
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /base:0x7e0000000000 /out:$@ $^
@@ -1416,8 +1453,8 @@ $(PE_T32API): $(PE32_DIR)/t32api.obj $(PE32_DIR)/k32.lib
 
 check-pe32: kernel $(DITTO_CPIO) $(TOOLS_DIR)/pe32test
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_T32API) && \
-	    timeout 600 $(TOOLS_DIR)/pe32test $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_T32API); \
+	    $(MAKE) --no-print-directory $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) && \
+	    timeout 900 $(TOOLS_DIR)/pe32test $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK); \
 	else echo "check-pe32: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest

@@ -3,7 +3,7 @@
  *
  *   g3dtest build/ditto.bin build/ditto-initramfs.cpio \
  *       build/user/3d/r3dtest build/user/3d/dcave \
- *       [build/pe/dcave.exe build/user/w64/winrun [build/pe/dcave_gl.exe]]
+ *       [build/pe/dcave.exe build/user/w64/winrun [build/pe/dcave_gl.exe [build/pe/pe32/dcave_gl32.exe]]]
  *
  * 1. The same static programs run on this machine first: r3dtest's checks
  *    and the hash of its scene, and the hash of the last picture of a
@@ -27,6 +27,11 @@
  * scene is held against the Ditto renderer's (two renderers, so close
  * rather than equal), it runs on Ditto from the shell, and it is played
  * from the start menu's tenth row.
+ *
+ * With dcave_gl32.exe, the same OpenGL game built for 32-bit Windows (old
+ * games' x87 arithmetic) goes through the 32-bit opengl32 and glu32
+ * (user/w64/gl32.c): its posed picture is held against the Ditto
+ * renderer's as well, and it runs on Ditto from the shell, with its speed.
  *
  * With G3D_KEEP=dir, the screen dumps of each game are kept there.
  *
@@ -94,8 +99,9 @@ static struct ran run_here(const char *const *env, const char *const *argv, cons
 
 static char *join2(const char *a, const char *b) { return xasprintf("%s\n%s", rstrip(xstrdup(a)), b); }
 
-static void host_gl(const char *dcave, const char *winrun, const char *gl, const char *const *env)
+static void host_gl(const char *dcave, const char *winrun, const char *gl, const char *const *env, const char *what)
 {
+    char *n_runs = xasprintf("host_%s_bench_runs", what), *n_pic = xasprintf("host_%s_picture_matches_r3d", what);
     char *tmp = make_temp_dir("g3dgl."), *ref = xasprintf("%s/r3d.ppm", tmp), *pic = xasprintf("%s/gl.ppm", tmp);
     const char *pose_ref[] = {"--pose", "--shot", ref, NULL}, *pose_pic[] = {"--pose", "--shot", pic, NULL};
     const char *a1[] = {dcave, NULL};
@@ -104,14 +110,14 @@ static void host_gl(const char *dcave, const char *winrun, const char *gl, const
     struct ran g = run_here(env, a2, GL_BENCH, pose_pic, 300);
     bool ok = r.st == 0 && g.st == 0 && !access(ref, F_OK) && !access(pic, F_OK);
     char *d = join2((char *)g.out.data, (char *)g.err.data);
-    check("host_dcave_gl_bench_runs", ok && has((char *)g.out.data, "OpenGL"), d);
+    check(n_runs, ok && has((char *)g.out.data, "OpenGL"), d);
     free(d);
     if (ok) {
         print_head((char *)g.out.data, 1);
         struct image a, b;
         bool ra = read_ppm(ref, &a), rb = read_ppm(pic, &b);
         if (!ra || !rb || a.w != b.w || a.h != b.h) {
-            checkf("host_dcave_gl_picture_matches_r3d", false, "(%d, %d)\n(%d, %d)", a.w, a.h, b.w, b.h);
+            checkf(n_pic, false, "(%d, %d)\n(%d, %d)", a.w, a.h, b.w, b.h);
         } else {
             size_t n = (size_t)a.w * a.h * 3, far = 0;
             double sum = 0;
@@ -125,7 +131,7 @@ static void host_gl(const char *dcave, const char *winrun, const char *gl, const
                 far += m > 48;
             }
             double mean = sum / n, share = (double)far / ((size_t)a.w * a.h);
-            checkf("host_dcave_gl_picture_matches_r3d", mean < 4 && share < 0.01,
+            checkf(n_pic, mean < 4 && share < 0.01,
                    "mean difference %.2f, %.3f%% of pixels off by more than 48", mean, share * 100);
             printf("      OpenGL과 Ditto 렌더러의 그림 차이: 평균 %.2f, 크게 다른 화소 %.3f%%\n", mean, share * 100);
         }
@@ -134,10 +140,11 @@ static void host_gl(const char *dcave, const char *winrun, const char *gl, const
     buf_free(&r.out), buf_free(&r.err), buf_free(&g.out), buf_free(&g.err);
     remove_tree(tmp);
     free(tmp), free(ref), free(pic);
+    free(n_runs), free(n_pic);
 }
 
 static void host_runs(const char *r3dtest, const char *dcave, const char *exe, const char *winrun, const char *gl,
-                      char **r3d_hash, char **cave_hash)
+                      const char *gl32, char **r3d_hash, char **cave_hash)
 {
     printf("이 컴퓨터에서:\n");
     const char *a1[] = {r3dtest, NULL};
@@ -179,7 +186,8 @@ static void host_runs(const char *r3dtest, const char *dcave, const char *exe, c
         free(d), free(h);
         print_head((char *)w.out.data, 2);
         buf_free(&w.out), buf_free(&w.err);
-        if (gl) host_gl(dcave, winrun, gl, env_gl);
+        if (gl) host_gl(dcave, winrun, gl, env_gl, "dcave_gl");
+        if (gl32) host_gl(dcave, winrun, gl32, env_gl, "dcave_gl32");
         free(wa), free(wd), free(f0), free(font), free(fe), free(we);
     }
     *r3d_hash = field((char *)t.out.data, HASH_RE);
@@ -206,7 +214,7 @@ static char *game_lines(const char *text, int *count)
 }
 
 static void serial_runs(const char *kernel, const char *initrd, const char *r3d_hash, const char *cave_hash, const char *exe,
-                        const char *gl)
+                        const char *gl, const char *gl32)
 {
     printf("Ditto (직렬 콘솔):\n");
     struct vm vm;
@@ -264,6 +272,12 @@ static void serial_runs(const char *kernel, const char *initrd, const char *r3d_
     if (gl) {
         out = ditto_run(&vm, "/bin/dcave_gl.exe --bench 30 --seed 3", 900, &st);
         check("ditto_dcave_gl_bench_runs", st == 0 && has(out, "OpenGL") && has(out, "그림 해시"), out);
+        print_head(out, 1);
+        free(out);
+    }
+    if (gl32) {
+        out = ditto_run(&vm, "/bin/dcave_gl32.exe --bench 30 --seed 3", 900, &st);
+        check("ditto_dcave_gl32_bench_runs", st == 0 && has(out, "OpenGL") && has(out, "그림 해시"), out);
         print_head(out, 1);
         free(out);
     }
@@ -453,15 +467,16 @@ int main(int argc, char **argv)
 {
     tool_name = "g3dtest";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc != 5 && argc != 7 && argc != 8) {
-        fprintf(stderr, "usage: g3dtest KERNEL INITRD r3dtest dcave [dcave.exe winrun [dcave_gl.exe]]\n");
+    if (argc != 5 && argc != 7 && argc != 8 && argc != 9) {
+        fprintf(stderr, "usage: g3dtest KERNEL INITRD r3dtest dcave [dcave.exe winrun [dcave_gl.exe [dcave_gl32.exe]]]\n");
         return 2;
     }
     const char *kernel = argv[1], *initrd = argv[2], *r3dtest = argv[3], *dcave = argv[4];
-    const char *exe = argc >= 7 ? argv[5] : NULL, *winrun = argc >= 7 ? argv[6] : NULL, *gl = argc == 8 ? argv[7] : NULL;
+    const char *exe = argc >= 7 ? argv[5] : NULL, *winrun = argc >= 7 ? argv[6] : NULL, *gl = argc >= 8 ? argv[7] : NULL;
+    const char *gl32 = argc == 9 ? argv[8] : NULL;
     char *r3d_hash, *cave_hash;
-    host_runs(r3dtest, dcave, exe, winrun, gl, &r3d_hash, &cave_hash);
-    serial_runs(kernel, initrd, r3d_hash, cave_hash, exe, gl);
+    host_runs(r3dtest, dcave, exe, winrun, gl, gl32, &r3d_hash, &cave_hash);
+    serial_runs(kernel, initrd, r3d_hash, cave_hash, exe, gl, gl32);
     screen_runs(kernel, initrd, exe, gl);
     printf("g3dtest: %d개 중 %d개 통과\n", checks_total, checks_total - checks_bad);
     return checks_bad ? 1 : 0;

@@ -249,6 +249,12 @@ typedef struct gbuf {
     int mapped, dead;
 } gbuf;
 
+/* Where the bytes live: a 32-bit program maps them (glMapBuffer), so for
+ * one they are below 4 GiB (gl32.c points these at its 32-bit heap). */
+static void *gl_malloc(size_t n) { return malloc(n); }
+void *(*gl_buf_alloc)(size_t n) = gl_malloc;
+void (*gl_buf_free)(void *p) = free;
+
 typedef struct {
     int on, size;
     GLenum type;
@@ -8914,7 +8920,7 @@ static WINAPI void ext_glDeleteBuffers(GLsizei n, const GLuint *names)
         array *all[] = { &C->va, &C->na, &C->ca, &C->ta, &C->ta_other, &C->ea, &C->ia, &C->sa, &C->fa };
         for (size_t k = 0; k < sizeof all / sizeof *all; k++)
             if (all[k]->buf == b) all[k]->buf = NULL, all[k]->uptr = NULL, all[k]->ptr = NULL;
-        free(b->data);
+        gl_buf_free(b->data);
         b->data = NULL, b->size = 0, b->dead = 1, b->name = 0;
         g->buf_gen++;
     }
@@ -8943,7 +8949,7 @@ static WINAPI void ext_glBufferData(GLenum target, ptrdiff_t size, const void *d
     }
     gbuf *b = bound_buf(target);
     if (!b) return;
-    uint8_t *d = size ? malloc((size_t)size) : NULL;
+    uint8_t *d = size ? gl_buf_alloc((size_t)size) : NULL;
     if (size && !d) {
         err(GL_OUT_OF_MEMORY);
         return;
@@ -8952,7 +8958,7 @@ static WINAPI void ext_glBufferData(GLenum target, ptrdiff_t size, const void *d
         if (data) memcpy(d, data, (size_t)size);
         else memset(d, 0, (size_t)size);
     }
-    free(b->data);
+    gl_buf_free(b->data);
     b->data = d, b->size = (size_t)size, b->usage = usage, b->mapped = 0;
     owner()->buf_gen++;
 }
@@ -9169,8 +9175,8 @@ static WINAPI void ext_glGetQueryObjectuiv(GLuint name, GLenum p, GLuint *v)
     if (query_result(name, p, &r)) *v = r > 0xffffffffu ? 0xffffffffu : (GLuint)r;
 }
 
-#define EXT(name) { #name, (void *)ext_##name }
-#define AS(name, fn) { name, (void *)ext_##fn }
+#define EXT(name) { #name, (void *)ext_##name, #name }
+#define AS(name, fn) { name, (void *)ext_##fn, #fn }
 #define CORE_EXT(name, sfx) AS(#name, name), AS(#name #sfx, name)
 #define MTC_CORE(sfx)                                                                                     \
     AS("glMultiTexCoord1" #sfx, glMultiTexCoord1##sfx##ARB), AS("glMultiTexCoord2" #sfx, glMultiTexCoord2##sfx##ARB), \
@@ -9188,6 +9194,7 @@ static WINAPI void ext_glGetQueryObjectuiv(GLuint name, GLenum p, GLuint *v)
 static const struct {
     const char *name;
     void *fn;
+    const char *fn_name;                /* ext_NAME: the function behind the name (gl32.c's signatures) */
 } ext_procs[] = {
     EXT(glActiveTextureARB), EXT(glClientActiveTextureARB), EXT_MTC(f), EXT_MTC(d), EXT_MTC(i), EXT_MTC(s),
     EXT(glSelectTextureSGIS), EXT(glMTexCoord2fSGIS), EXT(glMTexCoord2fvSGIS),
@@ -9242,6 +9249,17 @@ WINAPI void *opengl32_wglGetProcAddress(const char *name)
     if (!name) return NULL;
     for (size_t i = 0; i < sizeof ext_procs / sizeof *ext_procs; i++)
         if (!strcmp(ext_procs[i].name, name)) return ext_procs[i].fn;
+    return NULL;
+}
+/* for 32-bit programs (gl32.c): the function and the name of the ext_
+ * function behind it, whose signature that file has */
+void *gl_ext_proc(const char *name, const char **fn_name)
+{
+    for (size_t i = 0; name && i < sizeof ext_procs / sizeof *ext_procs; i++)
+        if (!strcmp(ext_procs[i].name, name)) {
+            *fn_name = ext_procs[i].fn_name;
+            return ext_procs[i].fn;
+        }
     return NULL;
 }
 WINAPI void *opengl32_wglGetDefaultProcAddress(const char *name) { return NULL; }

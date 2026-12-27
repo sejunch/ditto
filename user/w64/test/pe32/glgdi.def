@@ -1,0 +1,16 @@
+LIBRARY gdi32.dll
+EXPORTS
+ChoosePixelFormat@8
+CreateCompatibleDC@4
+CreateDIBSection@24
+CreateFontW@56
+DeleteObject@4
+DescribePixelFormat@16
+GetPixel@12
+GetTextExtentPoint32W@16
+SelectObject@8
+SetBkMode@8
+SetPixelFormat@12
+SetTextColor@8
+SwapBuffers@4
+TextOutW@20

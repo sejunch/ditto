@@ -491,6 +491,13 @@ static void sockets(void)
     check("WSAStartup: a 400-byte WSADATA", WS(int, WSAStartup, (u16, void *), 0x202, wsa) == 0 && *(u16 *)wsa == 0x202 &&
                                              wsa[4] == 'W' && wsa[261] == 'R');
     check("ws2_32 by number: 23 is socket", GetProcAddress(ws2, (const char *)23) == GetProcAddress(ws2, "socket"));
+    void *wsk = LoadLibraryA("wsock32.dll"), *cc = LoadLibraryA("comctl32.dll"), *ds = LoadLibraryA("dsound.dll");
+    check("by number: wsock32 115 is WSAStartup, comctl32 17 InitCommonControls, dsound 1 DirectSoundCreate",
+          wsk && cc && ds && GetProcAddress(wsk, (const char *)115) == GetProcAddress(wsk, "WSAStartup") &&
+          GetProcAddress(wsk, (const char *)57) == GetProcAddress(wsk, "gethostname") &&
+          GetProcAddress(cc, (const char *)17) == GetProcAddress(cc, "InitCommonControls") &&
+          GetProcAddress(ds, (const char *)1) == GetProcAddress(ds, "DirectSoundCreate") &&
+          GetProcAddress(ds, (const char *)1) != 0);
     u32 l = WS(u32, socket, (int, int, int), 2, 1, 6);
     u8 sa[16];
     memset(sa, 0, 16);

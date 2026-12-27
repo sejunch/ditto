@@ -4,6 +4,9 @@
  *
  *   user/w64/test/inc/GL/gl.h, GL/glu.h   declarations and constants
  *   user/w64/test/opengl32.def, glu32.def  for llvm-dlltool's import libraries
+ *   user/w64/gl32sig.h                   the 32-bit signatures (user/w64/gl32.c)
+ *   user/w64/test/pe32/opengl32.def, glu32.def   the 32-bit import lists (stdcall
+ *                                       names with their bytes)
  *
  *   glheaders [TREE]
  *
@@ -420,6 +423,195 @@ static char *glu_decl(const char *d)
     return (char *)b.data;
 }
 
+/* ---- for 32-bit programs: pe32.c's signatures, and the import lists ----
+ *
+ * A function's signature has a letter for each argument: u and i for
+ * 32-bit values (zero- and sign-extended), f and d for float and double
+ * (d takes two stack slots), p for a pointer and h for a handle. */
+
+/* the letter of one argument, as written in gl.c ("const GLfloat *v") */
+static char arg_letter(const char *arg, const char *decl)
+{
+    if (strchr(arg, '*')) return 'p';
+    while (!strncmp(arg, "const ", 6)) arg += 6;
+    size_t n = 0;
+    while (is_word((unsigned char)arg[n])) n++;
+    static const char *const kinds[][2] = {
+        {"u", "GLenum GLbitfield GLuint GLubyte GLboolean GLushort DWORD UINT BOOL"},
+        {"i", "GLint GLsizei GLshort GLbyte int ptrdiff_t"},
+        {"f", "GLfloat GLclampf float FLOAT"},
+        {"d", "GLdouble GLclampd double"},
+        {"h", "HANDLE"},
+    };
+    for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++)
+        for (const char *w = kinds[k][1]; *w;) {
+            size_t wn = strcspn(w, " ");
+            if (wn == n && !strncmp(w, arg, n)) return kinds[k][0][0];
+            w += wn + (w[wn] == ' ');
+        }
+    die("%s: no 32-bit letter for the argument \"%s\"", decl, arg);
+    return 0;
+}
+
+/* "RET APIENTRY NAME(ARGS);": its signature, and whether it returns a
+ * pointer (or a handle), which a 32-bit program cannot be given as is */
+static char *signature(const char *decl, bool *ret_ptr, int *bytes)
+{
+    const char *a = strchr(decl, '('), *e = strrchr(decl, ')');
+    if (!a || !e) die("no arguments in %s", decl);
+    const char *r = strstr(decl, " APIENTRY");
+    *ret_ptr = (r && memchr(decl, '*', r - decl)) || !strncmp(decl, "HANDLE ", 7);
+    struct buf b = {0};
+    buf_reserve(&b, 1);
+    *bytes = 0;
+    char *args = xstrndup(a + 1, e - a - 1);
+    if (strcmp(args, "void")) {
+        for (char *p = args; *p;) {
+            size_t n = strcspn(p, ",");
+            char *one = squeeze(p, n);
+            char c = arg_letter(one, decl);
+            buf_addc(&b, c);
+            *bytes += c == 'd' ? 8 : 4;
+            free(one);
+            p += n + (p[n] == ',');
+        }
+    }
+    free(args);
+    return (char *)b.data;
+}
+
+/* gl.c's macros that write ext_ functions (MTC, SEC3, WPOS), expanded
+ * where they are used: the text of every ext_ function they make */
+static char *expand_ext_macros(const char *text)
+{
+    struct buf out = {0};
+    buf_reserve(&out, 1);
+    for (const char *p = text; p && *p;) {
+        const char *nl = strchr(p, '\n');
+        if (!strncmp(p, "#define ", 8)) {
+            const char *name = p + 8, *ne = name;
+            while (is_word((unsigned char)*ne)) ne++;
+            /* the whole definition, its continued lines joined */
+            struct buf def = {0};
+            buf_reserve(&def, 1);
+            const char *q = p;
+            for (;;) {
+                const char *le = strchr(q, '\n');
+                if (!le) le = q + strlen(q);
+                const char *back = le;
+                while (back > q && is_space((unsigned char)back[-1])) back--;
+                bool more = back > q && back[-1] == '\\';
+                buf_add(&def, q, (more ? back - 1 : le) - q);
+                buf_addc(&def, ' ');
+                q = *le ? le + 1 : le;
+                if (!more || !*q) break;
+            }
+            nl = q > p ? q - 1 : nl;
+            const char *body = (const char *)def.data;
+            if (*ne == '(' && strstr(body, "static WINAPI") && strstr(body, "ext_")) {
+                const char *pe = strchr(ne, ')');
+                char *params = xstrndup(ne + 1, pe - ne - 1);
+                char *mname = xstrndup(name, ne - name);
+                const char *mbody = strchr(body, ')') + 1;
+                /* each use: "NAME(arg, arg)" at the start of a line */
+                size_t ml = strlen(mname);
+                for (const char *u = text; (u = strstr(u, mname));) {
+                    if ((u == text || u[-1] == '\n') && u[ml] == '(') {
+                        const char *ue = strchr(u, ')');
+                        char *uargs = xstrndup(u + ml + 1, ue - u - ml - 1);
+                        char *s = xstrdup(mbody);
+                        char *ps = xstrdup(params), *as = xstrdup(uargs), *sp = NULL, *sa = NULL;
+                        for (char *pn = strtok_r(ps, ", ", &sp), *an = strtok_r(as, ", ", &sa); pn && an;
+                             pn = strtok_r(NULL, ", ", &sp), an = strtok_r(NULL, ", ", &sa)) {
+                            /* the parameter as a whole word */
+                            struct buf t = {0};
+                            buf_reserve(&t, 1);
+                            size_t pl = strlen(pn);
+                            for (const char *c = s; *c;) {
+                                if (!strncmp(c, pn, pl) && (c == s || !is_word((unsigned char)c[-1])) &&
+                                    !is_word((unsigned char)c[pl])) {
+                                    buf_adds(&t, an);
+                                    c += pl;
+                                } else buf_addc(&t, *c++);
+                            }
+                            free(s);
+                            s = (char *)t.data;
+                        }
+                        char *joined = replace(s, "##", ""), *lines = replace(joined, "static WINAPI", "\nstatic WINAPI");
+                        buf_adds(&out, lines);
+                        buf_addc(&out, '\n');
+                        free(joined), free(lines), free(s), free(ps), free(as), free(uargs);
+                    }
+                    u += ml;
+                }
+                free(params), free(mname);
+            }
+            buf_free(&def);
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return (char *)out.data;
+}
+
+/* the ext_ functions gl.c writes out, and those its macros make */
+static struct strs ext_functions(const char *text)
+{
+    struct strs out = {0};
+    char *more = expand_ext_macros(text);
+    const char *texts[] = {text, more};
+    for (int k = 0; k < 2; k++)
+        for (const char *p = texts[k]; p && *p;) {
+            const char *end = NULL;
+            char *decl;
+            if (!strncmp(p, "static WINAPI", 13) && winapi_at(p + 7, "ext", &decl, &end)) push(&out, decl);
+            const char *nl = strchr(end ? end : p, '\n');
+            p = nl ? nl + 1 : NULL;
+        }
+    free(more);
+    return out;
+}
+
+struct sig32 {
+    char *name, *sig;
+    bool ret_ptr;
+    int bytes;
+};
+
+static int cmp_sig32(const void *a, const void *b)
+{
+    return strcmp(((const struct sig32 *)a)->name, ((const struct sig32 *)b)->name);
+}
+
+static struct sig32 *signatures(const struct strs *decls, size_t *n)
+{
+    struct sig32 *s = xcalloc(decls->n + 1, sizeof *s);
+    *n = 0;
+    for (size_t i = 0; i < decls->n; i++) {
+        char *name = decl_name(decls->v[i]);
+        bool dup = false;
+        for (size_t k = 0; k < *n && !dup; k++) dup = !strcmp(s[k].name, name);
+        if (dup) {
+            free(name);
+            continue;
+        }
+        s[*n].name = name;
+        s[*n].sig = signature(decls->v[i], &s[*n].ret_ptr, &s[*n].bytes);
+        (*n)++;
+    }
+    qsort(s, *n, sizeof *s, cmp_sig32);
+    return s;
+}
+
+/* the import list of a 32-bit DLL: stdcall names carry their bytes */
+static void write_def32(const char *path, const char *dll, const struct sig32 *s, size_t n)
+{
+    struct buf b = {0};
+    buf_printf(&b, "LIBRARY %s.dll\nEXPORTS\n", dll);
+    for (size_t i = 0; i < n; i++) buf_printf(&b, "%s@%d\n", s[i].name, s[i].bytes);
+    write_file(path, b.data, b.len);
+    buf_free(&b);
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "glheaders";
@@ -456,7 +648,8 @@ int main(int argc, char **argv)
     struct strs h = {0};
     push(&h, xasprintf(head, "has"));
     static const char *const types[] = {
-        "#ifndef DITTO_GL_H", "#define DITTO_GL_H", "#ifndef APIENTRY", "#define APIENTRY", "#endif",
+        "#ifndef DITTO_GL_H", "#define DITTO_GL_H", "#ifndef APIENTRY", "#if defined(_M_IX86) || defined(__i386__)",
+        "#define APIENTRY __stdcall", "#else", "#define APIENTRY", "#endif", "#endif",
         "typedef unsigned int GLenum, GLbitfield, GLuint;", "typedef int GLint, GLsizei;",
         "typedef float GLfloat, GLclampf;", "typedef double GLdouble, GLclampd;",
         "typedef unsigned char GLubyte, GLboolean;", "typedef signed char GLbyte;", "typedef short GLshort;",
@@ -519,6 +712,32 @@ int main(int argc, char **argv)
     p = xasprintf("%s/user/w64/test/glu32.def", root);
     write_def(p, "glu32", &glu);
     free(p);
-    fprintf(stderr, "gl.h: %zu functions, %zu constants; glu.h: %zu functions\n", gl.n, consts.names.n, glu.n);
+
+    /* 32-bit: the signatures of everything opengl32 and glu32 export and
+     * wglGetProcAddress gives (by the ext_ function's name), for gl32.c */
+    struct strs ext = ext_functions(text), all = {0};
+    for (size_t i = 0; i < gl.n; i++) push(&all, gl.v[i]);
+    for (size_t i = 0; i < glu.n; i++) push(&all, glu.v[i]);
+    for (size_t i = 0; i < ext.n; i++) push(&all, ext.v[i]);
+    size_t ns, ngl, nglu;
+    struct sig32 *s = signatures(&all, &ns), *sgl = signatures(&gl, &ngl), *sglu = signatures(&glu, &nglu);
+    struct buf b = {0};
+    buf_adds(&b, "/* Generated by tools/glheaders.c from user/w64/gl.c: the 32-bit signatures\n"
+                 " * (pe32.c's letters) of what opengl32.dll and glu32.dll export and of the\n"
+                 " * ext_ functions wglGetProcAddress gives, sorted by name; 1 marks a\n"
+                 " * pointer or handle returned.  SPDX-License-Identifier: MIT */\n");
+    for (size_t i = 0; i < ns; i++) buf_printf(&b, "{ \"%s\", \"%s\", %d },\n", s[i].name, s[i].sig, s[i].ret_ptr);
+    p = xasprintf("%s/user/w64/gl32sig.h", root);
+    write_file(p, b.data, b.len);
+    free(p);
+    buf_free(&b);
+    p = xasprintf("%s/user/w64/test/pe32/opengl32.def", root);
+    write_def32(p, "opengl32", sgl, ngl);
+    free(p);
+    p = xasprintf("%s/user/w64/test/pe32/glu32.def", root);
+    write_def32(p, "glu32", sglu, nglu);
+    free(p);
+    fprintf(stderr, "gl.h: %zu functions, %zu constants; glu.h: %zu functions; 32-bit: %zu signatures (%zu ext_)\n",
+            gl.n, consts.names.n, glu.n, ns, ext.n);
     return 0;
 }

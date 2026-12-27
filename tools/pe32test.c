@@ -1,7 +1,8 @@
 /*
  * pe32test: 32-bit Windows programs on Ditto (make check-pe32).
  *
- *   pe32test build/ditto.bin build/ditto-initramfs.cpio build/pe/pe32/t32api.exe
+ *   pe32test build/ditto.bin build/ditto-initramfs.cpio build/pe/pe32/t32api.exe \
+ *       [build/pe/pe32/glcheck32.exe build/pe/glcheck.exe]
  *
  * Puts t32api.exe (user/w64/test/pe32/t32api.c) on an ext4 disk without
  * an execute bit, as a downloaded program has none, boots Ditto with the
@@ -11,6 +12,12 @@
  *     program to winrun without the bit, and every check it prints passes;
  *   - runs it again loaded away from its own base (WINRUN_PE32_MOVE);
  *   - checks that a script without the bit is still refused (status 126).
+ *
+ * With glcheck32.exe (user/w64/test/glcheck.c built for 32-bit Windows)
+ * and the x64 glcheck.exe: OpenGL through the 32-bit opengl32 and glu32
+ * (user/w64/gl32.c), all of glcheck's checks, and its scene of 960
+ * triangles on 1 and 4 threads drawn to the very same picture as the x64
+ * program draws.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -33,12 +40,32 @@ static bool all_passed(const char *out, int *n)
     return ok;
 }
 
+/* "glcheck: N개 통과, M개 실패" */
+static bool gl_passed(const char *out, int *n)
+{
+    const char *p = strstr(out, "glcheck: ");
+    int f = -1;
+    *n = 0;
+    while (p && strstr(p + 1, "glcheck: ")) p = strstr(p + 1, "glcheck: ");
+    return p && sscanf(p, "glcheck: %d개 통과, %d", n, &f) == 2 && f == 0 && *n >= 150;
+}
+
+/* the scene's hash from "그림 해시 XXXXXXXX", or "" */
+static char *gl_hash(const char *out)
+{
+    const char *p = strstr(out, "그림 해시 ");
+    char h[9] = "";
+    if (p) sscanf(p + strlen("그림 해시 "), "%8[0-9A-F]", h);
+    return xstrdup(h);
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "pe32test";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc < 4) die("usage: pe32test KERNEL INITRD T32API.EXE");
+    if (argc != 4 && argc != 6) die("usage: pe32test KERNEL INITRD T32API.EXE [GLCHECK32.EXE GLCHECK.EXE]");
     const char *kernel = argv[1], *initrd = argv[2], *exe = argv[3];
+    const char *gl32 = argc == 6 ? argv[4] : NULL, *gl64 = argc == 6 ? argv[5] : NULL;
     if (!have_prog("mkfs.ext4")) {
         printf("pe32test: skipped (needs mkfs.ext4)\n");
         return 0;
@@ -50,6 +77,12 @@ int main(int argc, char **argv)
     char *dst = xasprintf("%s/t32api.exe", root);
     copy_file(exe, dst);
     if (chmod(dst, 0644)) die_errno("%s", dst);         /* no execute bit, as when downloaded */
+    if (gl32) {
+        char *g = xasprintf("%s/glcheck32.exe", root), *g64 = xasprintf("%s/glcheck.exe", root);
+        copy_file(gl32, g);
+        copy_file(gl64, g64);
+        free(g), free(g64);
+    }
     char *sh = xasprintf("%s/noexec.sh", root);
     write_file(sh, "#!/bin/sh\necho ran\n", 19);
     if (chmod(sh, 0644)) die_errno("%s", sh);
@@ -84,6 +117,30 @@ int main(int argc, char **argv)
     if (!ok) print_last_lines("    | ", out, 30);
     vm_check("t32api.exe loaded away from its base", ok, NULL);
     free(out);
+
+    if (gl32) {
+        out = ditto_run(&vm, "/mnt/glcheck32.exe", 300, &st);
+        ok = st == 0 && gl_passed(out, &n);
+        if (!ok) print_last_lines("    | ", out, 30);
+        name = xasprintf("glcheck32.exe: OpenGL through the 32-bit opengl32 and glu32, %d checks pass", n);
+        vm_check(name, ok, NULL);
+        free(name);
+        free(out);
+        /* the scene on 1 and 4 threads, and the x64 program's: one picture */
+        static const char *const runs[] = { "DITTO_GL_THREADS=1 /mnt/glcheck32.exe hash",
+                                            "DITTO_GL_THREADS=4 /mnt/glcheck32.exe hash", "/mnt/glcheck.exe hash" };
+        char *h[3];
+        for (int i = 0; i < 3; i++) {
+            out = ditto_run(&vm, runs[i], 300, &st);
+            h[i] = st == 0 ? gl_hash(out) : xstrdup("");
+            free(out);
+        }
+        char *d = xasprintf("%s %s %s", h[0], h[1], h[2]);
+        vm_check("glcheck32.exe's scene on 1 and 4 threads is the x64 glcheck.exe's picture, bit for bit",
+                 *h[0] && !strcmp(h[0], h[1]) && !strcmp(h[0], h[2]), d);
+        printf("    scene hash %s\n", h[0]);
+        free(d), free(h[0]), free(h[1]), free(h[2]);
+    }
 
     out = ditto_run(&vm, "/mnt/noexec.sh", 60, &st);
     vm_check("a script without an execute bit is still refused", st == 126 && !has(out, "ran"), out);

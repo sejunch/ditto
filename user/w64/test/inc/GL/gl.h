@@ -4,7 +4,11 @@
 #ifndef DITTO_GL_H
 #define DITTO_GL_H
 #ifndef APIENTRY
+#if defined(_M_IX86) || defined(__i386__)
+#define APIENTRY __stdcall
+#else
 #define APIENTRY
+#endif
 #endif
 typedef unsigned int GLenum, GLbitfield, GLuint;
 typedef int GLint, GLsizei;

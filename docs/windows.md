@@ -386,6 +386,51 @@ $ glcheck.exe                          # OpenGL 검사 150가지
 $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만
 ```
 
+### 32비트 프로그램의 OpenGL
+
+1990년대 말과 2000년대의 OpenGL 게임은 대부분 32비트입니다. 32비트 프로그램도 같은
+`opengl32.dll`과 `glu32.dll`을 가져다 쓰고, 그림은 64비트와 같은 `gl.c`가 그립니다
+(`user/w64/gl32.c`). 32비트 호출 층(아래 "32비트 프로그램")이 stdcall 인자를 함수의
+서명대로 옮기는데, `float`는 스택 한 칸, `double`은 두 칸에서 64비트 함수가 읽는 xmm
+레지스터로 갑니다. 서명은 `tools/glheaders.c`가 `gl.c`의 함수 정의에서 만들어
+`user/w64/gl32sig.h`에 적으므로(내보내는 함수와 `wglGetProcAddress`가 주는 확장 함수
+141개를 합쳐 523개), `gl.c`에 함수를 더하면 32비트에도 그대로 생깁니다. 그대로 넘길 수 없는
+것만 따로 했습니다.
+
+- **컨텍스트와 2차 곡면**: `HGLRC`와 `GLUquadric`은 64비트 객체라서, 프로그램은 그것을
+  가리키는 4GiB 아래의 번호를 받습니다(`wglCreateContext`, `wglMakeCurrent`,
+  `wglShareLists`, `wglGetCurrentContext`, `gluNewQuadric`, `gluSphere` 등).
+- **간직하는 글자**: `glGetString`, `gluErrorString`, `wglGetExtensionsStringARB`의 글자는
+  4GiB 아래에 한 번 베낀 것을 줍니다.
+- **`wglGetProcAddress`**: 확장 함수마다 32비트 입구를 한 번 만들어 둡니다. 확장 이름
+  (`glGenBuffersARB`)과 정식 이름(`glGenBuffers`)이 같은 함수의 서명을 씁니다.
+- **포인터를 돌려주는 것**: `glGetPointerv`, `glGetBufferPointerv`는 4바이트로 씁니다.
+  32비트 프로그램의 버퍼 객체는 바이트를 4GiB 아래에 두므로 `glMapBuffer`가 주는 주소를
+  프로그램이 그대로 씁니다.
+
+`glcheck32.exe`(같은 `glcheck.c`를 32비트로 빌드한 것)가 Ditto 안에서 150가지를 모두
+통과하고, 삼각형 960개의 장면은 스레드 1개와 4개에서, 그리고 64비트 `glcheck.exe`와
+비트 하나까지 같은 그림입니다(`make check-pe32`). 그래서 이 판은 계산을 64비트판처럼 SSE로
+합니다. `dcave_gl32.exe`는 OpenGL판 "빛 동굴"을 옛 게임처럼 x87로 계산하는 32비트판이고,
+`make check-3d`가 그 그림을 Ditto 렌더러의 그림과 대어 보고 Ditto 안에서 속도를 잽니다.
+
+| 어디서 | 320x240 한 장 |
+|---|---|
+| 호스트, OpenGL판(64비트) | 약 3.1 ms |
+| 호스트, 32비트판(x87) | 약 5.2 ms |
+| QEMU 안의 Ditto, OpenGL판(64비트) | 약 115 ms(초당 8.7장) |
+| QEMU 안의 Ditto, 32비트판(x87) | 약 196 ms(초당 5.1장) |
+
+32비트판이 느린 몫은 대부분 게임 쪽의 x87 계산이고(호스트에서 같은 32비트판을 SSE로
+빌드하면 64비트판과 거의 같음, QEMU는 x87을 특히 느리게 흉내 냄), 나머지는 호출마다
+32비트와 64비트 모드를 오가는 값입니다. 정점 하나에 함수를 여러 번 부르는 즉시 모드는
+이 값이 더 큽니다.
+
+```sh
+$ glcheck32.exe                        # 32비트 OpenGL 검사 150가지
+$ dcave_gl32.exe --bench 30 --seed 3   # 32비트판, 창 없이 걷고 속도만
+```
+
 ### GLQuake
 
 ![GLQuake가 Ditto의 창 시스템 안에서 도는 모습](img/glquake-ditto.png)
@@ -634,10 +679,19 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
 - 서명이 없는 함수도 `GetProcAddress`로는 찾아집니다. UPX처럼 압축된 프로그램은 모든
   가져오기를 그렇게 찾고 하나라도 없으면 그만두기 때문입니다. 그런 함수를 실제로
   부르면 이름을 밝히고 멈춥니다.
+- **번호로 가져오기**: 옛 게임은 몇몇 DLL의 함수를 이름이 아닌 번호로 가져옵니다(가져오기
+  표와 `GetProcAddress` 모두). 번호를 이름으로 바꿔서 이으며, 아는 번호는 wsock32와
+  ws2_32의 WinSock 1.1 번호 전부(1~23, 51~57, 101~116, 151, wsock32의 1107 `WSARecvEx`),
+  dsound.lib의 1~12(`DirectSoundCreate`가 1), comctl32.lib의 2~17과 410~413(창
+  서브클래스), oleaut32, shlwapi의 `IsOS`입니다. 그 DLL에 winrun이 아직 없는 함수의
+  번호는 이름으로 이어 두었다가 불리면 그 이름을 밝히고 멈춥니다.
+- **64비트 나눗셈**: 32비트 코드의 64비트 나눗셈과 나머지(`_alldiv`, `_aulldiv`,
+  `_allrem`, `_aullrem`, `_allmul`)를 ntdll과 msvcrt에서 가져오는 프로그램도 됩니다.
 
-시험: `make check-pe32`가 `user/w64/test/pe32/t32api.c`(107가지)를 실행 비트 없는
+시험: `make check-pe32`가 `user/w64/test/pe32/t32api.c`(108가지)를 실행 비트 없는
 파일로 Ditto에 넣고 `./t32api.exe`로 돌립니다. 함수는 모두 NSIS의 System 플러그인처럼
-`GetProcAddress`로 찾습니다.
+`GetProcAddress`로 찾습니다. 같은 디스크의 `glcheck32.exe`가 32비트 OpenGL을 시험합니다
+(위의 "32비트 프로그램의 OpenGL").
 
 **예외**: 32비트 프로그램의 예외 처리기는 `fs:[0]`이 가리키는 스택 위의 사슬입니다.
 CPU의 오류(널 포인터, 0으로 나누기, `int3`)는 32비트 코드가 도는 중에 시그널로
