@@ -105,6 +105,10 @@ static const char *const groups[][GROUP_MAX] = {
     {"propsys", "propsys"},
     {"rpcrt4", "rpcrt4"},
     {"windowscodecs", "windowscodecs"},
+    {"msvcp140", "msvcp", NULL, NULL},
+    {"msvcp120", "msvcp", NULL, NULL},
+    {"msvcp110", "msvcp", NULL, NULL},
+    {"msvcp100", "msvcp", NULL, NULL},
     {"vcruntime140", "vcruntime140", "crt", "ntdll"},
     {"vcruntime140_1", "vcruntime140", "crt", "ntdll"},
     {"msvcrt", "mscrt", "crt", "ntdll", "vcruntime140"},
@@ -129,8 +133,13 @@ static const char *const *group(const char *dll)
     return NULL;
 }
 
+/* The C++ library (msvcp.c) stands in only for a copy the program does not
+ * bring: the loader (module.c, pe32.c) says whether it brings one. */
+int (*w64_brings_dll)(const char *key);
+
 int w64_known_dll(const char *dll)
 {
+    if (!strncmp(dll, "msvcp", 5) && w64_brings_dll && w64_brings_dll(dll)) return 0;
     return group(dll) != NULL;
 }
 
@@ -318,6 +327,21 @@ static const char *const cxx_names[][2] = {
     {"??_V@YAXPEAX@Z", "free"},
     {"??3@YAXPEAX_K@Z", "free"},
     {"??_V@YAXPEAX_K@Z", "free"},
+    /* msvcp140 (msvcp.c) */
+    {"??0_Lockit@std@@QEAA@H@Z", "_Lockit_ctor_this"},
+    {"??0_Lockit@std@@QEAA@XZ", "_Lockit_ctor_this0"},
+    {"??1_Lockit@std@@QEAA@XZ", "_Lockit_dtor_this"},
+    {"?_Lockit_ctor@_Lockit@std@@SAXH@Z", "_Lockit_ctor_kind"},
+    {"?_Lockit_dtor@_Lockit@std@@SAXH@Z", "_Lockit_dtor_kind"},
+    {"?_Lockit_ctor@_Lockit@std@@CAXPEAV12@H@Z", "_Lockit_ctor_at"},
+    {"?_Lockit_ctor@_Lockit@std@@SAXPEAV12@H@Z", "_Lockit_ctor_at"},
+    {"?_Lockit_dtor@_Lockit@std@@CAXPEAV12@@Z", "_Lockit_dtor_at"},
+    {"?_Lockit_dtor@_Lockit@std@@SAXPEAV12@@Z", "_Lockit_dtor_at"},
+    {"?uncaught_exception@std@@YA_NXZ", "_uncaught_exception"},
+    {"?uncaught_exceptions@std@@YAHXZ", "_uncaught_exceptions"},
+    {"?_Winerror_map@std@@YAHH@Z", "_Winerror_map"},
+    {"?_Syserror_map@std@@YAPEBDH@Z", "_Syserror_map"},
+    {"?_Random_device@std@@YAIXZ", "_Random_device"},
 };
 
 /* Functions a program imports by number, not by name: the numbers the

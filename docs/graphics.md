@@ -318,7 +318,7 @@ TCG의 몫입니다.
 - **GPU 드라이버:** 아래 계획. lavapipe는 Vulkan 1.4를 다 하지만 레이 트레이싱이
   없고, CPU라 게임에는 느립니다.
 - **32비트 Direct3D:** 32비트 DXVK의 Direct3D 9와 11이 그립니다(위). 오래된 게임은 대부분
-  32비트 Direct3D 9인데, 실제 게임에는 msvcp(C++ 표준 라이브러리 DLL), DirectSound,
+  32비트 Direct3D 9인데, 실제 게임에는 msvcp의 나머지(iostream, 로캘; 스레드·잠금·예외는 있음), DirectSound,
   DirectInput, XInput, D3DX 같은 것이 더 필요합니다. Portal with RTX는 RTX Remix
   브리지가 32비트 게임과 64비트 렌더러를 나눠 돌리므로 64비트 길이 먼저 쓰이고, 32비트
   쪽은 브리지가 프로세스 사이로 넘깁니다.

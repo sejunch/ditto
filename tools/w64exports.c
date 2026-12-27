@@ -56,6 +56,7 @@ static const char *const prefix[][2] = {
     {"dinput8", "dinput8"},
     {"dinput", "dinput"},
     {"vcr", "vcruntime140"},
+    {"msvcp", "msvcp"}, /* the C++ library: msvcp100 to msvcp140 */
     {"crt", "crt"},     /* the C runtime: msvcrt, ucrtbase, api-ms-win-crt-*, vcruntime140 */
     {"mscrt", "mscrt"}, /* where old msvcrt.dll differs from ucrt (searched first for msvcrt) */
 };

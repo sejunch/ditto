@@ -1,0 +1,8 @@
+LIBRARY msvcrt.dll
+EXPORTS
+atexit
+??8type_info@@QBE_NABV0@@Z
+??9type_info@@QBE_NABV0@@Z
+?before@type_info@@QBE_NABV1@@Z
+?name@type_info@@QBEPBDXZ
+?raw_name@type_info@@QBEPBDXZ

@@ -348,6 +348,25 @@ static void note_missing(const char *key, const char *name, const struct pe_imag
     }
 }
 
+/* whether the program brings a DLL of its own (in its folder, the current
+ * folder or PATH), for w64_known_dll */
+static int brings(const char *key)
+{
+    static struct { char key[64]; int has; } seen[8];
+    static int nseen;
+    for (int i = 0; i < nseen; i++)
+        if (!strcmp(seen[i].key, key)) return seen[i].has;
+    char name[80];
+    snprintf(name, sizeof name, "%s.dll", key);
+    char *p = find_dll(name, NULL);
+    free(p);
+    if (nseen < 8) {
+        snprintf(seen[nseen].key, sizeof seen[nseen].key, "%s", key);
+        seen[nseen++].has = p != NULL;
+    }
+    return p != NULL;
+}
+
 /* a function a module imports from dll.  delay: a delay-loaded import,
  * which Windows binds only when it is first called, so a DLL that isn't
  * there stops the program then and not at the start. */
@@ -684,6 +703,7 @@ void w64_load_main(const char *path)
     give_tls_slot(im);
     /* DXVK's DLLs beside it: it may load them later (LoadLibrary) */
     w64_linux_switch_dir(path);
+    w64_brings_dll = brings;
     loading_main = 1;
     int bad = bind_imports(im);
     loading_main = 0;

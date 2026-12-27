@@ -1259,7 +1259,6 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "_CxxThrowException", "pp", (void *)crt_CxxThrowException32 },
     { "_XcptFilter", "up", (void *)crt_XcptFilter },
     { "?terminate@@YAXXZ", NULL, (void *)stop_here },
-    { "??1type_info@@UAE@XZ", NULL, (void *)stop_here },
     { "_purecall", NULL, (void *)stop_here },
     { "RaiseException", "uuup", (void *)k32_RaiseException32 },
     { "RtlUnwind", "pppu", (void *)nt_RtlUnwind32 },
@@ -2443,6 +2442,7 @@ static uint32_t native_of(const char *name)
 {
     uint32_t c = crt32_native(name, 1);                /* the C runtime's variables and x87 helpers */
     if (c) return c;
+    if ((c = msvcp32_native(name, low && sehnat))) return c;   /* member functions, type_info's vtable */
     if (!strcmp(name, "__CxxFrameHandler3") || !strcmp(name, "__CxxFrameHandler") || !strcmp(name, "__CxxFrameHandler2"))
         return cxxfh_thunk();
     static const struct { const char *name; int off; } t[] = {
@@ -2551,6 +2551,7 @@ static const char *sig_of(const char *name)
     if (c) return c;
     if ((c = gio32_sig(name, NULL))) return c;           /* game sound and input (gameio32.c) */
     if ((c = gl32_sig(name, NULL))) return c;            /* OpenGL (gl32.c) */
+    if ((c = msvcp32_sig(name, NULL))) return c;         /* the C++ runtime (msvcp32.c) */
     if (name[0] == 'v' && name[1] == 'k') {
         const char *s = vk32_sig(name);
         if (s) return s;
@@ -2562,7 +2563,7 @@ static const char *sig_of(const char *name)
 static int done_here(const char *name)
 {
     if (crt32_native(name, 0)) return 1;
-    if (gio32_sig(name, NULL) || gl32_sig(name, NULL)) return 1;
+    if (gio32_sig(name, NULL) || gl32_sig(name, NULL) || msvcp32_sig(name, NULL)) return 1;
     if (crt32_sig(name)) return crt32_fn(NULL, name) != NULL;
     int i = sig_at(name);
     return (i >= 0 && sigs[i].fn) || native_of(name) || !strcmp(name, "_initterm") || !strcmp(name, "_EH_prolog") ||
@@ -2579,6 +2580,7 @@ static void *fn_of(const char *dll, const char *name)
     void *g;
     if (gio32_sig(name, &g) && g) return g;     /* else winrun's 64-bit one, as for sigs */
     if (gl32_sig(name, &g) && g) return g;
+    if (msvcp32_sig(name, &g) && g) return g;
     if (crt32_sig(name)) return crt32_fn(dll, name);
     int i = sig_at(name);
     if (i >= 0 && sigs[i].fn) return sigs[i].fn;
@@ -2638,6 +2640,7 @@ static uint16_t fcw_none = 0x27f;    /* (outside any call: Windows' default, 53-
 uint16_t *pe32_fcw(void) { return cur_fcw ? cur_fcw : &fcw_none; }
 static uint32_t lazy_import(struct import32 *im);
 static int beside(const char *dll);
+static int own_cpp(const char *dll);
 
 /* The callbacks (call32) going on in this thread, innermost last.  A
  * 32-bit exception handler may never return to its callback: it goes on
@@ -3808,6 +3811,13 @@ static uint32_t W crt_CxxThrowException32(uint64_t obj, uint64_t ti)
     return 0;
 }
 
+/* for msvcp32.c (pe32.h): its own exceptions, thrown as from the program's call */
+_Noreturn void pe32_cxx_throw(uint32_t obj, uint32_t ti)
+{
+    crt_CxxThrowException32(obj, ti);
+    cxx_terminate32("C++ 예외를 던지지 못했습니다");
+}
+
 /* run the unwind actions from the function's state out to `target` */
 static void cxx_unwind_to(uint32_t frame, const struct funcinfo32 *fi, int32_t target)
 {
@@ -4204,6 +4214,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     const struct pe_dirent *dimp = o->number_of_rva_and_sizes > 1 ? &o->dir[1] : &nodir;
     image32 = (uint32_t)(uintptr_t)img;
     exe_path = path;
+    w64_brings_dll = beside;                          /* its own msvcp*.dll, if it brings one (own_cpp) */
     w64_low_dibs = 1;                                   /* the program sees DIB sections' pixels */
     if (o->number_of_rva_and_sizes > 2 && in_image(size, o->dir[2].rva, o->dir[2].size)) {
         res_rva = o->dir[2].rva;
@@ -4248,12 +4259,13 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
                         v = 0;                          /* bound by its name from here on */
                     }
                 }
-                uint32_t nat = (v & 0x80000000u) ? 0 : native_of(name);
+                int theirs = own_cpp(dll);                /* the program's own C++ library, not winrun's */
+                uint32_t nat = (v & 0x80000000u) || theirs ? 0 : native_of(name);
                 if (nat) {
                     *(uint32_t *)(img + im->first_thunk + 4 * k) = nat;
                     continue;
                 }
-                imports[nimports] = (struct import32){ dll, name, (v & 0x80000000u) ? NULL : fn_of(dll, name),
+                imports[nimports] = (struct import32){ dll, name, (v & 0x80000000u) || theirs ? NULL : fn_of(dll, name),
                                                        sig_of(name), is_cdecl(dll, name) || (sig_of(name) && sig_of(name)[0] == 'V') };
                 if (!imports[nimports].fn && !(v & 0x80000000u) && beside(dll)) imports[nimports].sig = "L";
                 *(uint32_t *)(img + im->first_thunk + 4 * k) = (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * nimports);
@@ -6893,6 +6905,15 @@ static int beside(const char *dll)
     int ok = f && !access(f, R_OK);
     free(f);
     return ok;
+}
+
+/* The C++ library (msvcp32.c) stands in only for a copy the program does
+ * not bring (w64_known_dll asks too, for LoadLibrary) */
+static int own_cpp(const char *dll)
+{
+    char b[64];
+    w64_dll_base(dll, b, sizeof b);
+    return !strncmp(b, "msvcp", 5) && beside(b);
 }
 
 /* The program's import from one of its own DLLs, bound at its first call

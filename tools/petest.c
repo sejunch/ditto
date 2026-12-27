@@ -378,6 +378,16 @@ static bool build_pe32(const char *tmp, const char *root)
          sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fexceptions -fcxx-exceptions "
                "-c '%s/t32cxx.cpp' -o '%s/t32cxx.o'", d32, b32) &&
          sh_ok("%s '/out:%s/t32cxx.exe' '%s/t32cxx.o' '%s/k32.lib' '%s/cxx.lib'", link, root, b32, b32, b32) &&
+         /* the C++ runtime: msvcp140, vcruntime140's RTTI, type_info from msvcrt */
+         sh_ok("llvm-dlltool -m i386 -d '%s/mpcp.def' -l '%s/mpcp.lib'", d32, b32) &&
+         sh_ok("llvm-dlltool -m i386 -d '%s/mpvcr.def' -l '%s/mpvcr.lib'", d32, b32) &&
+         sh_ok("llvm-dlltool -m i386 -d '%s/mpcrt.def' -l '%s/mpcrt.lib'", d32, b32) &&
+         sh_ok("llvm-dlltool -m i386 -d '%s/glnt.def' -l '%s/glnt.lib'", d32, b32) &&
+         sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fexceptions -fcxx-exceptions "
+               "-c '%s/t32msvcp.cpp' -o '%s/t32msvcp.o'", d32, b32) &&
+         sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32msvcp.exe' "
+               "'%s/t32msvcp.o' '%s/k32.lib' '%s/mpcp.lib' '%s/mpvcr.lib' '%s/mpcrt.lib' '%s/glnt.lib'", root, b32, b32,
+               b32, b32, b32, b32) &&
          sh_ok("clang --target=i686-pc-windows-msvc -O1 -c '%s/t32tp.c' -o '%s/t32tp.o'", d32, b32) &&
          sh_ok("%s '/out:%s/t32tp.exe' '%s/t32tp.o' '%s/k32.lib'", link, root, b32, b32);
     /* the UCRT: through the api-ms-win-crt-* DLLs and vcruntime140, a def file each */
@@ -505,6 +515,9 @@ static void check_pe32(void)
          "32-bit C++ exceptions: catch by type and by base, copies, destructors while unwinding, rethrow"},
         {"WINRUN_PE32_MOVE=1 winrun /mnt/t32cxx.exe", "t32cxx: 12 passed, 0 failed",
          "32-bit C++ exceptions in a program loaded away from its base"},
+        {"winrun /mnt/t32msvcp.exe", "t32msvcp: 30 passed, 0 failed",
+         "32-bit C++ runtime: msvcp140's mutexes, condition variables, clocks, _Lockit and throwers; typeid, "
+         "dynamic_cast, type_info"},
         {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",
          "32-bit callbacks: APCs between threads, timer and ReadFileEx routines, thread pool work, timers, waits"},
         {"cd /tmp && winrun /mnt/t32clib.exe; cd /", "t32clib: 35 passed, 0 failed",

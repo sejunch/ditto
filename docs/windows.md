@@ -523,6 +523,42 @@ Visual C++ ABI의 C++ 예외를 Ditto가 직접 처리합니다(`cxx.c`).
 winrun: 처리되지 않은 C++ 예외 (class std::runtime_error: "디스크가 꽉 찼어요") 위치 cxxcheck.exe+0x1a2b
 ```
 
+## C++ 표준 라이브러리 DLL (msvcp100~msvcp140)
+
+Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그램 안에 들어가고,
+프로그램이 msvcp에서 가져오는 것은 그 밑의 기계 장치입니다. winrun은 그 부분을 직접
+짰습니다(`msvcp.c`, 32비트는 `msvcp32.c`).
+
+- **`std::mutex`·`condition_variable`·`thread`의 바탕**: `_Mtx_*`(재귀 잠금, 시간 제한),
+  `_Cnd_*`(시간 제한 대기), `_Thrd_join`·`_Thrd_detach`·`_Thrd_id`·`_Thrd_sleep`·`_Thrd_yield`·
+  `_Thrd_hardware_concurrency`. 뮤텍스와 조건 변수는 프로그램의 메모리에 있고(최근
+  헤더는 그 안을 프로그램이 직접 0으로 채움), 모든 칸이 0에서 시작하는 futex 꼴입니다.
+- **시계**: `_Query_perf_counter`, `_Query_perf_frequency`, `_Xtime_get_ticks`,
+  `xtime_get`, `_Xtime_diff_to_millis2`.
+- **`std::_Lockit`**: 라이브러리가 쓰는 종류별 잠금(32비트에서는 `__thiscall`).
+- **예외를 던지는 함수**: `_Xlength_error`, `_Xout_of_range`, `_Xinvalid_argument`,
+  `_Xruntime_error`, `_Xoverflow_error`, `_Xbad_alloc`, `_Xbad_function_call`,
+  `_Throw_C_error`·`_Throw_Cpp_error`(`std::system_error`), Visual C++ 2005·2008의
+  `std::_String_base::_Xlen`·`_Xran`. 던진 객체는 Visual C++가 붙이는 형식 이름
+  (`.?AVlength_error@std@@`, 그 기반 `logic_error`, `exception`)으로 잡히고 `what()`이
+  말합니다. 지금은 32비트 프로그램에만 있습니다.
+- **그 밖에**: `_Syserror_map`, `_Winerror_map`, `uncaught_exception(s)`, `_Random_device`.
+
+32비트 프로그램이 쓰는 C++ 멤버 함수(`__thiscall`: 객체가 ecx로 옴)는 몇 바이트의 32비트
+코드가 ecx를 반환 주소 밑에 넣고 보통의 stdcall 입구로 넘깁니다. vcruntime140과 msvcrt의
+32비트 RTTI(`__RTDynamicCast`, `__RTtypeid`, `__RTCastToVoid`, `type_info`의 `name`·`raw_name`·
+`==`·`!=`·`before`, `__std_type_info_*`, `type_info`의 vtable)도 같은 파일에 있습니다.
+
+프로그램이 자기 폴더에 `msvcp140.dll`(또는 msvcp100~120)을 함께 가져왔으면 그것을
+씁니다. winrun의 것은 프로그램이 가져오지 않았을 때만 대신합니다(64비트와 32비트 모두).
+`make check-pe`가 `t32msvcp.cpp`(30가지: 네 스레드가 잠금 아래에서 세기, 조건 변수의 깨우기와
+시간 초과, 재귀 잠금, `_Lockit`, 예외마다 잡히는 클래스와 `what()`, 다중 상속을 건너는
+`dynamic_cast`, 실패한 참조 캐스트의 `std::bad_cast`, 널 포인터의 `typeid`)로 시험합니다.
+
+아직 없는 것: iostream(`std::cout` 같은 객체와 `basic_ostream`의 멤버), 로캘(`std::locale`,
+`ctype`·`numpunct` 같은 facet), `std::basic_string`을 DLL에서 내보내던 Visual C++ 2003~2008
+(msvcp71·80·90)의 문자열 멤버, msvcp60, 64비트의 예외를 던지는 함수.
+
 ## 구조적 예외
 
 `__try`/`__except`, 벡터 예외 처리기, `RaiseException`, 하드웨어 예외(잘못된
@@ -780,7 +816,7 @@ printf가 정확한지, 간직하는 글자와 구조체, FILE과 옛 `getc` 매
 네 프레임 아래·SEH 프레임 안·`qsort` 비교 함수 안에서의 `longjmp`를 시험합니다.
 
 아직 없는 것: `_create_locale`과 `_l` 함수의 로캘 인자(4GiB 위의 객체), `_spawn`·`_exec`
-계열(32비트 포인터 배열), `at_quick_exit`, msvcp(C++ 표준 라이브러리), 32비트 완료 포트(겹친
+계열(32비트 포인터 배열), `at_quick_exit`, msvcp의 iostream과 로캘(위의 "C++ 표준 라이브러리 DLL"), 32비트 완료 포트(겹친
 입출력의 `OVERLAPPED`가 호출 동안만 옮겨짐), 32비트 프로그램의 겹친 소켓 입출력.
 
 ## Ditto와 이어지는 곳
@@ -858,9 +894,10 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
   기울어진 글자, 사각형이 아닌 영역,
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
   막대, 대화상자 리소스(`DialogBox`)가 없습니다.
-- **C++ 표준 라이브러리 DLL(msvcp140.dll)**: 없습니다. iostream이나 `std::string`을
-  DLL에서 가져다 쓰는 MSVC 프로그램은 시작하지 못합니다(정적으로 링크한
-  프로그램은 됩니다).
+- **C++ 표준 라이브러리 DLL(msvcp)**: 스레드·잠금·시계·예외를 던지는 함수만 있습니다(위의
+  "C++ 표준 라이브러리 DLL"). iostream, 로캘, msvcp60~90의 `std::string` 멤버를 DLL에서
+  가져다 쓰는 프로그램은 그 함수를 부를 때 멈춥니다. 자기 msvcp*.dll을 함께 가져온
+  프로그램은 그것을 씁니다.
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는
   함수가 많지 않고, `CoCreateInstance`로 만들 수 있는 개체는 셸의 ShellLink(.lnk 바로
   가기를 쓰고 읽음, `IShellLinkW`·`IShellLinkA`·`IPersistFile`)와 게임의 소리·입력

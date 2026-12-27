@@ -25,6 +25,15 @@ uint32_t pe32_stub(const char *name, const char *sig, void *fn); /* a 32-bit add
 const char *gio32_sig(const char *name, void **fn);
 uint32_t gio32_create(uint64_t clsid, uint64_t iid, uint64_t out);    /* CoCreateInstance of its classes */
 
+/* msvcp32.c: msvcp100 to msvcp140 and the RTTI of vcruntime140 and msvcrt: as gio32_sig;
+ * msvcp32_native gives what is imported as an address (member functions,
+ * type_info's vtable; make 0: only whether) */
+const char *msvcp32_sig(const char *name, void **fn);
+uint32_t msvcp32_native(const char *name, int make);
+/* pe32.c: throw a C++ exception (an object and its ThrowInfo, below 4 GiB)
+ * from inside a call the program made */
+_Noreturn void pe32_cxx_throw(uint32_t obj, uint32_t ti);
+
 /* gl32.c: opengl32 and glu32; as gio32_sig (*fn NULL: gl.c's own) */
 const char *gl32_sig(const char *name, void **fn);
 

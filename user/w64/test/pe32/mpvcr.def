@@ -1,0 +1,6 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+__CxxFrameHandler3
+__RTCastToVoid
+__RTDynamicCast
+__RTtypeid
