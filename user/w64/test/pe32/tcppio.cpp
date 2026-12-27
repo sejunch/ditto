@@ -10,7 +10,9 @@
  * streams, reads them back and checks the text; it reads a number from cin (petest
  * pipes one in).  Each check prints a line; the last line, "t32cppio: N passed, M
  * failed", is written with std::cout.  With -DMSVCP=100, 90, 80 or 71 the classes take
- * that Visual C++'s layouts and names (t32io100 ...; 71 to 90 for x86 only).
+ * that Visual C++'s layouts and names (t32io100 ...; 71 to 90 for x86 only).  With
+ * -DDLLBUF as well (71 to 90), the string and file buffers and streams are the DLL's
+ * own (t32buf90 ...), on that Visual C++'s C runtime.
  * SPDX-License-Identifier: MIT */
 #define IMP __declspec(dllimport)
 #ifndef MSVCP
@@ -23,7 +25,9 @@
 #if MSVCP <= 100
 #define STR_(v) #v
 #define STR(v) STR_(v)
-#ifdef _M_IX86
+#if defined DLLBUF
+#define NAME "t32buf" STR(MSVCP)
+#elif defined _M_IX86
 #define NAME "t32io" STR(MSVCP)
 #else
 #define NAME "t64io" STR(MSVCP)
@@ -56,6 +60,9 @@ IMP int __cdecl fflush(FILE *);
 IMP int __cdecl fclose(FILE *);
 IMP size_t __cdecl fwrite(const void *, size_t, size_t, FILE *);
 IMP int __cdecl _get_stream_buffer_pointers(FILE *, char ***, char ***, int **);
+#ifdef DLLBUF
+IMP FILE *__cdecl fopen(const char *, const char *);
+#endif
 IMP void *__cdecl malloc(size_t);
 IMP void *__cdecl realloc(void *, size_t);
 IMP void __cdecl free(void *);
@@ -114,6 +121,12 @@ template <> struct char_traits<char> {
 template <class _Ty> class allocator {};
 template <class _Elem, class _Traits, class _Alloc> class basic_string {
 public:
+#ifdef DLLBUF
+    /* from the DLL (msvcpstr.c): str() gives and takes one */
+    basic_string();
+    basic_string(const char *);
+    ~basic_string();
+#endif
     const char *c_str() const { return _Myres > 15 ? _Bx._Ptr : _Bx._Buf; }
 #if MSVCP < 100
     allocator<char> _Alval;             /* Visual C++ 2003 to 2008: the allocator first */
@@ -354,6 +367,11 @@ public:
 #endif
     int pubsync();
     locale getloc() const;
+#ifdef DLLBUF
+    streampos pubseekoff(streamoff, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out);
+    streampos pubseekpos(streampos, ios_base::openmode = ios_base::in | ios_base::out);
+    int sputbackc(char);
+#endif
     /* inline, as <streambuf> has them */
     int sputc(char c) { return 0 < _Pnavail() ? (unsigned char)(*_Pninc() = c) : overflow((unsigned char)c); }
     int sgetc() { return 0 < _Gnavail() ? (unsigned char)*gptr() : underflow(); }
@@ -493,6 +511,149 @@ public:
 };
 typedef basic_iostream<char, char_traits<char>> iostream;
 
+#ifdef DLLBUF
+/* Visual C++ 2003 to 2008's <sstream> and <fstream>: the DLL has these (members public
+ * here, for the checks) */
+template <class _Elem, class _Traits, class _Alloc> class basic_stringbuf;
+template <> class IMP basic_stringbuf<char, char_traits<char>, allocator<char>> : public streambuf {
+public:
+    explicit basic_stringbuf(ios_base::openmode = ios_base::in | ios_base::out);
+    explicit basic_stringbuf(const string &, ios_base::openmode = ios_base::in | ios_base::out);
+    ~basic_stringbuf() override;
+    string str() const;
+    void str(const string &);
+protected:
+    int overflow(int = -1) override;
+    int pbackfail(int = -1) override;
+    int underflow() override;
+    streampos seekoff(streamoff, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out) override;
+    streampos seekpos(streampos, ios_base::openmode = ios_base::in | ios_base::out) override;
+    void _Init(const char *, size_t, int);
+    int _Getstate(ios_base::openmode);
+    void _Tidy();
+public:
+    char *_Seekhigh;
+    int _Mystate;
+    allocator<char> _Al;
+};
+typedef basic_stringbuf<char, char_traits<char>, allocator<char>> stringbuf;
+
+template <class _Elem, class _Traits, class _Alloc> class basic_istringstream;
+template <> class IMP basic_istringstream<char, char_traits<char>, allocator<char>> : public istream {
+public:
+    explicit basic_istringstream(ios_base::openmode = ios_base::in);
+    explicit basic_istringstream(const string &, ios_base::openmode = ios_base::in);
+    ~basic_istringstream() override;
+    stringbuf *rdbuf() const;
+    string str() const;
+    void str(const string &);
+    stringbuf _Stringbuffer;
+};
+template <class _Elem, class _Traits, class _Alloc> class basic_ostringstream;
+template <> class IMP basic_ostringstream<char, char_traits<char>, allocator<char>> : public ostream {
+public:
+    explicit basic_ostringstream(ios_base::openmode = ios_base::out);
+    explicit basic_ostringstream(const string &, ios_base::openmode = ios_base::out);
+    ~basic_ostringstream() override;
+    stringbuf *rdbuf() const;
+    string str() const;
+    void str(const string &);
+    stringbuf _Stringbuffer;
+};
+template <class _Elem, class _Traits, class _Alloc> class basic_stringstream;
+template <> class IMP basic_stringstream<char, char_traits<char>, allocator<char>> : public iostream {
+public:
+    explicit basic_stringstream(ios_base::openmode = ios_base::in | ios_base::out);
+    explicit basic_stringstream(const string &, ios_base::openmode = ios_base::in | ios_base::out);
+    ~basic_stringstream() override;
+    stringbuf *rdbuf() const;
+    string str() const;
+    void str(const string &);
+    stringbuf _Stringbuffer;
+};
+typedef basic_istringstream<char, char_traits<char>, allocator<char>> istringstream;
+typedef basic_ostringstream<char, char_traits<char>, allocator<char>> ostringstream;
+typedef basic_stringstream<char, char_traits<char>, allocator<char>> stringstream;
+
+template <class _Elem, class _Traits> class basic_filebuf;
+template <> class IMP basic_filebuf<char, char_traits<char>> : public streambuf {
+public:
+    basic_filebuf(FILE * = 0);
+    ~basic_filebuf() override;
+    enum _Initfl { _Newfl, _Openfl, _Closefl };
+    bool is_open() const;
+    basic_filebuf *open(const char *, ios_base::openmode, int = 0x40);
+    basic_filebuf *open(const wchar_t *, ios_base::openmode, int = 0x40);
+    basic_filebuf *close();
+protected:
+    void _Lock() override;
+    void _Unlock() override;
+    int overflow(int = -1) override;
+    int pbackfail(int = -1) override;
+    int underflow() override;
+    int uflow() override;
+    streampos seekoff(streamoff, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out) override;
+    streampos seekpos(streampos, ios_base::openmode = ios_base::in | ios_base::out) override;
+    streambuf *setbuf(char *, streamsize) override;
+    int sync() override;
+    void imbue(const locale &) override;
+    void _Init(FILE *, _Initfl);
+    void _Initcvt(codecvt<char, char, _Mbstatet> *);
+    bool _Endwrite();
+public:
+    const codecvt<char, char, _Mbstatet> *_Pcvt;
+    char _Mychar;
+    bool _Wrotesome;
+    _Mbstatet _State;
+    bool _Closef;
+    FILE *_Myfile;
+};
+typedef basic_filebuf<char, char_traits<char>> filebuf;
+
+template <class _Elem, class _Traits> class basic_ifstream;
+template <> class IMP basic_ifstream<char, char_traits<char>> : public istream {
+public:
+    basic_ifstream();
+    explicit basic_ifstream(const char *, ios_base::openmode = ios_base::in, int = 0x40);
+    explicit basic_ifstream(FILE *);
+    ~basic_ifstream() override;
+    filebuf *rdbuf() const;
+    bool is_open() const;
+    void open(const char *, ios_base::openmode = ios_base::in, int = 0x40);
+    void close();
+    filebuf _Filebuffer;
+};
+template <class _Elem, class _Traits> class basic_ofstream;
+template <> class IMP basic_ofstream<char, char_traits<char>> : public ostream {
+public:
+    basic_ofstream();
+    explicit basic_ofstream(const char *, ios_base::openmode = ios_base::out, int = 0x40);
+    explicit basic_ofstream(FILE *);
+    ~basic_ofstream() override;
+    filebuf *rdbuf() const;
+    bool is_open() const;
+    void open(const char *, ios_base::openmode = ios_base::out, int = 0x40);
+    void close();
+    filebuf _Filebuffer;
+};
+template <class _Elem, class _Traits> class basic_fstream;
+template <> class IMP basic_fstream<char, char_traits<char>> : public iostream {
+public:
+    basic_fstream();
+    explicit basic_fstream(const char *, ios_base::openmode = ios_base::in | ios_base::out, int = 0x40);
+    explicit basic_fstream(FILE *);
+    ~basic_fstream() override;
+    filebuf *rdbuf() const;
+    bool is_open() const;
+    void open(const char *, ios_base::openmode = ios_base::in | ios_base::out, int = 0x40);
+    void close();
+    filebuf _Filebuffer;
+};
+typedef basic_ifstream<char, char_traits<char>> ifstream;
+typedef basic_ofstream<char, char_traits<char>> ofstream;
+typedef basic_fstream<char, char_traits<char>> fstream;
+#endif
+
 template <class _Elem, class _Traits> basic_ostream<_Elem, _Traits> &__cdecl endl(basic_ostream<_Elem, _Traits> &);
 template <> IMP ostream &__cdecl endl<char, char_traits<char>>(ostream &);
 template <class _Elem, class _Traits> basic_ostream<_Elem, _Traits> &__cdecl ends(basic_ostream<_Elem, _Traits> &);
@@ -552,6 +713,7 @@ protected:
 };
 }
 
+#ifndef DLLBUF
 /* ---- what <fstream> and <sstream> keep in the program ---- */
 
 /* basic_filebuf, on the C runtime's FILE as Visual C++'s is (its buffer pointers inside the FILE) */
@@ -745,6 +907,37 @@ public:
     stringbuf_t _Sb;
 };
 
+static const char *text(stringbuf_t &b) { return b.str(); }
+static const char *text(ostringstream_t &s) { return s.str(); }
+static const char *text(stringstream_t &s) { return s.str(); }
+static void reset(stringbuf_t &b) { b.reset(); }
+static bool noconv(ofstream_t &f) { return f._Fb.noconv(); }
+#else
+/* -DDLLBUF: the DLL's buffers and streams themselves */
+typedef std::stringbuf stringbuf_t;
+typedef std::istringstream istringstream_t;
+typedef std::ostringstream ostringstream_t;
+typedef std::stringstream stringstream_t;
+typedef std::ifstream ifstream_t;
+typedef std::ofstream ofstream_t;
+
+/* the text of the std::string str() gives, kept until four more are asked for */
+template <class T> static const char *text(T &x)
+{
+    static char b[4][256];
+    static int n;
+    char *d = b[n++ & 3];
+    std::string s = x.str();
+    const char *p = s.c_str();
+    size_t i = 0;
+    for (; p[i] && i < 255; i++) d[i] = p[i];
+    d[i] = 0;
+    return d;
+}
+static void reset(stringbuf_t &b) { b.str(std::string()); }
+static bool noconv(ofstream_t &f) { return !f._Filebuffer._Pcvt; }
+#endif
+
 /* ---- the checks ---- */
 
 static int passed, failed;
@@ -808,8 +1001,8 @@ static void formatting()
     stringbuf_t sb;
     std::streambuf *old = o.rdbuf(&sb);
     o << 42 << ' ' << -7 << ' ' << 3.5 << ' ' << true << ' ' << "text" << 'c' << std::endl;
-    check_text(sb.str(), "42 -7 3.5 1 textc\n", "cout with another buffer: int, char, double, bool, const char *, endl");
-    sb.reset();
+    check_text(text(sb), "42 -7 3.5 1 textc\n", "cout with another buffer: int, char, double, bool, const char *, endl");
+    reset(sb);
     o << std::hex << 255 << ' ';
     o.setf(ios_base::showbase | ios_base::uppercase);
     o << 255 << ' ' << std::dec;
@@ -828,9 +1021,9 @@ static void formatting()
     o << "ab" << '|';
     o.fill(' ');
     o << std::my_endl;
-    check_text(sb.str(), "ff 0XFF ***255 255*** -***12|***ab|\n", "hex, showbase, uppercase, width, fill, left, internal");
+    check_text(text(sb), "ff 0XFF ***255 255*** -***12|***ab|\n", "hex, showbase, uppercase, width, fill, left, internal");
     check(o.width() == 0, "the width goes back to 0 after each insertion");
-    sb.reset();
+    reset(sb);
     o.setf(ios_base::fixed, ios_base::floatfield);
     o.precision(2);
     o << 3.14159 << ' ';
@@ -844,18 +1037,18 @@ static void formatting()
     o << 5 << ' ' << 1.5;
     o.unsetf(ios_base::showpos);
     o << std::ends;
-    check_text(sb.str(), "3.14 1.234e+03 1e+20 0.3 0.5 2.25 +5 +1.5", "fixed, scientific, precision, float, showpos, ends");
-    sb.reset();
+    check_text(text(sb), "3.14 1.234e+03 1e+20 0.3 0.5 2.25 +5 +1.5", "fixed, scientific, precision, float, showpos, ends");
+    reset(sb);
     o << std::boolalpha << false << ' ' << true << ' ';
     o.unsetf(ios_base::boolalpha);
     o << (short)-5 << ' ' << (unsigned short)65535 << ' ' << 4000000000u << ' ' << -2147483647L - 1 << ' '
       << 18446744073709551615ull << ' ' << -9223372036854775807ll - 1 << ' ' << (const void *)0x1234;
     o.put('!').write("xyz", 2).flush();
 #ifdef _M_IX86
-    check_text(sb.str(), "false true -5 65535 4000000000 -2147483648 18446744073709551615 -9223372036854775808 00001234!xy",
+    check_text(text(sb), "false true -5 65535 4000000000 -2147483648 18446744073709551615 -9223372036854775808 00001234!xy",
                "boolalpha, short, unsigned, long, 64-bit, a pointer, put, write");
 #else
-    check_text(sb.str(),
+    check_text(text(sb),
                "false true -5 65535 4000000000 -2147483648 18446744073709551615 -9223372036854775808 0000000000001234!xy",
                "boolalpha, short, unsigned, long, 64-bit, a pointer, put, write");
 #endif
@@ -870,7 +1063,7 @@ static void strings()
 {
     ostringstream_t os;
     os << "x=" << 12 << ", y=" << 2.5;
-    check_text(os.str(), "x=12, y=2.5", "an ostringstream on its own buffer (basic_ostream's constructor, virtual base)");
+    check_text(text(os), "x=12, y=2.5", "an ostringstream on its own buffer (basic_ostream's constructor, virtual base)");
 
     istringstream_t is("  42 -17 3.25 abc\nline two\n0x1f  99999999999 7");
     int i = 0;
@@ -917,14 +1110,14 @@ static void strings()
     ss.read(buf, 4);
     buf[4] = 0;
     check(a == 7 && c == 8 && same(buf, "nine") && ss.gcount() == 4, "a stringstream (basic_iostream): written, read back");
-    check_text(ss.str(), "7 8 nine", "and its text");
+    check_text(text(ss), "7 8 nine", "and its text");
 }
 
 static void files()
 {
     {
         ofstream_t f("tcppio.txt");
-        check(f.good() && f._Fb.noconv(), "ofstream: opened by _Fiopen; codecvt<char,char,_Mbstatet> needs no conversion");
+        check(f.good() && noconv(f), "ofstream: opened by _Fiopen; codecvt<char,char,_Mbstatet> needs no conversion");
         f << "line 1\n" << 123 << ' ' << 4.5 << std::endl;
         f.write("end", 3);
         f.close();
@@ -967,7 +1160,7 @@ static void locales()
     std::obuf_it it = npu.put(std::obuf_it(&sb), std::cout, ' ', 77L);
     it = npu.put(it, std::cout, ' ', 2.5);
     npu.put(it, std::cout, ' ', false);
-    check_text(sb.str(), "772.50", "num_put<char>: do_put for long, double and bool, by its vtable");
+    check_text(text(sb), "772.50", "num_put<char>: do_put for long, double and bool, by its vtable");
     std::locale old = std::locale::global(c);
     std::string nm = old.name();
     check(old == c && same(nm.c_str(), "C"), "locale::global: the old one back, named \"C\"");
@@ -1015,8 +1208,96 @@ static void v100()
 }
 #endif
 
+#ifdef DLLBUF
+/* the DLL's own buffers and streams: their layouts, the members the checks above do
+ * not reach, and the deleting destructor through the virtual base */
+static void dllbuf()
+{
+    using std::ios_base;
+    std::istringstream is(std::string("5 6"));
+    std::ostringstream os;
+    std::stringstream ss;
+    check(sizeof(std::stringbuf) == 72 && (char *)&is._Stringbuffer - (char *)&is == 8 &&
+              (char *)&os._Stringbuffer - (char *)&os == 4 && (char *)&ss._Stringbuffer - (char *)&ss == 12 &&
+              (char *)static_cast<std::ios *>(&is) - (char *)&is == 80 &&
+              (char *)static_cast<std::ios *>(&ss) - (char *)&ss == 84,
+          "basic_stringbuf and the string streams: Visual C++ 2008's sizes, the buffer before the virtual base");
+    check(sizeof(std::filebuf) == (MSVCP == 71 ? 80 : 84) && sizeof(std::fstream) == 12 + sizeof(std::filebuf) + 52,
+          "basic_filebuf and basic_fstream: their sizes");
+    int a = 0, b = 0;
+    is >> a >> b;
+    check(a == 5 && b == 6 && is.rdbuf() == &is._Stringbuffer && is.eof(), "istringstream from a std::string, rdbuf()");
+    is.clear(0, false);
+    is.str(std::string("17"));
+    is >> a;
+    check(a == 17 && !is.fail(), "istringstream::str(string): the new text read");
+
+    std::stringbuf in(std::string("hello world"), ios_base::in);
+    streamoff at = in.pubseekoff(6, ios_base::beg, ios_base::in);
+    check(at == 6 && in.sgetc() == 'w' && in.sputc('x') == -1 && in.sputbackc('x') == -1,
+          "stringbuf(in): seekoff, sgetc, no writing, no changing putback");
+    check(in.sputbackc(' ') == ' ' && in.sgetc() == ' ', "stringbuf: putback of the character before");
+    std::stringbuf c(std::string("abc"), ios_base::in | ios_base::out | ios_base::ate);
+    c.sputc('d');
+    check_text(text(c), "abcd", "stringbuf(in|out|ate): writing at the end");
+    streamoff p = c.pubseekpos(std::streampos(1), ios_base::out);
+    c.sputc('X');
+    check(p == 1 && c.sgetc() == 'a', "stringbuf::seekpos on the write position only");
+    check_text(text(c), "aXcd", "and the write lands there");
+    for (int i = 0; i < 100; i++) c.sputc((char)('0' + i % 10));
+    std::string big = c.str();
+    check(big._Mysize == 102 && c._Seekhigh && (c._Mystate & 1), "stringbuf: grown past its first buffer");
+    c.str(std::string("new"));
+    check(c.sgetc() == 'n' && same(text(c), "new"), "stringbuf::str(string): replaced");
+
+    std::ostringstream *hp = new std::ostringstream;
+    *hp << 42 << " on the heap";
+    check_text(text(*hp), "42 on the heap", "an ostringstream made with new");
+    delete hp;                                          /* the deleting destructor, through basic_ios's vtable */
+    check(true, "and deleted through its virtual destructor");
+
+    std::filebuf fb;
+    check(!fb.is_open() && fb.open("tcppio2.txt", ios_base::out | ios_base::trunc) == &fb && fb.is_open(),
+          "filebuf::open, is_open");
+    check(fb.sputn("hello\n", 6) == 6 && fb.close() == &fb && !fb.is_open() && !fb.close(), "filebuf: written, closed");
+    fb.open("tcppio2.txt", ios_base::in);
+    int h = fb.sgetc();
+    streamoff two = fb.pubseekoff(2, ios_base::beg, ios_base::in);
+    check(h == 'h' && two == 2 && fb.sbumpc() == 'l' && fb.sputbackc('l') == 'l' && fb.sbumpc() == 'l',
+          "filebuf: underflow, seekoff, uflow, pbackfail");
+    fb.close();
+
+    {
+        std::fstream fs("tcppio3.txt", ios_base::in | ios_base::out | ios_base::trunc);
+        fs << 12 << ' ' << 34;
+        fs.flush();
+        fs.rdbuf()->pubseekoff(0, ios_base::beg, ios_base::in | ios_base::out);
+        a = b = 0;
+        fs >> a >> b;
+        check(fs.is_open() && a == 12 && b == 34 && fs.rdbuf() == &fs._Filebuffer, "fstream: written, sought, read back");
+        fs.close();
+        check(!fs.is_open() && !fs.fail(), "fstream::close");
+        fs.close();
+        check(fs.fail(), "a second close: failbit");
+    }
+    std::ifstream none("no/such/file.txt");
+    check(none.fail() && !none.is_open(), "ifstream on a missing file: failbit");
+    FILE *f = fopen("tcppio2.txt", "r");
+    {
+        std::ifstream g(f);
+        char line[16];
+        g.getline(line, sizeof line);
+        check(same(line, "hello") && g.is_open(), "ifstream on a FILE from msvcr's fopen");
+    }
+    check(fclose(f) == 0, "which it leaves open");
+}
+#endif
+
 extern "C" void start()
 {
+#ifdef DLLBUF
+    dllbuf();
+#endif
 #if LOCKED
     v100();
 #endif

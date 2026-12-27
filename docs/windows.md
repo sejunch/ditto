@@ -589,8 +589,7 @@ Visual C++ 2003·2005·2008은 `std::basic_string`을 DLL 안에서 미리 만�
 문자열, 보호 멤버, 던지는 예외를 봅니다. def 파일은 tcppio처럼 그 프로그램이 가져오는
 이름 그대로입니다.
 
-아직 없는 것: 이 DLL들이 내보내는 `basic_filebuf`·`basic_stringbuf`·문자열 스트림·파일 스트림(아래
-"msvcp71·80·90의 iostream"), 64비트 msvcp90의 iostream,
+아직 없는 것: 64비트 msvcp90의 iostream,
 `begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자),
 msvcp60의 문자열(Visual C++ 6: 버퍼 앞 1바이트의 참조 수로 나눠 쓰는 다른 배치).
 
@@ -654,8 +653,7 @@ filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호�
 `collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
 "C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
 `seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
-프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기, msvcp71·80·90이 내보내는 파일·문자열
-버퍼와 스트림(아래), msvcp60(Visual C++ 6의 옛 배치라 더 다름).
+프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기, msvcp60(Visual C++ 6의 옛 배치라 더 다름).
 
 #### msvcp100 (Visual C++ 2010)
 
@@ -699,13 +697,42 @@ msvcp80·90에는 `_Xsgetn_s`가 있습니다(msvcp71에는 없음). x86에서�
   `_Fiopen`에 보호 인자가 없고, facet의 `_Getcat`은 인자가 하나입니다(msvcp80도).
 
 `make check-pe`가 `tcppio.cpp`를 `-DMSVCP=90`·`80`·`71`로 x86에서 지어(`t32io90.exe`·`t32io80.exe`
-39가지, `t32io71.exe` 38가지) 돌립니다. C 런타임은 아직 UCRT입니다(프로그램 쪽 파일 버퍼가
-`_get_stream_buffer_pointers`를 씀).
+39가지, `t32io71.exe` 38가지) 돌립니다. 이 판들은 파일·문자열 버퍼를 프로그램 안에 둔 꼴이라 C 런타임은
+UCRT입니다(프로그램 쪽 파일 버퍼가 `_get_stream_buffer_pointers`를 씀).
 
-아직 없는 것: 이 DLL들이 내보내는 `basic_filebuf<char>`·`basic_stringbuf<char>`(`str()`은
-`msvcpstr.c`의 문자열)·`basic_istringstream`·`ostringstream`·`stringstream`·`ifstream`·`ofstream`·
-`fstream`의 생성자·소멸자·멤버·vtable·vbtable(지금 시험은 그것들을 Visual C++ 2015 이후처럼 프로그램
-안에 둠), 그래서 그 버퍼 위에서 msvcr90을 C 런타임으로 쓰는 시험, 64비트 msvcp90의 iostream.
+##### DLL이 내보내는 버퍼와 스트림
+
+Visual C++ 2003~2008의 헤더는 `basic_filebuf<char>`·`basic_stringbuf<char>`와 그 위의 스트림을 DLL에서
+가져다 씁니다. `msvcpio.c`가 그것들을 그 헤더의 배치(x86: `basic_stringbuf` 72바이트, `basic_filebuf`
+84바이트, msvcp71은 `mbstate_t`가 4바이트라 80바이트)로 짰습니다.
+
+- **`basic_stringbuf<char>`**: 생성자(열기 방식, `std::string`과 열기 방식), 소멸자, `str()`(`msvcpstr.c`의
+  문자열을 돌려주고 받음), `overflow`(절반씩, 적어도 32바이트씩 늘림), `underflow`(쓴 데까지 읽기),
+  `pbackfail`, `seekoff`·`seekpos`(읽기·쓰기 위치, `_Seekhigh`까지), `_Init`·`_Getstate`·`_Tidy`, vtable.
+  `in`이 없으면 읽지 못하고 `out`이 없으면 쓰지 못하며, `ate`는 끝에서, `app`은 늘 끝에 씁니다.
+- **`basic_filebuf<char>`**: 생성자(`FILE *`), 소멸자(연 파일이면 닫음), `open`(`char`·`wchar_t` 이름;
+  `_Fiopen`으로), `close`, `is_open`, `overflow`·`underflow`·`uflow`·`pbackfail`(`fputc`·`fgetc`·`ungetc`),
+  `seekoff`·`seekpos`(`_fseeki64`·`_ftelli64`), `setbuf`(`setvbuf`), `sync`(`fflush`), `imbue`, `_Init`·
+  `_Initcvt`·`_Endwrite`, vtable. `FILE`은 프로그램의 C 런타임의 것(32비트면 그 32비트 `FILE *`)이고,
+  버퍼 포인터는 비워 두어 모든 글자가 C 런타임의 버퍼를 지납니다. 그래서 `printf`·`fwrite`와 섞여도
+  차례가 맞고, 프로그램의 C 런타임이 msvcr71·80·90이어도 됩니다.
+- **`basic_istringstream`·`ostringstream`·`stringstream`·`ifstream`·`ofstream`·`fstream`**: 생성자(가상
+  기반 클래스를 만들지 알리는 숨은 인자까지; 문자열 스트림은 열기 방식과 문자열, 파일 스트림은
+  기본·이름(`char`·`wchar_t`)·`FILE *`), 소멸자 `??1`(가상이라 `basic_ios`의 주소를 받음)과 `??_D`,
+  `basic_ios`의 vtable에 든 지우는 소멸자(`delete`), `rdbuf`, `str`, `open`·`close`·`is_open`(실패하면
+  `failbit`), vtable과 vbtable. 버퍼는 스트림 클래스의 vbptr(와 `_Chcount`) 다음, 가상 기반 클래스는
+  그 뒤에 있습니다(x86: `istringstream`의 버퍼 8, `basic_ios` 80).
+
+`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=90 -DDLLBUF`(그리고 80, 71)로 지어(`t32buf90.exe`·
+`t32buf80.exe` 61가지, `t32buf71.exe` 60가지) 돌립니다. 위 시험의 문자열 스트림과 파일 스트림이 모두
+DLL의 것이고, C 런타임은 그 Visual C++의 msvcr90(80, 71)입니다. 크기와 배치, 문자열을 주고받는 `str()`,
+읽기 전용 버퍼, `ate`, 쓰기 위치만 옮기는 `seekpos`, 버퍼 늘리기, `new`로 만든 스트림의 `delete`,
+`filebuf`의 `open`·`close`·`seekoff`·`pbackfail`, 쓰고 되감아 읽는 `fstream`, 없는 파일의 `failbit`,
+msvcr의 `fopen`이 준 `FILE *` 위의 `ifstream`을 봅니다.
+
+아직 없는 것: 64비트 msvcp90의 iostream(이름은 표에 있으나 시험하지 않음), 변환하는 `codecvt`(있으면
+바이트를 그대로 씀)와 `_Mychar`를 쓰는 되돌리기, 옛 꼴의 `open(const char *, ios_base::open_mode)`,
+`wchar_t`의 버퍼와 스트림.
 
 ## 구조적 예외
 

@@ -5,7 +5,9 @@
  * basic_ios, basic_streambuf, basic_ostream, basic_istream and
  * basic_iostream for char, their sentries and manipulators, and the
  * locale under them (locale, _Locimp, locale::id, facet, ctype<char>,
- * numpunct<char>, codecvt<char,char,_Mbstatet>, num_put and num_get).
+ * numpunct<char>, codecvt<char,char,_Mbstatet>, num_put and num_get);
+ * and what msvcp71 to 90 export besides: basic_stringbuf<char>,
+ * basic_filebuf<char> and the string and file streams on them.
  *
  * Visual C++'s headers keep most of iostreams in the program: basic_filebuf
  * and basic_stringbuf whole, sputc and sgetc on the buffer pointers,
@@ -49,6 +51,8 @@ WINAPI struct crt_file *crt_fopen(const char *path, const char *mode);
 WINAPI struct crt_file *crt__wfopen(const WCHAR *path, const WCHAR *mode);
 WINAPI int crt_fclose(struct crt_file *f);
 WINAPI int crt__fseeki64(struct crt_file *f, int64_t off, int whence);
+WINAPI int64_t crt__ftelli64(struct crt_file *f);
+WINAPI int crt_setvbuf(struct crt_file *f, char *buf, int mode, size_t size);
 WINAPI size_t crt_fwrite(const void *p, size_t size, size_t n, struct crt_file *f);
 WINAPI size_t crt_fread(void *p, size_t size, size_t n, struct crt_file *f);
 WINAPI int crt_fputc(int c, struct crt_file *f);
@@ -399,20 +403,22 @@ static void free_locale(u64 l)
 /* a std::string by value: _Bx (16 bytes or a pointer), _Mysize, _Myres; msvcp71 to
  * 90 (msvcpstr.c) have the allocator first, padded to a pointer */
 #define STR_BX (ver && ver < 100 ? (u64)ps : 0)
-static void make_string(u64 s, const char *t)
+/* (n bytes at t, which need not end there) */
+static void make_string_n(u64 s, const void *t, size_t n)
 {
-    size_t n = strlen(t);
     memset(AT(s), 0, 16 + STR_BX);
     s += STR_BX;
-    if (n < 16) memcpy(AT(s), t, n + 1);
+    if (n < 16) memcpy(AT(s), t, n), AT(s)[n] = 0;
     else {
         u64 p = alloc(n + 1);
-        memcpy(AT(p), t, n + 1);
+        memcpy(AT(p), t, n);
+        AT(p)[n] = 0;
         putp(s, p);
     }
     putp(s + 16, n);
     putp(s + 16 + ps, n < 16 ? 15 : n);
 }
+static void make_string(u64 s, const char *t) { make_string_n(s, t, strlen(t)); }
 
 /* ---- ios_base, basic_ios ---- */
 
@@ -497,7 +503,9 @@ static void bios_init(u64 ios, u64 sb, int isstd)
 
 /* ---- the objects winrun makes ---- */
 
-enum { VT_IOS, VT_BIOS, VT_SB, VT_STDBUF, VT_OS, VT_IS, VT_IOSTREAM, VT_FACET, VT_LOCIMP, VT_CTYPE, VT_NUMPUNCT,
+enum { VT_IOS, VT_BIOS, VT_SB, VT_STDBUF, VT_OS, VT_IS, VT_IOSTREAM,
+       VT_SSB, VT_FB, VT_ISS, VT_OSS, VT_SS, VT_IFS, VT_OFS, VT_FS,        /* msvcp71 to 90's buffers and streams */
+       VT_FACET, VT_LOCIMP, VT_CTYPE, VT_NUMPUNCT,
        VT_CODECVT, VT_NUMPUT, VT_NUMGET, NVT };
 static u64 vt[NVT];                 /* each at its first slot */
 static u64 vbt_os, vbt_is, vbt_iosi, vbt_ioso;
@@ -1150,6 +1158,18 @@ static u64 W sb_pubsetbuf(u64 s, u64 p, u64 n) { return vcall(s, SV(V_SETBUF), "
 static u64 W sb_pubseekoff(u64 s, u64 ret, u64 off, u64 way, u64 mode)
 {
     vcall(s, SV(V_SEEKOFF), "pzii", ret, off, way, mode);
+    return ret;
+}
+/* fpos by value: six slots on x86, gathered for the virtual call; its address on x64 */
+static u64 W sb_pubseekpos4(u64 s, u64 ret, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 mode)
+{
+    uint32_t p[6] = { (uint32_t)a0, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, (uint32_t)a4, (uint32_t)a5 };
+    vcall(s, SV(V_SEEKPOS), "pFi", ret, (u64)(uintptr_t)p, mode);
+    return ret;
+}
+static u64 W sb_pubseekpos8(u64 s, u64 ret, u64 pos, u64 mode)
+{
+    vcall(s, SV(V_SEEKPOS), "pFi", ret, pos, mode);
     return ret;
 }
 static u64 W sb_getloc(u64 s, u64 ret)
@@ -2150,6 +2170,506 @@ static u64 fiopen(const char *name, const WCHAR *wname, int mode)
 static u64 W f_fiopen(u64 name, u64 mode, u64 prot) { (void)prot; return fiopen((const char *)AT(ptr(name)), NULL, (int)mode); }
 static u64 W f_wfiopen(u64 name, u64 mode, u64 prot) { (void)prot; return fiopen(NULL, (const WCHAR *)AT(ptr(name)), (int)mode); }
 
+/* ---- msvcp71 to 90's basic_stringbuf<char>, basic_filebuf<char> and the streams on them ---- */
+
+/* Visual C++ 2003 to 2008 export these from the DLL itself; the program's
+ * inline code sees their members as <sstream> and <fstream> lay them out.
+ * basic_stringbuf: basic_streambuf, then _Seekhigh, _Mystate (its _Strstate)
+ * and the allocator (a byte, padded) */
+#define SS_SEEKHIGH SB_SIZE
+#define SS_STATE (SB_SIZE + ps)
+#define SS_SIZE (SB_SIZE + ps + 8)
+enum { SS_ALLOCATED = 1, SS_CONSTANT = 2, SS_NOREAD = 4, SS_APPEND = 8, SS_ATEND = 16 };
+/* basic_filebuf: then _Pcvt, _Mychar, _Wrotesome, _State (msvcp71: an int),
+ * _Closef, _Myfile (the program's FILE *: a 32-bit one for a 32-bit program) */
+#define FB_PCVT SB_SIZE
+#define FB_WROTE (SB_SIZE + ps + 1)
+#define FB_STATE (SB_SIZE + ps + 4)
+#define FB_CLOSEF (FB_STATE + (ver == 71 ? 4 : 8))
+#define FB_FILE ((FB_CLOSEF + 1 + ps - 1) / ps * ps)
+#define FB_SIZE (FB_FILE + ps)
+enum { FB_NEWFL, FB_OPENFL, FB_CLOSEFL };
+
+static u64 str_data(u64 s)
+{
+    s += STR_BX;
+    return getp(s + 16 + ps) > 15 ? getp(s) : s;
+}
+static u64 str_size(u64 s) { return getp(s + STR_BX + 16); }
+static void bump_high(u64 s)                    /* _Seekhigh: the most that was written */
+{
+    if (pnext(s) && getp(s + SS_SEEKHIGH) < pnext(s)) putp(s + SS_SEEKHIGH, pnext(s));
+}
+
+static u64 W ssb_getstate(u64 s, u64 mode)
+{
+    (void)s;
+    int st = 0;
+    if (!(mode & 1)) st |= SS_NOREAD;
+    if (!(mode & 2)) st |= SS_CONSTANT;
+    if (mode & 8) st |= SS_APPEND;
+    if (mode & 4) st |= SS_ATEND;
+    return (u64)st;
+}
+static u64 W ssb_init(u64 s, u64 p, u64 n, u64 st)
+{
+    p = ptr(p), n = ptr(n);
+    putp(s + SS_SEEKHIGH, 0);
+    put32(s + SS_STATE, (int)st);
+    if (n && (st & (SS_NOREAD | SS_CONSTANT)) != (SS_NOREAD | SS_CONSTANT)) {
+        u64 b = alloc((size_t)n);
+        memcpy(AT(b), AT(p), (size_t)n);
+        putp(s + SS_SEEKHIGH, b + n);
+        if (!(st & SS_NOREAD)) sb_setg(s, b, b, b + n);
+        if (!(st & SS_CONSTANT)) {
+            sb_setp3(s, b, st & SS_ATEND ? b + n : b, b + n);
+            if (!gnext(s)) sb_setg(s, b, 0, b);
+        }
+        put32(s + SS_STATE, (int)st | SS_ALLOCATED);
+    }
+    return 0;
+}
+static u64 W ssb_tidy(u64 s)
+{
+    int st = get32(s + SS_STATE);
+    if (st & SS_ALLOCATED) release(sb_eback(s));
+    sb_setg(s, 0, 0, 0);
+    sb_setp3(s, 0, 0, 0);
+    putp(s + SS_SEEKHIGH, 0);
+    put32(s + SS_STATE, st & ~SS_ALLOCATED);
+    return 0;
+}
+static u64 W ssb_ctor(u64 s, u64 mode)
+{
+    sb_construct(s, vt[VT_SSB]);
+    ssb_init(s, 0, 0, ssb_getstate(s, mode));
+    return s;
+}
+static u64 W ssb_ctor_str(u64 s, u64 str, u64 mode)
+{
+    str = ptr(str);
+    sb_construct(s, vt[VT_SSB]);
+    ssb_init(s, str_data(str), str_size(str), ssb_getstate(s, mode));
+    return s;
+}
+static u64 W ssb_dtor(u64 s)
+{
+    ssb_tidy(s);
+    return sb_dtor(s);
+}
+static u64 W ssb_deleting_dtor(u64 s, u64 fl)
+{
+    ssb_dtor(s);
+    if (fl & 1) release(s);
+    return s;
+}
+static u64 W ssb_str(u64 s, u64 ret)
+{
+    int st = get32(s + SS_STATE);
+    if (!(st & SS_CONSTANT) && pnext(s)) {             /* what was written */
+        u64 hi = getp(s + SS_SEEKHIGH) < pnext(s) ? pnext(s) : getp(s + SS_SEEKHIGH);
+        make_string_n(ret, AT(sb_pbase(s)), (size_t)(hi - sb_pbase(s)));
+    } else if (!(st & SS_NOREAD) && gnext(s))          /* what there is to read */
+        make_string_n(ret, AT(sb_eback(s)), (size_t)(sb_egptr(s) - sb_eback(s)));
+    else make_string_n(ret, "", 0);
+    return ret;
+}
+static u64 W ssb_str_set(u64 s, u64 str)
+{
+    str = ptr(str);
+    ssb_tidy(s);
+    ssb_init(s, str_data(str), str_size(str), (u64)(uint32_t)get32(s + SS_STATE));
+    return 0;
+}
+static u64 W ssb_overflow(u64 s, u64 c)
+{
+    int st = get32(s + SS_STATE);
+    if ((st & SS_APPEND) && pnext(s) && pnext(s) < getp(s + SS_SEEKHIGH))
+        sb_setp3(s, sb_pbase(s), getp(s + SS_SEEKHIGH), sb_epptr(s));
+    if ((int)c == EOF_) return 0;
+    if (pnavail(s) > 0) {
+        *AT(pnext(s)) = (uint8_t)c;
+        padvance(s, 1);
+        return (uint8_t)c;
+    }
+    if (st & SS_CONSTANT) return (uint32_t)EOF_;
+    /* grow by half, 32 at least, as <sstream> does */
+    u64 old = sb_eback(s), oldsize = pnext(s) ? sb_epptr(s) - old : 0;
+    u64 inc = oldsize / 2 < 32 ? 32 : oldsize / 2;
+    while (inc && INT_MAX - inc < oldsize) inc /= 2;
+    if (!inc) return (uint32_t)EOF_;
+    u64 size = oldsize + inc, b = alloc((size_t)size);
+    if (oldsize) memcpy(AT(b), AT(old), (size_t)oldsize);
+    if (!oldsize) {
+        putp(s + SS_SEEKHIGH, b);
+        sb_setp(s, b, b + size);
+        if (st & SS_NOREAD) sb_setg(s, b, 0, b);
+        else sb_setg(s, b, b, b + 1);
+    } else {
+        putp(s + SS_SEEKHIGH, getp(s + SS_SEEKHIGH) - old + b);
+        sb_setp3(s, b + (sb_pbase(s) - old), b + (pnext(s) - old), b + size);
+        if (st & SS_NOREAD) sb_setg(s, b, 0, b);
+        else sb_setg(s, b, b + (gnext(s) - old), pnext(s) + 1);
+    }
+    if (st & SS_ALLOCATED) release(old);
+    put32(s + SS_STATE, st | SS_ALLOCATED);
+    *AT(pnext(s)) = (uint8_t)c;
+    padvance(s, 1);
+    return (uint8_t)c;
+}
+static u64 W ssb_pbackfail(u64 s, u64 c)
+{
+    u64 g = gnext(s);
+    if (!g || g <= sb_eback(s) ||
+        ((int)c != EOF_ && (uint8_t)c != AT(g)[-1] && (get32(s + SS_STATE) & SS_CONSTANT)))
+        return (uint32_t)EOF_;
+    gadvance(s, -1);
+    if ((int)c == EOF_) return 0;
+    *AT(gnext(s)) = (uint8_t)c;
+    return (uint8_t)c;
+}
+static u64 W ssb_underflow(u64 s)
+{
+    u64 g = gnext(s), hi = getp(s + SS_SEEKHIGH);
+    if (!g) return (uint32_t)EOF_;
+    if (g < sb_egptr(s)) return *AT(g);
+    if ((get32(s + SS_STATE) & SS_NOREAD) || !pnext(s) || (pnext(s) <= g && hi <= g)) return (uint32_t)EOF_;
+    bump_high(s);
+    sb_setg(s, sb_eback(s), g, getp(s + SS_SEEKHIGH));
+    return *AT(gnext(s));
+}
+/* the seek both seekoff and seekpos end in: off from the start, or -1 */
+static int64_t ssb_seek(u64 s, int64_t off, int which)
+{
+    int64_t high = (int64_t)(getp(s + SS_SEEKHIGH) - sb_eback(s));
+    if ((which & 1) && gnext(s)) {
+        if (off < 0 || off > high) return -1;
+        gadvance(s, (int)((int64_t)(sb_eback(s) - gnext(s)) + off));
+        if ((which & 2) && pnext(s)) sb_setp3(s, sb_pbase(s), gnext(s), sb_epptr(s));
+        return off;
+    }
+    if ((which & 2) && pnext(s)) {
+        if (off < 0 || off > high) return -1;
+        padvance(s, (int)((int64_t)(sb_eback(s) - pnext(s)) + off));
+        return off;
+    }
+    return -1;
+}
+static int64_t soff(u64 off) { return o32 ? (int64_t)(int32_t)off : (int64_t)off; }
+static u64 W ssb_seekoff(u64 s, u64 ret, u64 off, u64 way, u64 which)
+{
+    int64_t o = soff(off);
+    bump_high(s);
+    u64 base = (which & 1) && gnext(s) ? gnext(s) : pnext(s);
+    if ((int)way == 2) o += (int64_t)(getp(s + SS_SEEKHIGH) - sb_eback(s));
+    else if ((int)way == 1 && ((which & 1) && gnext(s) ? !(which & 2) : 1)) o += (int64_t)(base - sb_eback(s));
+    else if ((int)way != 0) o = -1;
+    make_pos(ret, o < 0 ? -1 : ssb_seek(s, o, (int)which));
+    return ret;
+}
+/* an fpos<_Mbstatet> by value: six slots on x86 (_Myoff, then _Fpos), its address on x64 */
+static int64_t pos_at(u64 p) { return get64(p) + get64(p + 8); }
+static int64_t pos_of(const u64 *a)
+{
+    int64_t off = o32 ? (int64_t)(int32_t)a[0] : (int64_t)((uint32_t)a[0] | a[1] << 32);
+    return off + (int64_t)((uint32_t)a[2] | a[3] << 32);
+}
+static u64 W ssb_seekpos4(u64 s, u64 ret, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 which)
+{
+    u64 a[4] = { a0, a1, a2, a3 };
+    (void)a4, (void)a5;
+    int64_t o = pos_of(a);
+    bump_high(s);
+    make_pos(ret, o < 0 ? -1 : ssb_seek(s, o, (int)which));
+    return ret;
+}
+static u64 W ssb_seekpos8(u64 s, u64 ret, u64 pos, u64 which)
+{
+    int64_t o = pos_at(ptr(pos));
+    bump_high(s);
+    make_pos(ret, o < 0 ? -1 : ssb_seek(s, o, (int)which));
+    return ret;
+}
+
+/* basic_filebuf<char>, unbuffered on the FILE's own buffer: its pointers stay
+ * empty, so every character goes through overflow and uflow to the C runtime */
+static struct crt_file *fb_file(u64 s)
+{
+    u64 f = getp(s + FB_FILE);
+    if (!f) return NULL;
+    return ps == 4 ? crt32_file64((uint32_t)f) : (struct crt_file *)(uintptr_t)f;
+}
+static u64 W fb_init(u64 s, u64 file, u64 which)
+{
+    *AT(s + FB_CLOSEF) = (int)which == FB_OPENFL;
+    *AT(s + FB_WROTE) = 0;
+    sb_init(s);
+    putp(s + FB_FILE, ptr(file));
+    memset(AT(s + FB_STATE), 0, ver == 71 ? 4 : 8);
+    putp(s + FB_PCVT, 0);
+    return 0;
+}
+static u64 W fb_initcvt(u64 s, u64 cv)
+{
+    cv = ptr(cv);
+    int noconv = !cv || cv == facets[ID_CODECVT] || (uint8_t)vcall(cv, FV(3), "");
+    putp(s + FB_PCVT, noconv ? 0 : cv);         /* a codecvt that converts: bytes go as they are */
+    sb_init(s);
+    return 0;
+}
+static u64 W fb_ctor(u64 s, u64 file)
+{
+    sb_construct(s, vt[VT_FB]);
+    fb_init(s, file, FB_NEWFL);
+    return s;
+}
+static u64 W fb_close(u64 s)
+{
+    u64 ans = s;
+    struct crt_file *f = fb_file(s);
+    if (!f || crt_fclose(f)) ans = 0;
+    fb_init(s, 0, FB_CLOSEFL);
+    return ans;
+}
+static u64 W fb_dtor(u64 s)
+{
+    if (*AT(s + FB_CLOSEF)) fb_close(s);
+    return sb_dtor(s);
+}
+static u64 W fb_deleting_dtor(u64 s, u64 fl)
+{
+    fb_dtor(s);
+    if (fl & 1) release(s);
+    return s;
+}
+static u64 fb_open_(u64 s, const char *name, const WCHAR *wname, int mode)
+{
+    if (getp(s + FB_FILE)) return 0;
+    u64 f = fiopen(name, wname, mode);
+    if (!f) return 0;
+    fb_init(s, f, FB_OPENFL);
+    fb_initcvt(s, getfacet(loc_imp(getp(s + SB_PLOC)), ID_CODECVT));
+    return s;
+}
+static u64 W fb_open(u64 s, u64 name, u64 mode, u64 prot) { (void)prot; return fb_open_(s, (const char *)AT(ptr(name)), NULL, (int)mode); }
+static u64 W fb_wopen(u64 s, u64 name, u64 mode, u64 prot) { (void)prot; return fb_open_(s, NULL, (const WCHAR *)AT(ptr(name)), (int)mode); }
+static u64 W fb_is_open(u64 s) { return getp(s + FB_FILE) != 0; }
+static u64 W fb_endwrite(u64 s) { (void)s; return 1; }
+static u64 W fb_overflow(u64 s, u64 c)
+{
+    if ((int)c == EOF_) return 0;
+    if (pnavail(s) > 0) {
+        *AT(pnext(s)) = (uint8_t)c;
+        padvance(s, 1);
+        return (uint8_t)c;
+    }
+    struct crt_file *f = fb_file(s);
+    if (!f) return (uint32_t)EOF_;
+    *AT(s + FB_WROTE) = 1;
+    return crt_fputc((uint8_t)c, f) == EOF_ ? (uint32_t)EOF_ : (uint8_t)c;
+}
+static u64 W fb_pbackfail(u64 s, u64 c)
+{
+    u64 g = gnext(s);
+    if (g && sb_eback(s) < g && ((int)c == EOF_ || AT(g)[-1] == (uint8_t)c)) {
+        gadvance(s, -1);
+        return (int)c == EOF_ ? 0 : (uint8_t)c;
+    }
+    struct crt_file *f = fb_file(s);
+    if (!f || (int)c == EOF_) return (uint32_t)EOF_;
+    return crt_ungetc((uint8_t)c, f) == EOF_ ? (uint32_t)EOF_ : (uint8_t)c;
+}
+static u64 W fb_uflow(u64 s)
+{
+    if (gnavail(s) > 0) {
+        int c = *AT(gnext(s));
+        gadvance(s, 1);
+        return (uint32_t)c;
+    }
+    struct crt_file *f = fb_file(s);
+    return f ? (uint32_t)crt_fgetc(f) : (uint32_t)EOF_;
+}
+static u64 W fb_underflow(u64 s)
+{
+    if (gnavail(s) > 0) return *AT(gnext(s));
+    int c = (int)vcall(s, V_UFLOW, "");
+    if (c != EOF_) vcall(s, V_PBACKFAIL, "i", (u64)(uint32_t)c);
+    return (uint32_t)c;
+}
+/* fpos from a file's position: _Myoff 0, _Fpos the position */
+static void make_fpos(u64 ret, int64_t pos)
+{
+    if (pos < 0) {
+        make_pos(ret, -1);
+        return;
+    }
+    put64(ret, 0);
+    put64(ret + 8, pos);
+    put64(ret + 16, 0);
+}
+static int64_t fb_seek(u64 s, int64_t off, int way)
+{
+    struct crt_file *f = fb_file(s);
+    if (!f || ((off || way != 1) && crt__fseeki64(f, off, way))) return -1;
+    return crt__ftelli64(f);
+}
+static u64 W fb_seekoff(u64 s, u64 ret, u64 off, u64 way, u64 which)
+{
+    (void)which;
+    make_fpos(ret, fb_seek(s, soff(off), (int)way));
+    return ret;
+}
+static u64 W fb_seekpos4(u64 s, u64 ret, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 which)
+{
+    u64 a[4] = { a0, a1, a2, a3 };
+    (void)a4, (void)a5, (void)which;
+    make_fpos(ret, fb_seek(s, pos_of(a), 0));
+    return ret;
+}
+static u64 W fb_seekpos8(u64 s, u64 ret, u64 pos, u64 which)
+{
+    (void)which;
+    make_fpos(ret, fb_seek(s, pos_at(ptr(pos)), 0));
+    return ret;
+}
+static u64 W fb_setbuf(u64 s, u64 p, u64 n)
+{
+    struct crt_file *f = fb_file(s);
+    p = ptr(p);
+    if (!f || crt_setvbuf(f, p ? (char *)AT(p) : NULL, p ? 0 : 4, (size_t)soff(n))) return 0;   /* _IOFBF, _IONBF */
+    fb_init(s, getp(s + FB_FILE), FB_OPENFL);
+    return s;
+}
+static u64 W fb_sync(u64 s)
+{
+    struct crt_file *f = fb_file(s);
+    return !f || !crt_fflush(f) ? 0 : (uint32_t)EOF_;
+}
+static u64 W fb_imbue(u64 s, u64 loc)
+{
+    fb_initcvt(s, getfacet(loc_imp(ptr(loc)), ID_CODECVT));
+    return 0;
+}
+
+/* The streams: istringstream, ostringstream, stringstream, ifstream, ofstream,
+ * fstream (kind k: k % 3 the stream class under it, from 3 a file).  Each is
+ * its stream class's vbptrs (and _Chcount), its buffer, then basic_ios. */
+enum { K_ISS, K_OSS, K_SS, K_IFS, K_OFS, K_FS, NKS };
+static u64 vbt_k[NKS][2];
+static u64 st_buf(int k) { return (u64)(k % 3 == 0 ? ISB : k % 3 == 1 ? OSB : IOSB); }
+static u64 st_vbase(int k)
+{
+    u64 n = (u64)(k >= K_IFS ? FB_SIZE : SS_SIZE), a = o32 ? 4 : 8;
+    return st_buf(k) + (n + a - 1) / a * a;
+}
+static int st_mode(int k) { return k % 3 == 0 ? 1 : k % 3 == 1 ? 2 : 0; }   /* in or out, always */
+/* the stream class under it, on the buffer; then the buffer is made (fn) */
+static void st_construct(u64 s, int k, u64 vb)
+{
+    if ((int)vb) {
+        putp(s, vbt_k[k][0]);
+        if (k % 3 == 2) putp(s + IOS_OS, vbt_k[k][1]);
+        ib_ctor(s + st_vbase(k));
+    }
+    u64 sb = s + st_buf(k);
+    if (k % 3 == 0) is_ctor(s, sb, 0, 0);
+    else if (k % 3 == 1) os_ctor(s, sb, 0, 0);
+    else iost_ctor(s, sb, 0);
+    putp(s + st_vbase(k), vt[VT_ISS + k]);
+}
+/* ??1, the destructor proper, is virtual (from ios_base) and so takes basic_ios's
+ * address, as the vtable's entries do; ??_D, the whole object's, takes the start */
+static void st_dtor(u64 s, int k)                  /* the buffer; the stream class has nothing */
+{
+    if (k >= K_IFS) fb_dtor(s + st_buf(k));
+    else ssb_dtor(s + st_buf(k));
+}
+static void st_vbdtor(u64 s, int k)
+{
+    st_dtor(s, k);
+    ios_dtor(s + st_vbase(k));
+}
+static u64 st_deleting_dtor(u64 ios, u64 fl, int k)  /* from basic_ios's vtable */
+{
+    u64 s = ios - st_vbase(k);
+    st_vbdtor(s, k);
+    if (fl & 1) release(s);
+    return ios;
+}
+static void st_fail(u64 s, int k) { ios_setstate(s + st_vbase(k), S_FAIL); }
+
+#define SSTREAM(k, n)                                                                                   \
+    static u64 W n##_ctor(u64 s, u64 mode, u64 vb)                                                      \
+    {                                                                                                   \
+        st_construct(s, k, vb);                                                                         \
+        ssb_ctor(s + st_buf(k), mode | (u64)st_mode(k));                                                \
+        return s;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_ctor_str(u64 s, u64 str, u64 mode, u64 vb)                                         \
+    {                                                                                                   \
+        st_construct(s, k, vb);                                                                         \
+        ssb_ctor_str(s + st_buf(k), str, mode | (u64)st_mode(k));                                       \
+        return s;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_dtor(u64 ios) { st_dtor(ios - st_vbase(k), k); return 0; }                         \
+    static u64 W n##_vbdtor(u64 s) { st_vbdtor(s, k); return 0; }                                      \
+    static u64 W n##_deleting_dtor(u64 ios, u64 fl) { return st_deleting_dtor(ios, fl, k); }           \
+    static u64 W n##_rdbuf(u64 s) { return s + st_buf(k); }                                            \
+    static u64 W n##_str(u64 s, u64 ret) { return ssb_str(s + st_buf(k), ret); }                       \
+    static u64 W n##_str_set(u64 s, u64 str) { return ssb_str_set(s + st_buf(k), str); }
+SSTREAM(K_ISS, iss)
+SSTREAM(K_OSS, oss)
+SSTREAM(K_SS, sss)
+
+#define FSTREAM(k, n)                                                                                   \
+    static u64 W n##_ctor0(u64 s, u64 vb)                                                               \
+    {                                                                                                   \
+        st_construct(s, k, vb);                                                                         \
+        fb_ctor(s + st_buf(k), 0);                                                                      \
+        return s;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_ctor_file(u64 s, u64 file, u64 vb)                                                 \
+    {                                                                                                   \
+        st_construct(s, k, vb);                                                                         \
+        fb_ctor(s + st_buf(k), file);                                                                   \
+        return s;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_open(u64 s, u64 name, u64 mode, u64 prot)                                          \
+    {                                                                                                   \
+        if (!fb_open(s + st_buf(k), name, mode | (u64)st_mode(k), prot)) st_fail(s, k);                 \
+        return 0;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_wopen(u64 s, u64 name, u64 mode, u64 prot)                                         \
+    {                                                                                                   \
+        if (!fb_wopen(s + st_buf(k), name, mode | (u64)st_mode(k), prot)) st_fail(s, k);                \
+        return 0;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_ctor_name(u64 s, u64 name, u64 mode, u64 prot, u64 vb)                             \
+    {                                                                                                   \
+        n##_ctor0(s, vb);                                                                               \
+        n##_open(s, name, mode, prot);                                                                  \
+        return s;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_ctor_wname(u64 s, u64 name, u64 mode, u64 prot, u64 vb)                            \
+    {                                                                                                   \
+        n##_ctor0(s, vb);                                                                               \
+        n##_wopen(s, name, mode, prot);                                                                 \
+        return s;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_close(u64 s)                                                                       \
+    {                                                                                                   \
+        if (!fb_close(s + st_buf(k))) st_fail(s, k);                                                    \
+        return 0;                                                                                       \
+    }                                                                                                   \
+    static u64 W n##_is_open(u64 s) { return fb_is_open(s + st_buf(k)); }                             \
+    static u64 W n##_dtor(u64 ios) { st_dtor(ios - st_vbase(k), k); return 0; }                         \
+    static u64 W n##_vbdtor(u64 s) { st_vbdtor(s, k); return 0; }                                      \
+    static u64 W n##_deleting_dtor(u64 ios, u64 fl) { return st_deleting_dtor(ios, fl, k); }           \
+    static u64 W n##_rdbuf(u64 s) { return s + st_buf(k); }
+FSTREAM(K_IFS, ifs)
+FSTREAM(K_OFS, ofs)
+FSTREAM(K_FS, fst)
+
 /* ---- the names ---- */
 
 #define CT "U?$char_traits@D@std@@"
@@ -2168,13 +2688,38 @@ static u64 W f_wfiopen(u64 name, u64 mode, u64 prot) { (void)prot; return fiopen
 #define ISBI "?AV?$istreambuf_iterator@D" CT "@2@V32@0AAVios_base@2@AAH"
 #define FREEOS "@std@@YAAAV?$basic_ostream@D" CT "@0@AAV10@"
 #define FREEIS "@std@@YAAAV?$basic_istream@D" CT "@0@AAV10@"
+#define AL "V?$allocator@D@2@"
+#define C3_(n) "?$" n "@D" CT AL "@std@@"   /* a class template of <char, char_traits<char>, allocator<char>> */
+#define SSBUF C3_("basic_stringbuf")
+#define FBUF C_("basic_filebuf")
+#define STRARG1 "ABV?$basic_string@D" CT AL "@1@"   /* const std::string & in a constructor */
+#define STRARG2 "ABV?$basic_string@D" CT AL "@2@"   /* and in a member */
+#define SSTREAM_NAMES(C, n, k)                                                                                  \
+    M("??0" C "QAE@H@Z", "pii", n##_ctor), M("??0" C "QAE@" STRARG1 "H@Z", "ppii", n##_ctor_str),             \
+    M("??1" C "UAE@XZ", "p", n##_dtor), M("??_D" C "QAEXXZ", "p", n##_vbdtor),                                 \
+    M("#" #n " deleting destructor", "pi", n##_deleting_dtor),                                                  \
+    M("?rdbuf@" C "QBEPAV?$basic_stringbuf@D" CT AL "@2@XZ", "p", n##_rdbuf),                                  \
+    M("?str@" C "QBE" STR "XZ", "pp", n##_str), M("?str@" C "QAEX" STRARG2 "@Z", "pp", n##_str_set),         \
+    D("??_7" C "6B@", D_VT_BUF + 2 + k), D("??_8" C "7B@", D_VBT_K + 2 * k)
+#define FSTREAM_NAMES(C, n, k)                                                                                  \
+    M("??0" C "QAE@XZ", "pi", n##_ctor0), M("??0" C "QAE@PBDHH@Z", "ppiii", n##_ctor_name),                    \
+    M("??0" C "QAE@PB_WHH@Z", "ppiii", n##_ctor_wname), M("??0" C "QAE@PBGHH@Z", "ppiii", n##_ctor_wname),     \
+    M("??0" C "QAE@PAU_iobuf@@@Z", "ppi", n##_ctor_file),                                                       \
+    M("??1" C "UAE@XZ", "p", n##_dtor), M("??_D" C "QAEXXZ", "p", n##_vbdtor),                                 \
+    M("#" #n " deleting destructor", "pi", n##_deleting_dtor),                                                  \
+    M("?rdbuf@" C "QBEPAV?$basic_filebuf@D" CT "@2@XZ", "p", n##_rdbuf),                                       \
+    M("?is_open@" C "QBE_NXZ", "p", n##_is_open), M("?close@" C "QAEXXZ", "p", n##_close),                     \
+    M("?open@" C "QAEXPBDHH@Z", "ppii", n##_open), M("?open@" C "QAEXPB_WHH@Z", "ppii", n##_wopen),           \
+    M("?open@" C "QAEXPBGHH@Z", "ppii", n##_wopen),                                                             \
+    D("??_7" C "6B@", D_VT_BUF + 2 + k), D("??_8" C "7B@", D_VBT_K + 2 * k)
 
 enum { K_FN, K_MEMBER, K_DATA };
 
 /* data: what each names */
 enum { D_COUT, D_CERR, D_CLOG, D_CIN, D_PCOUT, D_PCERR, D_PCLOG, D_PCIN, D_ID_CT, D_ID_NP, D_ID_CV, D_ID_NPUT,
        D_ID_NGET, D_IDCNT, D_INITCNT, D_INDEX, D_VT_IOS, D_VT_BIOS, D_VT_SB, D_VT_OS, D_VT_IS, D_VT_IOSTREAM,
-       D_VT_CT, D_VT_NP, D_VT_CV, D_VT_NPUT, D_VT_NGET, D_VBT_OS, D_VBT_IS };
+       D_VT_CT, D_VT_NP, D_VT_CV, D_VT_NPUT, D_VT_NGET, D_VBT_OS, D_VBT_IS,
+       D_VT_BUF, D_VBT_K = D_VT_BUF + 8 };     /* msvcp71 to 90: VT_SSB to VT_FS; vbt_k by kind, two each */
 
 struct entry {
     const char *name, *sig;     /* the x86 name (~: size_t); the 32-bit call's arguments */
@@ -2268,6 +2813,7 @@ static const struct entry table[] = {
     M("?stossc@" SBUF "QAEXXZ", "p", sb_stossc), M("?in_avail@" SBUF "QAE^XZ", "p", sb_in_avail),
     M("?pubsync@" SBUF "QAEHXZ", "p", sb_pubsync), M("?pubsetbuf@" SBUF "QAEPAV12@PAD^@Z", "ppz", sb_pubsetbuf),
     M("?pubseekoff@" SBUF "QAE" FPOS "!HH@Z", "ppzii", sb_pubseekoff),
+    M2("?pubseekpos@" SBUF "QAE" FPOS "V32@H@Z", "ppiiiiiii", sb_pubseekpos4, sb_pubseekpos8),
     M("?getloc@" SBUF "QBE?AVlocale@2@XZ", "pp", sb_getloc),
     M("?pubimbue@" SBUF "QAE?AVlocale@2@ABV32@@Z", "ppp", sb_pubimbue),
     M("?eback@" SBUF "IBEPADXZ", "p", sb_eback), M("?gptr@" SBUF "IBEPADXZ", "p", sb_gptr),
@@ -2458,6 +3004,47 @@ static const struct entry table[] = {
     M2("?do_get@" NGET_C "MBE" ISBI "AAN@Z", "ppppppppp", ng4_double, ng8_double),
     M2("?do_get@" NGET_C "MBE" ISBI "AAO@Z", "ppppppppp", ng4_ldouble, ng8_ldouble),
     M2("?do_get@" NGET_C "MBE" ISBI "AAPAX@Z", "ppppppppp", ng4_ptr, ng8_ptr),
+
+
+    /* msvcp71 to 90's basic_stringbuf<char> */
+    M("??0" SSBUF "QAE@H@Z", "pi", ssb_ctor), M("??0" SSBUF "QAE@" STRARG1 "H@Z", "ppi", ssb_ctor_str),
+    M("??1" SSBUF "UAE@XZ", "p", ssb_dtor), M("#basic_stringbuf deleting destructor", "pi", ssb_deleting_dtor),
+    M("?str@" SSBUF "QBE" STR "XZ", "pp", ssb_str), M("?str@" SSBUF "QAEX" STRARG2 "@Z", "pp", ssb_str_set),
+    M("?overflow@" SSBUF "MAEHH@Z", "pi", ssb_overflow), M("?pbackfail@" SSBUF "MAEHH@Z", "pi", ssb_pbackfail),
+    M("?underflow@" SSBUF "MAEHXZ", "p", ssb_underflow),
+    M("?seekoff@" SSBUF "MAE" FPOS "!HH@Z", "ppzii", ssb_seekoff),
+    M2("?seekpos@" SSBUF "MAE" FPOS "V32@H@Z", "ppiiiiiii", ssb_seekpos4, ssb_seekpos8),
+    M("?_Init@" SSBUF "IAEXPBD~H@Z", "pppi", ssb_init), M("?_Getstate@" SSBUF "IAEHH@Z", "pi", ssb_getstate),
+    M("?_Tidy@" SSBUF "IAEXXZ", "p", ssb_tidy), D("??_7" SSBUF "6B@", D_VT_BUF),
+    /* basic_istringstream, basic_ostringstream, basic_stringstream */
+    SSTREAM_NAMES(C3_("basic_istringstream"), iss, K_ISS),
+    SSTREAM_NAMES(C3_("basic_ostringstream"), oss, K_OSS),
+    SSTREAM_NAMES(C3_("basic_stringstream"), sss, K_SS),
+    D("??_8" C3_("basic_stringstream") "7B?$basic_istream@D" CT "@1@@", D_VBT_K + 2 * K_SS),
+    D("??_8" C3_("basic_stringstream") "7B?$basic_ostream@D" CT "@1@@", D_VBT_K + 2 * K_SS + 1),
+    /* basic_filebuf<char> */
+    M("??0" FBUF "QAE@PAU_iobuf@@@Z", "pp", fb_ctor), M("??1" FBUF "UAE@XZ", "p", fb_dtor),
+    M("#basic_filebuf deleting destructor", "pi", fb_deleting_dtor),
+    M("?is_open@" FBUF "QBE_NXZ", "p", fb_is_open), M("?close@" FBUF "QAEPAV12@XZ", "p", fb_close),
+    M("?open@" FBUF "QAEPAV12@PBDHH@Z", "ppii", fb_open), M("?open@" FBUF "QAEPAV12@PB_WHH@Z", "ppii", fb_wopen),
+    M("?open@" FBUF "QAEPAV12@PBGHH@Z", "ppii", fb_wopen),
+    M("?_Lock@" FBUF "MAEXXZ", "p", sb_nothing), M("?_Unlock@" FBUF "MAEXXZ", "p", sb_nothing),
+    M("?_Lock@" FBUF "UAEXXZ", "p", sb_nothing), M("?_Unlock@" FBUF "UAEXXZ", "p", sb_nothing),
+    M("?overflow@" FBUF "MAEHH@Z", "pi", fb_overflow), M("?pbackfail@" FBUF "MAEHH@Z", "pi", fb_pbackfail),
+    M("?underflow@" FBUF "MAEHXZ", "p", fb_underflow), M("?uflow@" FBUF "MAEHXZ", "p", fb_uflow),
+    M("?seekoff@" FBUF "MAE" FPOS "!HH@Z", "ppzii", fb_seekoff),
+    M2("?seekpos@" FBUF "MAE" FPOS "V32@H@Z", "ppiiiiiii", fb_seekpos4, fb_seekpos8),
+    M("?setbuf@" FBUF "MAEPAV?$basic_streambuf@D" CT "@2@PAD^@Z", "ppz", fb_setbuf),
+    M("?sync@" FBUF "MAEHXZ", "p", fb_sync), M("?imbue@" FBUF "MAEXABVlocale@2@@Z", "pp", fb_imbue),
+    M("?_Init@" FBUF "IAEXPAU_iobuf@@W4_Initfl@12@@Z", "ppi", fb_init),
+    M("?_Initcvt@" FBUF "IAEXPAV?$codecvt@DD*@2@@Z", "pp", fb_initcvt), M("?_Endwrite@" FBUF "IAE_NXZ", "p", fb_endwrite),
+    D("??_7" FBUF "6B@", D_VT_BUF + 1),
+    /* basic_ifstream, basic_ofstream, basic_fstream */
+    FSTREAM_NAMES(C_("basic_ifstream"), ifs, K_IFS),
+    FSTREAM_NAMES(C_("basic_ofstream"), ofs, K_OFS),
+    FSTREAM_NAMES(C_("basic_fstream"), fst, K_FS),
+    D("??_8" C_("basic_fstream") "7B?$basic_istream@D" CT "@1@@", D_VBT_K + 2 * K_FS),
+    D("??_8" C_("basic_fstream") "7B?$basic_ostream@D" CT "@1@@", D_VBT_K + 2 * K_FS + 1),
 
     /* _Fiopen */
     F("?_Fiopen@std@@YAPAU_iobuf@@PBDHH@Z", "pii", f_fiopen), F("?_Fiopen@std@@YAPAU_iobuf@@PB_WHH@Z", "pii", f_wfiopen),
@@ -2665,6 +3252,23 @@ static void build(void)
     vt[VT_OS] = make_vt(v_os, 1);
     vt[VT_IS] = make_vt(v_is, 1);
     vt[VT_IOSTREAM] = make_vt(v_iost, 1);
+    /* msvcp71 to 90's basic_stringbuf and basic_filebuf, and each stream's basic_ios */
+    void *v_ssb[NSBV] = { ssb_deleting_dtor, sb_nothing, sb_nothing, ssb_overflow, ssb_pbackfail, sb_zero,
+                          ssb_underflow, sb_uflow, sb_xsgetn, sb_xsputn, ssb_seekoff, ssb_seekpos4, sb_setbuf, sb_zero,
+                          sb_imbue };
+    void *v_fb[NSBV] = { fb_deleting_dtor, sb_nothing, sb_nothing, fb_overflow, fb_pbackfail, sb_zero, fb_underflow,
+                         fb_uflow, sb_xsgetn, sb_xsputn, fb_seekoff, fb_seekpos4, fb_setbuf, fb_sync, fb_imbue };
+    vt[VT_SSB] = make_sbvt(v_ssb);
+    vt[VT_FB] = make_sbvt(v_fb);
+    void *v_st[NKS] = { iss_deleting_dtor, oss_deleting_dtor, sss_deleting_dtor, ifs_deleting_dtor,
+                        ofs_deleting_dtor, fst_deleting_dtor };
+    for (int k = 0; k < NKS; k++) {
+        vt[VT_ISS + k] = make_vt(v_st + k, 1);
+        for (int j = 0; j < 1 + (k % 3 == 2); j++) {
+            vbt_k[k][j] = alloc(8);
+            put32(vbt_k[k][j] + 4, (int32_t)(st_vbase(k) - (j ? (u64)IOS_OS : 0)));
+        }
+    }
     void *v_fac[] = { fa_deleting_dtor, fa_incref, fa_decref };
     vt[VT_FACET] = make_fvt(v_fac, 3);
     vt[VT_LOCIMP] = make_fvt(v_fac, 3);
@@ -2769,6 +3373,9 @@ static u64 data_of(int d)
     case D_VT_NGET: return vt[VT_NUMGET];
     case D_VBT_OS: return vbt_os;
     case D_VBT_IS: return vbt_is;
+    default:
+        if (d >= D_VBT_K) return vbt_k[(d - D_VBT_K) / 2][(d - D_VBT_K) % 2];
+        if (d >= D_VT_BUF) return vt[VT_SSB + d - D_VT_BUF];
     }
     return 0;
 }
