@@ -442,7 +442,7 @@ $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만
 그대로입니다: `glEnd` 뒤의 현재 색·법선·텍스처 좌표, 오류의 차례, `glNewList`로 기록하는
 표시 목록, 컨텍스트마다의 상태(`glcheck`의 검사 다섯 가지가 32비트와 64비트에서 봅니다).
 프로그램의 정점 배열을 읽는 `glDrawArrays`, `glArrayElement`, `glLockArraysEXT`와 `glFlush`,
-`glFinish`는 모으지 않습니다. `WINRUN_GL32_NOBATCH=1`이면 모든 호출이 건너갑니다(비교용).
+`glFinish`는 모으지 않습니다. 배열의 크기를 pname이 정하는 호출(`glLightfv/iv`, `glMaterialfv/iv`, `glLightModel*v`, `glFog*v`, `glTexEnv*v`, `glTexParameter*v`, `glTexGenfv/dv/iv`)과 `glEdgeFlagv`도 모읍니다: 입구가 pname을 표(`gl32_pnames`)에서 찾아 gl.c가 읽는 만큼만 베끼고, 표에 없는 pname(잘못된 것, gl.c가 받지 않는 `GL_COLOR_INDEXES`)이면 그대로 건너가서 `GL_INVALID_ENUM`이 제자리에 납니다(`glcheck`: 모아 둘 때와 건널 때와 x64의 그림이 같음, 오류의 차례, 두 스레드가 저마다의 문맥과 고리로 함께 그리기). `WINRUN_GL32_NOBATCH=1`이면 모든 호출이 건너갑니다(비교용).
 
 | `glcheck32.exe bench` | 호스트 | QEMU 안의 Ditto |
 |---|---|---|

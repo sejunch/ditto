@@ -3090,6 +3090,64 @@ static void ring_flush(uint8_t *vars)
     }
 }
 
+/* The entry of the stubs of a call whose array's size its pname gives
+ * (glLightfv, glTexParameteriv, glTexGendv...: gl32_batch), at p, past
+ * build_batch's code, and the tables it looks in (gl32_pnames), after it.
+ * Entered as build_batch's code is, with ecx's top bits the table: the
+ * pname (the argument before the array, the last) is looked for in it;
+ * found, its bytes go into ecx as a fixed size's would and on into
+ * build_batch's code; not found (a wrong pname), the call crosses, so
+ * that its error comes in its place. */
+static uint8_t *batch_pname;
+
+static uint8_t *build_batch_pname(uint8_t *p)
+{
+    uint8_t *tables = (uint8_t *)(((uintptr_t)p + 96 + 3) & ~(uintptr_t)3);   /* past the code below */
+    uint32_t *where = (uint32_t *)(uintptr_t)tables, *t = where + GL32_PNAME_TABLES;
+    uint32_t *end = (uint32_t *)(uintptr_t)(low + LOW_SIZE);
+    where[0] = 0;
+    for (unsigned k = 1; k < GL32_PNAME_TABLES; k++) {
+        where[k] = (uint32_t)(uintptr_t)t;
+        t += gl32_pnames(k, t, (int)(end - t));         /* (an empty one, just its 0, past the last) */
+    }
+    batch_pname = p;
+    uint8_t *jz_miss, *je_hit, *loop;
+    static const uint8_t c1[] = {
+        0x0f, 0xb6, 0xd1,                       /* movzx edx,cl: the argument words */
+        0x8b, 0x54, 0x94, 0xfc,                 /* mov edx,[esp+edx*4-4]: the pname, before the array */
+        0x56,                                   /* push esi */
+        0x89, 0xce,                             /* mov esi,ecx */
+        0xc1, 0xee, GL32_PNAME_SHIFT,           /* shr esi,25: the table */
+        0x8b, 0x34, 0xb5,                       /* mov esi,[esi*4+where] */
+    };
+    memcpy(p, c1, sizeof c1); p += sizeof c1;
+    p = emit32(p, (uint32_t)(uintptr_t)where);
+    loop = p;
+    *p++ = 0x83; *p++ = 0x3e; *p++ = 0x00;                                 /* cmp dword [esi],0: the end? */
+    *p++ = 0x74; jz_miss = p++;                                            /* je miss */
+    *p++ = 0x3b; *p++ = 0x16;                                              /* cmp edx,[esi] */
+    *p++ = 0x74; je_hit = p++;                                             /* je hit */
+    *p++ = 0x83; *p++ = 0xc6; *p++ = 0x08;                                 /* add esi,8 */
+    *p++ = 0xeb; *p = (uint8_t)(loop - (p + 1)); p++;                      /* jmp loop */
+    *je_hit = (uint8_t)(p - je_hit - 1);
+    static const uint8_t c2[] = {
+        0x8b, 0x56, 0x04,                       /* hit: mov edx,[esi+4]: the array's bytes */
+        0xc1, 0xe2, 0x10,                       /* shl edx,16 */
+        0x81, 0xe1, 0xff, 0xff, 0x00, 0x00,     /* and ecx,0xffff: the words and the room, no table */
+        0x09, 0xd1,                             /* or ecx,edx */
+        0x5e,                                   /* pop esi */
+        0xe9,                                   /* jmp build_batch's code */
+    };
+    memcpy(p, c2, sizeof c2); p += sizeof c2;
+    p = emit32(p, (uint32_t)((low + LOW_BATCH) - (p + 4)));
+    *jz_miss = (uint8_t)(p - jz_miss - 1);
+    *p++ = 0x5e;                                                           /* miss: pop esi */
+    *p++ = 0xff; *p++ = 0x2d; p = emit32(p, (uint32_t)(uintptr_t)low + LOW_VARS + V_DISP);   /* jmp far [dispatcher] */
+    if (p > tables || (uint8_t *)t > low + LOW_SIZE)
+        w64_die("32비트 전환 코드가 너무 깁니다", "the 32-bit batching code is too long");
+    return (uint8_t *)t;
+}
+
 /* The code the batched stubs share (at LOW_BATCH), entered with eax the
  * import's number, ecx how its call is kept (gl32_batch: the argument
  * words, the bytes it takes in the ring, the array's bytes) and the
@@ -3141,17 +3199,19 @@ static void build_batch(void)
     *p++ = 0x59; *p++ = 0x5f; *p++ = 0x5e;                                 /* full: pop ecx; pop edi; pop esi */
     *jz_slow = (uint8_t)(p - jz_slow - 1);
     *p++ = 0xff; *p++ = 0x2d; p = emit32(p, (uint32_t)(uintptr_t)low + LOW_VARS + V_DISP);   /* slow: jmp far [dispatcher] */
+    p = build_batch_pname(p);
     if (p > low + LOW_SIZE) w64_die("32비트 전환 코드가 너무 깁니다", "the 32-bit batching code is too long");
 }
 
 /* import i's stub when its calls may wait: mov eax,i; mov ecx,how; jmp
- * build_batch's code */
+ * build_batch's code (or build_batch_pname's, for a pname's table) */
 static uint32_t stub_batch(int i)
 {
     uint8_t *p = low + LOW_STUB + 16 * i;
+    uint32_t how = batch[i] & ~STUB_FLOATS;
     *p++ = 0xb8; p = emit32(p, (uint32_t)i);
-    *p++ = 0xb9; p = emit32(p, batch[i] & 0xffffff);
-    *p++ = 0xe9; emit32(p, (uint32_t)((low + LOW_BATCH) - (p + 4)));
+    *p++ = 0xb9; p = emit32(p, how);
+    *p++ = 0xe9; emit32(p, (uint32_t)((how >> GL32_PNAME_SHIFT ? batch_pname : low + LOW_BATCH) - (p + 4)));
     return (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * i);
 }
 
@@ -3910,7 +3970,7 @@ uint32_t pe32_import_stub(const char *dll, const char *name)
             return stub(k);
         }
     void *fn = fn_of(dll, name);
-    if (!fn || !low || nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+    if (!fn || !low || nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_BATCH - LOW_STUB) / 16) - 1) {
         pthread_mutex_unlock(&imports_lock);
         return 0;
     }
@@ -4436,7 +4496,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
             for (uint32_t k = 0; in_image(size, t, 4) && in_image(size, im->first_thunk + 4 * k, 4); t += 4, k++) {
                 uint32_t v = *(uint32_t *)(img + t);
                 if (!v) break;
-                if (nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1 || nimports >= MAX_IMPORTS - 1) {
+                if (nimports >= (int)((LOW_BATCH - LOW_STUB) / 16) - 1 || nimports >= MAX_IMPORTS - 1) {
                     fprintf(stderr, "%s: 가져오는 함수가 너무 많습니다\n", path);
                     return 1;
                 }
@@ -5116,7 +5176,7 @@ static uint32_t W k32_GetProcAddress(uint64_t module, uint64_t name)
         set_error(127);
         return 0;
     }
-    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_BATCH - LOW_STUB) / 16) - 1) {
         pthread_mutex_unlock(&imports_lock);
         set_error(8);                       /* ERROR_NOT_ENOUGH_MEMORY */
         return 0;
@@ -7203,7 +7263,7 @@ static uint32_t dll32_load(const char *name)
                     continue;
                 }
                 pthread_mutex_lock(&imports_lock);
-                if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+                if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_BATCH - LOW_STUB) / 16) - 1) {
                     pthread_mutex_unlock(&imports_lock);
                     *slot = 0;
                     continue;
@@ -7452,7 +7512,7 @@ static uint32_t wp_to32(void *f)
             pthread_mutex_unlock(&imports_lock);
             return stub(i);
         }
-    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_BATCH - LOW_STUB) / 16) - 1) {
         pthread_mutex_unlock(&imports_lock);
         return 0;
     }
@@ -9591,7 +9651,7 @@ struct link32 {
 static uint32_t stub_for(const char *name, const char *sig, void *fn)
 {
     pthread_mutex_lock(&imports_lock);
-    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_SIZE - LOW_STUB) / 16) - 1) {
+    if (nimports >= MAX_IMPORTS - 1 || nimports >= (int)((LOW_BATCH - LOW_STUB) / 16) - 1) {
         pthread_mutex_unlock(&imports_lock);
         return 0;
     }

@@ -18,7 +18,9 @@
  * (user/w64/gl32.c), all of glcheck's checks, and its scene of 960
  * triangles on 1 and 4 threads drawn to the very same picture as the x64
  * program draws; and what an OpenGL call costs through the call layer
- * (glcheck32.exe bench, with its calls kept for later and without).
+ * (glcheck32.exe bench, with its calls kept for later and without); and
+ * a lit scene set up through the vector calls whose array's size their
+ * pname gives (glcheck32.exe vhash) drawn alike kept, crossing and x64.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -48,7 +50,7 @@ static bool gl_passed(const char *out, int *n)
     int f = -1;
     *n = 0;
     while (p && strstr(p + 1, "glcheck: ")) p = strstr(p + 1, "glcheck: ");
-    return p && sscanf(p, "glcheck: %d개 통과, %d", n, &f) == 2 && f == 0 && *n >= 155;
+    return p && sscanf(p, "glcheck: %d개 통과, %d", n, &f) == 2 && f == 0 && *n >= 158;
 }
 
 /* the scene's hash from "그림 해시 XXXXXXXX", or "" */
@@ -140,6 +142,19 @@ int main(int argc, char **argv)
         vm_check("glcheck32.exe's scene on 1 and 4 threads is the x64 glcheck.exe's picture, bit for bit",
                  *h[0] && !strcmp(h[0], h[1]) && !strcmp(h[0], h[2]), d);
         printf("    scene hash %s\n", h[0]);
+        free(d), free(h[0]), free(h[1]), free(h[2]);
+        /* the vector calls whose array's size their pname gives (glLightfv,
+         * glTexGendv...): kept for later, each crossing, and the x64 build */
+        static const char *const vruns[] = { "/mnt/glcheck32.exe vhash", "WINRUN_GL32_NOBATCH=1 /mnt/glcheck32.exe vhash",
+                                             "/mnt/glcheck.exe vhash" };
+        for (int i = 0; i < 3; i++) {
+            out = ditto_run(&vm, vruns[i], 300, &st);
+            h[i] = st == 0 ? gl_hash(out) : xstrdup("");
+            free(out);
+        }
+        d = xasprintf("%s %s %s", h[0], h[1], h[2]);
+        vm_check("glcheck32.exe's lit scene through glLightfv, glMaterialfv, glTexGendv...: the same kept, crossing and x64",
+                 *h[0] && !strcmp(h[0], h[1]) && !strcmp(h[0], h[2]), d);
         free(d), free(h[0]), free(h[1]), free(h[2]);
         /* what a call costs: the 32-bit build with its calls kept for later
          * (pe32.c's ring), with each one crossing, and the x64 build */

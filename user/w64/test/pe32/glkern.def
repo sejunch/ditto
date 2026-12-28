@@ -4,3 +4,6 @@ GetModuleHandleW@4
 MultiByteToWideChar@24
 QueryPerformanceCounter@4
 QueryPerformanceFrequency@4
+CloseHandle@4
+CreateThread@24
+WaitForSingleObject@8

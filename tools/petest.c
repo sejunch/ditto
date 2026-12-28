@@ -858,7 +858,7 @@ static void summed(const char *name, int at_least, const char *what)
 
 static void check_gl(void)
 {
-    summed("glcheck", 155, "OpenGL 1.1 to 1.5 through opengl32 and glu32, read back with glReadPixels");
+    summed("glcheck", 158, "OpenGL 1.1 to 1.5 through opengl32 and glu32, read back with glReadPixels");
     /* the triangles drawn on 1, 3 and 4 threads: the same picture, bit for bit */
     static const int threads[] = {1, 3, 4};
     char *hashes[3];

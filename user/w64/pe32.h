@@ -41,6 +41,12 @@ const char *gl32_sig(const char *name, void **fn);
  * winrun that is not one (0: no; else how its arguments are kept: pe32.c's
  * stub_batch) */
 uint32_t gl32_batch(const char *name, const char *sig);
+/* a call whose array's size its pname gives (glLightfv...): gl32_batch puts
+ * the table to find it in at this bit, and gl32_pnames writes table k (pname,
+ * bytes, ..., 0; the words written, at most max) */
+#define GL32_PNAME_SHIFT 25
+#define GL32_PNAME_TABLES 16
+int gl32_pnames(unsigned k, uint32_t *out, int max);
 
 /* crt32.c */
 const char *crt32_sig(const char *name);                        /* NULL: not one of its own */

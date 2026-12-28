@@ -2051,13 +2051,255 @@ static void batch_checks(HDC dc, HGLRC rc)
     reset();
 }
 
+/* The vector calls whose array's size their pname gives (glLightfv,
+ * glMaterialiv, glFogfv, glTexEnvfv, glTexParameteriv, glTexGendv...)
+ * and glEdgeFlagv, kept for later in the 32-bit build too: a lit, fogged
+ * scene with a generated texture, set up through them and drawn with a
+ * material and an edge flag a vertex (in glBegin/glEnd), with a glLightfv
+ * inside glBegin/glEnd as well; every array is scribbled on after its
+ * call.  Drawn in a context of its own, made for it, so that it starts
+ * from the defaults on any thread; its pixels, depths, errors and state
+ * hashed.  The test (tools/pe32test.c) compares the hash with its calls
+ * kept and with each crossing (WINRUN_GL32_NOBATCH=1), and the x64
+ * build's.  ok: the state read back is what the arrays held at the
+ * calls. */
+static unsigned fnv(unsigned h, const void *p, size_t n)
+{
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return h;
+}
+
+static int eq4d(const double *a, float x, float y, float z, float w)
+{
+    return a[0] == (double)x && a[1] == (double)y && a[2] == (double)z && a[3] == (double)w;
+}
+
+static unsigned vec_scene(int *ok)
+{
+    unsigned h = 2166136261u;
+    while (glGetError()) {}
+    reset();
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(60, (double)W / H, 1, 30);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_LIGHTING), glEnable(GL_LIGHT0), glEnable(GL_LIGHT1);
+    float a[4] = { 0.1f, 0.05f, 0.05f, 1 }, d[4] = { 0.9f, 0.8f, 0.6f, 1 }, s[4] = { 1, 1, 1, 1 };
+    float pos[4] = { 2, 3, 4, 1 }, dir[3] = { 0.25f, 0, -1 }, cut = 50, ex = 6, att = 0.05f;
+    GLint d1[4] = { 0x40000000, 0x10000000, 0x7fffffff, 0x7fffffff }, p1[4] = { -3, 0, 2, 1 }, at1 = 1;
+    glLightfv(GL_LIGHT0, GL_AMBIENT, a), glLightfv(GL_LIGHT0, GL_DIFFUSE, d), glLightfv(GL_LIGHT0, GL_SPECULAR, s);
+    glLightfv(GL_LIGHT0, GL_POSITION, pos), glLightfv(GL_LIGHT0, GL_LINEAR_ATTENUATION, &att);
+    glLightiv(GL_LIGHT1, GL_DIFFUSE, d1), glLightiv(GL_LIGHT1, GL_POSITION, p1);
+    glLightfv(GL_LIGHT1, GL_SPOT_DIRECTION, dir), glLightfv(GL_LIGHT1, GL_SPOT_CUTOFF, &cut);
+    glLightfv(GL_LIGHT1, GL_SPOT_EXPONENT, &ex), glLightiv(GL_LIGHT1, GL_CONSTANT_ATTENUATION, &at1);
+    float lm[4] = { 0.2f, 0.2f, 0.3f, 1 };
+    GLint two = 1;
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, lm), glLightModeliv(GL_LIGHT_MODEL_TWO_SIDE, &two);
+    float fc[4] = { 0.3f, 0.2f, 0.1f, 1 }, fs = 4, fe = 20;
+    GLint fm = GL_LINEAR;
+    glEnable(GL_FOG);
+    glFogfv(GL_FOG_COLOR, fc), glFogiv(GL_FOG_MODE, &fm), glFogfv(GL_FOG_START, &fs), glFogfv(GL_FOG_END, &fe);
+    unsigned char img[8 * 8 * 4];
+    for (int i = 0; i < 64; i++) {
+        unsigned char v = ((i ^ i >> 3) & 1) ? 255 : 30;
+        img[i * 4] = v, img[i * 4 + 1] = (unsigned char)(255 - v), img[i * 4 + 2] = 128, img[i * 4 + 3] = 255;
+    }
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+    GLint filt = GL_NEAREST, wrap = 0x812D;     /* CLAMP_TO_BORDER */
+    float bc[4] = { 0, 0.5f, 1, 1 }, ec[4] = { 1, 0.2f, 0.2f, 1 }, gmf = GL_OBJECT_LINEAR, sp[4] = { 0.3f, 0, 0, 0.5f };
+    GLint mode = GL_BLEND, gm = GL_OBJECT_LINEAR;
+    double tp[4] = { 0, 0.3, 0.1, 0.5 };
+    glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filt), glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &filt);
+    glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wrap), glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &wrap);
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, bc);
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, ec), glTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &mode);
+    glTexGeniv(GL_S, GL_TEXTURE_GEN_MODE, &gm), glTexGenfv(GL_T, GL_TEXTURE_GEN_MODE, &gmf);
+    glTexGenfv(GL_S, GL_OBJECT_PLANE, sp), glTexGendv(GL_T, GL_OBJECT_PLANE, tp);
+    glEnable(GL_TEXTURE_GEN_S), glEnable(GL_TEXTURE_GEN_T), glEnable(GL_TEXTURE_2D);
+    /* after the calls: what the arrays held at them counts */
+    for (int i = 0; i < 4; i++) a[i] = d[i] = s[i] = pos[i] = lm[i] = fc[i] = bc[i] = ec[i] = sp[i] = 9, tp[i] = 9;
+    for (int i = 0; i < 3; i++) dir[i] = 9;
+    d1[0] = p1[0] = 5, at1 = two = fm = filt = wrap = mode = gm = 7, cut = ex = att = fs = fe = gmf = 3;
+
+    unsigned seed = 11;
+    float last[4] = { 0, 0, 0, 0 };
+    for (int pass = 0; pass < 3; pass++) {
+        glPolygonMode(GL_FRONT_AND_BACK, pass == 2 ? GL_LINE : GL_FILL);
+        glBegin(GL_TRIANGLES);
+        for (int i = 0; i < 40; i++) {
+            float md[4] = { frand(&seed, 0, 1), frand(&seed, 0, 1), frand(&seed, 0, 1), 1 }, spec[4] = { 0.5f, 0.5f, 0.5f, 1 };
+            GLint sh = (GLint)frand(&seed, 0, 100);
+            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, md), glMaterialiv(GL_FRONT, GL_SHININESS, &sh);
+            glMaterialfv(GL_FRONT, GL_SPECULAR, spec);
+            memcpy(last, md, sizeof last);
+            md[0] = md[1] = 9, sh = 1000;
+            float cx = frand(&seed, -5, 5), cy = frand(&seed, -4, 4), cz = frand(&seed, -18, -4);
+            for (int k = 0; k < 3; k++) {
+                GLboolean ef = (GLboolean)((i + k) & 1);
+                glEdgeFlagv(&ef);
+                ef = !ef;
+                glNormal3f(frand(&seed, -1, 1), frand(&seed, -1, 1), 1);
+                glVertex3f(cx + frand(&seed, -3, 3), cy + frand(&seed, -3, 3), cz + frand(&seed, -2, 2));
+            }
+            if (pass == 1 && i == 20) glLightfv(GL_LIGHT0, GL_DIFFUSE, md);   /* inside glBegin/glEnd */
+        }
+        glEnd();
+        GLenum e = glGetError();
+        h = fnv(h, &e, sizeof e);
+    }
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    unsigned char *col = malloc(W * H * 4);       /* (not static: two threads draw it at once) */
+    GLuint *dep = malloc(W * H * sizeof *dep);
+    if (!col || !dep) {
+        free(col), free(dep);
+        *ok = 0;
+        return 0;
+    }
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, col);
+    glReadPixels(0, 0, W, H, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, dep);
+    h = fnv(h, col, W * H * 4);
+    h = fnv(h, dep, W * H * sizeof *dep);
+    float m[4], l1[4], sd[4] = { 0, 0, 0, 0 }, b[4], en[4], f[4], am[4], shin = -1;
+    double pl[4];
+    glGetMaterialfv(GL_FRONT, GL_DIFFUSE, m), glGetMaterialfv(GL_FRONT, GL_SHININESS, &shin);
+    glGetLightfv(GL_LIGHT0, GL_AMBIENT, l1), glGetLightfv(GL_LIGHT1, GL_SPOT_DIRECTION, sd);
+    glGetTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, b), glGetTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, en);
+    glGetFloatv(GL_FOG_COLOR, f), glGetFloatv(GL_LIGHT_MODEL_AMBIENT, am), glGetTexGendv(GL_T, GL_OBJECT_PLANE, pl);
+    float st[] = { m[0], m[1], m[2], m[3], shin, l1[0], l1[1], l1[2], l1[3], sd[0], sd[1], sd[2], b[0], b[1], b[2], b[3],
+                   en[0], en[1], en[2], en[3], f[0], f[1], f[2], f[3], am[0], am[1], am[2], am[3] };
+    h = fnv(h, st, sizeof st);
+    h = fnv(h, pl, sizeof pl);
+    int lit = 0;
+    for (int i = 0; i < W * H; i++) lit += (col[i * 4] | col[i * 4 + 1] | col[i * 4 + 2]) != 0;
+    *ok = eq4(m, last[0], last[1], last[2], 1) && shin >= 0 && shin <= 100 && eq4(l1, 0.1f, 0.05f, 0.05f, 1) &&
+          sd[0] == 0.25f && sd[1] == 0 && sd[2] == -1 && eq4(b, 0, 0.5f, 1, 1) && eq4(en, 1, 0.2f, 0.2f, 1) &&
+          eq4(f, 0.3f, 0.2f, 0.1f, 1) && eq4(am, 0.2f, 0.2f, 0.3f, 1) && eq4d(pl, 0, 0.3f, 0.1f, 0.5f) && lit > W * H / 4;
+    free(col), free(dep);
+    glDeleteTextures(1, &tex);
+    return h;
+}
+
+/* vec_scene in a context made for it on dc, then rc current again */
+static unsigned vec_scene_ctx(HDC dc, HGLRC rc, int *ok)
+{
+    HGLRC own = wglCreateContext(dc);
+    unsigned h = 0;
+    *ok = 0;
+    if (own && wglMakeCurrent(dc, own)) h = vec_scene(ok);
+    wglMakeCurrent(dc, rc);
+    if (own) wglDeleteContext(own);
+    return h;
+}
+
+/* a window of W x H with an OpenGL context current on this thread */
+static HGLRC gl_window(HWND *win, HDC *dc)
+{
+    RECT r = { 0, 0, W, H };
+    AdjustWindowRect(&r, 0x00CF0000, FALSE);
+    *win = CreateWindowExW(0, L"glcheck", L"glcheck", 0x00CF0000 | 0x10000000, 60, 60, r.right - r.left,
+                           r.bottom - r.top, NULL, NULL, NULL, NULL);
+    if (!*win) return NULL;
+    *dc = GetDC(*win);
+    PIXELFORMATDESCRIPTOR pfd;
+    memset(&pfd, 0, sizeof pfd);
+    pfd.nSize = sizeof pfd, pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.cColorBits = 32, pfd.cDepthBits = 24;
+    int fmt = ChoosePixelFormat(*dc, &pfd);
+    HGLRC rc = fmt > 0 && SetPixelFormat(*dc, fmt, &pfd) ? wglCreateContext(*dc) : NULL;
+    if (rc && !wglMakeCurrent(*dc, rc)) wglDeleteContext(rc), rc = NULL;
+    return rc;
+}
+
+enum { VEC_RUNS = 4 };
+static unsigned vec_hash[2][VEC_RUNS];
+static int vec_ok[2];
+
+/* the second thread: its own window and context (and its own ring) */
+static DWORD WINAPI vec_thread(void *arg)
+{
+    (void)arg;
+    HWND win;
+    HDC dc;
+    HGLRC rc = gl_window(&win, &dc);
+    vec_ok[1] = rc != NULL;
+    for (int i = 0; rc && i < VEC_RUNS; i++) {
+        int ok;
+        vec_hash[1][i] = vec_scene(&ok);
+        vec_ok[1] = vec_ok[1] && ok;
+    }
+    wglMakeCurrent(NULL, NULL);
+    if (rc) wglDeleteContext(rc);
+    if (win) ReleaseDC(win, dc), DestroyWindow(win);
+    return 0;
+}
+
+static void vec_checks(HDC dc, HGLRC rc)
+{
+    int ok;
+    unsigned h = vec_scene_ctx(dc, rc, &ok);
+    printf("    벡터 호출의 그림 해시 %08X\n", h);
+    check(ok && h, "pname이 크기를 정하는 벡터 호출 (glLightfv, glMaterialiv, glFogfv, glTexEnvfv, glTexParameteriv, "
+                   "glTexGendv...)과 glEdgeFlagv: glBegin 안팎에서, 부른 때의 배열 값으로");
+
+    /* a wrong pname: its error in its place among the calls kept */
+    reset();
+    while (glGetError()) {}
+    float v4[4] = { 1, 1, 1, 1 };
+    glEnd();                                            /* GL_INVALID_OPERATION */
+    glLightfv(GL_LIGHT0, 0x1234, v4);                   /* GL_INVALID_ENUM, after it */
+    GLenum e1 = glGetError(), e2 = glGetError();
+    glFogfv(0x1234, v4);                                /* GL_INVALID_ENUM, first */
+    glEnd();
+    glTexParameterfv(GL_TEXTURE_2D, 0x4321, v4);
+    GLenum e3 = glGetError(), e4 = glGetError();
+    glFogfv(GL_FOG_COLOR, v4);
+    glLightfv(GL_LIGHT0 + 200, GL_AMBIENT, v4);         /* a wrong light: GL_INVALID_ENUM */
+    glEnd();
+    glMaterialfv(GL_FRONT, 0x4321, v4);
+    GLenum e5 = glGetError(), e6 = glGetError();
+    float fc[4] = { 0, 0, 0, 0 };
+    glGetFloatv(GL_FOG_COLOR, fc);
+    GLfloat zero[4] = { 0, 0, 0, 0 };
+    glFogfv(GL_FOG_COLOR, zero);
+    check(e1 == GL_INVALID_OPERATION && e2 == GL_NO_ERROR && e3 == GL_INVALID_ENUM && e4 == GL_NO_ERROR &&
+              e5 == GL_INVALID_ENUM && e6 == GL_NO_ERROR && eq4(fc, 1, 1, 1, 1),
+          "벡터 호출의 잘못된 pname: glGetError의 차례가 그대로");
+
+    /* a second thread drawing at the same time, in its own context */
+    vec_ok[0] = 1;
+    HANDLE t = CreateThread(NULL, 0, vec_thread, NULL, 0, NULL);
+    HGLRC own = wglCreateContext(dc);
+    int mine = own && wglMakeCurrent(dc, own);
+    for (int i = 0; mine && i < VEC_RUNS; i++) {
+        vec_hash[0][i] = vec_scene(&ok);
+        vec_ok[0] = vec_ok[0] && ok;
+    }
+    wglMakeCurrent(dc, rc);
+    if (own) wglDeleteContext(own);
+    if (t) WaitForSingleObject(t, INFINITE), CloseHandle(t);
+    int same = t && mine && vec_ok[0] && vec_ok[1];
+    for (int k = 0; k < 2; k++)
+        for (int i = 0; i < VEC_RUNS; i++) same = same && vec_hash[k][i] == h;
+    if (!same) printf("    (해시 %08X %08X / %08X %08X)\n", vec_hash[0][0], vec_hash[0][1], vec_hash[1][0], vec_hash[1][1]);
+    check(same, "스레드 두 개가 저마다의 문맥으로 함께 그림: 해시가 같음 (스레드마다의 고리)");
+    reset();
+}
+
 /* glcheck.exe bench: what an OpenGL call costs, in nanoseconds a call.
  * The 32-bit build's calls cross pe32.c's call layer (32-bit to 64-bit
  * mode and back), the x64 build's go straight in; the difference is the
- * layer's.  Three loops: a state call outside glBegin/glEnd (glColor3f:
+ * layer's.  Four loops: a state call outside glBegin/glEnd (glColor3f:
  * the call and little else), immediate mode (glColor4f, glTexCoord2f,
  * glVertex3f a vertex, triangles off the screen, so that the vertices
- * are transformed and clipped but nothing is drawn) and glGetError. */
+ * are transformed and clipped but nothing is drawn), glGetError and
+ * glMaterialfv (an array whose size its pname gives). */
 static double now_ns(void)
 {
     static LONGLONG f;
@@ -2086,13 +2328,18 @@ static void bench(void)
     unsigned e = 0;
     for (int i = 0; i < N; i++) e |= glGetError();
     double t3 = now_ns();
+    float mv[4] = { 0.5f, 0.25f, 0.125f, 1 };
+    for (int i = 0; i < N; i++) mv[0] = (float)(i & 255) / 255, glMaterialfv(GL_FRONT, GL_DIFFUSE, mv);
+    e |= glGetError();
+    double t4 = now_ns();
     int v = N / 3 * 3;
-    printf("glcheck bench: glColor3f %.1f ns, 한 꼭짓점(색, 텍스처 좌표, 위치) %.1f ns (호출당 %.1f ns), glGetError %.1f ns%s\n",
-           (t1 - t0) / N, (t2 - t1) / v, (t2 - t1) / (3.0 * v), (t3 - t2) / N, e ? " (오류!)" : "");
+    printf("glcheck bench: glColor3f %.1f ns, 한 꼭짓점(색, 텍스처 좌표, 위치) %.1f ns (호출당 %.1f ns), glGetError %.1f ns, glMaterialfv %.1f ns%s\n",
+           (t1 - t0) / N, (t2 - t1) / v, (t2 - t1) / (3.0 * v), (t3 - t2) / N, (t4 - t3) / N, e ? " (오류!)" : "");
 }
 
 static int hash_only;                   /* glcheck.exe hash: only the scene's hash */
 static int bench_only;                  /* glcheck.exe bench: ns a call (below) */
+static int vhash_only;                  /* glcheck.exe vhash: only vec_scene's hash */
 
 static LRESULT WINAPI proc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
 
@@ -2139,6 +2386,17 @@ static int run(void)
         DestroyWindow(win);
         fflush(stdout);
         return 0;
+    }
+    if (vhash_only) {
+        int ok = 0;
+        unsigned h = vec_scene(&ok);    /* in a context still as made */
+        printf("    그림 해시 %08X\n", h);
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(rc);
+        ReleaseDC(win, dc);
+        DestroyWindow(win);
+        fflush(stdout);
+        return !ok;
     }
     if (hash_only) {
         int r = scene_hash();
@@ -2855,6 +3113,7 @@ static int run(void)
     tex_target_checks();
     fast_path_checks();
     batch_checks(dc, rc);
+    vec_checks(dc, rc);
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();
@@ -2906,5 +3165,6 @@ void start(void)
     __getmainargs(&argc, &argv, &envp, 0, &si);
     hash_only = argc > 1 && !strcmp(argv[1], "hash");
     bench_only = argc > 1 && !strcmp(argv[1], "bench");
+    vhash_only = argc > 1 && !strcmp(argv[1], "vhash");
     exit(run());
 }

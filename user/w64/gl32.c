@@ -353,7 +353,7 @@ const char *gl32_sig(const char *name, void **fn)
 /* ---- calls that may wait: pe32.c's ring ----
  *
  * A call that returns nothing, takes its arguments by value (or one
- * array of a size its name gives, last) and reads nothing of the
+ * array of a size its name or its pname gives, last) and reads nothing of the
  * program's memory later may be kept in the calling thread's ring and
  * made at the next call into winrun that is not one of these (glEnd too
  * waits: a glGetError, a swap, a glReadPixels, any other DLL's call, or
@@ -368,6 +368,7 @@ const char *gl32_sig(const char *name, void **fn)
  * glLoadMatrixd...) reads, from its name; 0 for any other */
 static int vector_bytes(const char *name)
 {
+    if (!strcmp(name, "glEdgeFlagv")) return 1;     /* one GLboolean */
     size_t n = strlen(name);
     if (n > 3 && (!strcmp(name + n - 3, "ARB") || !strcmp(name + n - 3, "EXT"))) n -= 3;
     if (n < 4) return 0;
@@ -397,6 +398,62 @@ static int vector_bytes(const char *name)
     return 0;
 }
 
+/* The vector calls whose array's size their pname gives (glLightfv,
+ * glMaterialiv, glTexGendv...): each pname gl.c knows and how many values
+ * it reads of the array for it.  A pname not listed (a wrong one, or
+ * GL_COLOR_INDEXES, which gl.c refuses) is not kept: the call crosses, so
+ * its error comes where it would.  Families in the order gl32_pnames
+ * numbers them; 0 ends a list. */
+static const uint16_t pn_material[] = { 0x1200, 4, 0x1201, 4, 0x1202, 4, 0x1600, 4, 0x1601, 1, 0x1602, 4, 0 };
+static const uint16_t pn_light[] = { 0x1200, 4, 0x1201, 4, 0x1202, 4, 0x1203, 4, 0x1204, 3, 0x1205, 1,
+                                     0x1206, 1, 0x1207, 1, 0x1208, 1, 0x1209, 1, 0 };
+static const uint16_t pn_light_model[] = { 0xB51, 1, 0xB52, 1, 0xB53, 4, 0x81F8, 1, 0 };
+static const uint16_t pn_fog[] = { 0xB61, 1, 0xB62, 1, 0xB63, 1, 0xB64, 1, 0xB65, 1, 0xB66, 4, 0x8450, 1, 0 };
+static const uint16_t pn_tex_env[] = { 0x2200, 1, 0x2201, 4, 0x8501, 1, 0x8571, 1, 0x8572, 1, 0x8573, 1, 0xD1C, 1,
+                                       0x8580, 1, 0x8581, 1, 0x8582, 1, 0x8588, 1, 0x8589, 1, 0x858A, 1,
+                                       0x8590, 1, 0x8591, 1, 0x8592, 1, 0x8598, 1, 0x8599, 1, 0x859A, 1, 0 };
+static const uint16_t pn_tex_param[] = { 0x2800, 1, 0x2801, 1, 0x2802, 1, 0x2803, 1, 0x8072, 1, 0x884B, 1,
+                                         0x884C, 1, 0x884D, 1, 0x8191, 1, 0x1004, 4, 0x813A, 1, 0x813B, 1,
+                                         0x813C, 1, 0x813D, 1, 0x8501, 1, 0x8066, 1, 0x84FE, 1, 0 };
+static const uint16_t pn_tex_gen[] = { 0x2500, 1, 0x2501, 4, 0x2502, 4, 0 };
+static const struct { const char *name; const uint16_t *pn; } pname_calls[] = {
+    { "glMaterial", pn_material }, { "glLightModel", pn_light_model }, { "glLight", pn_light }, { "glFog", pn_fog },
+    { "glTexEnv", pn_tex_env }, { "glTexParameter", pn_tex_param }, { "glTexGen", pn_tex_gen },
+};
+
+/* table k (1 to GL32_PNAME_TABLES - 1) for pe32.c's stubs: pname, bytes,
+ * ... 0, for family (k - 1) / 2 of the list above with 4-byte values (k
+ * odd) or 8-byte ones (k even), an empty one past the last; the number
+ * of words written */
+int gl32_pnames(unsigned k, uint32_t *out, int max)
+{
+    unsigned f = (k - 1) / 2;
+    static const uint16_t none[] = { 0 };
+    if (max < 1) return 0;
+    int n = 0, size = k & 1 ? 4 : 8;
+    for (const uint16_t *p = !k || f >= sizeof pname_calls / sizeof *pname_calls ? none : pname_calls[f].pn; *p && n + 3 <= max; p += 2)
+        out[n++] = p[0], out[n++] = (uint32_t)(p[1] * size);
+    out[n++] = 0;
+    return n;
+}
+
+/* the table (as gl32_pnames numbers them) of a call whose array's size its
+ * pname gives, the argument before it; 0 for any other */
+static unsigned pname_table(const char *name)
+{
+    size_t n = strlen(name);
+    if (n < 3 || name[n - 1] != 'v') return 0;
+    char t = name[n - 2];
+    if (t != 'f' && t != 'i' && t != 'd') return 0;
+    for (size_t i = 0; i < sizeof pname_calls / sizeof *pname_calls; i++) {
+        size_t k = strlen(pname_calls[i].name);
+        if (k + 2 != n || strncmp(name, pname_calls[i].name, k)) continue;
+        if (t == 'd' && pname_calls[i].pn != pn_tex_gen) return 0;
+        return (unsigned)(2 * i + (t == 'd' ? 2 : 1));
+    }
+    return 0;
+}
+
 uint32_t gl32_batch(const char *name, const char *sig)
 {
     if (name[0] != 'g' || name[1] != 'l' || !sig) return 0;
@@ -408,14 +465,19 @@ uint32_t gl32_batch(const char *name, const char *sig)
         if (!strcmp(never[i], name)) return 0;
     const struct gsig *s = gen_sig(name);
     if (!s || s->ret != 2 || strcmp(s->sig, sig)) return 0;
-    unsigned words = 0, array = 0;
+    unsigned words = 0, array = 0, table = 0;
     for (const char *c = sig; *c; c++)
         if (*c == 'd') words += 2;
         else if (*c == 'u' || *c == 'i' || *c == 'f') words++;
         else if (*c == 'p' && !c[1] && (array = (unsigned)vector_bytes(name))) words++;
-        else return 0;
+        else if (*c == 'p' && !c[1] && c > sig && c[-1] == 'u' && (table = pname_table(name))) {
+            words++;
+            array = table & 1 ? 16 : 32;        /* room for the most a pname takes: four values */
+        } else return 0;
     unsigned keep = 4 * words + ((array + 3) & ~3u);
-    return keep > 252 ? 0 : words | keep << 8 | array << 16;
+    if (keep > 252) return 0;
+    /* a pname's call: the stub finds its array's bytes in the table (none given here) */
+    return table ? words | keep << 8 | table << GL32_PNAME_SHIFT : words | keep << 8 | array << 16;
 }
 
 /* ---- wglGetProcAddress: a 32-bit stub for each name, made once ---- */
