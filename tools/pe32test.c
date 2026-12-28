@@ -17,7 +17,8 @@
  * and the x64 glcheck.exe: OpenGL through the 32-bit opengl32 and glu32
  * (user/w64/gl32.c), all of glcheck's checks, and its scene of 960
  * triangles on 1 and 4 threads drawn to the very same picture as the x64
- * program draws.
+ * program draws; and what an OpenGL call costs through the call layer
+ * (glcheck32.exe bench, with its calls kept for later and without).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -47,7 +48,7 @@ static bool gl_passed(const char *out, int *n)
     int f = -1;
     *n = 0;
     while (p && strstr(p + 1, "glcheck: ")) p = strstr(p + 1, "glcheck: ");
-    return p && sscanf(p, "glcheck: %d개 통과, %d", n, &f) == 2 && f == 0 && *n >= 150;
+    return p && sscanf(p, "glcheck: %d개 통과, %d", n, &f) == 2 && f == 0 && *n >= 155;
 }
 
 /* the scene's hash from "그림 해시 XXXXXXXX", or "" */
@@ -140,6 +141,19 @@ int main(int argc, char **argv)
                  *h[0] && !strcmp(h[0], h[1]) && !strcmp(h[0], h[2]), d);
         printf("    scene hash %s\n", h[0]);
         free(d), free(h[0]), free(h[1]), free(h[2]);
+        /* what a call costs: the 32-bit build with its calls kept for later
+         * (pe32.c's ring), with each one crossing, and the x64 build */
+        static const char *const bench[] = { "/mnt/glcheck32.exe bench", "WINRUN_GL32_NOBATCH=1 /mnt/glcheck32.exe bench",
+                                             "/mnt/glcheck.exe bench" };
+        int benched = 1;
+        for (int i = 0; i < 3; i++) {
+            out = ditto_run(&vm, bench[i], 300, &st);
+            const char *l = strstr(out, "glcheck bench: ");
+            benched = benched && st == 0 && l;
+            if (l) printf("    %s: %.*s\n", i == 0 ? "32-bit" : i == 1 ? "32-bit, each call crossing" : "x64", (int)strcspn(l, "\r\n"), l);
+            free(out);
+        }
+        vm_check("glcheck32.exe bench: immediate mode through the 32-bit call layer, timed", benched, NULL);
     }
 
     out = ditto_run(&vm, "/mnt/noexec.sh", 60, &st);

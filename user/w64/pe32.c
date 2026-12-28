@@ -2318,6 +2318,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
 #define MAX_IMPORTS 4096
 struct import32 { const char *dll, *name; void *fn; const char *sig; int cdecl; };
 static struct import32 imports[MAX_IMPORTS];
+static uint32_t batch[MAX_IMPORTS];   /* non-zero: import i's stub keeps its calls in the ring (stub_batch) */
 static int nimports;
 static pthread_mutex_t imports_lock = PTHREAD_MUTEX_INITIALIZER;   /* GetProcAddress from threads */
 static int seh_idx = -1;      /* the import KiUserExceptionDispatcher calls */
@@ -2361,11 +2362,13 @@ static void seh32_signals(void);
 #define V_EBP     124
 #define V_FRET    0x80      /* non-zero: load V_FVAL into st(0) on the way back */
 #define V_FVAL    0x88      /* (a double: what a C runtime function returns in st(0)) */
+#define V_RING    0x90      /* the thread's ring of calls kept for later (ring_flush), or 0 */
 #define V_JUMPCTX 0x800     /* a CONTEXT to go on from (seh32_jump) */
 #define G_CBLAND  48        /* (in the low page's own variables: LOW_CBLAND's far pointer) */
 #define TB_VARS 0x1000     /* in a thread's block: its TEB, then these variables */
 #define TB_SIZE 0x2000
 #define LOW_STUB 0x0300     /* 16 bytes each */
+#define LOW_BATCH 0x1f000   /* stub_batch's shared code (past the last stub) */
 static uint8_t *low;
 static uint32_t image32;      /* the program's base: GetModuleHandleA(NULL) */
 static uint32_t res_rva, res_size;   /* its resources */
@@ -2632,6 +2635,11 @@ __asm__(".text\n"
 
 WINAPI int *crt__errno(void);
 
+static void ring_new(uint8_t *vars);       /* the ring of calls kept for later (below) */
+static void ring_flush(uint8_t *vars);
+static void ring_free(uint8_t *vars);
+static void build_batch(void);
+
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars);
 static __thread uint8_t *cur_vars;   /* the calling thread's variables, for callbacks */
 static __thread uint16_t *cur_fcw;   /* the program's x87 control word, saved on the dispatcher's stack */
@@ -2678,6 +2686,8 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
     if (idx >= (uint32_t)__atomic_load_n(&nimports, __ATOMIC_ACQUIRE)) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
     struct import32 *im = &imports[idx];
+    ring_flush(vars);                                  /* the calls kept for later first, in order */
+    if (batch[idx] && !*(uint32_t *)(vars + V_RING)) ring_new(vars);   /* this thread's next ones wait */
     if (im->sig && im->sig[0] == 'L') {                /* a DLL beside the program: load it now, then into it */
         uint32_t to = lazy_import(im);
         cur_vars = outer_vars;
@@ -2853,6 +2863,9 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
 
 static uint8_t *emit32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); return p + 4; }
 static uint32_t stub(int i);
+static void batch_of(int i);
+static uint32_t stub_batch(int i);
+#define STUB_FLOATS (1u << 24)  /* (in batch) its arguments are floats alone, at most four */
 
 static int fsgsbase;     /* user code may set the FS base itself (wrfsbase) */
 static uint16_t sel32;   /* the 32-bit code selector */
@@ -2983,17 +2996,171 @@ static void build_low(uint16_t cs64, uint16_t cs32)
     };
     memcpy(p, l2, sizeof l2); p += sizeof l2;
     if (p > low + LOW_STUB) w64_die("32비트 전환 코드가 너무 깁니다", "the 32-bit dispatcher is too long");
+    build_batch();
     for (int i = 0; i < nimports; i++)
         stub(i);
 }
 
-/* import i's stub: mov eax, i; jmp far [dispatcher] */
+/* import i's stub: mov eax, i; jmp far [dispatcher] (or stub_batch's) */
 static uint32_t stub(int i)
 {
+    batch_of(i);
+    if (batch[i]) return stub_batch(i);
     uint8_t *p = low + LOW_STUB + 16 * i;
     *p++ = 0xb8; p = emit32(p, (uint32_t)i);
     *p++ = 0xff; *p++ = 0x2d; emit32(p, (uint32_t)(uintptr_t)low + LOW_VARS + V_DISP);
     return (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * i);
+}
+
+/* ---- calls kept for later: the ring ----
+ *
+ * Each crossing into winrun costs two mode switches and the call layer's
+ * work, around a hundred nanoseconds, which an OpenGL game in immediate
+ * mode pays three or four times a vertex.  So a call gl32_batch says may
+ * wait does not cross: its stub (stub_batch) is 32-bit code that copies
+ * the import's number and its arguments (and the array a vector call
+ * points to) into the thread's ring and returns.  Every call that does
+ * cross, from any DLL, first makes the calls in the ring, in their order
+ * (ring_flush), and so does the return from a callback; a full ring
+ * crosses with the call that did not fit.  A thread's ring is made at its
+ * first such call that crosses, below 4 GiB on pages of its own: three
+ * words (where the next call goes, the end, the start), then the calls,
+ * each its number and its argument words. */
+#define RING_BYTES 0x10000
+#define RING_MAP (RING_BYTES + 0x1000)  /* the three words, the calls and the slack, in whole pages */
+
+static void ring_new(uint8_t *vars)
+{
+    /* pages of its own: not beside 32-bit code (the helpers in the 32-bit
+     * heap), which writes so near would make the CPU, or QEMU, throw away
+     * what it made of that code; and 16 bytes more, which ring_flush
+     * reads of a float call */
+    uint32_t *r = (uint32_t *)map_low(0x58000000, RING_MAP);
+    if (!r) return;                                     /* the calls just cross */
+    uint32_t start = (uint32_t)(uintptr_t)(r + 3);
+    r[0] = start, r[1] = start + RING_BYTES, r[2] = start;
+    *(uint32_t *)(vars + V_RING) = (uint32_t)(uintptr_t)r;
+}
+
+static void ring_free(uint8_t *vars)
+{
+    uint32_t r = *(uint32_t *)(vars + V_RING);
+    *(uint32_t *)(vars + V_RING) = 0;
+    if (r) munmap((void *)(uintptr_t)r, RING_MAP);
+}
+
+typedef void (__attribute__((ms_abi)) *fn4f)(float, float, float, float);
+
+static void ring_flush(uint8_t *vars)
+{
+    uint32_t *r = (uint32_t *)(uintptr_t)*(uint32_t *)(vars + V_RING);
+    if (!r || r[0] == r[2]) return;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)r[2], *e = (const uint8_t *)(uintptr_t)r[0];
+    r[0] = r[2];            /* nothing the calls do runs 32-bit code: nothing is added while they are made */
+    while (p < e) {
+        uint32_t idx = *(const uint32_t *)p, b = batch[idx];
+        const struct import32 *im = &imports[idx];
+        const uint32_t *w = (const uint32_t *)(p + 4);
+        p += 4 + (b >> 8 & 0xff);
+        const char *sig = im->sig;
+        if (b & STUB_FLOATS) {                  /* floats only, at most four: glVertex3f, glColor4f... */
+            float f[4];
+            memcpy(f, w, 16);                           /* (what follows the call's words is the ring's) */
+            ((fn4f)im->fn)(f[0], f[1], f[2], f[3]);
+            continue;
+        }
+        uint64_t a[14] = { 0 };
+        int fp = 0, s = 0;
+        for (int k = 0; sig[k] && k < 14; k++) {
+            uint32_t v = w[s++];
+            switch (sig[k]) {
+            case 'i': a[k] = (uint64_t)(int64_t)(int32_t)v; break;
+            case 'f': a[k] = v; fp = 1; break;
+            case 'd': a[k] = v | (uint64_t)w[s++] << 32; fp = 1; break;
+            case 'p': a[k] = (uint64_t)(uintptr_t)(w + (b & 0xff)); break;   /* the array's copy */
+            default: a[k] = v; break;
+            }
+        }
+        uint64_t x0;
+        if (fp) pe32_callms(im->fn, a, &x0);
+        else ((fn12)im->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    }
+}
+
+/* The code the batched stubs share (at LOW_BATCH), entered with eax the
+ * import's number, ecx how its call is kept (gl32_batch: the argument
+ * words, the bytes it takes in the ring, the array's bytes) and the
+ * program's stack as at the call.  Without a ring, or with no room in it,
+ * it goes on as an ordinary stub does: into the dispatcher. */
+static void build_batch(void)
+{
+    uint8_t *p = low + LOW_BATCH, *jz_slow, *ja_full, *jecxz;
+    *p++ = 0x64; *p++ = 0x8b; *p++ = 0x15; p = emit32(p, 0x18);            /* mov edx,fs:[0x18]: the TEB */
+    *p++ = 0x8b; *p++ = 0x92; p = emit32(p, TB_VARS + V_RING);              /* mov edx,[edx+vars+ring] */
+    *p++ = 0x85; *p++ = 0xd2;                                              /* test edx,edx */
+    *p++ = 0x74; jz_slow = p++;                                            /* jz slow */
+    static const uint8_t b1[] = {
+        0x56, 0x57, 0x51,                       /* push esi; push edi; push ecx */
+        0x8b, 0x3a,                             /* mov edi,[edx]: where the call goes */
+        0x0f, 0xb6, 0xf5,                       /* movzx esi,ch: its bytes */
+        0x8d, 0x74, 0x37, 0x04,                 /* lea esi,[edi+esi+4]: where the next one would */
+        0x3b, 0x72, 0x04,                       /* cmp esi,[edx+4]: past the end? */
+    };
+    memcpy(p, b1, sizeof b1); p += sizeof b1;
+    *p++ = 0x77; ja_full = p++;                                            /* ja full */
+    static const uint8_t b2[] = {
+        0xab,                                   /* stosd: the number */
+        0x56,                                   /* push esi */
+        0x8d, 0x74, 0x24, 0x14,                 /* lea esi,[esp+20]: the arguments */
+        0x0f, 0xb6, 0xc9,                       /* movzx ecx,cl */
+        0xf3, 0xa5,                             /* rep movsd: their words */
+        0x8b, 0x4c, 0x24, 0x04,                 /* mov ecx,[esp+4] */
+        0xc1, 0xe9, 0x10,                       /* shr ecx,16: the array's bytes */
+    };
+    memcpy(p, b2, sizeof b2); p += sizeof b2;
+    *p++ = 0xe3; jecxz = p++;                                              /* jecxz kept */
+    static const uint8_t b3[] = {
+        0x8b, 0x76, 0xfc,                       /* mov esi,[esi-4]: the last argument, the array */
+        0xf3, 0xa4,                             /* rep movsb */
+    };
+    memcpy(p, b3, sizeof b3); p += sizeof b3;
+    *jecxz = (uint8_t)(p - jecxz - 1);
+    static const uint8_t b4[] = {
+        0x58, 0x89, 0x02,                       /* kept: pop eax; mov [edx],eax */
+        0x59, 0x5f, 0x5e,                       /* pop ecx; pop edi; pop esi */
+        0x0f, 0xb6, 0xc9,                       /* movzx ecx,cl */
+        0x5a,                                   /* pop edx: the return address */
+        0x8d, 0x24, 0x8c,                       /* lea esp,[esp+ecx*4]: past the arguments (stdcall) */
+        0xff, 0xe2,                             /* jmp edx */
+    };
+    memcpy(p, b4, sizeof b4); p += sizeof b4;
+    *ja_full = (uint8_t)(p - ja_full - 1);
+    *p++ = 0x59; *p++ = 0x5f; *p++ = 0x5e;                                 /* full: pop ecx; pop edi; pop esi */
+    *jz_slow = (uint8_t)(p - jz_slow - 1);
+    *p++ = 0xff; *p++ = 0x2d; p = emit32(p, (uint32_t)(uintptr_t)low + LOW_VARS + V_DISP);   /* slow: jmp far [dispatcher] */
+    if (p > low + LOW_SIZE) w64_die("32비트 전환 코드가 너무 깁니다", "the 32-bit batching code is too long");
+}
+
+/* import i's stub when its calls may wait: mov eax,i; mov ecx,how; jmp
+ * build_batch's code */
+static uint32_t stub_batch(int i)
+{
+    uint8_t *p = low + LOW_STUB + 16 * i;
+    *p++ = 0xb8; p = emit32(p, (uint32_t)i);
+    *p++ = 0xb9; p = emit32(p, batch[i] & 0xffffff);
+    *p++ = 0xe9; emit32(p, (uint32_t)((low + LOW_BATCH) - (p + 4)));
+    return (uint32_t)(uintptr_t)(low + LOW_STUB + 16 * i);
+}
+
+/* whether import i's calls may wait (gl32_batch), and whether they are
+ * floats alone, made by ring_flush without the signature */
+static void batch_of(int i)
+{
+    const struct import32 *im = &imports[i];
+    static int off = -1;                /* WINRUN_GL32_NOBATCH=1: every call crosses (to compare) */
+    if (off < 0) off = getenv("WINRUN_GL32_NOBATCH") != NULL;
+    batch[i] = im->fn && im->sig && !off ? gl32_batch(im->name, im->sig) : 0;
+    if (batch[i] && strlen(im->sig) <= 4 && !im->sig[strspn(im->sig, "f")]) batch[i] |= STUB_FLOATS;
 }
 
 /* A thread's block for a 32-bit stack [stk, stk+ssize); NULL if no memory. */
@@ -3164,6 +3331,7 @@ static uint32_t call32(uint32_t fn, const uint32_t *args, int n)
     *(uint64_t *)(vars + V_CBRSP) = old_rsp;
     *(uint64_t *)(vars + V_CBCONT) = old_cont;
     *(uint32_t *)(vars + V_CUR) = cur;
+    ring_flush(vars);                   /* what the callback kept for later: before winrun goes on */
     return r;
 }
 
@@ -4345,9 +4513,11 @@ static WINAPI DWORD thread32_main(void *p)
     cur_thread32 = NULL;
     DWORD code = t->code;
     munmap(stk, stack_reserve);
+    ring_free(vars);
     h32_free(tbmem);
     if (pool_tb) {                      /* it ran an APC before its start routine */
         munmap(pool_stk, stack_reserve);
+        ring_free(pool_tb + TB_VARS);
         h32_free(pool_mem);
         pool_tb = NULL;
     }

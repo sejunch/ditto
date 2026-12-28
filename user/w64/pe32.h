@@ -37,6 +37,10 @@ _Noreturn void pe32_cxx_throw(uint32_t obj, uint32_t ti);
 
 /* gl32.c: opengl32 and glu32; as gio32_sig (*fn NULL: gl.c's own) */
 const char *gl32_sig(const char *name, void **fn);
+/* and whether a call to it may wait in pe32.c's ring until the next call into
+ * winrun that is not one (0: no; else how its arguments are kept: pe32.c's
+ * stub_batch) */
+uint32_t gl32_batch(const char *name, const char *sig);
 
 /* crt32.c */
 const char *crt32_sig(const char *name);                        /* NULL: not one of its own */

@@ -1958,7 +1958,141 @@ static unsigned scene_hash(void)
     return lit > W * H / 2;
 }
 
+/* What the 32-bit build's calls kept for later (pe32.c's ring: glVertex,
+ * glColor, glBegin, glEnd... made at the next call that is not one) must
+ * leave as the calls made at once would: the current values after
+ * glEnd, a vector call's array as it was at the call, errors in their
+ * order, display lists compiled and called, a ring filled many times
+ * over, and each context's own state across wglMakeCurrent.  The x64
+ * build checks the same. */
+static int eq4(const float *a, float x, float y, float z, float w)
+{
+    return a[0] == x && a[1] == y && a[2] == z && a[3] == w;
+}
+
+static void batch_checks(HDC dc, HGLRC rc)
+{
+    reset();
+    float c[4], n[4] = { 0, 0, 0, 0 }, t[4];
+    glBegin(GL_POINTS);
+    glColor4f(0.25f, 0.5f, 0.75f, 1), glNormal3f(0, 1, 0), glTexCoord2f(0.5f, 0.25f), glVertex3f(-100, -100, 0);
+    float v[4] = { 0.125f, 0.375f, 0.625f, 0.875f }, nv[3] = { 1, 0, 0 };
+    glColor4fv(v), glNormal3fv(nv);
+    v[0] = 1, nv[0] = 0;                /* after the calls: what they were given counts */
+    glEnd();
+    glGetFloatv(GL_CURRENT_COLOR, c);
+    glGetFloatv(GL_CURRENT_NORMAL, n);
+    glGetFloatv(GL_CURRENT_TEXTURE_COORDS, t);
+    check(eq4(c, 0.125f, 0.375f, 0.625f, 0.875f) && n[0] == 1 && n[1] == 0 && n[2] == 0 && eq4(t, 0.5f, 0.25f, 0, 1),
+          "glEnd 뒤의 현재 색, 법선, 텍스처 좌표 (벡터 호출은 부른 때의 배열 값)");
+
+    /* errors: the first one stays, in the order the calls were made */
+    while (glGetError()) {}
+    glEnable(0x1234);                   /* GL_INVALID_ENUM */
+    glEnd();                            /* GL_INVALID_OPERATION: no glBegin */
+    GLenum e1 = glGetError(), e2 = glGetError();
+    glBegin(GL_TRIANGLES);
+    glBegin(GL_TRIANGLES);              /* GL_INVALID_OPERATION */
+    glEnd();
+    glEnable(0x1234);
+    GLenum e3 = glGetError(), e4 = glGetError();
+    check(e1 == GL_INVALID_ENUM && e2 == GL_NO_ERROR && e3 == GL_INVALID_OPERATION && e4 == GL_NO_ERROR,
+          "glGetError: 앞선 호출의 오류가 차례대로 (GL_INVALID_ENUM, GL_INVALID_OPERATION)");
+
+    /* a display list: compiled, not drawn; then called, twice */
+    GLuint list = glGenLists(1);
+    glNewList(list, GL_COMPILE);
+    glColor3f(0, 1, 0);
+    glBegin(GL_QUADS);
+    glVertex2f(0, 0), glVertex2f(20, 0), glVertex2f(20, 20), glVertex2f(0, 20);
+    glEnd();
+    GLint in_list = 0;
+    glGetIntegerv(GL_LIST_INDEX, &in_list);
+    glTranslatef(40, 0, 0);             /* into the list too */
+    glEndList();
+    GLint after = -1;
+    glGetIntegerv(GL_LIST_INDEX, &after);
+    glColor3f(1, 0, 0);
+    glGetFloatv(GL_CURRENT_COLOR, c);
+    unsigned before = px(10, 10);
+    glCallList(list);
+    glCallList(list);
+    glGetFloatv(GL_CURRENT_COLOR, t);
+    unsigned a = px(10, 10), b = px(50, 10), z = px(90, 10);
+    glDeleteLists(list, 1);
+    report("list", b, 0x00FF00);
+    check((GLuint)in_list == list && after == 0 && eq4(c, 1, 0, 0, 1) && before == 0 && a == 0x00FF00 &&
+              b == 0x00FF00 && z == 0 && eq4(t, 0, 1, 0, 1),
+          "표시 목록: glNewList로 기록만 하고, glCallList로 두 번 (색과 이동도 목록 안에서)");
+
+    /* many more calls than a ring holds: the last triangle's colour wins */
+    reset();
+    glBegin(GL_TRIANGLES);
+    for (int i = 0; i < 6000; i++) {
+        glColor3ub((GLubyte)(i & 255), (GLubyte)(i >> 4), i == 5999 ? 255 : 0);
+        glVertex2f(-1, -1), glVertex2f(2 * W + 2, -1), glVertex2f(-1, 2 * H + 2);
+    }
+    glEnd();
+    unsigned last = px(W / 2, H / 2);
+    report("many", last, (5999 & 255) << 16 | (5999 >> 4 & 255) << 8 | 255);
+    check(last == ((5999 & 255) << 16 | (5999 >> 4 & 255) << 8 | 255), "삼각형 6000개를 한 glBegin에: 마지막 색이 남음");
+
+    /* two contexts: each keeps its own current colour */
+    HGLRC rc2 = wglCreateContext(dc);
+    glColor3f(1, 0, 0);
+    int ok = rc2 && wglMakeCurrent(dc, rc2);
+    glColor3f(0, 0, 1);
+    float c2[4] = { 0, 0, 0, 0 };
+    glGetFloatv(GL_CURRENT_COLOR, c2);
+    ok = ok && wglMakeCurrent(dc, rc);
+    glGetFloatv(GL_CURRENT_COLOR, c);
+    if (rc2) wglDeleteContext(rc2);
+    check(ok && eq4(c, 1, 0, 0, 1) && eq4(c2, 0, 0, 1, 1), "문맥 두 개: wglMakeCurrent 앞뒤로 저마다의 현재 색");
+    reset();
+}
+
+/* glcheck.exe bench: what an OpenGL call costs, in nanoseconds a call.
+ * The 32-bit build's calls cross pe32.c's call layer (32-bit to 64-bit
+ * mode and back), the x64 build's go straight in; the difference is the
+ * layer's.  Three loops: a state call outside glBegin/glEnd (glColor3f:
+ * the call and little else), immediate mode (glColor4f, glTexCoord2f,
+ * glVertex3f a vertex, triangles off the screen, so that the vertices
+ * are transformed and clipped but nothing is drawn) and glGetError. */
+static double now_ns(void)
+{
+    static LONGLONG f;
+    LONGLONG c;
+    if (!f) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c * 1e9 / (double)f;
+}
+
+static void bench(void)
+{
+    enum { N = 200000 };
+    reset();
+    double t0 = now_ns();
+    for (int i = 0; i < N; i++) glColor3f((float)(i & 255) / 255, 0.5f, 0.25f);
+    double t1 = now_ns();
+    glBegin(GL_TRIANGLES);
+    for (int i = 0; i < N / 3; i++) {
+        float x = (float)(i % 97) - 4000;               /* left of the window: clipped */
+        glColor4f(1, (float)(i & 7) / 8, 0, 1), glTexCoord2f(0, 0), glVertex3f(x, 0, 0);
+        glColor4f(1, 0, (float)(i & 7) / 8, 1), glTexCoord2f(1, 0), glVertex3f(x + 1, 0, 0);
+        glColor4f(0, 1, (float)(i & 7) / 8, 1), glTexCoord2f(0, 1), glVertex3f(x, 1, 0);
+    }
+    glEnd();
+    double t2 = now_ns();
+    unsigned e = 0;
+    for (int i = 0; i < N; i++) e |= glGetError();
+    double t3 = now_ns();
+    int v = N / 3 * 3;
+    printf("glcheck bench: glColor3f %.1f ns, 한 꼭짓점(색, 텍스처 좌표, 위치) %.1f ns (호출당 %.1f ns), glGetError %.1f ns%s\n",
+           (t1 - t0) / N, (t2 - t1) / v, (t2 - t1) / (3.0 * v), (t3 - t2) / N, e ? " (오류!)" : "");
+}
+
 static int hash_only;                   /* glcheck.exe hash: only the scene's hash */
+static int bench_only;                  /* glcheck.exe bench: ns a call (below) */
 
 static LRESULT WINAPI proc(HWND w, UINT m, WPARAM wp, LPARAM lp) { return DefWindowProcW(w, m, wp, lp); }
 
@@ -1997,6 +2131,15 @@ static int run(void)
     const char *ext = (const char *)glGetString(GL_EXTENSIONS);
     check(ver && ver[0] == '1' && ver[1] == '.' && ver[2] == '5' && ven && ext, "glGetString: 버전 1.5, 만든 곳, 확장 목록");
     if (ver && ven) printf("    %s / %s / %s\n", ven, (const char *)glGetString(GL_RENDERER), ver);
+    if (bench_only) {
+        bench();
+        wglMakeCurrent(NULL, NULL);
+        wglDeleteContext(rc);
+        ReleaseDC(win, dc);
+        DestroyWindow(win);
+        fflush(stdout);
+        return 0;
+    }
     if (hash_only) {
         int r = scene_hash();
         wglMakeCurrent(NULL, NULL);
@@ -2711,6 +2854,7 @@ static int run(void)
     gl15_checks();
     tex_target_checks();
     fast_path_checks();
+    batch_checks(dc, rc);
 
     /* SwapBuffers: what was drawn shows in the window */
     reset();
@@ -2761,5 +2905,6 @@ void start(void)
     int si = 0;
     __getmainargs(&argc, &argv, &envp, 0, &si);
     hash_only = argc > 1 && !strcmp(argv[1], "hash");
+    bench_only = argc > 1 && !strcmp(argv[1], "bench");
     exit(run());
 }

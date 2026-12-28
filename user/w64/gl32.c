@@ -277,7 +277,7 @@ static void W glu_Disk(uint64_t q, double inner, double outer, int32_t slices, i
 
 static const struct gsig {
     const char *name, *sig;
-    int ret_ptr;
+    int ret;                            /* 1 a pointer or handle, 2 nothing, 0 a value */
 } gsigs[] = {
 #include "gl32sig.h"
 };
@@ -347,7 +347,75 @@ const char *gl32_sig(const char *name, void **fn)
             return own[i].sig;
         }
     const struct gsig *s = gen_sig(name);
-    return s && !s->ret_ptr ? s->sig : NULL;    /* a pointer returned that nothing here converts: none */
+    return s && s->ret != 1 ? s->sig : NULL;    /* a pointer returned that nothing here converts: none */
+}
+
+/* ---- calls that may wait: pe32.c's ring ----
+ *
+ * A call that returns nothing, takes its arguments by value (or one
+ * array of a size its name gives, last) and reads nothing of the
+ * program's memory later may be kept in the calling thread's ring and
+ * made at the next call into winrun that is not one of these (glEnd too
+ * waits: a glGetError, a swap, a glReadPixels, any other DLL's call, or
+ * a full ring comes first).  The calls are made in their order, by the
+ * same thread with the same context current, so the program sees what
+ * it would have; what an array held is copied when the call is made.
+ * Not kept: what reads the program's vertex arrays (glDrawArrays,
+ * glArrayElement, glLockArraysEXT), glFlush and glFinish, and what this
+ * file does itself. */
+
+/* the bytes of the array a vector call (glVertex3fv, glMultiTexCoord2fvARB,
+ * glLoadMatrixd...) reads, from its name; 0 for any other */
+static int vector_bytes(const char *name)
+{
+    size_t n = strlen(name);
+    if (n > 3 && (!strcmp(name + n - 3, "ARB") || !strcmp(name + n - 3, "EXT"))) n -= 3;
+    if (n < 4) return 0;
+    static const struct { const char *pre; int count; } vec[] = {
+        { "glVertex", 0 }, { "glColor", 0 }, { "glSecondaryColor", 0 }, { "glNormal", 0 }, { "glTexCoord", 0 },
+        { "glMultiTexCoord", 0 }, { "glRasterPos", 0 }, { "glWindowPos", 0 }, { "glEvalCoord", 0 },
+        { "glIndex", 1 }, { "glFogCoord", 1 }, { "glLoadMatrix", 16 }, { "glMultMatrix", 16 },
+        { "glLoadTransposeMatrix", 16 }, { "glMultTransposeMatrix", 16 },
+    };
+    for (size_t i = 0; i < sizeof vec / sizeof *vec; i++) {
+        size_t k = strlen(vec[i].pre);
+        if (n <= k || strncmp(name, vec[i].pre, k)) continue;
+        const char *p = name + k, *end = name + n;   /* the count (if any), the type, then v (but for a matrix) */
+        int count = vec[i].count;
+        if (end[-1] == 'v') end--;
+        else if (count != 16) return 0;
+        if (!count) {
+            if (*p < '1' || *p > '4') return 0;
+            count = *p++ - '0';
+        }
+        size_t t = (size_t)(end - p);
+        int size = t == 1 && (*p == 'b') ? 1 : t == 2 && !strncmp(p, "ub", 2) ? 1 : t == 1 && *p == 's' ? 2 :
+                   t == 2 && !strncmp(p, "us", 2) ? 2 : t == 1 && (*p == 'i' || *p == 'f') ? 4 :
+                   t == 2 && !strncmp(p, "ui", 2) ? 4 : t == 1 && *p == 'd' ? 8 : 0;
+        return size * count;
+    }
+    return 0;
+}
+
+uint32_t gl32_batch(const char *name, const char *sig)
+{
+    if (name[0] != 'g' || name[1] != 'l' || !sig) return 0;
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++)
+        if (!strcmp(own[i].name, name)) return 0;
+    static const char *const never[] = { "glFlush", "glFinish", "glDrawArrays", "glDrawArraysEXT", "glArrayElement",
+                                         "glArrayElementEXT", "glLockArraysEXT", "glUnlockArraysEXT" };
+    for (size_t i = 0; i < sizeof never / sizeof *never; i++)
+        if (!strcmp(never[i], name)) return 0;
+    const struct gsig *s = gen_sig(name);
+    if (!s || s->ret != 2 || strcmp(s->sig, sig)) return 0;
+    unsigned words = 0, array = 0;
+    for (const char *c = sig; *c; c++)
+        if (*c == 'd') words += 2;
+        else if (*c == 'u' || *c == 'i' || *c == 'f') words++;
+        else if (*c == 'p' && !c[1] && (array = (unsigned)vector_bytes(name))) words++;
+        else return 0;
+    unsigned keep = 4 * words + ((array + 3) & ~3u);
+    return keep > 252 ? 0 : words | keep << 8 | array << 16;
 }
 
 /* ---- wglGetProcAddress: a 32-bit stub for each name, made once ---- */

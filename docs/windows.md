@@ -339,7 +339,7 @@ Ditto에는 그래픽 카드 드라이버가 없어서, 윈도우 프로그램�
 30프레임마다 시간이 어디에 쓰였는지(그리기, 기다리기, 프리미티브 만들기,
 화면 넘기기, 지우기, 정확한 길) stderr에 찍습니다.
 
-`glcheck.exe`(`user/w64/test/glcheck.c`)가 150가지를 그려서 `glReadPixels`로
+`glcheck.exe`(`user/w64/test/glcheck.c`)가 155가지를 그려서 `glReadPixels`로
 읽어 맞춰 봅니다. 공유 변에 빈틈이나 두 번 칠한 화소가 없는지, 깊이 값,
 밉맵 단계 선택, 빛의 세기, 안개, 리스트, 배열, 스텐실 그림자 볼륨, 클리핑 평면,
 멀티텍스처, 누적 버퍼, 선택 모드의 맞은 기록, 피드백 값, 이밸류에이터 곡면,
@@ -382,7 +382,7 @@ QEMU는 하드웨어 가속 없이(TCG) CPU를 흉내 내므로 실제 컴퓨터
 ```sh
 $ dcave_gl.exe                         # 창 시스템 안에서: 앱 런처의 "동굴 OpenGL"
 $ dcave_gl.exe --bench 30 --seed 3     # 창 없이 걷고 속도만
-$ glcheck.exe                          # OpenGL 검사 150가지
+$ glcheck.exe                          # OpenGL 검사 155가지
 $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만
 ```
 
@@ -408,7 +408,7 @@ $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만
   32비트 프로그램의 버퍼 객체는 바이트를 4GiB 아래에 두므로 `glMapBuffer`가 주는 주소를
   프로그램이 그대로 씁니다.
 
-`glcheck32.exe`(같은 `glcheck.c`를 32비트로 빌드한 것)가 Ditto 안에서 150가지를 모두
+`glcheck32.exe`(같은 `glcheck.c`를 32비트로 빌드한 것)가 Ditto 안에서 155가지를 모두
 통과하고, 삼각형 960개의 장면은 스레드 1개와 4개에서, 그리고 64비트 `glcheck.exe`와
 비트 하나까지 같은 그림입니다(`make check-pe32`). 그래서 이 판은 계산을 64비트판처럼 SSE로
 합니다. `dcave_gl32.exe`는 OpenGL판 "빛 동굴"을 옛 게임처럼 x87로 계산하는 32비트판이고,
@@ -421,13 +421,40 @@ $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만
 | QEMU 안의 Ditto, OpenGL판(64비트) | 약 115 ms(초당 8.7장) |
 | QEMU 안의 Ditto, 32비트판(x87) | 약 196 ms(초당 5.1장) |
 
-32비트판이 느린 몫은 대부분 게임 쪽의 x87 계산이고(호스트에서 같은 32비트판을 SSE로
-빌드하면 64비트판과 거의 같음, QEMU는 x87을 특히 느리게 흉내 냄), 나머지는 호출마다
-32비트와 64비트 모드를 오가는 값입니다. 정점 하나에 함수를 여러 번 부르는 즉시 모드는
-이 값이 더 큽니다.
+32비트판이 느린 몫은 대부분 게임 쪽의 x87 계산입니다(호스트에서 같은 32비트판을 SSE로
+빌드하면 64비트판과 거의 같음, QEMU는 x87을 특히 느리게 흉내 냄). `dcave_gl`은 정점 배열
+(`glDrawElements`)로 그려서 한 장에 OpenGL을 마흔 번쯤만 부르므로, 호출 층의 값은 거의
+보이지 않습니다.
+
+**즉시 모드: 호출을 모아 두기.** 32비트에서 64비트로 한 번 건너가는 값(모드 전환 두 번과
+호출 층의 일)은 호스트에서 약 100 ns, QEMU 안에서 약 1.2 µs입니다. 그중 C로 된 호출 층의
+일은 15 ns쯤이고 나머지는 모드 전환과 FS 바꾸기입니다(QEMU의 기본 CPU에는 FSGSBASE가 없어
+건널 때마다 `arch_prctl`을 두 번 부릅니다). `glVertex`, `glColor`, `glTexCoord`를 정점마다
+부르는 옛 게임은 이 값을 정점마다 서너 번 냅니다. 그래서 돌려주는 값이 없고, 인자를 값으로만
+받고(또는 이름이 크기를 말하는 배열 하나를 마지막에: `glVertex3fv`, `glMultiTexCoord2fvARB`,
+`glLoadMatrixd`), 나중에 프로그램의 메모리를 읽지 않는 호출(`gl32_batch`: `glBegin`, `glEnd`,
+`glEnable`, `glBindTexture`, `glTranslatef`, `gluPerspective`...)은 건너가지 않습니다. 그
+입구는 가져오기 번호와 인자(배열이면 그 내용까지)를 스레드마다의 고리(4GiB 아래 64KiB)에
+베끼고 바로 돌아오는 32비트 코드입니다. 다른 호출이 건너갈 때마다(어느 DLL의 것이든:
+`glGetError`, `glGet*`, `glReadPixels`, `SwapBuffers`, `wglMakeCurrent`, `glFlush`...), 그리고
+콜백이 돌아올 때 고리의 호출을 먼저 차례대로 합니다. 고리가 차면 들어가지 못한 호출이 그대로
+건너갑니다. 같은 스레드가 같은 컨텍스트로 같은 차례대로 부르므로 프로그램이 보는 것은
+그대로입니다: `glEnd` 뒤의 현재 색·법선·텍스처 좌표, 오류의 차례, `glNewList`로 기록하는
+표시 목록, 컨텍스트마다의 상태(`glcheck`의 검사 다섯 가지가 32비트와 64비트에서 봅니다).
+프로그램의 정점 배열을 읽는 `glDrawArrays`, `glArrayElement`, `glLockArraysEXT`와 `glFlush`,
+`glFinish`는 모으지 않습니다. `WINRUN_GL32_NOBATCH=1`이면 모든 호출이 건너갑니다(비교용).
+
+| `glcheck32.exe bench` | 호스트 | QEMU 안의 Ditto |
+|---|---|---|
+| 정점 하나(`glColor4f`, `glTexCoord2f`, `glVertex3f`), 호출마다 건너갈 때 | 약 390 ns | 약 6.2 µs |
+| 정점 하나, 모아 둘 때 | 약 120 ns | 약 1.9 µs |
+| 같은 정점, 64비트 `glcheck.exe` | 약 85 ns | 약 1.4 µs |
+| `glColor3f` 한 번(glBegin 밖): 건널 때 / 모아 둘 때 / 64비트 | 108 / 23 / 9 ns | 1.7 / 0.23 / 0.11 µs |
+| 건너가는 호출 하나(`glGetError`) | 약 95 ns | 약 1.2 µs |
 
 ```sh
-$ glcheck32.exe                        # 32비트 OpenGL 검사 150가지
+$ glcheck32.exe                        # 32비트 OpenGL 검사 155가지
+$ glcheck32.exe bench                  # OpenGL 호출 하나에 드는 값(ns)
 $ dcave_gl32.exe --bench 30 --seed 3   # 32비트판, 창 없이 걷고 속도만
 ```
 
