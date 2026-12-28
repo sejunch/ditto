@@ -38,7 +38,9 @@
  *     DLLs): the two built for 32-bit Windows, through pe32.c's call layer
  *     and the 32-bit vulkan-1.dll.
  *
- * --windows-only leaves the vkcubes out (check-dxvk).
+ * --windows-only leaves the vkcubes out (check-dxvk).  VKTEST_ENV="NAME=VALUE
+ * ..." adds variables to the session, to narrow a failure down.  VKTEST_LOG=FILE
+ * keeps all the serial output in FILE.
  *
  * Without VULKAN_DEBS, or on a host without dpkg-deb, it is skipped.
  *
@@ -253,9 +255,14 @@ static double windows_program(const char *prog, const char *tag)
 {
     struct vm_match m;
     double fps = 0;
-    char *re = xasprintf("%s: 240장, ([0-9.]+)초, 초당 ([0-9.]+)장", prog);
+    /* its frames, or its end without them (it failed early or crashed) */
+    char *re = xasprintf("%s: 240장, ([0-9.]+)초, 초당 ([0-9.]+)장|vk: %s [0-9]+", prog, tag);
     char *name = xasprintf("%s_draws_its_frames", tag);
     bool drawn = vm_wait_re(&vm, re, 900, &m);
+    if (drawn && !strncmp((const char *)vm.seen.data + m.g[0].rm_so, "vk: ", 4)) {
+        drawn = false;
+        vm.pos = (size_t)m.g[0].rm_so;          /* the end, for the wait below */
+    }
     vm_check(name, drawn, NULL);
     free(re), free(name);
     if (drawn) {
@@ -285,7 +292,22 @@ static double windows_program(const char *prog, const char *tag)
         if (strstr(p, "개 통과") && strstr(p, "개 통과") < p + 40) res = p;
     char *line = res ? xstrndup(res, strcspn(res, "\r\n")) : xstrdup("no result line");
     name = xasprintf("%s_checks_pass", tag);
-    vm_check(name, done && !strcmp(st, "0") && res && has(line, " 0개 실패"), line);
+    bool pass = done && !strcmp(st, "0") && res && has(line, " 0개 실패");
+    vm_check(name, pass, line);
+    if (!pass) {
+        /* what it printed, from its first line on (40 lines at most):
+           which checks failed, and the values it read back */
+        char *head = xasprintf("%s: ", prog);
+        const char *p = strstr((const char *)vm.seen.data, head);
+        for (int i = 0; p && *p && i < 40; i++) {
+            size_t len = strcspn(p, "\r\n");
+            printf("      | %.*s\n", (int)len, p);
+            if (!strncmp(p, "vk: ", 4)) break;
+            p += len;
+            p += strspn(p, "\r\n");
+        }
+        free(head);
+    }
     free(st), free(line), free(key), free(name);
     return fps;
 }
@@ -479,6 +501,10 @@ int main(int argc, char **argv)
     const char *session[32];
     size_t n = 0;
     for (size_t i = 0; i < sizeof start / sizeof *start; i++) session[n++] = start[i];
+    /* VKTEST_ENV="NAME=VALUE ...": more variables for the session (to narrow
+       a failure down, e.g. LP_NATIVE_VECTOR_WIDTH=128) */
+    char *more = getenv("VKTEST_ENV") ? xasprintf("export %s", getenv("VKTEST_ENV")) : NULL;
+    if (more) session[n++] = more;
     if (cubes)
         for (size_t i = 0; i < sizeof cube_lines / sizeof *cube_lines; i++) session[n++] = cube_lines[i];
     for (size_t i = 0; i < sizeof win_lines / sizeof *win_lines; i++) session[n++] = win_lines[i];
@@ -532,6 +558,11 @@ int main(int argc, char **argv)
         const char *s = (const char *)vm.seen.data;
         const char *from = strstr(s, "dwl: Wayland");
         print_last_lines("    | ", from ? from : s, 60);
+    }
+    /* VKTEST_LOG=FILE: all the serial output, to read a failure in full */
+    if (getenv("VKTEST_LOG")) {
+        FILE *f = fopen(getenv("VKTEST_LOG"), "w");
+        if (f) fwrite(vm.seen.data, 1, vm.seen.len, f), fclose(f);
     }
     vm_close(&vm);
     remove_tree(tmp);

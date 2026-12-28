@@ -288,6 +288,36 @@ Direct3D 9는 장치를 만들 때(`D3DCREATE_FPU_PRESERVE`가 없으면) x87을
 바꿉니다. 윈도우와 같고, winrun은 프로그램의 제어 워드를 맡아 두고 자기 코드는 제 정밀도로
 돌리므로 C 런타임의 printf나 수학 함수는 틀리지 않습니다(`d3d9check32.exe`가 확인).
 
+### QEMU `-cpu max`(TCG)에서 AVX2 gather
+
+`DITTO_CPU=max make check-dxvk`에서 Direct3D 9만 틀렸습니다: 64비트 `d3d9check.exe`의
+삼각형이 세 꼭짓점 모두 첫 꼭짓점의 빨강이었고, 32비트판은 winrun 안(lavapipe가 JIT로
+만든 코드)에서 세그멘테이션 오류로 죽었습니다. 원인은 Ditto가 아니라 **QEMU 9.1 이전의
+TCG**(이 호스트는 8.2)입니다. AVX2의 gather 명령(`vpgatherdd`)이 SIB의 인덱스 칸 4를
+"인덱스 없음"으로 읽어 `xmm4`/`ymm4`를 인덱스로 쓴 gather는 엉뚱한 레지스터 값을
+인덱스로 씁니다([QEMU 이슈 2474](https://gitlab.com/qemu-project/qemu/-/issues/2474)).
+기본 CPU(qemu64)에는 AVX2가 없어 lavapipe가 gather를 쓰지 않고, D3D11 시험의 정점
+색은 실수 네 개(16바이트)라 gather 없이 한 번에 읽혀 걸리지 않았습니다(Direct3D 9의 색은
+4바이트 `D3DCOLOR`라 gather로 읽힙니다). 실제 CPU(노트북의 Zen 4)나 KVM에서는 생기지
+않습니다. 죽은 곳의 레지스터(`ymm4` = 0, 20, 40: 20바이트 정점의 올바른 위치, 결과는 세
+칸 모두 첫 정점의 색)와 명령(`c4 62 4d 90 04 20`)으로 확인했습니다.
+
+winrun-linux는 Vulkan 로더를 읽기 전에 한 번, `ymm4`를 인덱스로 쓰는 gather를 자식
+프로세스에서 돌려 봅니다(틀린 인덱스는 메모리 오류를 낼 수 있어서). 값이 틀리면
+`GALLIUM_OVERRIDE_CPU_CAPS=sse4.1`(사용자가 정해 두지 않았을 때)로 lavapipe를 SSE4.1까지만
+쓰게 하고 한 줄 알립니다. 실제 CPU에서는 아무것도 바뀌지 않습니다. 리눅스 쪽 Vulkan
+프로그램(vkcube 등)은 이 검사를 거치지 않으니, 그런 에뮬레이터에서는 같은 변수를 직접
+주면 됩니다.
+
+같은 조사에서 커널의 신호 틀도 리눅스처럼 고쳤습니다: XSAVE로 저장한 틀은 x87과 SSE를
+늘 "쓰는 중"으로 표시합니다. 처리기가 틀의 레거시 영역(x87 제어 워드, XMM)을 바꾸면
+(winrun의 예외 처리가 CONTEXT를 되돌려 쓸 때) sigreturn의 XRSTOR가 그 바뀐 값을 읽도록,
+초기 상태 최적화가 있는 CPU(Zen 4 포함)에서 그 부분이 "초기 상태"로 표시돼 있었더라도
+버리지 않게 하려는 것입니다. 시험은 `user/tests/avx.c`입니다(YMM 위쪽 절반이 작업 전환과
+신호를 지나도 남는지, 처리기가 틀에서 YMM을 보는지, 처리기가 바꾼 값이 남는지;
+`make test CPU=max T=avx`). QEMU의 XSAVE는 늘 "쓰는 중"으로 저장하므로 마지막 경우가
+고치기 전에 틀리는 것은 실제 CPU에서만 보입니다.
+
 ### 속도 (TCG, CPU 1개)
 
 QEMU TCG(하드웨어 가속 없음)에서 CPU 하나로 잰 값입니다(`make check-vulkan`,

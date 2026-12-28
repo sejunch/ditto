@@ -19,6 +19,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include <ctype.h>
+#ifdef __GLIBC__
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -4156,12 +4159,30 @@ __asm__(".text\n"
         "pop %r14\n\tpop %r13\n\tpop %r12\n\tpop %rbx\n\t"
         "ret\n");
 
-/* a fault in winrun's own (64-bit) code: a bug in winrun */
+/* a fault in winrun's own (64-bit) code: a bug in winrun, or in a Linux
+   library it called (winrun-linux: the file and the offset in it) */
 void pe32_fault_c64(int sig, siginfo_t *si, ucontext_t *uc)
 {
-    char m[160];
-    snprintf(m, sizeof m, "winrun: %s at %p, inside winrun (a bug in Ditto's Windows layer)\n", strsignal(sig),
-             (void *)uc->uc_mcontext.gregs[REG_RIP]);
+    char m[512];
+    void *rip = (void *)uc->uc_mcontext.gregs[REG_RIP];
+    int n = snprintf(m, sizeof m, "winrun: %s at %p (address %p), inside winrun (a bug in Ditto's Windows layer)\n",
+                     strsignal(sig), rip, si->si_addr);
+#ifdef __GLIBC__
+    Dl_info di;
+    if (n > 0 && (size_t)n < sizeof m && dladdr(rip, &di) && di.dli_fname)
+        snprintf(m + n, sizeof m - n, "winrun: in %s+%#lx (%s)\n", di.dli_fname,
+                 (unsigned long)((char *)rip - (char *)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
+#else
+    (void)n;
+#endif
+    {
+        /* the instruction, and the stack it ran on */
+        size_t k = strlen(m);
+        const unsigned char *b = rip;
+        k += snprintf(m + k, sizeof m - k, "winrun: rsp %#llx, bytes", (unsigned long long)uc->uc_mcontext.gregs[REG_RSP]);
+        for (int i = 0; i < 12 && k < sizeof m - 8 && si->si_addr != rip; i++) k += snprintf(m + k, sizeof m - k, " %02x", b[i]);
+        if (k < sizeof m - 2) m[k++] = '\n', m[k] = 0;
+    }
     if (write(2, m, strlen(m)) < 0) {
     }
     signal(sig, SIG_DFL);       /* fault again, this time fatally */

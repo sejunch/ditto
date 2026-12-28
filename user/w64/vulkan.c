@@ -65,6 +65,8 @@
 #include <sys/stat.h>
 #ifdef __GLIBC__
 #include <dlfcn.h>
+#include <errno.h>
+#include <sys/wait.h>
 #endif
 
 #include "w64.h"
@@ -89,9 +91,69 @@ static bool vk_verbose(void)
 static PFN_vkGetInstanceProcAddr gipa;
 static pthread_once_t load_once = PTHREAD_ONCE_INIT;
 
+#if defined(__GLIBC__) && defined(__x86_64__)
+/* AVX2's gathers, checked once before the driver is loaded.  QEMU before
+ * 9.1 without KVM (TCG, with a CPU model that has AVX2, such as -cpu max)
+ * reads the wrong register for a gather whose index is xmm4/ymm4 (the SIB
+ * index field's 4 taken as "no index"; QEMU issue 2474).  Mesa's lavapipe
+ * gathers vertex attributes that way, so Direct3D 9 through DXVK drew
+ * every corner in the first one's colour (64-bit) or crashed (32-bit:
+ * its buffers are below 4 GiB and the bad index ran off them).  A real
+ * CPU is never wrong here; under such an emulator lavapipe is kept to
+ * SSE4.1 (GALLIUM_OVERRIDE_CPU_CAPS, unless the user set it).  The probe
+ * runs in a child, since a wrong index can fault. */
+static bool has_avx2(void)
+{
+    uint32_t a = 1, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (!(c & (1u << 27)) || !(c & (1u << 28))) return false;      /* OSXSAVE, AVX */
+    uint32_t lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6) != 6) return false;                               /* the OS keeps YMM */
+    a = 7, c = 0;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    return b & (1u << 5);
+}
+
+static bool gather_right(void)
+{
+    static const int table[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+    static const int index[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+    int out[8];
+    __asm__ volatile("vmovdqu %1, %%ymm4\n\t"
+                     "vpcmpeqd %%ymm5, %%ymm5, %%ymm5\n\t"
+                     "vpxor %%ymm6, %%ymm6, %%ymm6\n\t"
+                     "vpgatherdd %%ymm5, (%2,%%ymm4,4), %%ymm6\n\t"
+                     "vmovdqu %%ymm6, %0\n\t"
+                     "vzeroupper"
+                     : "=m"(out) : "m"(index), "r"(table) : "xmm4", "xmm5", "xmm6", "memory");
+    for (int i = 0; i < 8; i++)
+        if (out[i] != table[index[i]]) return false;
+    return true;
+}
+
+static void check_gathers(void)
+{
+    if (getenv("GALLIUM_OVERRIDE_CPU_CAPS") || !has_avx2()) return;
+    pid_t p = fork();
+    if (p == 0) _exit(gather_right() ? 0 : 1);
+    int st = 0;
+    if (p < 0) return;
+    while (waitpid(p, &st, 0) < 0)
+        if (errno != EINTR) return;
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return;
+    setenv("GALLIUM_OVERRIDE_CPU_CAPS", "sse4.1", 0);
+    fprintf(stderr, "winrun: this CPU's AVX2 gathers read the wrong index (an emulator: QEMU before 9.1 "
+                    "without KVM); Mesa's lavapipe is kept to SSE4.1\n");
+}
+#endif
+
 static void load(void)
 {
 #ifdef __GLIBC__
+#ifdef __x86_64__
+    check_gathers();
+#endif
     const char *lib = getenv("WINRUN_VULKAN_LOADER");
     void *h = dlopen(lib && *lib ? lib : "libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (h) gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
