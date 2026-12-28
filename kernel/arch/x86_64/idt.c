@@ -12,6 +12,7 @@
 #include <arch/percpu.h>
 #include <arch/cpu.h>
 #include <arch/smp.h>
+#include <arch/apic.h>
 #include <kernel/printk.h>
 #include <lib/string.h>
 
@@ -131,10 +132,13 @@ void trap_dispatch(struct trap_frame *f)
     uint64_t v = f->vector;
 
     /* An NMI can arrive anywhere, even inside the kernel lock's own code;
-     * it takes no lock.  After a panic on another CPU it stops this one. */
+     * it takes no lock.  After a panic on another CPU it stops this one.
+     * It may also arrive between a system call's entry and its swapgs, with
+     * the GS base still the user's (any address, with FSGSBASE), so it does
+     * not touch per-CPU data: the CPU is named by its local APIC ID. */
     if (v == VEC_NMI) {
         if (smp_halting) for (;;) __asm__ volatile("cli; hlt");
-        printk("NMI received on CPU %u (rip %#lx)\n", this_cpu()->id, f->rip);
+        printk("NMI received on APIC %u (rip %#lx)\n", lapic_id(), f->rip);
         return;
     }
     /* An i386 program's system call (int $0x80). */

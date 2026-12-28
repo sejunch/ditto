@@ -390,6 +390,10 @@ int64_t sys_ptrace(int64_t req, int64_t pid, uint64_t addr, uint64_t data)
     struct tgroup *g = c->group;
     struct task *st = g->pt_stopped;    /* stays: only we resume it */
     int64_t ret = 0;
+    /* Stopped, it may still be leaving its CPU on another one; its FS and
+     * GS bases (which user code may set itself, FSGSBASE) are read back
+     * from the CPU on the way out.  Registers are read and set after that. */
+    if (st) while (__atomic_load_n(&st->on_cpu, __ATOMIC_ACQUIRE)) cpu_relax();
     switch (req) {
     case PTRACE_KILL:
         send_signal_group(c, SIGKILL, NULL);

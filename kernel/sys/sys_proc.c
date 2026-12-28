@@ -807,7 +807,7 @@ int64_t sys_arch_prctl(int code, uint64_t addr)
     case ARCH_SET_FS:
         if (addr >= USER_TOP) return -EPERM;
         t->fs_base = addr;
-        wrmsr(MSR_FS_BASE, addr);
+        fs_base_write(addr);
         return 0;
     case ARCH_SET_GS:
         if (addr >= USER_TOP) return -EPERM;

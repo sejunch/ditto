@@ -75,6 +75,25 @@ static inline void wrmsr(uint32_t msr, uint64_t v)
     __asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
 }
 
+/* The current FS base, read and written without an MSR access where
+ * CR4.FSGSBASE is on (rdmsr and wrmsr are slow, microcoded instructions;
+ * rdfsbase and wrfsbase take a few cycles). */
+static inline uint64_t fs_base_read(void)
+{
+    if (fsgsbase_enabled) {
+        uint64_t v;
+        __asm__ volatile("rdfsbase %0" : "=r"(v));
+        return v;
+    }
+    return rdmsr(MSR_FS_BASE);
+}
+
+static inline void fs_base_write(uint64_t v)
+{
+    if (fsgsbase_enabled) __asm__ volatile("wrfsbase %0" :: "r"(v) : "memory");
+    else wrmsr(MSR_FS_BASE, v);
+}
+
 static inline void cpuid(uint32_t leaf, uint32_t sub, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
     __asm__ volatile("cpuid" : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d) : "a"(leaf), "c"(sub));

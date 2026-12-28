@@ -515,7 +515,7 @@ void task_sync_user_state(struct task *t)
     t->user_fs = fs;
     t->user_gs = gs;                /* i386 TLS; the kernel never loads GS itself */
     if (fsgsbase_enabled) {
-        t->fs_base = rdmsr(MSR_FS_BASE);
+        t->fs_base = fs_base_read();
         /* In the kernel the user's GS base sits in KERNEL_GS_BASE (swapgs). */
         t->user_gs_base = rdmsr(MSR_KERNEL_GS_BASE);
     }
@@ -529,7 +529,7 @@ static void load_user_state(struct task *t)
     if (es != t->user_es) __asm__ volatile("movw %0, %%es" :: "r"(t->user_es));
     /* loading FS sets its base from the descriptor: the base comes after */
     if (fs != t->user_fs) __asm__ volatile("movw %0, %%fs" :: "r"(t->user_fs));
-    wrmsr(MSR_FS_BASE, t->fs_base);
+    fs_base_write(t->fs_base);
     /* i386 TLS: the thread's descriptors, then GS (its base comes with it) */
     tls_load(t);
     uint16_t gs;

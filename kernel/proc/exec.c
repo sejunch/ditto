@@ -797,7 +797,7 @@ int do_execve(const char *upath, char *const *argv, char *const *envp, bool user
     memset(t->tls, 0, sizeof t->tls);
     tls_load(t);
     set_user_gs(t, 0);
-    wrmsr(MSR_FS_BASE, 0);
+    fs_base_write(0);
     wrmsr(MSR_KERNEL_GS_BASE, 0);
     fpu_state_init(t->fpu);
     fpu_restore(t->fpu);

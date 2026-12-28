@@ -452,6 +452,28 @@ $ glcheck.exe hash                     # 큰 장면 하나의 그림 해시만
 | `glColor3f` 한 번(glBegin 밖): 건널 때 / 모아 둘 때 / 64비트 | 108 / 23 / 9 ns | 1.7 / 0.23 / 0.11 µs |
 | 건너가는 호출 하나(`glGetError`) | 약 95 ns | 약 1.2 µs |
 
+**FS 기준 주소.** 건널 때마다 FS 기준 주소를 프로그램의 TEB와 winrun 자신의 TLS 사이에서
+바꿉니다. CPU에 FSGSBASE가 있으면(Zen 4를 비롯한 요즘 x86-64 CPU는 모두, QEMU에서는
+`-cpu max`나 EPYC-Genoa 같은 최신 모델) 커널이 CR4.FSGSBASE를 켜고 리눅스처럼
+`AT_HWCAP2`(HWCAP2_FSGSBASE)로 알리며, winrun은 시스템 호출 없이 `wrfsbase` 한 명령으로
+바꿉니다. 없으면(QEMU의 기본 CPU) 건널 때마다 `arch_prctl(ARCH_SET_FS)`를 두 번 부릅니다.
+사용자 코드가 스스로 바꾼 FS·GS 기준 주소는 커널이 작업이 CPU를 떠날 때 CPU에서 다시 읽어
+지킵니다: 작업 전환(같은 프로세스의 스레드끼리도), 신호(처리기는 끊긴 코드의 값을 보고, 처리기가
+바꾼 값은 리눅스처럼 돌아간 뒤에도 남음), fork, `arch_prctl(ARCH_GET_*)`, ptrace
+(`PTRACE_GETREGS`/`SETREGS`; 멈춘 작업이 다른 CPU를 다 떠난 뒤에 읽고 씀). 시험은
+`user/tests/fsgsbase.c`이고, FSGSBASE가 없는 CPU에서는 명령이 SIGILL을 내는지 봅니다.
+
+| 건너가는 호출 하나(`glGetError`), QEMU 안의 Ditto | 기본 CPU(`arch_prctl`) | `-cpu max`(`wrfsbase`) |
+|---|---|---|
+| 호출마다 건널 때(`WINRUN_GL32_NOBATCH=1`) | 약 1.30 µs | 약 0.32 µs |
+| 모아 둘 때(고리를 먼저 살피고 건넘) | 약 1.23 µs | 약 0.46 µs |
+
+호스트(리눅스, FSGSBASE 있음)는 원래 `wrfsbase`를 쓰므로 그대로 약 95 ns입니다. QEMU 수치는
+명령을 흉내 내는 값이라 실제 CPU의 비율과는 다릅니다. FSGSBASE가 없는 CPU에서 32비트 쪽 FS를
+선택자(LDT나 GDT의 TLS 칸)로 바꿔 시스템 호출을 하나로 줄이는 길은 아직 없습니다: 커널에
+`modify_ldt`가 없고, `arch_prctl(ARCH_SET_FS)`가 리눅스와 달리 FS 선택자를 0으로 되돌리지 않으며,
+작업 전환이 선택자로 정해진 기준 주소를 따로 지키지 않기 때문입니다.
+
 ```sh
 $ glcheck32.exe                        # 32비트 OpenGL 검사 155가지
 $ glcheck32.exe bench                  # OpenGL 호출 하나에 드는 값(ns)
