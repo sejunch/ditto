@@ -1,6 +1,8 @@
 /* tstrold: a program on the std::basic_string that Visual C++ 2003, 2005 and 2008 export
  * from msvcp71.dll, msvcp80.dll and msvcp90.dll (tools/petest.c builds it as t32str71.exe,
- * t32str80.exe and t32str90.exe for x86, and t64str90.exe for x64).  Built with clang++
+ * t32str80.exe and t32str90.exe for x86, and t64str90.exe for x64), and Visual C++ 6's
+ * from msvcp60.dll on msvcrt.dll (-DMSVCP=60, t32str60.exe: a copy-on-write string of
+ * 16 bytes, its own class below).  Built with clang++
  * for the MSVC ABI with no C++ library: basic_string is declared here by the name, layout
  * and members those headers give it (an allocator byte, the 16-byte buffer or pointer,
  * _Mysize, _Myres), every member imported, so each call goes to the DLL; the def file of
@@ -17,7 +19,7 @@
 #define STR_(x) #x
 #define STR(x) STR_(x)
 #define NAME BITS STR(MSVCP)
-#if MSVCP == 71
+#if MSVCP == 71 || MSVCP == 60
 typedef unsigned short wch;
 #else
 typedef wchar_t wch;
@@ -54,6 +56,7 @@ void operator delete(void *p, size_t) noexcept { free(p); }
 __asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.long 0, 0\n.text\n");
 #endif
 
+struct peek;
 namespace std {
 class exception {
 public:
@@ -70,6 +73,116 @@ class out_of_range : public logic_error {};
 template <class E> struct char_traits {};
 template <class T> class allocator {};
 
+#if MSVCP == 60
+/* <xstring> of Visual C++ 6: copy on write; _Ptr one element into its block, the byte
+ * before it the count of the other strings sharing it; pointers for iterators; every
+ * constructor takes the allocator */
+template <class E, class Tr = char_traits<E>, class A = allocator<E>>
+class basic_string {
+    friend struct ::peek;
+public:
+    typedef size_t size_type;
+    typedef E *iterator;
+    typedef const E *const_iterator;
+    static const size_type npos;
+    explicit basic_string(const A & = A());
+    basic_string(const basic_string &);
+    basic_string(const basic_string &, size_type, size_type, const A & = A());
+    basic_string(const E *, size_type, const A & = A());
+    basic_string(const E *, const A & = A());
+    basic_string(size_type, E, const A & = A());
+    basic_string(const_iterator, const_iterator, const A & = A());
+    ~basic_string();
+    basic_string &operator=(const basic_string &);
+    basic_string &operator=(const E *);
+    basic_string &operator=(E);
+    basic_string &operator+=(const basic_string &);
+    basic_string &operator+=(const E *);
+    basic_string &operator+=(E);
+    basic_string &append(const basic_string &);
+    basic_string &append(const basic_string &, size_type, size_type);
+    basic_string &append(const E *, size_type);
+    basic_string &append(const E *);
+    basic_string &append(size_type, E);
+    basic_string &append(const_iterator, const_iterator);
+    basic_string &assign(const basic_string &);
+    basic_string &assign(const basic_string &, size_type, size_type);
+    basic_string &assign(const E *, size_type);
+    basic_string &assign(const E *);
+    basic_string &assign(size_type, E);
+    basic_string &assign(const_iterator, const_iterator);
+    basic_string &insert(size_type, const basic_string &);
+    basic_string &insert(size_type, const basic_string &, size_type, size_type);
+    basic_string &insert(size_type, const E *, size_type);
+    basic_string &insert(size_type, const E *);
+    basic_string &insert(size_type, size_type, E);
+    iterator insert(iterator, E = E());
+    void insert(iterator, size_type, E);
+    void insert(iterator, const_iterator, const_iterator);
+    basic_string &erase(size_type = 0, size_type = npos);
+    iterator erase(iterator);
+    iterator erase(iterator, iterator);
+    basic_string &replace(size_type, size_type, const basic_string &);
+    basic_string &replace(size_type, size_type, const basic_string &, size_type, size_type);
+    basic_string &replace(size_type, size_type, const E *, size_type);
+    basic_string &replace(size_type, size_type, const E *);
+    basic_string &replace(size_type, size_type, size_type, E);
+    basic_string &replace(iterator, iterator, const basic_string &);
+    basic_string &replace(iterator, iterator, const E *, size_type);
+    basic_string &replace(iterator, iterator, const E *);
+    basic_string &replace(iterator, iterator, size_type, E);
+    basic_string &replace(iterator, iterator, const_iterator, const_iterator);
+    iterator begin();
+    const_iterator begin() const;
+    iterator end();
+    const_iterator end() const;
+    E &at(size_type);
+    const E &at(size_type) const;
+    E &operator[](size_type);
+    const E &operator[](size_type) const;
+    const E *c_str() const;
+    const E *data() const;
+    size_type length() const;
+    size_type size() const;
+    size_type max_size() const;
+    void resize(size_type, E);
+    void resize(size_type);
+    size_type capacity() const;
+    void reserve(size_type = 0);
+    bool empty() const;
+    size_type copy(E *, size_type, size_type = 0) const;
+    void swap(basic_string &);
+#define FINDS(f)                                                                                                       \
+    size_type f(const basic_string &, size_type = 0) const;                                                            \
+    size_type f(const E *, size_type, size_type) const;                                                                \
+    size_type f(const E *, size_type = 0) const;                                                                       \
+    size_type f(E, size_type = 0) const;
+    FINDS(find) FINDS(rfind) FINDS(find_first_of) FINDS(find_last_of) FINDS(find_first_not_of) FINDS(find_last_not_of)
+    basic_string substr(size_type = 0, size_type = npos) const;
+    int compare(const basic_string &) const;
+    int compare(size_type, size_type, const basic_string &) const;
+    int compare(size_type, size_type, const basic_string &, size_type, size_type) const;
+    int compare(const E *) const;
+    int compare(size_type, size_type, const E *) const;
+    int compare(size_type, size_type, const E *, size_type) const;
+private:
+    void _Copy(size_type);
+    void _Eos(size_type);
+    void _Freeze();
+    bool _Grow(size_type, bool = false);
+    static const E *_Nullstr();
+    static size_type _Pdif(const E *, const E *);
+    static const E *_Psum(const E *, size_type);
+    static E *_Psum(E *, size_type);
+    unsigned char &_Refcnt(const E *);
+    void _Split();
+    void _Tidy(bool = false);
+public:
+    char _Alval;
+    E *_Ptr;
+    size_type _Len, _Res;
+};
+#else
 /* <xstring> of Visual C++ 2003 to 2008 (release: no iterator debugging) */
 template <class E, class Tr = char_traits<E>, class A = allocator<E>>
 class basic_string {
@@ -154,6 +267,7 @@ public:
     } _Bx;
     size_type _Mysize, _Myres;
 };
+#endif
 template <class E, class Tr, class A>
 basic_string<E, Tr, A> operator+(const basic_string<E, Tr, A> &, const basic_string<E, Tr, A> &);
 template <class E, class Tr, class A> basic_string<E, Tr, A> operator+(const basic_string<E, Tr, A> &, const E *);
@@ -181,6 +295,24 @@ FREE(char)
 FREE(wch)
 }
 
+#if MSVCP == 60
+/* the private members, as the inline code of Visual C++ 6's header reaches them */
+struct peek {
+    static void tidy(std::string &s, bool b) { s._Tidy(b); }
+    static bool grow(std::string &s, size_t n, bool trim) { return s._Grow(n, trim); }
+    static void eos(std::string &s, size_t n) { s._Eos(n); }
+    static void copy(std::string &s, size_t n) { s._Copy(n); }
+    static void freeze(std::string &s) { s._Freeze(); }
+    static void split(std::string &s) { s._Split(); }
+    static unsigned char &refcnt(std::string &s) { return s._Refcnt(s._Ptr); }
+    static const char *nullstr() { return std::string::_Nullstr(); }
+    static size_t pdif(const char *a, const char *b) { return std::string::_Pdif(a, b); }
+    static const char *psum(const char *p, size_t n) { return std::string::_Psum(p, n); }
+    static char *psum(char *p, size_t n) { return std::string::_Psum(p, n); }
+};
+#define MYRES(s) (s)._Res
+#define ZERO ((size_t)0)        /* 0 alone could be an iterator too */
+#else
 /* the protected members, as a class of the program's might reach them */
 struct mystring : std::string {
     void tidy(bool b, size_t n) { _Tidy(b, n); }
@@ -188,6 +320,9 @@ struct mystring : std::string {
     void eos(size_t n) { _Eos(n); }
     bool inside(const char *p) { return _Inside(p); }
 };
+#define MYRES(s) (s)._Myres
+#define ZERO 0
+#endif
 
 static int passed, failed;
 
@@ -245,6 +380,114 @@ static void put_number(size_t n)
     put(p);
 }
 
+#if MSVCP == 60
+static unsigned char rc(const std::string &s) { return ((const unsigned char *)s._Ptr)[-1]; }
+
+static void layout()
+{
+    std::string e, s("abc");
+    check(sizeof s == 16, "sizeof(std::string): the allocator, _Ptr, _Len, _Res");
+    check(!e._Ptr && !e._Len && !e._Res && e.c_str() == peek::nullstr() && !e.c_str()[0],
+          "an empty string: no memory, c_str is _Nullstr");
+    check(s._Ptr && s._Len == 3 && s._Res == 31 && same(s._Ptr, "abc") && s.c_str() == s._Ptr && rc(s) == 0,
+          "a string: its own block, _Res 31, nobody sharing (the byte before _Ptr 0)");
+    std::wstring w;
+    check(!w._Ptr && w.c_str()[0] == 0 && w.size() == 0, "an empty wide string: no memory");
+    check(std::string::npos == (size_t)-1 && s.max_size() == 0xfffffffdu && w.max_size() == 0x7ffffffdu,
+          "npos: imported, all ones; max_size: the allocator's less 2");
+}
+
+/* copy on write: copies share, an edit takes a copy of its own, a writable
+ * element freezes the text so no copy shares it */
+static void sharing()
+{
+    std::string s("shared text");
+    {
+        std::string t(s), u;
+        u = s;
+        check(t._Ptr == s._Ptr && u._Ptr == s._Ptr && rc(s) == 2, "a copy and an assignment share the text: count 2");
+        t += "!";
+        check(t._Ptr != s._Ptr && rc(s) == 1 && same(t.c_str(), "shared text!") && same(s.c_str(), "shared text"),
+              "an edit of a copy: its own text, the count down");
+    }
+    check(rc(s) == 0, "the copies gone: the count back to 0");
+    std::string p(s, 0, 6);
+    check(p._Ptr != s._Ptr && same(p.c_str(), "shared"), "a part is never shared");
+    {
+        std::string a(s), b(s);
+        b.at(0) = 'S';
+        check(same(s.c_str(), "shared text") && same(b.c_str(), "Shared text") && rc(b) == 255 && rc(s) == 1,
+              "at on a shared text: a copy of its own, frozen");
+        a[1] = 'H';
+        check(same(s.c_str(), "shared text") && same(a.c_str(), "sHared text") && rc(s) == 0,
+              "operator[]: the same");
+        std::string c(b);
+        check(c._Ptr != b._Ptr && same(c.c_str(), "Shared text"), "a frozen text is copied, not shared");
+        a.erase(0, 1);
+        std::string d(s);
+        d.erase(5);
+        check(same(d.c_str(), "share") && same(s.c_str(), "shared text") && d._Ptr != s._Ptr, "erase of a shared text");
+        std::string f(s);
+        f.swap(c);
+        check(same(f.c_str(), "Shared text") && same(c.c_str(), "shared text") && c._Ptr == s._Ptr, "swap");
+    }
+    std::string g("x");
+    g = "";
+    check(!g._Ptr && g.empty(), "assigning nothing: the memory freed");
+    std::string h("abc");
+    h.erase();
+    check(h._Ptr && h._Len == 0 && h._Res == 31, "erase(): the memory kept");
+    const std::string k("const");
+    check(k[1] == 'o' && k.at(4) == 't' && rc(k) == 0 && *k.end() == 0 && k.end() - k.begin() == 5,
+          "the const members freeze nothing");
+}
+
+static void iterators()
+{
+    const char text[] = "iterators";
+    std::string s(text + 2, text + 6);
+    check_text(s, "erat", "basic_string(first, last)");
+    s.append(text, text + 2).assign(s.begin(), s.end() - 1);
+    check_text(s, "erati", "append(first, last), assign(first, last)");
+    char *p = s.insert(s.begin() + 1, 'Z');
+    check(*p == 'Z' && p == s.begin() + 1 && rc(s) == 255, "insert(it, char): the place returned, frozen");
+    check_text(s, "eZrati", "  the text");
+    s.insert(s.end(), 2, '!');
+    s.insert(s.begin(), text, text + 3);
+    check_text(s, "iteeZrati!!", "insert(it, count, char), insert(it, first, last)");
+    p = s.erase(s.begin() + 3);
+    check(*p == 'Z', "erase(it): the next one returned");
+    p = s.erase(s.begin(), s.begin() + 2);
+    check_text(s, "eZrati!!", "erase(first, last)");
+    s.replace(s.begin(), s.begin() + 2, "<>").replace(s.end() - 2, s.end(), 3, '.');
+    check_text(s, "<>rati...", "replace(first, last, ptr), replace(first, last, count, char)");
+    s.replace(s.begin() + 2, s.begin() + 3, std::string("##")).replace(s.begin(), s.begin() + 1, text, 4);
+    s.replace(s.end() - 3, s.end(), text + 5, text + 9);
+    check_text(s, "iter>##atitors", "replace(first, last, string / ptr+count / first2, last2)");
+}
+
+static void inner()
+{
+    std::string m("abcdef");
+    check(peek::grow(m, 100, false) && m._Res >= 100 && same(m.c_str(), "abcdef"), "_Grow: more room, the text kept");
+    peek::eos(m, 3);
+    check(same(m.c_str(), "abc") && m.size() == 3, "_Eos: the end moved");
+    peek::copy(m, 40);
+    check(m._Res == 63 && same(m.c_str(), "abc"), "_Copy(40): a new block of 40 | 31");
+    std::string n(m);
+    peek::split(n);
+    check(n._Ptr != m._Ptr && rc(m) == 0 && same(n.c_str(), "abc"), "_Split: a shared text made its own");
+    peek::refcnt(m) = 3;
+    check(rc(m) == 3, "_Refcnt: the byte before _Ptr");
+    peek::refcnt(m) = 0;
+    peek::freeze(m);
+    check(rc(m) == 255, "_Freeze");
+    check(peek::psum(m._Ptr, 2) == m._Ptr + 2 && !peek::psum((const char *)0, 2) && peek::pdif(m._Ptr + 3, m._Ptr) == 3,
+          "_Psum, _Pdif");
+    peek::tidy(m, true);
+    check(!m._Ptr && !m._Len && !m._Res, "_Tidy(true): the block freed");
+}
+#else
 static void layout()
 {
     std::string s("abc");
@@ -260,6 +503,7 @@ static void layout()
     check(w._Myres == 7 && w._Mysize == 0 && w.c_str()[0] == 0, "an empty wide string: _Myres 7, the buffer empty");
     check(std::string::npos == (size_t)-1, "npos: imported, all ones");
 }
+#endif
 
 static void building()
 {
@@ -285,7 +529,7 @@ static void building()
     big.append(big.c_str() + 30, 10);
     check(big.size() == 50 && same(big.c_str() + 40, "efghijklmn"), "append from inside itself while it grows");
     std::string g("0123456789");
-    g.insert(3, "abc").insert(0, 2, '-').insert(g.size(), std::string("end")).insert(5, std::string("XYZW"), 1, 2);
+    g.insert(3, "abc").insert(ZERO, 2, '-').insert(g.size(), std::string("end")).insert(5, std::string("XYZW"), 1, 2);
     check_text(g, "--012YZabc3456789end", "insert (ptr, count+char, string, string+pos+count)");
     g.erase(2, 3);
     check_text(g, "--YZabc3456789end", "erase(pos, count)");
@@ -296,7 +540,11 @@ static void building()
     g.replace(0, 3, g, 9, 4);
     check_text(g, "4567..##pq4567", "replace with a part of itself");
     std::string h("abc");
+#if MSVCP == 60
+    h += 'd';          /* Visual C++ 6 had no push_back */
+#else
     h.push_back('d');
+#endif
     h.resize(6, 'z');
     check_text(h, "abcdzz", "push_back, resize with a char");
     h.resize(2);
@@ -343,7 +591,7 @@ static void wide()
     std::wstring w(hello);
     w += wor;
     w.append(3, (wch)'!');
-    check(wsame(w.c_str(), "hello world!!!") && w.size() == 14 && w._Myres >= 14, "a wide string: build and grow");
+    check(wsame(w.c_str(), "hello world!!!") && w.size() == 14 && MYRES(w) >= 14, "a wide string: build and grow");
     check(w.find(wor, 0) == 5 && w.rfind((wch)'l', std::wstring::npos) == 9, "a wide string: find, rfind");
     w.replace(0, 5, 2, (wch)'H');
     w.erase(2, 1);
@@ -352,6 +600,7 @@ static void wide()
     check(wsame(x.c_str(), "world") && x.compare(w) > 0 && x + w == x + w.c_str(), "a wide string: part, compare, +");
 }
 
+#if MSVCP != 60
 static void inner()
 {
     mystring m;
@@ -363,6 +612,7 @@ static void inner()
     m.tidy(true, 2);
     check(m.capacity() == 15 && same(m.c_str(), "ab"), "_Tidy(true, 2): back into the buffer");
 }
+#endif
 
 static void failures()
 {
@@ -398,6 +648,10 @@ extern "C" void start()
 {
     layout();
     building();
+#if MSVCP == 60
+    sharing();
+    iterators();
+#endif
     searching();
     wide();
     inner();

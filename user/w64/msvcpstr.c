@@ -13,8 +13,11 @@
  * length in elements (16 / sizeof(E)), and in memory of the program's C
  * runtime (operator new: malloc) otherwise, which an inline destructor
  * frees.  Growth follows _Grow and _Copy (the capacity rounded up to a
- * multiple of 16 bytes less one, or half again).  msvcp60's string
- * (Visual C++ 6: reference counted) is another layout and is not here.
+ * multiple of 16 bytes less one, or half again).
+ *
+ * msvcp60 (Visual C++ 6) has another layout, reference counted: the same
+ * members run in it when the name comes from msvcp60 (vc6, below), with the
+ * members only it has (pointer iterators, _Freeze, _Split, _Refcnt ...).
  *
  * Each name is written once with $S for the class, $s for its back
  * reference form, $T for a free function's template arguments, ^ for the
@@ -37,6 +40,7 @@ void *h32_alloc(size_t n, int zero);
 void h32_free(void *p);
 
 static int ps;          /* the program's pointer size: 4 or 8 */
+static __thread int vc6; /* the call is msvcp60's: Visual C++ 6's layout */
 
 #define AT(a) ((uint8_t *)(uintptr_t)(a))
 
@@ -49,16 +53,30 @@ static void putp(u64 a, u64 v)
 static u64 sz(u64 v) { return ps == 4 ? (uint32_t)v : v; }        /* a size_t or pointer argument */
 static u64 npos(void) { return ps == 4 ? 0xffffffffu : ~(u64)0; }
 
-/* the layout: _Alval, _Bx, _Mysize, _Myres */
+/* the layout: _Alval, _Bx, _Mysize, _Myres; Visual C++ 6's: the allocator, _Ptr,
+ * _Len, _Res (vc6: set by msvcp60's entries for the call in hand) */
 #define BX ((u64)ps)
 #define SIZE ((u64)ps + 16)
 #define RES (2 * (u64)ps + 16)
 #define BUFN(es) (16u / (unsigned)(es))
+#define P6 ((u64)ps)
+#define LEN6 (2 * (u64)ps)
+#define RES6 (3 * (u64)ps)
+#define FROZEN 255u
 
-static u64 msize(u64 s) { return getp(s + SIZE); }
-static u64 myres(u64 s) { return getp(s + RES); }
-static u64 myptr(u64 s, int es) { return BUFN(es) <= myres(s) ? getp(s + BX) : s + BX; }
-static u64 maxsz(int es) { return npos() / (u64)es - 1; }
+static u64 nullstr(int es);
+static u64 msize(u64 s) { return getp(s + (vc6 ? LEN6 : SIZE)); }
+static u64 myres(u64 s) { return getp(s + (vc6 ? RES6 : RES)); }
+static u64 myptr(u64 s, int es)
+{
+    if (vc6) {
+        u64 p = getp(s + P6);
+        return p ? p : nullstr(es);
+    }
+    return BUFN(es) <= myres(s) ? getp(s + BX) : s + BX;
+}
+/* Visual C++ 6: the allocator's max_size (all ones over the element size) less 2 */
+static u64 maxsz(int es) { return vc6 ? npos() / (u64)es - 2 : npos() / (u64)es - 1; }
 static unsigned elem(u64 p, int es, u64 i) { return es == 1 ? AT(p)[i] : ((uint16_t *)AT(p))[i]; }
 static void put_elem(u64 p, int es, u64 i, unsigned c)
 {
@@ -98,14 +116,182 @@ static _Noreturn void xran(void)
     w64_die("문자열의 위치가 틀렸습니다 (std::out_of_range)", "invalid string position");
 }
 
+/* ---- Visual C++ 6 (msvcp60): copy on write ----
+ *
+ * _Ptr is 0 for a string that never had memory (c_str is then _Nullstr), or
+ * one element past the start of a block of _Res + 2 elements, whose byte
+ * before _Ptr is the count of the other strings sharing it (_Refcnt): a copy
+ * of a whole string shares its text and counts one up, and a string that
+ * edits a shared text first takes a copy of its own (_Grow, _Split).  A
+ * string whose text a program may write through a reference or a pointer
+ * (non-const at, operator[], begin, end) is frozen first (_Freeze: a count
+ * of 255), so no later copy shares it.  The block is the program's C
+ * runtime memory, which a program's inline _Tidy frees with operator delete
+ * at _Ptr less one element. */
+
+static u64 nullstr(int es)
+{
+    static u64 cell4, cell8;
+    if (ps == 8) return (u64)(uintptr_t)&cell8;
+    if (!cell4) {
+        void *p = h32_alloc(4, 1);
+        if (!p) w64_die("문자열에 쓸 메모리가 없습니다", "no memory for a string");
+        cell4 = (u64)(uintptr_t)p;
+    }
+    (void)es;
+    return cell4;
+}
+static u64 ptr6(u64 s) { return getp(s + P6); }
+static uint8_t *refcnt6(u64 p) { return AT(p - 1); }
+static int shared6(u64 s) { u64 p = ptr6(s); return p && *refcnt6(p) != 0 && *refcnt6(p) != FROZEN; }
+
+static void eos6(u64 s, int es, u64 n)
+{
+    putp(s + LEN6, n);
+    put_elem(ptr6(s), es, n, 0);
+}
+static void tidy6(u64 s, int es, int built)
+{
+    u64 p = ptr6(s);
+    if (built && p) {
+        if (*refcnt6(p) == 0 || *refcnt6(p) == FROZEN) unheap(p - (u64)es);
+        else --*refcnt6(p);
+    }
+    putp(s + P6, 0), putp(s + LEN6, 0), putp(s + RES6, 0);
+}
+static void copy6(u64 s, int es, u64 n)          /* a block of its own for n (at least 31) elements */
+{
+    u64 ns = n | 31, len = msize(s);
+    if (maxsz(es) < ns) ns = n;
+    u64 b = heap((ns + 2) * (u64)es), keep = len > ns ? ns : len;
+    if (keep) memcpy(AT(b + (u64)es), AT(ptr6(s)), (size_t)(keep * (u64)es));
+    tidy6(s, es, 1);
+    putp(s + P6, b + (u64)es);
+    *refcnt6(b + (u64)es) = 0;
+    putp(s + RES6, ns);
+    eos6(s, es, keep);
+}
+static int grow6(u64 s, int es, u64 n, int trim)
+{
+    if (maxsz(es) < n) xlen();
+    if (shared6(s)) {
+        if (!n) {
+            --*refcnt6(ptr6(s));
+            tidy6(s, es, 0);
+            return 0;
+        }
+        copy6(s, es, n);
+        return 1;
+    }
+    if (!n) {
+        if (trim) tidy6(s, es, 1);
+        else if (ptr6(s)) eos6(s, es, 0);
+        return 0;
+    }
+    if (trim && (31 < myres(s) || myres(s) < n)) tidy6(s, es, 1), copy6(s, es, n);
+    else if (!trim && myres(s) < n) copy6(s, es, n);
+    return 1;
+}
+static void freeze6(u64 s, int es)
+{
+    if (shared6(s)) grow6(s, es, msize(s), 0);
+    if (ptr6(s)) *refcnt6(ptr6(s)) = FROZEN;
+}
+static void split6(u64 s, int es)               /* a shared text made the string's own */
+{
+    if (shared6(s)) copy6(s, es, msize(s));
+}
+
+/* The edit under the others: count elements from src (or count of ch, src 0)
+ * in place of n0 at off; the whole string replaced is assign, which trims as
+ * _Grow(n, true) does */
+static u64 rep6(u64 s, int es, u64 off, u64 n0, u64 src, u64 count, unsigned ch)
+{
+    u64 size = msize(s);
+    if (size < off) xran();
+    if (size - off < n0) n0 = size - off;
+    if (npos() - count <= size - n0) xlen();
+    void *tmp = NULL;
+    u64 b = myptr(s, es);
+    if (src && count && src + count * (u64)es > b && src < b + size * (u64)es) {
+        tmp = malloc((size_t)(count * (u64)es));
+        if (!tmp) xlen();
+        memcpy(tmp, AT(src), (size_t)(count * (u64)es));
+        src = (u64)(uintptr_t)tmp;
+    }
+    u64 tail = size - off - n0, newsize = size - n0 + count;
+    if (!off && n0 == size) {
+        if (grow6(s, es, newsize, 1)) tail = 0;
+        else newsize = 0;
+    } else if (!newsize) grow6(s, es, 0, 0);
+    else {
+        if (maxsz(es) < newsize) xlen();
+        if (shared6(s) || myres(s) < newsize) copy6(s, es, newsize > size ? newsize : size);
+    }
+    if (newsize) {
+        u64 p = ptr6(s);
+        memmove(AT(p + (off + count) * (u64)es), AT(p + (off + n0) * (u64)es), (size_t)(tail * (u64)es));
+        if (src) memcpy(AT(p + off * (u64)es), AT(src), (size_t)(count * (u64)es));
+        else
+            for (u64 i = 0; i < count; i++) put_elem(p, es, off + i, ch);
+        eos6(s, es, newsize);
+    }
+    free(tmp);
+    return s;
+}
+
+/* erase as Visual C++ 6 does: a shared text made its own first, the block kept */
+static u64 erase6(u64 s, int es, u64 off, u64 n)
+{
+    u64 size = msize(s);
+    if (size < off) xran();
+    split6(s, es);
+    if (size - off < n) n = size - off;
+    if (n) {
+        u64 p = ptr6(s);
+        memmove(AT(p + off * (u64)es), AT(p + (off + n) * (u64)es), (size_t)((size - off - n) * (u64)es));
+        eos6(s, es, size - n);
+    }
+    return s;
+}
+
+/* assign(o, roff, count): a whole other string's text shared, while fewer
+ * than 254 others share it and it is not frozen; a part of itself erased to */
+static u64 assign6(u64 s, int es, u64 o, u64 roff, u64 count)
+{
+    u64 osize = msize(o);
+    if (osize < roff) xran();
+    if (osize - roff < count) count = osize - roff;
+    if (o == s) {
+        erase6(s, es, roff + count, npos());
+        return erase6(s, es, 0, roff);
+    }
+    u64 op = ptr6(o);
+    if (count && count == osize && *refcnt6(op) < FROZEN - 1) {
+        tidy6(s, es, 1);
+        putp(s + P6, op), putp(s + LEN6, osize), putp(s + RES6, myres(o));
+        ++*refcnt6(op);
+        return s;
+    }
+    return rep6(s, es, 0, npos(), myptr(o, es) + roff * (u64)es, count, 0);
+}
+
 static void eos(u64 s, int es, u64 n)
 {
+    if (vc6) {
+        eos6(s, es, n);
+        return;
+    }
     putp(s + SIZE, n);
     put_elem(myptr(s, es), es, n, 0);
 }
 
 static void tidy(u64 s, int es, int built, u64 newsize)
 {
+    if (vc6) {
+        tidy6(s, es, built);
+        return;
+    }
     if (built && BUFN(es) <= myres(s)) {
         u64 p = getp(s + BX);
         if (newsize) memcpy(AT(s + BX), AT(p), (size_t)(newsize * (u64)es));
@@ -117,6 +303,10 @@ static void tidy(u64 s, int es, int built, u64 newsize)
 
 static void copy_to(u64 s, int es, u64 newsize, u64 oldlen)
 {
+    if (vc6) {
+        copy6(s, es, newsize);
+        return;
+    }
     u64 newres = newsize | (BUFN(es) - 1), res = myres(s);
     if (maxsz(es) < newres) newres = newsize;
     else if (res / 2 > newres / 3 && res <= maxsz(es) - res / 2) newres = res + res / 2;
@@ -130,6 +320,7 @@ static void copy_to(u64 s, int es, u64 newsize, u64 oldlen)
 
 static int grow(u64 s, int es, u64 newsize, int trim)
 {
+    if (vc6) return grow6(s, es, newsize, trim);
     if (maxsz(es) < newsize) xlen();
     if (myres(s) < newsize) copy_to(s, es, newsize, msize(s));
     else if (trim && newsize < BUFN(es)) tidy(s, es, 1, newsize < msize(s) ? newsize : msize(s));
@@ -146,6 +337,10 @@ static int inside(u64 s, int es, u64 p)
 static void init(u64 s, int es)
 {
     *AT(s) = 0;
+    if (vc6) {
+        putp(s + P6, 0), putp(s + LEN6, 0), putp(s + RES6, 0);
+        return;
+    }
     putp(s + RES, BUFN(es) - 1);
     eos(s, es, 0);
 }
@@ -154,6 +349,7 @@ static void init(u64 s, int es)
  * src 0) in place of n0 at off */
 static u64 rep(u64 s, int es, u64 off, u64 n0, u64 src, u64 count, unsigned ch)
 {
+    if (vc6) return rep6(s, es, off, n0, src, count, ch);
     u64 size = msize(s);
     if (size < off) xran();
     if (size - off < n0) n0 = size - off;
@@ -196,26 +392,16 @@ static u64 ctor(int es, ARGS) { UNUSED; init(a, es); return a; }
 static u64 ctor_p(int es, ARGS) { UNUSED; init(a, es); return rep(a, es, 0, 0, sz(b), slen(sz(b), es), 0); }
 static u64 ctor_pn(int es, ARGS) { UNUSED; init(a, es); return rep(a, es, 0, 0, sz(b), sz(c), 0); }
 static u64 ctor_range(int es, ARGS) { UNUSED; init(a, es); return rep(a, es, 0, 0, sz(b), (sz(c) - sz(b)) / (u64)es, 0); }
-static u64 ctor_s(int es, ARGS)
-{
-    UNUSED;
-    init(a, es);
-    u64 n = npos(), p = part(sz(b), es, 0, &n);
-    return rep(a, es, 0, 0, p, n, 0);
-}
-static u64 ctor_spn(int es, ARGS)
-{
-    UNUSED;
-    init(a, es);
-    u64 n = sz(d), p = part(sz(b), es, sz(c), &n);
-    return rep(a, es, 0, 0, p, n, 0);
-}
+static u64 edit_s(u64 s, int es, u64 off, u64 n0, u64 o, u64 roff, u64 count);
+static u64 ctor_s(int es, ARGS) { UNUSED; init(a, es); return edit_s(a, es, 0, npos(), sz(b), 0, npos()); }
+static u64 ctor_spn(int es, ARGS) { UNUSED; init(a, es); return edit_s(a, es, 0, npos(), sz(b), sz(c), sz(d)); }
 static u64 ctor_nc(int es, ARGS) { UNUSED; init(a, es); return rep(a, es, 0, 0, 0, sz(b), (unsigned)c); }
 static u64 dtor(int es, ARGS) { UNUSED; tidy(a, es, 1, 0); return 0; }
 
 /* assign, append, insert, replace (a: this) */
 static u64 edit_s(u64 s, int es, u64 off, u64 n0, u64 o, u64 roff, u64 count)
 {
+    if (vc6 && !off && n0 == npos()) return assign6(s, es, o, roff, count);
     u64 p = part(o, es, roff, &count);
     return rep(s, es, off, n0, p, count, 0);
 }
@@ -250,6 +436,7 @@ static u64 replace_nc(int es, ARGS) { UNUSED; return rep(a, es, sz(b), sz(c), 0,
 static u64 erase(int es, ARGS)
 {
     UNUSED;
+    if (vc6) return erase6(a, es, sz(b), sz(c));
     u64 size = msize(a), off = sz(b), n = sz(c);
     if (size < off) xran();
     if (size - off < n) n = size - off;
@@ -361,6 +548,10 @@ static u64 empty(int es, ARGS) { UNUSED; (void)es; return !msize(a); }
 static u64 reserve(int es, ARGS)
 {
     UNUSED;
+    if (vc6) {
+        if (myres(a) < sz(b)) grow6(a, es, sz(b), 0);
+        return 0;
+    }
     u64 n = sz(b), keep = msize(a);
     if (keep <= n && myres(a) != n && grow(a, es, n, 1)) eos(a, es, keep);
     return 0;
@@ -381,7 +572,7 @@ static u64 m_swap(int es, ARGS)
     u64 o = sz(b);
     if (o != a) {
         uint8_t t[40];
-        size_t n = (size_t)(RES + (u64)ps - BX);
+        size_t n = (size_t)(vc6 ? 3 * (u64)ps : RES + (u64)ps - BX);
         memcpy(t, AT(a + BX), n);
         memcpy(AT(a + BX), AT(o + BX), n);
         memcpy(AT(o + BX), t, n);
@@ -417,12 +608,90 @@ static u64 at(int es, ARGS)
     if (msize(a) <= sz(b)) xran();
     return myptr(a, es) + sz(b) * (u64)es;
 }
-static u64 m_index(int es, ARGS) { UNUSED; return myptr(a, es) + sz(b) * (u64)es; }
 static u64 m_tidy(int es, ARGS) { UNUSED; tidy(a, es, (uint8_t)b, sz(c)); return 0; }
 static u64 m_grow(int es, ARGS) { UNUSED; return (u64)grow(a, es, sz(b), (uint8_t)c); }
 static u64 m_copy(int es, ARGS) { UNUSED; copy_to(a, es, sz(b), sz(c)); return 0; }
 static u64 m_eos(int es, ARGS) { UNUSED; eos(a, es, sz(b)); return 0; }
 static u64 m_inside(int es, ARGS) { UNUSED; return (u64)inside(a, es, sz(b)); }
+
+/* Visual C++ 6's own: the members that hand out a writable element freeze the
+ * text first; its iterators are pointers */
+static u64 at_w(int es, ARGS)
+{
+    UNUSED;
+    if (msize(a) <= sz(b)) xran();
+    if (vc6) freeze6(a, es);
+    return myptr(a, es) + sz(b) * (u64)es;
+}
+static u64 m_index_w(int es, ARGS)
+{
+    UNUSED;
+    if (vc6) {
+        if (msize(a) < sz(b) || !ptr6(a)) return nullstr(es);
+        freeze6(a, es);
+    }
+    return myptr(a, es) + sz(b) * (u64)es;
+}
+static u64 m_index_r(int es, ARGS)
+{
+    UNUSED;
+    if (vc6 && !ptr6(a)) return nullstr(es);
+    return myptr(a, es) + sz(b) * (u64)es;
+}
+static u64 psum(u64 p, int es, u64 n) { return p ? p + n * (u64)es : 0; }
+static u64 begin_w(int es, ARGS) { UNUSED; freeze6(a, es); return ptr6(a); }
+static u64 begin_r(int es, ARGS) { UNUSED; (void)es; return ptr6(a); }
+static u64 end_w(int es, ARGS) { UNUSED; freeze6(a, es); return psum(ptr6(a), es, msize(a)); }
+static u64 end_r(int es, ARGS) { UNUSED; return psum(ptr6(a), es, msize(a)); }
+static u64 m_freeze(int es, ARGS) { UNUSED; freeze6(a, es); return 0; }
+static u64 m_split(int es, ARGS) { UNUSED; split6(a, es); return 0; }
+static u64 m_refcnt(int es, ARGS) { UNUSED; (void)es; return sz(b) - 1; }
+static u64 m_nullstr(int es, ARGS) { UNUSED; return nullstr(es); }
+static u64 m_psum(int es, ARGS) { UNUSED; return psum(sz(a), es, sz(b)); }
+static u64 m_pdif(int es, ARGS) { UNUSED; return sz(a) ? (sz(a) - sz(b)) / (u64)es : 0; }
+static u64 m_tidy6(int es, ARGS) { UNUSED; tidy6(a, es, (uint8_t)b); return 0; }
+static u64 m_copy6(int es, ARGS) { UNUSED; copy6(a, es, sz(b)); return 0; }
+/* the iterator forms: a place as its offset from begin() */
+static u64 pos(u64 s, int es, u64 it) { return sz(it) ? (sz(it) - ptr6(s)) / (u64)es : 0; }
+static u64 append_r(int es, ARGS) { UNUSED; return rep(a, es, msize(a), 0, sz(b), (sz(c) - sz(b)) / (u64)es, 0); }
+static u64 assign_r(int es, ARGS) { UNUSED; return rep(a, es, 0, npos(), sz(b), (sz(c) - sz(b)) / (u64)es, 0); }
+static u64 insert_ic(int es, ARGS)
+{
+    UNUSED;
+    u64 o = pos(a, es, b);
+    rep(a, es, o, 0, 0, 1, (unsigned)c);
+    freeze6(a, es);
+    return ptr6(a) + o * (u64)es;
+}
+static u64 insert_inc(int es, ARGS) { UNUSED; rep(a, es, pos(a, es, b), 0, 0, sz(c), (unsigned)d); return 0; }
+static u64 insert_irr(int es, ARGS)
+{
+    UNUSED;
+    rep(a, es, pos(a, es, b), 0, sz(c), (sz(d) - sz(c)) / (u64)es, 0);
+    return 0;
+}
+static u64 erase_i(int es, ARGS)
+{
+    UNUSED;
+    u64 o = pos(a, es, b);
+    erase6(a, es, o, 1);
+    freeze6(a, es);
+    return psum(ptr6(a), es, o);
+}
+static u64 erase_ii(int es, ARGS)
+{
+    UNUSED;
+    u64 o = pos(a, es, b);
+    erase6(a, es, o, pos(a, es, c) - o);
+    freeze6(a, es);
+    return psum(ptr6(a), es, o);
+}
+#define IRANGE u64 o = pos(a, es, b), n0 = pos(a, es, c) - o
+static u64 replace_iis(int es, ARGS) { UNUSED; IRANGE; return edit_s(a, es, o, n0, sz(d), 0, npos()); }
+static u64 replace_iipn(int es, ARGS) { UNUSED; IRANGE; return rep(a, es, o, n0, sz(d), sz(e), 0); }
+static u64 replace_iip(int es, ARGS) { UNUSED; IRANGE; return rep(a, es, o, n0, sz(d), slen(sz(d), es), 0); }
+static u64 replace_iinc(int es, ARGS) { UNUSED; IRANGE; return rep(a, es, o, n0, 0, sz(d), (unsigned)e); }
+static u64 replace_iirr(int es, ARGS) { UNUSED; IRANGE; return rep(a, es, o, n0, sz(d), (sz(e) - sz(d)) / (u64)es, 0); }
 
 /* the free functions: operator+ (the result, the left, the right) and the comparisons */
 enum { L_S = 1, L_P, L_C };
@@ -482,13 +751,18 @@ COMPARE(ge, o >= 0)
     X(rfind_s) X(rfind_pnn) X(rfind_p) X(rfind_c) X(ffo_s) X(ffo_pnn) X(ffo_p) X(ffo_c) X(flo_s) X(flo_pnn) X(flo_p)   \
     X(flo_c) X(ffno_s) X(ffno_pnn) X(ffno_p) X(ffno_c) X(flno_s) X(flno_pnn) X(flno_p) X(flno_c) X(compare_s)          \
     X(compare_nns) X(compare_nnsnn) X(compare_p) X(compare_nnp) X(compare_nnpn) X(c_str) X(m_size) X(capacity)           \
-    X(max_size) X(empty) X(reserve) X(resize_c) X(resize) X(m_swap) X(substr) X(m_cp) X(m_cp_s) X(at) X(m_index) X(m_tidy) \
+    X(max_size) X(empty) X(reserve) X(resize_c) X(resize) X(m_swap) X(substr) X(m_cp) X(m_cp_s) X(at) X(m_tidy) \
     X(m_grow) X(m_copy) X(m_eos) X(m_inside) X(plus_ss) X(plus_sp) X(plus_ps) X(plus_sc) X(plus_cs) X(eq_ss) X(eq_sp)  \
     X(eq_ps) X(ne_ss) X(ne_sp) X(ne_ps) X(lt_ss) X(lt_sp) X(lt_ps) X(gt_ss) X(gt_sp) X(gt_ps) X(le_ss) X(le_sp)        \
-    X(le_ps) X(ge_ss) X(ge_sp) X(ge_ps)
+    X(le_ps) X(ge_ss) X(ge_sp) X(ge_ps) X(at_w) X(m_index_w) X(m_index_r) X(begin_w) X(begin_r) X(end_w) X(end_r)       \
+    X(m_freeze) X(m_split) X(m_refcnt) X(m_nullstr) X(m_psum) X(m_pdif) X(m_tidy6) X(m_copy6) X(append_r) X(assign_r)  \
+    X(insert_ic) X(insert_inc) X(insert_irr) X(erase_i) X(erase_ii) X(replace_iis) X(replace_iipn) X(replace_iip)      \
+    X(replace_iinc) X(replace_iirr)
 #define WRAP(n)                                                                                                        \
-    static u64 W n##_1(ARGS) { return n(1, a, b, c, d, e, f); }                                                       \
-    static u64 W n##_2(ARGS) { return n(2, a, b, c, d, e, f); }
+    static u64 W n##_1(ARGS) { vc6 = 0; return n(1, a, b, c, d, e, f); }                                             \
+    static u64 W n##_2(ARGS) { vc6 = 0; return n(2, a, b, c, d, e, f); }                                             \
+    static u64 W n##_61(ARGS) { vc6 = 1; return n(1, a, b, c, d, e, f); }                                            \
+    static u64 W n##_62(ARGS) { vc6 = 1; return n(2, a, b, c, d, e, f); }
 EACH(WRAP)
 
 /* ---- the names ---- */
@@ -496,17 +770,17 @@ EACH(WRAP)
 enum { K_FN, K_MEMBER, K_DATA };
 struct entry {
     const char *name, *sig;     /* the pattern; the 32-bit call's arguments (the object first) */
-    void *fn1, *fn2;
+    void *fn1, *fn2, *fn61, *fn62;  /* char and wide, for msvcp71 to 90 and for msvcp60 */
     int kind;
 };
-#define M(n, s, f) { n, s, (void *)f##_1, (void *)f##_2, K_MEMBER }
-#define F(n, s, f) { n, s, (void *)f##_1, (void *)f##_2, K_FN }
+#define M(n, s, f) { n, s, (void *)f##_1, (void *)f##_2, (void *)f##_61, (void *)f##_62, K_MEMBER }
+#define F(n, s, f) { n, s, (void *)f##_1, (void *)f##_2, (void *)f##_61, (void *)f##_62, K_FN }
 #define FREE3(op, f)                                                                                                   \
     F("??$" op "$T|YA_NABV$s0@ABV$s0@@Z", "pp", f##_ss), F("??$" op "$T|YA_NABV$s0@PB^@Z", "pp", f##_sp),                     \
         F("??$" op "$T|YA_NPB^ABV$s0@@Z", "pp", f##_ps)
 
 static const struct entry table[] = {
-    { "?npos@$S|2~B", NULL, NULL, NULL, K_DATA },
+    { "?npos@$S|2~B", NULL, NULL, NULL, NULL, NULL, K_DATA },
     M("??0$S|QAE@XZ", "p", ctor), M("??0$S|QAE@PB^@Z", "pp", ctor_p), M("??0$S|QAE@PB^~@Z", "ppp", ctor_pn),
     M("??0$S|QAE@PB^PB^@Z", "ppp", ctor_range), M("??0$S|QAE@ABV01@@Z", "pp", ctor_s),
     M("??0$S|QAE@ABV01@~~@Z", "pppp", ctor_spn), M("??0$S|QAE@~^@Z", "ppi", ctor_nc),
@@ -548,12 +822,31 @@ static const struct entry table[] = {
     M("?resize@$S|QAEX~^@Z", "ppi", resize_c), M("?swap@$S|QAEXAAV12@@Z", "pp", m_swap),
     M("?substr@$S|QBE?AV12@~~@Z", "pppp", substr), M("?copy@$S|QBE~PA^~~@Z", "pppp", m_cp),
     M("?_Copy_s@$S|QBE~PA^~~~@Z", "ppppp", m_cp_s),
-    M("?at@$S|QAEAA^~@Z", "pp", at), M("?at@$S|QBEAB^~@Z", "pp", at),
-    M("??A$S|QAEAA^~@Z", "pp", m_index), M("??A$S|QBEAB^~@Z", "pp", m_index),
+    M("?at@$S|QAEAA^~@Z", "pp", at_w), M("?at@$S|QBEAB^~@Z", "pp", at),
+    M("??A$S|QAEAA^~@Z", "pp", m_index_w), M("??A$S|QBEAB^~@Z", "pp", m_index_r),
     M("?_Tidy@$S|IAEX_N~@Z", "pip", m_tidy), M("?_Grow@$S|IAE_N~_N@Z", "ppi", m_grow),
     M("?_Copy@$S|IAEX~~@Z", "ppp", m_copy), M("?_Eos@$S|IAEX~@Z", "pp", m_eos),
     M("?_Inside@$S|IAE_NPB^@Z", "pp", m_inside),
     M("?_Myptr@$S|IAEPA^XZ", "p", c_str), M("?_Myptr@$S|IBEPB^XZ", "p", c_str),
+    /* Visual C++ 6's (msvcp60): pointer iterators, the copy-on-write members (private) */
+    M("??0$S|QAE@PB^PB^ABV?$allocator@^@1@@Z", "pppp", ctor_range),
+    M("?begin@$S|QAEPA^XZ", "p", begin_w), M("?begin@$S|QBEPB^XZ", "p", begin_r),
+    M("?end@$S|QAEPA^XZ", "p", end_w), M("?end@$S|QBEPB^XZ", "p", end_r),
+    M("?append@$S|QAEAAV12@PB^PB^@Z", "ppp", append_r), M("?assign@$S|QAEAAV12@PB^PB^@Z", "ppp", assign_r),
+    M("?insert@$S|QAEPA^PA^^@Z", "ppi", insert_ic), M("?insert@$S|QAEXPA^~^@Z", "pppi", insert_inc),
+    M("?insert@$S|QAEXPA^PB^PB^@Z", "pppp", insert_irr),
+    M("?erase@$S|QAEPA^PA^@Z", "pp", erase_i), M("?erase@$S|QAEPA^PA^PA^@Z", "ppp", erase_ii),
+    M("?replace@$S|QAEAAV12@PA^PA^ABV12@@Z", "pppp", replace_iis),
+    M("?replace@$S|QAEAAV12@PA^PA^PB^~@Z", "ppppp", replace_iipn),
+    M("?replace@$S|QAEAAV12@PA^PA^PB^@Z", "pppp", replace_iip),
+    M("?replace@$S|QAEAAV12@PA^PA^~^@Z", "ppppi", replace_iinc),
+    M("?replace@$S|QAEAAV12@PA^PA^PB^PB^@Z", "ppppp", replace_iirr),
+    M("?_Tidy@$S|AAEX_N@Z", "pi", m_tidy6), M("?_Grow@$S|AAE_N~_N@Z", "ppi", m_grow),
+    M("?_Copy@$S|AAEX~@Z", "pp", m_copy6), M("?_Eos@$S|AAEX~@Z", "pp", m_eos),
+    M("?_Freeze@$S|AAEXXZ", "p", m_freeze), M("?_Split@$S|AAEXXZ", "p", m_split),
+    M("?_Refcnt@$S|AAEAAEPB^@Z", "pp", m_refcnt),
+    F("?_Nullstr@$S|CAPB^XZ", "", m_nullstr), F("?_Psum@$S|CAPA^PA^~@Z", "pp", m_psum),
+    F("?_Psum@$S|CAPB^PB^~@Z", "pp", m_psum), F("?_Pdif@$S|CA~PB^PB^@Z", "pp", m_pdif),
     F("??$?H$T|YA?AV$s0@ABV10@ABV10@@Z", "ppp", plus_ss), F("??$?H$T|YA?AV$s0@ABV10@PB^@Z", "ppp", plus_sp),
     F("??$?H$T|YA?AV$s0@PB^ABV10@@Z", "ppp", plus_ps), F("??$?H$T|YA?AV$s0@ABV10@^@Z", "ppi", plus_sc),
     F("??$?H$T|YA?AV$s0@^ABV10@@Z", "pip", plus_cs),
@@ -632,7 +925,7 @@ static void expand(const char *pat, const char *el, char *o, size_t cap)
         conv(t, strlen(t), el, 1, o, n, cap);
         return;
     }
-    if (t[0] == 'Y') n = conv(t, 2, el, 0, o, n, cap), t += 2;
+    if (t[0] == 'Y' || t[0] == 'C' || t[0] == 'S') n = conv(t, 2, el, 0, o, n, cap), t += 2;   /* free, static */
     else if (ps == 8) {
         char cc[5] = { t[0], 'E', t[1], 'A', 0 };
         n = conv(cc, 4, el, 0, o, n, cap), t += 3;
@@ -678,7 +971,12 @@ static int find(const char *name, int *wide)
     return -1;
 }
 
-static void *fn_of(int i, int wide) { return wide ? table[i].fn2 : table[i].fn1; }
+/* the function for the element and the DLL: msvcp60's set Visual C++ 6's layout */
+static void *fn_of(int i, int wide, int v)
+{
+    if (v == 60) return wide ? table[i].fn62 : table[i].fn61;
+    return wide ? table[i].fn2 : table[i].fn1;
+}
 
 /* npos, where a 32-bit program can read it */
 static u64 npos_cell(void)
@@ -696,16 +994,16 @@ static u64 npos_cell(void)
 
 /* ---- for the loaders, through msvcpio.c ---- */
 
-const char *msvcpstr_sig(const char *name, void **fn)
+const char *msvcpstr_sig(int v, const char *name, void **fn)
 {
     ps = 4;
     int wide, i = find(name, &wide);
     if (i < 0 || table[i].kind != K_FN) return NULL;
-    if (fn) *fn = fn_of(i, wide);
+    if (fn) *fn = fn_of(i, wide, v);
     return table[i].sig;
 }
 
-uint32_t msvcpstr_native32(const char *name, int make)
+uint32_t msvcpstr_native32(int v, const char *name, int make)
 {
     ps = 4;
     int wide, i = find(name, &wide);
@@ -713,19 +1011,20 @@ uint32_t msvcpstr_native32(const char *name, int make)
     if (!make) return 1;
     if (table[i].kind == K_DATA) return (uint32_t)npos_cell();
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static uint32_t made[NENTRIES][2];
+    static uint32_t made[NENTRIES][4];
+    int k = wide + 2 * (v == 60);
     pthread_mutex_lock(&lock);
-    if (!made[i][wide]) made[i][wide] = msvcp32_entry(name, table[i].sig, fn_of(i, wide));
-    uint32_t at = made[i][wide];
+    if (!made[i][k]) made[i][k] = msvcp32_entry(name, table[i].sig, fn_of(i, wide, v));
+    uint32_t at = made[i][k];
     pthread_mutex_unlock(&lock);
     return at;
 }
 
-void *msvcpstr_lookup64(const char *name)
+void *msvcpstr_lookup64(int v, const char *name)
 {
     ps = 8;
     int wide, i = find(name, &wide);
     if (i < 0) return NULL;
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)npos_cell();
-    return fn_of(i, wide);
+    return fn_of(i, wide, v);
 }

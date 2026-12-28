@@ -3424,7 +3424,7 @@ const char *msvcpio_sig(const char *dll, const char *name, void **fn)
     if (name[0] != '?') return NULL;
     ps = 4;
     int i = find_hash(name, msvcp_version(dll));
-    if (i < 0) return msvcpstr_sig(name, fn);              /* msvcp71 to 90's basic_string */
+    if (i < 0) return msvcpstr_sig(msvcp_version(dll), name, fn);   /* msvcp60 to 90's basic_string */
     if (table[i].kind != K_FN) return NULL;
     choose(dll);
     if (fn) *fn = table[i].fn;
@@ -3437,7 +3437,7 @@ uint32_t msvcpio_native32(const char *dll, const char *name, int make)
     if (name[0] != '?') return 0;
     ps = 4;
     int i = find_hash(name, msvcp_version(dll));
-    if (i < 0) return msvcpstr_native32(name, make);
+    if (i < 0) return msvcpstr_native32(msvcp_version(dll), name, make);
     if (table[i].kind == K_FN) return 0;
     if (!make) return 1;
     choose(dll);
@@ -3454,7 +3454,7 @@ void *msvcpio_lookup64(const char *dll, const char *name)
     if (name[0] != '?' || ps == 4) return NULL;
     ps = 8;
     int i = find_hash(name, msvcp_version(dll));
-    if (i < 0) return msvcpstr_lookup64(name);
+    if (i < 0) return msvcpstr_lookup64(msvcp_version(dll), name);
     choose(dll);
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)data_of(table[i].data);
     return fn_for(i);

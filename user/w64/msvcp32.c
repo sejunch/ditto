@@ -441,6 +441,8 @@ static const struct {
     { "?_Xlen@_String_base@std@@SAXXZ", "", (void *)x_string_too_long },
     { "?_Xran@_String_base@std@@SAXXZ", "", (void *)x_bad_position },
     { "?_Xinvarg@_String_base@std@@SAXXZ", "", (void *)x_invalid_arg },
+    /* Visual C++ 6's (msvcp60) */
+    { "?_Xlen@std@@YAXXZ", "", (void *)x_string_too_long }, { "?_Xran@std@@YAXXZ", "", (void *)x_bad_position },
     /* vcruntime140, msvcrt: RTTI */
     { "__RTDynamicCast", "pippi", (void *)rt_dynamic_cast }, { "__RTtypeid", "p", (void *)rt_typeid },
     { "__RTCastToVoid", "p", (void *)rt_cast_to_void },

@@ -60,10 +60,11 @@ void *msvcpio_lookup64(const char *dll, const char *name);
 int msvcp_version(const char *dll);              /* "msvcp100" -> 100; 0 for another DLL or NULL */
 
 /* msvcpstr.c: the std::basic_string<char>, <wchar_t> and <unsigned short> that
- * msvcp71, msvcp80 and msvcp90 export; reached through the three above */
-const char *msvcpstr_sig(const char *name, void **fn);
-uint32_t msvcpstr_native32(const char *name, int make);
-void *msvcpstr_lookup64(const char *name);
+ * msvcp71, msvcp80 and msvcp90 export, and msvcp60's reference-counted one (v 60:
+ * the version of the DLL the name comes from); reached through the three above */
+const char *msvcpstr_sig(int v, const char *name, void **fn);
+uint32_t msvcpstr_native32(int v, const char *name, int make);
+void *msvcpstr_lookup64(int v, const char *name);
 
 /* msvcp32.c, for msvcpio.c: a member function's 32-bit entry; a call of
  * 32-bit code: a __thiscall one (the object in ecx) and a plain one, with

@@ -555,7 +555,7 @@ Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그
 시간 초과, 재귀 잠금, `_Lockit`, 예외마다 잡히는 클래스와 `what()`, 다중 상속을 건너는
 `dynamic_cast`, 실패한 참조 캐스트의 `std::bad_cast`, 널 포인터의 `typeid`)로 시험합니다.
 
-아직 없는 것: msvcp60, 64비트의 예외를 던지는 함수.
+아직 없는 것: msvcp60의 iostream(문자열은 아래), 64비트의 예외를 던지는 함수.
 
 ### 옛 Visual C++의 문자열 (msvcp71·msvcp80·msvcp90)
 
@@ -590,8 +590,35 @@ Visual C++ 2003·2005·2008은 `std::basic_string`을 DLL 안에서 미리 만�
 이름 그대로입니다.
 
 아직 없는 것: 64비트 msvcp90의 iostream,
-`begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자),
-msvcp60의 문자열(Visual C++ 6: 버퍼 앞 1바이트의 참조 수로 나눠 쓰는 다른 배치).
+`begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자). msvcp60은 아래.
+
+#### msvcp60 (Visual C++ 6)
+
+Visual C++ 6(1998)의 `std::basic_string`은 배치가 아주 다릅니다. 32비트뿐이고(64비트 msvcp60은
+없음) C 런타임은 msvcrt이며, 넓은 문자열은 그때의 기본 `wchar_t`인 `unsigned short`입니다.
+같은 이름을 msvcp60에서 가져오면 `msvcpstr.c`의 같은 멤버가 이 배치로 돕니다.
+
+- 배치: 할당자 1바이트(4로 채움), `_Ptr`, `_Len`, `_Res`(16바이트). 한 번도 메모리를 갖지 않은
+  문자열은 `_Ptr`이 0이고 `c_str()`은 `_Nullstr()`(0 하나)입니다. 메모리는 `_Res + 2`개 원소의
+  덩어리로, `_Ptr`은 그 원소 하나 뒤를 가리키고 `_Ptr` 앞 1바이트(`_Refcnt`)가 그 글을 함께
+  쓰는 다른 문자열의 수입니다. 처음 크기는 31개(`_N | 31`)입니다.
+- 쓸 때 복사(copy on write): 문자열 전체의 복사와 대입은 글을 나눠 쓰고 수를 하나 올립니다
+  (254개 미만일 때). 나눠 쓰는 글을 고치는 멤버는 먼저 자기 몫을 만듭니다(`_Grow`, `_Split`).
+  글자를 고칠 수 있게 내주는 멤버(const가 아닌 `at`·`operator[]`·`begin`·`end`, 반복자를 돌려주는
+  `insert`·`erase`)는 글을 얼립니다(`_Freeze`: 수 255). 언 글은 복사해도 나눠 쓰지 않습니다.
+  빈 글의 대입(`s = ""`)은 메모리를 풀고, `erase()`는 둡니다.
+- 생성자는 모두 할당자를 받는 꼴이고, 반복자는 포인터라 `append`·`assign`·`insert`·`erase`·
+  `replace`의 반복자 꼴과 범위 생성자도 있습니다. 개인 멤버 `_Tidy`·`_Grow`·`_Copy`·`_Eos`·
+  `_Freeze`·`_Split`·`_Refcnt`, 정적 `_Nullstr`·`_Psum`·`_Pdif`, 던지는 자유 함수 `std::_Xlen`·
+  `std::_Xran`(`msvcp32.c`)도 있습니다. `push_back`은 Visual C++ 6에 없었습니다.
+
+`make check-pe`가 `tstrold.cpp`를 `-DMSVCP=60`으로(Visual C++ 6의 클래스 선언으로) x86에서
+지어(`t32str60.exe`, 72가지) msvcrt 위에서 돌립니다. 위의 시험에 더해 16바이트 배치, 나눠
+쓰기와 그 수, 고치면 갈라지기, 얼리기, 반복자 꼴, 개인 멤버를 봅니다.
+
+아직 없는 것: msvcp60의 iostream과 로캘(Visual C++ 6의 `ios_base`·`basic_streambuf`·스트림의 배치와
+vtable 차례, `_Lockit`, `_Locimp`과 facet; 지금은 msvcp140의 배치로 감), `rbegin`·`rend`·
+`get_allocator`처럼 객체를 돌려주는 멤버.
 
 ### iostream과 로캘
 
