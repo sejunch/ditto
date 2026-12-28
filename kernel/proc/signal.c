@@ -563,6 +563,13 @@ static bool setup_frame(int sig, struct ksiginfo *info, struct k_sigaction *ka,
         sw->extended_size = (uint32_t)fpspace;
         sw->xfeatures = fpu_xcr0();
         sw->xstate_size = (uint32_t)fpsize;
+        /* x87 and SSE marked in use, as Linux does: XSAVE wrote them to the
+         * legacy area whatever their state, and a handler that changes
+         * them there (winrun's exception handling copies a CONTEXT back)
+         * must not have the change dropped by XRSTOR because their bits
+         * said "initial" when the signal came (CPUs with the init
+         * optimization, Zen 4 among them; QEMU always says "in use"). */
+        *(uint64_t *)((uint8_t *)fpbuf + 512) |= 3;
     }
 
     struct rt_sigframe *k = kzalloc(sizeof *k);
@@ -790,7 +797,7 @@ int64_t sys_rt_sigreturn(struct trap_frame *f)
             hdr[0] &= fpu_xcr0();                   /* XSTATE_BV */
             for (int i = 1; i < 8; i++) hdr[i] = 0; /* XCOMP_BV and reserved */
             struct fpx_sw_bytes *sw = (struct fpx_sw_bytes *)((uint8_t *)buf + 464);
-            if (sw->magic1 != FP_XSTATE_MAGIC1) hdr[0] &= 3;   /* legacy area only */
+            if (sw->magic1 != FP_XSTATE_MAGIC1) hdr[0] = 3;    /* the legacy area only, all of it */
         }
         fpu_restore(buf);
         kfree(buf);
@@ -996,6 +1003,7 @@ static bool setup_frame32(int sig, struct ksiginfo *info, struct k_sigaction *ka
         sw->extended_size = (uint32_t)fpspace;
         sw->xfeatures = fpu_xcr0();
         sw->xstate_size = (uint32_t)fpsize;
+        *(uint64_t *)((uint8_t *)fpbuf + 512) |= 3;     /* x87, SSE in use: see setup_frame */
     }
     uint8_t header[FPSTATE32_HEADER] = { 0 };       /* the i387 part: magic 0 says FXSR follows */
     /* restorer: glibc's, or "mov $nr, %eax; int $0x80" in the frame */
@@ -1090,7 +1098,7 @@ static bool restore_sc32(struct trap_frame *f, const struct sigcontext32 *sc)
             hdr[0] &= fpu_xcr0();
             for (int i = 1; i < 8; i++) hdr[i] = 0;
             struct fpx_sw_bytes *sw = (struct fpx_sw_bytes *)((uint8_t *)buf + 464);
-            if (sw->magic1 != FP_XSTATE_MAGIC1) hdr[0] &= 3;
+            if (sw->magic1 != FP_XSTATE_MAGIC1) hdr[0] = 3;
         }
         fpu_restore(buf);
         kfree(buf);
