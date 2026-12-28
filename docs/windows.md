@@ -541,7 +541,7 @@ Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그
   `_Throw_C_error`·`_Throw_Cpp_error`(`std::system_error`), Visual C++ 2005·2008의
   `std::_String_base::_Xlen`·`_Xran`. 던진 객체는 Visual C++가 붙이는 형식 이름
   (`.?AVlength_error@std@@`, 그 기반 `logic_error`, `exception`)으로 잡히고 `what()`이
-  말합니다. 지금은 32비트 프로그램에만 있습니다.
+  말합니다(64비트와 32비트 모두).
 - **그 밖에**: `_Syserror_map`, `_Winerror_map`, `uncaught_exception(s)`, `_Random_device`.
 
 32비트 프로그램이 쓰는 C++ 멤버 함수(`__thiscall`: 객체가 ecx로 옴)는 몇 바이트의 32비트
@@ -555,7 +555,23 @@ Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그
 시간 초과, 재귀 잠금, `_Lockit`, 예외마다 잡히는 클래스와 `what()`, 다중 상속을 건너는
 `dynamic_cast`, 실패한 참조 캐스트의 `std::bad_cast`, 널 포인터의 `typeid`)로 시험합니다.
 
-아직 없는 것: 64비트의 예외를 던지는 함수.
+64비트에서 winrun이 던지는 C++ 예외는 `_CxxThrowException`이 x64에서 하듯 ThrowInfo·
+CatchableTypeArray·CatchableType·TypeDescriptor를 기준 주소에서 잰 32비트 RVA로 적고, 그 기준을
+예외 기록의 네 번째 칸에 넣어 0xE06D7363으로 올립니다(`cxx.c`). 표와 RTTI(locator, 계층, 기반 클래스)는
+모두 winrun 안의 한 구조체에 있어 기준에서 4 GiB 안에 들고, 프로그램 자신의 `__CxxFrameHandler3`·`4`가
+형식 이름으로 맞춰 잡습니다. `length_error`·`out_of_range`·`invalid_argument`·`runtime_error`·
+`overflow_error`·`bad_alloc`·`bad_function_call`·`bad_cast`·`bad_typeid`·`system_error`·`regex_error`·
+`ios_base::failure`가 기반 클래스까지 갖추어 `catch (std::exception &)`로도 잡히고 `what()`이 말하며,
+`typeid`와 `dynamic_cast`도 됩니다. `system_error`의 `code()`는 값만 있고 범주는 없습니다.
+
+`_Xlength_error`처럼 프로그램이 바로 부르는 함수는 들어올 때의 레지스터에서 던집니다. 옛 문자열과
+iostream은 winrun 안 깊은 곳에서 던지는데, winrun의 코드에는 되감기 정보가 없으므로 64비트에서 그
+함수들은 몇 바이트의 문(guard)을 거쳐 불립니다. 문은 부른 곳의 돌아갈 주소, 스택 포인터,
+보존 레지스터(rbx, rbp, rsi, rdi, r12~r15, xmm6~15)를 스레드마다의 기록 더미에 두고 인자를 그 자리
+그대로 둔 채 함수를 부르며, 던질 때는 가장 안쪽 기록에서 프로그램의 프레임으로 갑니다.
+
+아직 없는 것: winrun이 vtable로 부른 함수 안에서 던지기(그때는 전처럼 멈추거나 상태만 남음), 프로그램의 가상
+함수가 던진 예외가 winrun의 프레임을 지나 바깥 catch로 가기.
 
 ### 옛 Visual C++의 문자열 (msvcp71·msvcp80·msvcp90)
 
@@ -578,19 +594,18 @@ Visual C++ 2003·2005·2008은 `std::basic_string`을 DLL 안에서 미리 만�
   `npos`, 자유 함수 `operator+`(문자열·포인터·글자)와 `==`·`!=`·`<`·`>`·`<=`·`>=`.
 - 자기 몸의 일부를 넣는 편집(`s.append(s.c_str() + 3)`, `s.replace(0, 3, s, 9, 4)`)도 맞습니다.
 - 범위를 넘으면 32비트에서는 `std::out_of_range`("invalid string position"), 너무 길면
-  `std::length_error`("string too long")를 던지고, 64비트에서는 그 말로 멈춥니다.
+  `std::length_error`("string too long")를 던집니다(32비트와 64비트 모두).
 
 이름은 원소를 `^`, `size_t`를 `~`로 둔 꼴로 한 번만 적고, x86과 x64의 이름(64비트의
 `QEAA`·`PEBD`·`_K`와 인자의 되풀이 번호)은 그것으로 만듭니다.
 
 `make check-pe`가 `tstrold.cpp`를 msvcp71·80·90에 맞춰 x86으로 세 번(`t32str71.exe`·
-`t32str80.exe`·`t32str90.exe`, 48가지), msvcp90의 x64로 한 번(`t64str90.exe`, 45가지) 지어
+`t32str80.exe`·`t32str90.exe`, 48가지), msvcp90의 x64로 한 번(`t64str90.exe`, 48가지) 지어
 돌립니다. 배치(짧은 문자열이 할당자 다음의 버퍼에 있는지), 모든 꼴의 편집과 찾기와 비교, 넓은
 문자열, 보호 멤버, 던지는 예외를 봅니다. def 파일은 tcppio처럼 그 프로그램이 가져오는
 이름 그대로입니다.
 
-아직 없는 것: 64비트 msvcp90의 iostream,
-`begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자). msvcp60은 아래.
+아직 없는 것: `begin()`·`end()`처럼 반복자 객체를 돌려주는 멤버(msvcp80·90의 보안 검사가 붙은 반복자). msvcp60은 아래.
 
 #### msvcp60 (Visual C++ 6)
 
@@ -666,20 +681,21 @@ filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호�
 이름은 x86에서 Visual C++가 붙이는 꼴로 한 번만 적고, x64의 꼴은 규칙으로 만듭니다(포인터와
 참조에 `E`, 멤버 함수는 `__cdecl`, `size_t`는 `_K`).
 
-`make check-pe`가 `tcppio.cpp`를 x86과 x64로 지어(`t32cppio.exe` 36가지, `t64cppio.exe`
-35가지) 돌립니다. Visual C++의 헤더 없이 clang으로 짓기에, 클래스는 Visual C++의 이름과
+`make check-pe`가 `tcppio.cpp`를 x86과 x64로 지어(`t32cppio.exe`·`t64cppio.exe`
+39가지) 돌립니다. Visual C++의 헤더 없이 clang으로 짓기에, 클래스는 Visual C++의 이름과
 배치와 가상 함수 차례로 그 안에 선언되고, 헤더가 프로그램에 두는 부분(FILE 위의
 `basic_filebuf`, 문자열 버퍼, 그 위의 스트림 클래스, 인라인 `use_facet`·`sputc`·`sgetc`)도
 헤더처럼 그 안에 있습니다. msvcp140의 def 파일은 그 프로그램이 가져다 쓰는 이름 그대로
 만듭니다. `cout`(다른 버퍼로 바꿔 글자를 확인하고, 마지막 줄은 진짜 stdout으로), 파일,
 `ostringstream`·`istringstream`·`stringstream`, 형식 플래그, `ctype`·`numpunct`·`codecvt`·
-`num_put`, `locale::global`, 32비트의 `ios_base::failure`, 파이프로 받은 `cin >> int`를
+`num_put`, `locale::global`, `ios_base::failure`(`catch (std::exception &)`로 받는 `what()`까지,
+64비트와 32비트 모두), msvcp100 이후의 `_Xlength_error`·`_Xout_of_range`, 파이프로 받은 `cin >> int`를
 시험합니다.
 
 아직 없는 것: 넓은 문자(`wchar_t`)의 스트림(`wcout`, `basic_ostream<wchar_t>` ...)과 facet,
 `collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
 "C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
-`seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
+`seekg`·`seekp`의 `fpos` 인자 꼴,
 프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기.
 
 #### msvcp100 (Visual C++ 2010)
@@ -701,7 +717,7 @@ msvcp100의 배치는 헤더가 프로그램에 두는 코드가 보는 세 곳�
 
 `std::_Mutex`의 생성자·소멸자·`_Lock`·`_Unlock`은 아무 일도 하지 않습니다(winrun의 `_Lock`·`_Unlock`이
 잠그지 않듯). `make check-pe`가 `tcppio.cpp`를 `-DMSVCP=100`으로(클래스를 Visual C++ 2010의 배치와
-가상 함수로 선언) x86과 x64로 지어(`t32io100.exe` 39가지, `t64io100.exe` 38가지) msvcp100의 이름으로
+가상 함수로 선언) x86과 x64로 지어(`t32io100.exe`·`t64io100.exe` 42가지) msvcp100의 이름으로
 돌립니다. 위의 시험 모두에 더해 `_Sgetn_s`(vtable의 `_Xsgetn_s`로), 잠금 다음의 버퍼 포인터,
 가상이 아닌 `_Incref`·`_Decref`와 그 없이 vtable로 부르는 `do_widen`을 봅니다.
 
@@ -723,8 +739,8 @@ msvcp80·90에는 `_Xsgetn_s`가 있습니다(msvcp71에는 없음). x86에서�
 - msvcp71: `mbstate_t`가 `int`라 `fpos`·`codecvt`의 이름에 `U_Mbstatet@@` 대신 `H`가 들어가고,
   `_Fiopen`에 보호 인자가 없고, facet의 `_Getcat`은 인자가 하나입니다(msvcp80도).
 
-`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=90`·`80`·`71`로 x86에서 지어(`t32io90.exe`·`t32io80.exe`
-39가지, `t32io71.exe` 38가지) 돌립니다. 이 판들은 파일·문자열 버퍼를 프로그램 안에 둔 꼴이라 C 런타임은
+`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=90`·`80`·`71`로 x86에서, `90`은 x64에서도 지어(`t32io90.exe`·`t64io90.exe`·`t32io80.exe`
+40가지, `t32io71.exe` 39가지) 돌립니다. 이 판들은 파일·문자열 버퍼를 프로그램 안에 둔 꼴이라 C 런타임은
 UCRT입니다(프로그램 쪽 파일 버퍼가 `_get_stream_buffer_pointers`를 씀).
 
 ##### DLL이 내보내는 버퍼와 스트림
@@ -751,13 +767,15 @@ Visual C++ 2003~2008의 헤더는 `basic_filebuf<char>`·`basic_stringbuf<char>`
   그 뒤에 있습니다(x86: `istringstream`의 버퍼 8, `basic_ios` 80).
 
 `make check-pe`가 `tcppio.cpp`를 `-DMSVCP=90 -DDLLBUF`(그리고 80, 71)로 지어(`t32buf90.exe`·
-`t32buf80.exe` 61가지, `t32buf71.exe` 60가지) 돌립니다. 위 시험의 문자열 스트림과 파일 스트림이 모두
+`t32buf80.exe` 62가지, `t32buf71.exe` 61가지) 돌립니다. 위 시험의 문자열 스트림과 파일 스트림이 모두
 DLL의 것이고, C 런타임은 그 Visual C++의 msvcr90(80, 71)입니다. 크기와 배치, 문자열을 주고받는 `str()`,
 읽기 전용 버퍼, `ate`, 쓰기 위치만 옮기는 `seekpos`, 버퍼 늘리기, `new`로 만든 스트림의 `delete`,
 `filebuf`의 `open`·`close`·`seekoff`·`pbackfail`, 쓰고 되감아 읽는 `fstream`, 없는 파일의 `failbit`,
 msvcr의 `fopen`이 준 `FILE *` 위의 `ifstream`을 봅니다.
 
-아직 없는 것: 64비트 msvcp90의 iostream(이름은 표에 있으나 시험하지 않음), 변환하는 `codecvt`(있으면
+64비트 msvcp90의 iostream은 `t64io90.exe`(`tcppio.cpp -DMSVCP=90`의 x64판)가 시험합니다.
+
+아직 없는 것: 변환하는 `codecvt`(있으면
 바이트를 그대로 씀)와 `_Mychar`를 쓰는 되돌리기, 옛 꼴의 `open(const char *, ios_base::open_mode)`,
 `wchar_t`의 버퍼와 스트림.
 
@@ -783,8 +801,8 @@ msvcp60에서 가져온 이름이 처음이면 이 배치로 갑니다(32비트�
   없습니다. `ostream::sentry`는 헤더 안에서 `opfx`·`osfx`를, `istream`은 `ipfx`·`isfx`를 부릅니다.
   `_Lockit`은 인자 없는 생성자와 소멸자입니다.
 
-`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=60`으로(`t32io60.exe`, 40가지)와 `-DMSVCP=60 -DDLLBUF`로
-(`t32buf60.exe`, 65가지) x86에서 지어 msvcrt 위에서 돌립니다. 위 시험에 더해 `ios_base`의 배치, vtable
+`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=60`으로(`t32io60.exe`, 41가지)와 `-DMSVCP=60 -DDLLBUF`로
+(`t32buf60.exe`, 66가지) x86에서 지어 msvcrt 위에서 돌립니다. 위 시험에 더해 `ios_base`의 배치, vtable
 바로 뒤의 버퍼 포인터, 쓸 때 복사하는 문자열을 돌려주는 `str()`(빈 것은 `_Nullstr`), 프로그램의 버퍼를
 `_Lock` 없는 차례로 부르기, 헤더 안의 `_Incref`·`_Decref`, `seekdir` 열거형의 `pubseekoff`를 봅니다.
 Visual C++ 6의 헤더가 없어 배치와 이름은 그 헤더(`<xiosbase>`, `<streambuf>`, `<ostream>`, `<xlocale>`)를

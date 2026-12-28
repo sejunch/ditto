@@ -413,18 +413,23 @@ static bool build_pe32(const char *tmp, const char *root)
         const char *name, *ver, *target, *machine, *libs, *flags, *crt;
     } io[] = {
         {"t32cppio", "140", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
-        {"t64cppio", "140", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions", NULL},
+        {"t64cppio", "140", "x86_64", "i386:x86-64", "'%s/k64.lib' '%s/mpvcr64.lib'", "-fexceptions -fcxx-exceptions",
+         NULL},
         /* the same against msvcp100, in Visual C++ 2010's layouts (-DMSVCP=100) */
         {"t32io100", "100", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
-        {"t64io100", "100", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions", NULL},
+        {"t64io100", "100", "x86_64", "i386:x86-64", "'%s/k64.lib' '%s/mpvcr64.lib'", "-fexceptions -fcxx-exceptions",
+         NULL},
         /* and against msvcp90, msvcp80 and msvcp71 in their x86 layouts (streamsize an int), on the UCRT */
         {"t32io90", "90", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
+        {"t64io90", "90", "x86_64", "i386:x86-64", "'%s/k64.lib' '%s/mpvcr64.lib'", "-fexceptions -fcxx-exceptions",
+         NULL},
         {"t32io80", "80", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
         {"t32io71", "71", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
         /* and against msvcp60 in Visual C++ 6's, on msvcrt (its frame handler there) */
         {"t32io60", "60", "i686", "i386", "'%s/k32.lib'", "-fexceptions -fcxx-exceptions", "msvcrt"},
     };
-    ok = ok && sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/../kernel32.def' -l '%s/k64.lib'", d32, b32);
+    ok = ok && sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/../kernel32.def' -l '%s/k64.lib'", d32, b32) &&
+         sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/mpvcr.def' -l '%s/mpvcr64.lib'", d32, b32);
     for (size_t i = 0; ok && i < sizeof io / sizeof *io; i++) {
         char k[512];
         snprintf(k, sizeof k, io[i].libs, b32, b32);
@@ -453,7 +458,7 @@ static bool build_pe32(const char *tmp, const char *root)
         {"t32str71", "71", "msvcr71", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
         {"t32str80", "80", "msvcr80", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
         {"t32str90", "90", "msvcr90", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
-        {"t64str90", "90", "msvcr90", "x86_64", "i386:x86-64", "k64", "-fno-exceptions"},
+        {"t64str90", "90", "msvcr90", "x86_64", "i386:x86-64", "k64", "-fexceptions -fcxx-exceptions"},
         /* Visual C++ 6's copy-on-write string (msvcp60, on msvcrt) */
         {"t32str60", "60", "msvcrt", "i686", "i386", "k32", "-fexceptions -fcxx-exceptions"},
     };
@@ -599,32 +604,35 @@ static void check_pe32(void)
         {"winrun /mnt/t32msvcp.exe", "t32msvcp: 30 passed, 0 failed",
          "32-bit C++ runtime: msvcp140's mutexes, condition variables, clocks, _Lockit and throwers; typeid, "
          "dynamic_cast, type_info"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32cppio.exe; cd /", "t32cppio: 36 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32cppio.exe; cd /", "t32cppio: 39 passed, 0 failed",
          "32-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets, ios_base::failure"},
-        {"cd /tmp && echo 21 | winrun /mnt/t64cppio.exe; cd /", "t64cppio: 35 passed, 0 failed",
-         "64-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32io100.exe; cd /", "t32io100: 39 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t64cppio.exe; cd /", "t64cppio: 39 passed, 0 failed",
+         "64-bit iostreams: cout, cin, a file buffer on FILE, string streams, the locale's facets, ios_base::failure, "
+         "_Xlength_error"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io100.exe; cd /", "t32io100: 42 passed, 0 failed",
          "32-bit msvcp100 iostreams: the same in Visual C++ 2010's layouts (the stream buffer's lock, _Xsgetn_s, "
          "facets without virtual _Incref)"},
-        {"cd /tmp && echo 21 | winrun /mnt/t64io100.exe; cd /", "t64io100: 38 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t64io100.exe; cd /", "t64io100: 42 passed, 0 failed",
          "64-bit msvcp100 iostreams: the same in Visual C++ 2010's layouts"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32io90.exe; cd /", "t32io90: 39 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32io90.exe; cd /", "t32io90: 40 passed, 0 failed",
          "32-bit msvcp90 iostreams: Visual C++ 2008's x86 layouts (streamsize an int, no 8-byte alignment) and "
          "names (H and J for streamsize and streamoff)"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32io80.exe; cd /", "t32io80: 39 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t64io90.exe; cd /", "t64io90: 40 passed, 0 failed",
+         "64-bit msvcp90 iostreams: Visual C++ 2008's x64 layouts and names, ios_base::failure thrown"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io80.exe; cd /", "t32io80: 40 passed, 0 failed",
          "32-bit msvcp80 iostreams: Visual C++ 2005's x86 layouts and names"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32io71.exe; cd /", "t32io71: 38 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32io71.exe; cd /", "t32io71: 39 passed, 0 failed",
          "32-bit msvcp71 iostreams: Visual C++ 2003's x86 layouts (no _Xsgetn_s; mbstate_t an int)"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32io60.exe; cd /", "t32io60: 40 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32io60.exe; cd /", "t32io60: 41 passed, 0 failed",
          "32-bit msvcp60 iostreams: Visual C++ 6's layouts (no stream buffer lock or _Lock, _Stdstr last, fewer facet "
          "virtuals) and names (the seekdir enum, three-argument stream constructors), on msvcrt"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32buf90.exe; cd /", "t32buf90: 61 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32buf90.exe; cd /", "t32buf90: 62 passed, 0 failed",
          "32-bit msvcp90: basic_stringbuf, basic_filebuf and the string and file streams from the DLL, on msvcr90"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32buf80.exe; cd /", "t32buf80: 61 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32buf80.exe; cd /", "t32buf80: 62 passed, 0 failed",
          "32-bit msvcp80: the DLL's buffers and streams, on msvcr80"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32buf71.exe; cd /", "t32buf71: 60 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32buf71.exe; cd /", "t32buf71: 61 passed, 0 failed",
          "32-bit msvcp71: the DLL's buffers and streams (mbstate_t an int), on msvcr71"},
-        {"cd /tmp && echo 21 | winrun /mnt/t32buf60.exe; cd /", "t32buf60: 65 passed, 0 failed",
+        {"cd /tmp && echo 21 | winrun /mnt/t32buf60.exe; cd /", "t32buf60: 66 passed, 0 failed",
          "32-bit msvcp60: the DLL's buffers and streams, str() with the copy-on-write string, on msvcrt"},
         {"winrun /mnt/t32str71.exe", "t32str71: 48 passed, 0 failed",
          "32-bit msvcp71: std::string and its wide string (unsigned short) from the DLL, in its layout"},
@@ -632,8 +640,8 @@ static void check_pe32(void)
          "32-bit msvcp80: std::string and std::wstring from the DLL, in its layout"},
         {"winrun /mnt/t32str90.exe", "t32str90: 48 passed, 0 failed",
          "32-bit msvcp90: std::string and std::wstring from the DLL, their throwers"},
-        {"winrun /mnt/t64str90.exe", "t64str90: 45 passed, 0 failed",
-         "64-bit msvcp90: std::string and std::wstring from the DLL, in its layout"},
+        {"winrun /mnt/t64str90.exe", "t64str90: 48 passed, 0 failed",
+         "64-bit msvcp90: std::string and std::wstring from the DLL, in its layout, their throwers"},
         {"winrun /mnt/t32str60.exe", "t32str60: 72 passed, 0 failed",
          "32-bit msvcp60: Visual C++ 6's copy-on-write std::string and its wide string, pointer iterators, on msvcrt"},
         {"cd /tmp && winrun /mnt/t32tp.exe; cd /", "t32tp: 12 passed, 0 failed",

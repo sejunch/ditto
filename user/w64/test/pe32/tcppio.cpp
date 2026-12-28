@@ -10,7 +10,7 @@
  * streams, reads them back and checks the text; it reads a number from cin (petest
  * pipes one in).  Each check prints a line; the last line, "t32cppio: N passed, M
  * failed", is written with std::cout.  With -DMSVCP=100, 90, 80 or 71 the classes take
- * that Visual C++'s layouts and names (t32io100 ...; 71 to 90 for x86 only).  With
+ * that Visual C++'s layouts and names (t32io100 ...; 71 and 80 for x86 only, t64io90 for x64).  With
  * -DDLLBUF as well (71 to 90), the string and file buffers and streams are the DLL's
  * own (t32buf90 ...), on that Visual C++'s C runtime.  -DMSVCP=60 -DDLLBUF is Visual C++ 6's
  * (t32buf60, on msvcrt): its own layouts, names and copy-on-write std::string.
@@ -93,10 +93,12 @@ void *operator new(size_t n) { return malloc(n); }
 void operator delete(void *p) noexcept { free(p); }
 void operator delete(void *p, size_t) noexcept { free(p); }
 
-#ifdef _M_IX86
 /* type_info's vtable, which type descriptors point to (in a Visual C++ build, the static
  * part of vcruntime.lib); nothing calls through it here */
+#ifdef _M_IX86
 __asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.long 0, 0\n.text\n");
+#else
+__asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.quad 0, 0\n.text\n");
 #endif
 
 #if MSVCP <= 71
@@ -175,6 +177,14 @@ public:
     const char *_What;
     bool _DoFree;
 };
+class logic_error : public exception {};
+class length_error : public logic_error {};
+class out_of_range : public logic_error {};
+#if MSVCP >= 100
+/* the throwers the headers call (std::vector::at and the like) */
+[[noreturn]] IMP void __cdecl _Xlength_error(const char *);
+[[noreturn]] IMP void __cdecl _Xout_of_range(const char *);
+#endif
 
 #if !NVFACET
 class IMP _Facet_base {
@@ -1272,7 +1282,6 @@ static void locales()
 
 static void failures()
 {
-#ifdef _M_IX86
     istringstream_t is("zz");
     int got = 0, n = 0;
     try {
@@ -1282,6 +1291,30 @@ static void failures()
         got = e.what() != 0;
     }
     check(got && is.fail(), "exceptions(failbit): a failed read throws ios_base::failure");
+    const char *what = 0;
+    try {
+        istringstream_t bad("");
+        bad.exceptions(std::ios_base::eofbit);
+        bad.get();
+    } catch (std::exception &e) {
+        what = e.what();
+    }
+    check(what && same(what, "ios_base::eofbit set"), "exceptions(eofbit): caught as std::exception, its what()");
+#if MSVCP >= 100
+    what = 0;
+    try {
+        std::_Xlength_error("vector too long");
+    } catch (std::length_error &e) {
+        what = e.what();
+    }
+    check(what && same(what, "vector too long"), "_Xlength_error: std::length_error with the words given");
+    what = 0;
+    try {
+        std::_Xout_of_range("invalid vector subscript");
+    } catch (std::logic_error &e) {
+        what = e.what();
+    }
+    check(what && same(what, "invalid vector subscript"), "_Xout_of_range: caught by its base, std::logic_error");
 #endif
 }
 

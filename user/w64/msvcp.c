@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include "msvcp.h"
+#include "seh.h"
 #include "w64.h"
 
 WINAPI DWORD k32_GetCurrentThreadId(void);
@@ -390,3 +391,70 @@ WINAPI int msvcp__uncaught_exceptions(void) { return 0; }
 WINAPI int msvcp__Winerror_map(int e) { return msvcp_winerror_map(e); }
 WINAPI const char *msvcp__Syserror_map(int e) { return msvcp_syserror_map(e); }
 WINAPI unsigned msvcp__Random_device(void) { return msvcp_random_device(); }
+
+/* ---- the throwers: std::length_error and kin, raised from the caller's
+ * registers (cxx.c) ---- */
+
+static void throw_c(struct context *c, int kind, const char *what, int code)
+{
+    w64_cxx_throw_std(c, kind, what, code);
+}
+
+void msvcp_x_bad_alloc_c(struct context *c, uint64_t *a);
+void msvcp_x_bad_alloc_c(struct context *c, uint64_t *a) { throw_c(c, CXX_BAD_ALLOC, "bad allocation", 0); }
+void msvcp_x_length_c(struct context *c, uint64_t *a);
+void msvcp_x_length_c(struct context *c, uint64_t *a) { throw_c(c, CXX_LENGTH, (const char *)a[0], 0); }
+void msvcp_x_range_c(struct context *c, uint64_t *a);
+void msvcp_x_range_c(struct context *c, uint64_t *a) { throw_c(c, CXX_OUT_OF_RANGE, (const char *)a[0], 0); }
+void msvcp_x_invarg_c(struct context *c, uint64_t *a);
+void msvcp_x_invarg_c(struct context *c, uint64_t *a) { throw_c(c, CXX_INVALID_ARG, (const char *)a[0], 0); }
+void msvcp_x_overflow_c(struct context *c, uint64_t *a);
+void msvcp_x_overflow_c(struct context *c, uint64_t *a) { throw_c(c, CXX_OVERFLOW, (const char *)a[0], 0); }
+void msvcp_x_runtime_c(struct context *c, uint64_t *a);
+void msvcp_x_runtime_c(struct context *c, uint64_t *a) { throw_c(c, CXX_RUNTIME, (const char *)a[0], 0); }
+void msvcp_x_bad_function_call_c(struct context *c, uint64_t *a);
+void msvcp_x_bad_function_call_c(struct context *c, uint64_t *a)
+{
+    throw_c(c, CXX_BAD_FUNCTION_CALL, "bad function call", 0);
+}
+void msvcp_x_regex_c(struct context *c, uint64_t *a);
+void msvcp_x_regex_c(struct context *c, uint64_t *a) { throw_c(c, CXX_REGEX, "regex_error", (int)a[0]); }
+void msvcp_x_cpp_error_c(struct context *c, uint64_t *a);
+void msvcp_x_cpp_error_c(struct context *c, uint64_t *a)
+{
+    throw_c(c, CXX_SYSTEM, msvcp_cpp_error((int)a[0]), (int)a[0]);
+}
+/* _Throw_C_error: a _Thrd_result as std::system_error */
+void msvcp_x_c_error_c(struct context *c, uint64_t *a);
+void msvcp_x_c_error_c(struct context *c, uint64_t *a)
+{
+    int r = (int)a[0], code = r == MSVCP_THRD_NOMEM || r == MSVCP_THRD_TIMEDOUT ? 8 : r == MSVCP_THRD_BUSY ? 6 : 7;
+    throw_c(c, CXX_SYSTEM, msvcp_cpp_error(code), code);
+}
+/* Visual C++ 2005 and 2008's string helpers (msvcp80, msvcp90) */
+void msvcp_x_string_too_long_c(struct context *c, uint64_t *a);
+void msvcp_x_string_too_long_c(struct context *c, uint64_t *a) { throw_c(c, CXX_LENGTH, "string too long", 0); }
+void msvcp_x_bad_position_c(struct context *c, uint64_t *a);
+void msvcp_x_bad_position_c(struct context *c, uint64_t *a)
+{
+    throw_c(c, CXX_OUT_OF_RANGE, "invalid string position", 0);
+}
+void msvcp_x_invalid_string_c(struct context *c, uint64_t *a);
+void msvcp_x_invalid_string_c(struct context *c, uint64_t *a)
+{
+    throw_c(c, CXX_INVALID_ARG, "invalid string argument", 0);
+}
+
+CAPTURE_STUB(msvcp__Xbad_alloc, msvcp_x_bad_alloc_c);
+CAPTURE_STUB(msvcp__Xlength_error, msvcp_x_length_c);
+CAPTURE_STUB(msvcp__Xout_of_range, msvcp_x_range_c);
+CAPTURE_STUB(msvcp__Xinvalid_argument, msvcp_x_invarg_c);
+CAPTURE_STUB(msvcp__Xoverflow_error, msvcp_x_overflow_c);
+CAPTURE_STUB(msvcp__Xruntime_error, msvcp_x_runtime_c);
+CAPTURE_STUB(msvcp__Xbad_function_call, msvcp_x_bad_function_call_c);
+CAPTURE_STUB(msvcp__Xregex_error, msvcp_x_regex_c);
+CAPTURE_STUB(msvcp__Throw_Cpp_error, msvcp_x_cpp_error_c);
+CAPTURE_STUB(msvcp__Throw_C_error, msvcp_x_c_error_c);
+CAPTURE_STUB(msvcp__String_Xlen, msvcp_x_string_too_long_c);
+CAPTURE_STUB(msvcp__String_Xran, msvcp_x_bad_position_c);
+CAPTURE_STUB(msvcp__String_Xinvarg, msvcp_x_invalid_string_c);

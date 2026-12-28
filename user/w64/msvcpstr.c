@@ -95,6 +95,7 @@ static u64 heap(u64 n)
     void *p = ps == 4 ? h32_alloc((size_t)n, 0) : malloc((size_t)n);
     if (!p) {
         if (ps == 4) msvcp32_throw_string(0);
+        w64_cxx_throw_here(CXX_BAD_ALLOC, "bad allocation", 0);
         w64_die("문자열에 쓸 메모리가 없습니다", "no memory for a string");
     }
     return (u64)(uintptr_t)p;
@@ -108,11 +109,13 @@ static void unheap(u64 p)
 static _Noreturn void xlen(void)
 {
     if (ps == 4) msvcp32_throw_string(0);
+    w64_cxx_throw_here(CXX_LENGTH, "string too long", 0);
     w64_die("문자열이 너무 깁니다 (std::length_error)", "string too long");
 }
 static _Noreturn void xran(void)
 {
     if (ps == 4) msvcp32_throw_string(1);
+    w64_cxx_throw_here(CXX_OUT_OF_RANGE, "invalid string position", 0);
     w64_die("문자열의 위치가 틀렸습니다 (std::out_of_range)", "invalid string position");
 }
 
@@ -1026,5 +1029,5 @@ void *msvcpstr_lookup64(int v, const char *name)
     int wide, i = find(name, &wide);
     if (i < 0) return NULL;
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)npos_cell();
-    return fn_of(i, wide, v);
+    return w64_cxx_guard(fn_of(i, wide, v));   /* so that it can throw */
 }

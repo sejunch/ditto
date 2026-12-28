@@ -34,6 +34,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/mman.h>
+
+#include "msvcp.h"
 #include "seh.h"
 
 WINAPI _Noreturn void crt_terminate(void);
@@ -1220,7 +1223,6 @@ struct base_class {
 #define BCD_NOTVISIBLE 1
 #define BCD_AMBIGUOUS 2
 
-static _Noreturn void throw_rt(struct context *c, int kind, const char *what);
 
 static const struct object_locator *locator(const void *obj, uint64_t *base)
 {
@@ -1241,7 +1243,7 @@ uint64_t w64_rttypeid_c(struct context *c, uint64_t *args);
 uint64_t w64_rttypeid_c(struct context *c, uint64_t *args)
 {
     void *obj = (void *)args[0];
-    if (!obj) throw_rt(c, 1, "Attempted a typeid of nullptr pointer!");
+    if (!obj) w64_cxx_throw_std(c, CXX_BAD_TYPEID, "Attempted a typeid of nullptr pointer!", 0);
     uint64_t base;
     const struct object_locator *col = locator(obj, &base);
     return (uint64_t)at(base, col->type);
@@ -1280,88 +1282,117 @@ uint64_t w64_rtdyncast_c(struct context *c, uint64_t *args)
         ret = adjust(&bc->offsets, complete);
         break;
     }
-    if (!ret && is_reference) throw_rt(c, 0, "Bad dynamic_cast!");
+    if (!ret && is_reference) w64_cxx_throw_std(c, CXX_BAD_CAST, "Bad dynamic_cast!", 0);
     return (uint64_t)ret;
 }
 CAPTURE_STUB(vcr___RTDynamicCast, w64_rtdyncast_c);
 
-/* ---- std::bad_cast and std::bad_typeid, thrown from here ---- */
+/* ---- the exceptions winrun's own runtime throws ----
+ *
+ * std::bad_cast and std::bad_typeid from dynamic_cast and typeid here,
+ * and msvcp's (std::length_error from _Xlength_error and the like, the old
+ * strings' throws, ios_base::failure): thrown as the compiler's own throw
+ * would, an object whose vtable has a destructor, what() and an RTTI
+ * locator, and the ThrowInfo that lists the classes a catch may take it
+ * as (the class, its bases, std::exception) by the names Visual C++ gives
+ * them, so the program's catch (const std::exception &) finds it.  On x64
+ * the throw info's RVAs are from the base the record carries: here `rt`
+ * itself, which holds every structure they lead to. */
 
-/* the classes as the compiler would lay them out: a vtable pointer and
- * std::exception's data; the throw info's RVAs are from `rt` itself */
+/* the classes as the compiler would lay them out: a vtable pointer,
+ * std::exception's data, and system_error's error_code (its value; no
+ * category) */
 struct std_exception {
     const void *const *vtable;
     struct std_exception_data data;
+    int32_t code;
+    const void *category;
 };
+
+#define CXX_NCLASS 5
+
+/* each kind's class and its bases, most derived first */
+static const char *const kinds[CXX_NKINDS][CXX_NCLASS] = {
+    [CXX_BAD_ALLOC] = { "bad_alloc", "exception" },
+    [CXX_LENGTH] = { "length_error", "logic_error", "exception" },
+    [CXX_OUT_OF_RANGE] = { "out_of_range", "logic_error", "exception" },
+    [CXX_INVALID_ARG] = { "invalid_argument", "logic_error", "exception" },
+    [CXX_OVERFLOW] = { "overflow_error", "runtime_error", "exception" },
+    [CXX_RUNTIME] = { "runtime_error", "exception" },
+    [CXX_BAD_FUNCTION_CALL] = { "bad_function_call", "exception" },
+    [CXX_SYSTEM] = { "system_error", "_System_error", "runtime_error", "exception" },
+    [CXX_BAD_CAST] = { "bad_cast", "exception" },
+    [CXX_BAD_TYPEID] = { "bad_typeid", "exception" },
+    [CXX_REGEX] = { "regex_error", "runtime_error", "exception" },
+    [CXX_FAILURE] = { "failure@ios_base", "system_error", "_System_error", "runtime_error", "exception" },
+};
+
+/* a class's size, for a catch that takes a copy */
+static uint32_t class_size(const char *name)
+{
+    if (strstr(name, "system_error") || strstr(name, "failure")) return 40;
+    if (!strcmp(name, "regex_error")) return 32;
+    return 24;
+}
 
 static WINAPI void *exc_deleting_dtor(struct std_exception *e, unsigned flags);
 static WINAPI const char *exc_what(const struct std_exception *e);
 static WINAPI void exc_dtor(struct std_exception *e);
 
-#define TI(name)                     \
-    struct {                         \
-        const void *vtable;          \
-        char *undecorated;           \
-        char mangled[sizeof(name)];  \
-    }
+struct rt_type {
+    const void *vtable;
+    char *undecorated;
+    char mangled[40];
+};
 
 static struct rt {
-    uint64_t align;
-    TI(".?AVexception@std@@") ti_exception;
-    TI(".?AVbad_cast@std@@") ti_bad_cast;
-    TI(".?AVbad_typeid@std@@") ti_bad_typeid;
-    struct catchable_type ct_exception, ct_bad_cast, ct_bad_typeid;
+    uint64_t align;                             /* no structure at RVA 0, which means none */
+    struct rt_type td[CXX_NKINDS][CXX_NCLASS];
+    struct catchable_type ct[CXX_NKINDS][CXX_NCLASS];
     struct {
         uint32_t count;
-        int32_t types[2];
-    } list_bad_cast, list_bad_typeid;
-    struct throw_info throw_bad_cast, throw_bad_typeid;
-    struct object_locator col_bad_cast, col_bad_typeid;
-    struct hierarchy h_bad_cast, h_bad_typeid;
-    struct base_class bc_exception, bc_bad_cast, bc_bad_typeid;
-    int32_t bases_bad_cast[2], bases_bad_typeid[2];
-    const void *vt_bad_cast[3], *vt_bad_typeid[3];    /* [0] is the locator */
+        int32_t types[CXX_NCLASS];
+    } cta[CXX_NKINDS];
+    struct throw_info ti[CXX_NKINDS];
+    struct object_locator col[CXX_NKINDS];
+    struct hierarchy h[CXX_NKINDS];
+    struct base_class bc[CXX_NKINDS][CXX_NCLASS];
+    int32_t bca[CXX_NKINDS][CXX_NCLASS];
+    const void *vt[CXX_NKINDS][3];              /* [0] is the locator */
 } rt;
 
-#define RVA(field) ((int32_t)offsetof(struct rt, field))
+#define RVA(p) ((int32_t)((const char *)(p) - (const char *)&rt))
 
 static pthread_once_t rt_once = PTHREAD_ONCE_INIT;
 
 static void rt_init(void)
 {
-    strcpy(rt.ti_exception.mangled, ".?AVexception@std@@");
-    strcpy(rt.ti_bad_cast.mangled, ".?AVbad_cast@std@@");
-    strcpy(rt.ti_bad_typeid.mangled, ".?AVbad_typeid@std@@");
-    rt.ti_exception.vtable = rt.ti_bad_cast.vtable = rt.ti_bad_typeid.vtable = w64_type_info_vtable();
-    struct catchable_type ct = {.flags = 0, .offsets = {0, -1, 0}, .size = sizeof(struct std_exception)};
-    rt.ct_exception = rt.ct_bad_cast = rt.ct_bad_typeid = ct;
-    rt.ct_exception.type = RVA(ti_exception);
-    rt.ct_bad_cast.type = RVA(ti_bad_cast);
-    rt.ct_bad_typeid.type = RVA(ti_bad_typeid);
-    /* the copy constructor's RVA: it lies elsewhere in winrun, within 4 GB
-     * above rt only by chance, so copies are made by memmove and the
-     * destructor fixes nothing it shouldn't: what() is never freed */
-    rt.list_bad_cast.count = rt.list_bad_typeid.count = 2;
-    rt.list_bad_cast.types[0] = RVA(ct_bad_cast);
-    rt.list_bad_typeid.types[0] = RVA(ct_bad_typeid);
-    rt.list_bad_cast.types[1] = rt.list_bad_typeid.types[1] = RVA(ct_exception);
-    rt.throw_bad_cast.catchable_types = RVA(list_bad_cast);
-    rt.throw_bad_typeid.catchable_types = RVA(list_bad_typeid);
-    /* RTTI, for typeid(e) and dynamic_cast on the caught object */
-    rt.bc_exception = (struct base_class){.type = RVA(ti_exception), .offsets = {0, -1, 0}};
-    rt.bc_bad_cast = (struct base_class){.type = RVA(ti_bad_cast), .contained = 1, .offsets = {0, -1, 0}};
-    rt.bc_bad_typeid = (struct base_class){.type = RVA(ti_bad_typeid), .contained = 1, .offsets = {0, -1, 0}};
-    rt.bases_bad_cast[0] = RVA(bc_bad_cast);
-    rt.bases_bad_typeid[0] = RVA(bc_bad_typeid);
-    rt.bases_bad_cast[1] = rt.bases_bad_typeid[1] = RVA(bc_exception);
-    rt.h_bad_cast = (struct hierarchy){.count = 2, .bases = RVA(bases_bad_cast)};
-    rt.h_bad_typeid = (struct hierarchy){.count = 2, .bases = RVA(bases_bad_typeid)};
-    rt.col_bad_cast = (struct object_locator){1, 0, 0, RVA(ti_bad_cast), RVA(h_bad_cast), RVA(col_bad_cast)};
-    rt.col_bad_typeid = (struct object_locator){1, 0, 0, RVA(ti_bad_typeid), RVA(h_bad_typeid), RVA(col_bad_typeid)};
-    rt.vt_bad_cast[0] = &rt.col_bad_cast;
-    rt.vt_bad_typeid[0] = &rt.col_bad_typeid;
-    rt.vt_bad_cast[1] = rt.vt_bad_typeid[1] = (void *)exc_deleting_dtor;
-    rt.vt_bad_cast[2] = rt.vt_bad_typeid[2] = (void *)exc_what;
+    const void *ti_vt = w64_type_info_vtable();
+    for (int k = 0; k < CXX_NKINDS; k++) {
+        int n = 0;
+        while (n < CXX_NCLASS && kinds[k][n]) n++;
+        rt.cta[k].count = (uint32_t)n;
+        for (int i = 0; i < n; i++) {
+            struct rt_type *t = &rt.td[k][i];
+            t->vtable = ti_vt;
+            snprintf(t->mangled, sizeof t->mangled, ".?AV%s@std@@", kinds[k][i]);
+            /* no copy constructor: a copy is made byte for byte, and what()
+             * is never the object's to free */
+            rt.ct[k][i] = (struct catchable_type){.type = RVA(t), .offsets = {0, -1, 0},
+                                                  .size = class_size(kinds[k][i])};
+            rt.cta[k].types[i] = RVA(&rt.ct[k][i]);
+            /* RTTI, for typeid(e) and dynamic_cast on the caught object */
+            rt.bc[k][i] = (struct base_class){.type = RVA(t), .contained = (uint32_t)(n - 1 - i),
+                                              .offsets = {0, -1, 0}};
+            rt.bca[k][i] = RVA(&rt.bc[k][i]);
+        }
+        rt.ti[k] = (struct throw_info){.catchable_types = RVA(&rt.cta[k])};
+        rt.h[k] = (struct hierarchy){.count = (uint32_t)n, .bases = RVA(rt.bca[k])};
+        rt.col[k] = (struct object_locator){1, 0, 0, RVA(&rt.td[k][0]), RVA(&rt.h[k]), RVA(&rt.col[k])};
+        rt.vt[k][0] = &rt.col[k];
+        rt.vt[k][1] = (void *)exc_deleting_dtor;
+        rt.vt[k][2] = (void *)exc_what;
+    }
 }
 
 static WINAPI void exc_dtor(struct std_exception *e)
@@ -1381,17 +1412,23 @@ static WINAPI const char *exc_what(const struct std_exception *e)
     return e->data.what ? e->data.what : "Unknown exception";
 }
 
+/* the thrown objects: a few for each thread, as a throw from inside a
+ * catch block still needs the one being handled */
+static __thread struct std_exception thrown[8];
+static __thread unsigned next_thrown;
 
-/* throw std::bad_cast (kind 0) or std::bad_typeid (1), with a what()
- * that needs no freeing, from the caller's registers c; the object goes
- * through the dispatch like any other, with rt as its "module" */
-static _Noreturn void throw_rt(struct context *c, int kind, const char *what)
+/* throw one, with a what() that needs no freeing, from the registers c of
+ * the Windows code that called winrun; the object goes through the
+ * dispatch like any other, with rt as its "module" */
+_Noreturn void w64_cxx_throw_std(struct context *c, int kind, const char *what, int code)
 {
     pthread_once(&rt_once, rt_init);
-    static __thread struct std_exception obj;
-    obj.vtable = kind ? &rt.vt_bad_typeid[1] : &rt.vt_bad_cast[1];
-    obj.data.what = what;
-    obj.data.do_free = 0;
+    if (kind < 0 || kind >= CXX_NKINDS) kind = CXX_RUNTIME;
+    struct std_exception *obj = &thrown[next_thrown++ & 7];
+    memset(obj, 0, sizeof *obj);
+    obj->vtable = &rt.vt[kind][1];
+    obj->data.what = what;
+    obj->code = code;
     struct exception_record rec;
     memset(&rec, 0, sizeof rec);
     rec.code = CXX_EXCEPTION;
@@ -1399,12 +1436,150 @@ static _Noreturn void throw_rt(struct context *c, int kind, const char *what)
     rec.address = (void *)c->rip;
     rec.nparams = 4;
     rec.info[0] = CXX_MAGIC_VC6;
-    rec.info[1] = (ULONG_PTR)&obj;
-    rec.info[2] = (ULONG_PTR)(kind ? &rt.throw_bad_typeid : &rt.throw_bad_cast);
+    rec.info[1] = (ULONG_PTR)obj;
+    rec.info[2] = (ULONG_PTR)&rt.ti[kind];
     rec.info[3] = (ULONG_PTR)&rt;
     ++*crt___processing_throw();
     w64_dispatch(&rec, c);
     crt_terminate();
+}
+
+/* ---- throwing from deep inside winrun ----
+ *
+ * A throw needs the registers of the Windows code that called winrun, as
+ * the walk to its catch starts there (winrun's own frames have no unwind
+ * information).  The entries that may throw from inside (msvcp's strings
+ * and iostreams) are reached through a guard: a few bytes that keep the
+ * caller's return address, stack pointer and nonvolatile registers in a
+ * per-thread stack of records, call the function with the arguments where
+ * they were (the return address is moved off the stack and the call puts
+ * one back in its place), and return to the caller.  A throw takes the
+ * innermost record above it; the frames below that are left, like any
+ * frames a throw passes. */
+
+struct guard {
+    uint64_t rip, rsp, rbx, rbp, rsi, rdi, r12, r13, r14, r15;
+    struct m128 xmm[10];
+};
+_Static_assert(sizeof(struct guard) == 240, "the guard's record, as the code below has it");
+
+#define GUARD_MAX 64
+__thread struct guard w64_guards[GUARD_MAX];
+__thread uint64_t w64_guard_depth;
+
+/* r11: the function.  Its return finds its own record by the stack
+ * pointer, which is the same as at the call, past any record a throw or
+ * a jump out of a callback left behind. */
+__asm__(".text\n"
+        ".globl w64_guard_entry\n"
+        "w64_guard_entry:\n"
+        "    mov %fs:w64_guard_depth@tpoff, %rax\n"
+        "    cmp $64, %rax\n"
+        "    jae 2f\n"
+        "    incq %fs:w64_guard_depth@tpoff\n"
+        "    imul $240, %rax, %rax\n"
+        "    popq %fs:w64_guards@tpoff(%rax)\n"
+        "    mov %rsp, %fs:w64_guards@tpoff+8(%rax)\n"
+        "    mov %rbx, %fs:w64_guards@tpoff+16(%rax)\n"
+        "    mov %rbp, %fs:w64_guards@tpoff+24(%rax)\n"
+        "    mov %rsi, %fs:w64_guards@tpoff+32(%rax)\n"
+        "    mov %rdi, %fs:w64_guards@tpoff+40(%rax)\n"
+        "    mov %r12, %fs:w64_guards@tpoff+48(%rax)\n"
+        "    mov %r13, %fs:w64_guards@tpoff+56(%rax)\n"
+        "    mov %r14, %fs:w64_guards@tpoff+64(%rax)\n"
+        "    mov %r15, %fs:w64_guards@tpoff+72(%rax)\n"
+        "    movdqu %xmm6, %fs:w64_guards@tpoff+80(%rax)\n"
+        "    movdqu %xmm7, %fs:w64_guards@tpoff+96(%rax)\n"
+        "    movdqu %xmm8, %fs:w64_guards@tpoff+112(%rax)\n"
+        "    movdqu %xmm9, %fs:w64_guards@tpoff+128(%rax)\n"
+        "    movdqu %xmm10, %fs:w64_guards@tpoff+144(%rax)\n"
+        "    movdqu %xmm11, %fs:w64_guards@tpoff+160(%rax)\n"
+        "    movdqu %xmm12, %fs:w64_guards@tpoff+176(%rax)\n"
+        "    movdqu %xmm13, %fs:w64_guards@tpoff+192(%rax)\n"
+        "    movdqu %xmm14, %fs:w64_guards@tpoff+208(%rax)\n"
+        "    movdqu %xmm15, %fs:w64_guards@tpoff+224(%rax)\n"
+        "    call *%r11\n"
+        "1:  mov %fs:w64_guard_depth@tpoff, %r11\n"
+        "    test %r11, %r11\n"
+        "    jz 3f\n"
+        "    dec %r11\n"
+        "    mov %r11, %fs:w64_guard_depth@tpoff\n"
+        "    imul $240, %r11, %r11\n"
+        "    cmp %fs:w64_guards@tpoff+8(%r11), %rsp\n"
+        "    jne 1b\n"
+        "    jmp *%fs:w64_guards@tpoff(%r11)\n"
+        "3:  ud2\n"
+        /* too deep to keep (callbacks into winrun 64 deep): the function
+         * alone, unguarded */
+        "2:  jmp *%r11\n");
+void w64_guard_entry(void);
+
+static pthread_mutex_t guard_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    void *fn;
+    uint8_t *stub;
+} guarded[4096];
+static uint8_t *guard_page, *guard_next;
+
+/* the guard for fn (one for each function, made once) */
+void *w64_cxx_guard(void *fn)
+{
+    if (!fn) return NULL;
+    uint64_t h = ((uint64_t)fn >> 4) * 0x9e3779b97f4a7c15ull;
+    pthread_mutex_lock(&guard_lock);
+    size_t n = sizeof guarded / sizeof *guarded, i = (size_t)(h >> 52) % n;
+    for (size_t tries = 0; tries < n; tries++, i = (i + 1) % n) {
+        if (guarded[i].fn == fn) break;
+        if (guarded[i].fn) continue;
+        if (!guard_page || guard_next + 32 > guard_page + 65536) {
+            guard_page = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (guard_page == MAP_FAILED) w64_die("호출 연결부를 만들 메모리가 없습니다", "no memory for call stubs");
+            guard_next = guard_page;
+        }
+        uint8_t *p = guard_next;
+        guard_next += 32;
+        uint64_t f = (uint64_t)fn, e = (uint64_t)w64_guard_entry;
+        p[0] = 0x49, p[1] = 0xbb;                   /* mov $fn,%r11 */
+        memcpy(p + 2, &f, 8);
+        p[10] = 0x48, p[11] = 0xb8;                 /* mov $w64_guard_entry,%rax */
+        memcpy(p + 12, &e, 8);
+        p[20] = 0xff, p[21] = 0xe0;                 /* jmp *%rax */
+        guarded[i].fn = fn;
+        guarded[i].stub = p;
+        break;
+    }
+    void *stub = guarded[i].fn == fn ? guarded[i].stub : fn;
+    pthread_mutex_unlock(&guard_lock);
+    return stub;
+}
+
+/* throw from inside winrun to the guarded caller; returns only if there
+ * is none (the function was not reached through a guard) */
+void w64_cxx_throw_here(int kind, const char *what, int code)
+{
+    uint64_t sp = (uint64_t)__builtin_frame_address(0);
+    uint64_t d = w64_guard_depth;
+    if (d > GUARD_MAX) d = GUARD_MAX;
+    while (d && w64_guards[d - 1].rsp <= sp) d--;       /* left behind by a jump */
+    if (!d) return;
+    const struct guard *g = &w64_guards[d - 1];
+    /* a call from winrun itself (a vtable it calls through): no walk passes it */
+    if (!w64_module_at((const void *)g->rip)) return;
+    struct context c;
+    k32_RtlCaptureContext(&c);
+    c.rip = g->rip;
+    c.rsp = g->rsp;
+    c.rbx = g->rbx;
+    c.rbp = g->rbp;
+    c.rsi = g->rsi;
+    c.rdi = g->rdi;
+    c.r12 = g->r12;
+    c.r13 = g->r13;
+    c.r14 = g->r14;
+    c.r15 = g->r15;
+    for (int i = 0; i < 10; i++) *CTX_XMM(&c, 6 + i) = g->xmm[i];
+    w64_guard_depth = d - 1;            /* its call never returns */
+    w64_cxx_throw_std(&c, kind, what, code);
 }
 
 /* __AdjustPointer: a pointer to an object, moved to the base class part

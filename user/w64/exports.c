@@ -347,6 +347,20 @@ static const char *const cxx_names[][2] = {
     {"?_Winerror_map@std@@YAHH@Z", "_Winerror_map"},
     {"?_Syserror_map@std@@YAPEBDH@Z", "_Syserror_map"},
     {"?_Random_device@std@@YAIXZ", "_Random_device"},
+    {"?_Xbad_alloc@std@@YAXXZ", "_Xbad_alloc"},
+    {"?_Xlength_error@std@@YAXPEBD@Z", "_Xlength_error"},
+    {"?_Xout_of_range@std@@YAXPEBD@Z", "_Xout_of_range"},
+    {"?_Xinvalid_argument@std@@YAXPEBD@Z", "_Xinvalid_argument"},
+    {"?_Xoverflow_error@std@@YAXPEBD@Z", "_Xoverflow_error"},
+    {"?_Xruntime_error@std@@YAXPEBD@Z", "_Xruntime_error"},
+    {"?_Xbad_function_call@std@@YAXXZ", "_Xbad_function_call"},
+    {"?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", "_Xregex_error"},
+    {"?_Throw_C_error@std@@YAXH@Z", "_Throw_C_error"},
+    {"?_Throw_Cpp_error@std@@YAXH@Z", "_Throw_Cpp_error"},
+    /* Visual C++ 2005 and 2008's string helpers (msvcp80, msvcp90) */
+    {"?_Xlen@_String_base@std@@SAXXZ", "_String_Xlen"},
+    {"?_Xran@_String_base@std@@SAXXZ", "_String_Xran"},
+    {"?_Xinvarg@_String_base@std@@SAXXZ", "_String_Xinvarg"},
 };
 
 /* Functions a program imports by number, not by name: the numbers the

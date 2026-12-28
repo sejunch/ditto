@@ -471,7 +471,8 @@ static void ios_clear(u64 ios, int st, int reraise)
     const char *what = hit & S_BAD ? "ios_base::badbit set" : hit & S_FAIL ? "ios_base::failbit set" :
                                                                             "ios_base::eofbit set";
     if (ps == 4) msvcp32_throw_failure(what);
-    /* 64 bits: no C++ exceptions of winrun's own yet; the state stays set */
+    w64_cxx_throw_here(CXX_FAILURE, what, 1);         /* io_errc::stream */
+    /* reached by no guard (not the program's call): the state stays set */
 }
 static void bios_clear(u64 ios, int st, int rr) { ios_clear(ios, st | (rdbuf(ios) ? 0 : S_BAD), rr); }
 static void ios_setstate(u64 ios, int st)
@@ -3233,7 +3234,7 @@ static const char *sig32(const char *sig)
 }
 static u64 entry_of(int i)
 {
-    if (ps == 8) return (u64)(uintptr_t)fn_for(i);
+    if (ps == 8) return (u64)(uintptr_t)w64_cxx_guard(fn_for(i));
     if (!ent32[i]) ent32[i] = msvcp32_entry(table[i].name, sig32(table[i].sig), table[i].fn);
     return ent32[i];
 }
@@ -3538,5 +3539,5 @@ void *msvcpio_lookup64(const char *dll, const char *name)
     if (i < 0) return msvcpstr_lookup64(msvcp_version(dll), name);
     choose(dll);
     if (table[i].kind == K_DATA) return (void *)(uintptr_t)data_of(table[i].data);
-    return fn_for(i);
+    return w64_cxx_guard(fn_for(i));           /* so that it can throw */
 }

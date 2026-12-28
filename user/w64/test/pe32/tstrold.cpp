@@ -54,6 +54,8 @@ void operator delete(void *p, size_t) noexcept { free(p); }
 
 #ifdef _M_IX86
 __asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.long 0, 0\n.text\n");
+#else
+__asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.quad 0, 0\n.text\n");
 #endif
 
 struct peek;
@@ -616,7 +618,6 @@ static void inner()
 
 static void failures()
 {
-#ifdef _M_IX86
     bool got = false;
     try {
         std::string s("abc");
@@ -636,12 +637,11 @@ static void failures()
     got = false;
     try {
         std::string s;
-        s.resize(std::string::npos - 1);
+        s.resize(std::string::npos);
     } catch (std::length_error &e) {
         got = same(e.what(), "string too long");
     }
     check(got, "resize too far: std::length_error");
-#endif
 }
 
 extern "C" void start()

@@ -75,4 +75,19 @@ uint32_t msvcp32_call(uint32_t fn, const uint32_t *slots, int n);
 _Noreturn void msvcp32_throw_failure(const char *what);
 _Noreturn void msvcp32_throw_string(int range);    /* std::out_of_range (range) or std::length_error */
 
+/* cxx.c: the C++ exceptions winrun's runtime throws in 64-bit programs (msvcp32.c
+ * has the 32-bit ones): the class, with its bases and std::exception */
+enum {
+    CXX_BAD_ALLOC, CXX_LENGTH, CXX_OUT_OF_RANGE, CXX_INVALID_ARG, CXX_OVERFLOW, CXX_RUNTIME, CXX_BAD_FUNCTION_CALL,
+    CXX_SYSTEM, CXX_BAD_CAST, CXX_BAD_TYPEID, CXX_REGEX, CXX_FAILURE, CXX_NKINDS
+};
+struct context;
+/* from the registers of the Windows code that called winrun (code: system_error's value) */
+_Noreturn void w64_cxx_throw_std(struct context *c, int kind, const char *what, int code);
+/* from inside winrun, to the caller of the guard it was reached through;
+ * returns only if there is none */
+void w64_cxx_throw_here(int kind, const char *what, int code);
+/* an entry for fn that lets it throw from inside (made once for each fn) */
+void *w64_cxx_guard(void *fn);
+
 #endif
