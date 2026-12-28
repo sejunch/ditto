@@ -410,17 +410,19 @@ static bool build_pe32(const char *tmp, const char *root)
     /* iostreams and the locale: one program for x86 and x64; its def file for msvcp140 is
        the names it imports, as clang mangles Visual C++'s classes */
     static const struct {
-        const char *name, *ver, *target, *machine, *libs, *flags;
+        const char *name, *ver, *target, *machine, *libs, *flags, *crt;
     } io[] = {
-        {"t32cppio", "140", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
-        {"t64cppio", "140", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
+        {"t32cppio", "140", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
+        {"t64cppio", "140", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions", NULL},
         /* the same against msvcp100, in Visual C++ 2010's layouts (-DMSVCP=100) */
-        {"t32io100", "100", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
-        {"t64io100", "100", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions"},
+        {"t32io100", "100", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
+        {"t64io100", "100", "x86_64", "i386:x86-64", "'%s/k64.lib'", "-fno-exceptions", NULL},
         /* and against msvcp90, msvcp80 and msvcp71 in their x86 layouts (streamsize an int), on the UCRT */
-        {"t32io90", "90", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
-        {"t32io80", "80", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
-        {"t32io71", "71", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions"},
+        {"t32io90", "90", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
+        {"t32io80", "80", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
+        {"t32io71", "71", "i686", "i386", "'%s/k32.lib' '%s/mpvcr.lib'", "-fexceptions -fcxx-exceptions", NULL},
+        /* and against msvcp60 in Visual C++ 6's, on msvcrt (its frame handler there) */
+        {"t32io60", "60", "i686", "i386", "'%s/k32.lib'", "-fexceptions -fcxx-exceptions", "msvcrt"},
     };
     ok = ok && sh_ok("llvm-dlltool -m i386:x86-64 -d '%s/../kernel32.def' -l '%s/k64.lib'", d32, b32);
     for (size_t i = 0; ok && i < sizeof io / sizeof *io; i++) {
@@ -433,7 +435,12 @@ static bool build_pe32(const char *tmp, const char *root)
                    io[i].name) &&
              sh_ok("llvm-dlltool -m %s -d '%s/%s.def' -l '%s/%s_cp.lib'", io[i].machine, b32, io[i].name, b32,
                    io[i].name) &&
-             sh_ok("llvm-dlltool -m %s -d '%s/cppiocrt.def' -l '%s/%s_crt.lib'", io[i].machine, d32, b32, io[i].name) &&
+             (io[i].crt ? sh_ok("{ sed 's/^LIBRARY .*/LIBRARY %s.dll/' '%s/cppiocrt.def'; echo __CxxFrameHandler3; } > "
+                                "'%s/%s_crt.def'", io[i].crt, d32, b32, io[i].name) &&
+                              sh_ok("llvm-dlltool -m %s -d '%s/%s_crt.def' -l '%s/%s_crt.lib'", io[i].machine, b32,
+                                    io[i].name, b32, io[i].name)
+                        : sh_ok("llvm-dlltool -m %s -d '%s/cppiocrt.def' -l '%s/%s_crt.lib'", io[i].machine, d32,
+                                b32, io[i].name)) &&
              sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/%s.exe' "
                    "'%s/%s.o' %s '%s/%s_cp.lib' '%s/%s_crt.lib'", root, io[i].name, b32, io[i].name, k, b32, io[i].name,
                    b32, io[i].name);
@@ -465,16 +472,17 @@ static bool build_pe32(const char *tmp, const char *root)
              sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/%s.exe' "
                    "'%s/%s.o' '%s/%s.lib' '%s/%s_cp.lib' '%s/%s_crt.lib'", root, st[i].name, b32, st[i].name, b32,
                    st[i].k32, b32, st[i].name, b32, st[i].name);
-    /* tcppio again with the buffers and streams msvcp90, 80 and 71 export from the DLL (-DDLLBUF),
-       and the C runtime of its Visual C++ */
-    static const char *const bv[] = { "90", "80", "71" };
+    /* tcppio again with the buffers and streams msvcp90, 80, 71 and 60 export from the DLL (-DDLLBUF),
+       and the C runtime of its Visual C++ (msvcr90 ... msvcrt) */
+    static const char *const bv[] = { "90", "80", "71", "60" };
+    static const char *const bcrt[] = { "msvcr90", "msvcr80", "msvcr71", "msvcrt" };
     for (size_t i = 0; ok && i < sizeof bv / sizeof *bv; i++)
         ok = sh_ok("clang++ --target=i686-pc-windows-msvc -O1 -fms-extensions -fno-rtti -fexceptions -fcxx-exceptions "
                    "-DMSVCP=%s -DDLLBUF -c '%s/tcppio.cpp' -o '%s/t32buf%s.o'", bv[i], d32, b32, bv[i]) &&
              sh_ok("{ echo 'LIBRARY msvcp%s.dll'; echo EXPORTS; llvm-nm -u '%s/t32buf%s.o' | awk '{print $2}' | "
                    "sed 's/^__imp_//' | grep '@std@@' | sort -u; } > '%s/t32buf%s.def'", bv[i], b32, bv[i], b32, bv[i]) &&
-             sh_ok("printf 'LIBRARY msvcr%s.dll\\nEXPORTS\\nmalloc\\nfree\\nfopen\\nfclose\\n__CxxFrameHandler3\\n' > "
-                   "'%s/t32buf%s_crt.def'", bv[i], b32, bv[i]) &&
+             sh_ok("printf 'LIBRARY %s.dll\\nEXPORTS\\nmalloc\\nfree\\nfopen\\nfclose\\n__CxxFrameHandler3\\n' > "
+                   "'%s/t32buf%s_crt.def'", bcrt[i], b32, bv[i]) &&
              sh_ok("llvm-dlltool -m i386 -d '%s/t32buf%s.def' -l '%s/t32buf%s_cp.lib'", b32, bv[i], b32, bv[i]) &&
              sh_ok("llvm-dlltool -m i386 -d '%s/t32buf%s_crt.def' -l '%s/t32buf%s_crt.lib'", b32, bv[i], b32, bv[i]) &&
              sh_ok("lld-link /nologo /entry:start /subsystem:console /nodefaultlib /dynamicbase '/out:%s/t32buf%s.exe' "
@@ -607,12 +615,17 @@ static void check_pe32(void)
          "32-bit msvcp80 iostreams: Visual C++ 2005's x86 layouts and names"},
         {"cd /tmp && echo 21 | winrun /mnt/t32io71.exe; cd /", "t32io71: 38 passed, 0 failed",
          "32-bit msvcp71 iostreams: Visual C++ 2003's x86 layouts (no _Xsgetn_s; mbstate_t an int)"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32io60.exe; cd /", "t32io60: 40 passed, 0 failed",
+         "32-bit msvcp60 iostreams: Visual C++ 6's layouts (no stream buffer lock or _Lock, _Stdstr last, fewer facet "
+         "virtuals) and names (the seekdir enum, three-argument stream constructors), on msvcrt"},
         {"cd /tmp && echo 21 | winrun /mnt/t32buf90.exe; cd /", "t32buf90: 61 passed, 0 failed",
          "32-bit msvcp90: basic_stringbuf, basic_filebuf and the string and file streams from the DLL, on msvcr90"},
         {"cd /tmp && echo 21 | winrun /mnt/t32buf80.exe; cd /", "t32buf80: 61 passed, 0 failed",
          "32-bit msvcp80: the DLL's buffers and streams, on msvcr80"},
         {"cd /tmp && echo 21 | winrun /mnt/t32buf71.exe; cd /", "t32buf71: 60 passed, 0 failed",
          "32-bit msvcp71: the DLL's buffers and streams (mbstate_t an int), on msvcr71"},
+        {"cd /tmp && echo 21 | winrun /mnt/t32buf60.exe; cd /", "t32buf60: 65 passed, 0 failed",
+         "32-bit msvcp60: the DLL's buffers and streams, str() with the copy-on-write string, on msvcrt"},
         {"winrun /mnt/t32str71.exe", "t32str71: 48 passed, 0 failed",
          "32-bit msvcp71: std::string and its wide string (unsigned short) from the DLL, in its layout"},
         {"winrun /mnt/t32str80.exe", "t32str80: 48 passed, 0 failed",

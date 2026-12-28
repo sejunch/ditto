@@ -555,7 +555,7 @@ Visual C++ 2010부터 `std::string`, `std::vector` 같은 템플릿은 프로그
 시간 초과, 재귀 잠금, `_Lockit`, 예외마다 잡히는 클래스와 `what()`, 다중 상속을 건너는
 `dynamic_cast`, 실패한 참조 캐스트의 `std::bad_cast`, 널 포인터의 `typeid`)로 시험합니다.
 
-아직 없는 것: msvcp60의 iostream(문자열은 아래), 64비트의 예외를 던지는 함수.
+아직 없는 것: 64비트의 예외를 던지는 함수.
 
 ### 옛 Visual C++의 문자열 (msvcp71·msvcp80·msvcp90)
 
@@ -616,9 +616,9 @@ Visual C++ 6(1998)의 `std::basic_string`은 배치가 아주 다릅니다. 32�
 지어(`t32str60.exe`, 72가지) msvcrt 위에서 돌립니다. 위의 시험에 더해 16바이트 배치, 나눠
 쓰기와 그 수, 고치면 갈라지기, 얼리기, 반복자 꼴, 개인 멤버를 봅니다.
 
-아직 없는 것: msvcp60의 iostream과 로캘(Visual C++ 6의 `ios_base`·`basic_streambuf`·스트림의 배치와
-vtable 차례, `_Lockit`, `_Locimp`과 facet; 지금은 msvcp140의 배치로 감), `rbegin`·`rend`·
-`get_allocator`처럼 객체를 돌려주는 멤버.
+msvcp60의 iostream과 로캘은 아래 "msvcp60의 iostream"에 있습니다.
+
+아직 없는 것: `rbegin`·`rend`·`get_allocator`처럼 객체를 돌려주는 멤버.
 
 ### iostream과 로캘
 
@@ -680,7 +680,7 @@ filebuf가 덮어쓴 `overflow`처럼). 32비트 프로그램에서는 그 호�
 `collate`·`time_get`·`money_put`·`messages` 같은 다른 facet, 이름 있는 로캘(`locale("ko_KR")`은
 "C"가 됨), 천 단위 묶음(grouping), 프로그램이 넣은 `num_get`(읽기는 늘 winrun의 것),
 `seekg`·`seekp`의 `fpos` 인자 꼴, 64비트에서 `ios_base::failure`를 던지기(상태만 남음),
-프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기, msvcp60(Visual C++ 6의 옛 배치라 더 다름).
+프로그램의 가상 함수가 던진 예외를 받아 `badbit`으로 바꾸기.
 
 #### msvcp100 (Visual C++ 2010)
 
@@ -760,6 +760,40 @@ msvcr의 `fopen`이 준 `FILE *` 위의 `ifstream`을 봅니다.
 아직 없는 것: 64비트 msvcp90의 iostream(이름은 표에 있으나 시험하지 않음), 변환하는 `codecvt`(있으면
 바이트를 그대로 씀)와 `_Mychar`를 쓰는 되돌리기, 옛 꼴의 `open(const char *, ios_base::open_mode)`,
 `wchar_t`의 버퍼와 스트림.
+
+#### msvcp60의 iostream (Visual C++ 6)
+
+Visual C++ 6의 iostream은 msvcp71의 배치(x86에서 `streamsize`가 `int`, `streamoff`가 `long`,
+`mbstate_t`가 `int`, 가상이 아닌 `_Incref`·`_Decref`, 보호 인자가 없는 `_Fiopen`)에 더해 이렇게 다릅니다.
+msvcp60에서 가져온 이름이 처음이면 이 배치로 갑니다(32비트뿐이고 C 런타임은 msvcrt).
+
+- `basic_streambuf`에 잠금(`_Mylock`)이 없어 버퍼 포인터가 vtable 바로 뒤에 있고, vtable에 `_Lock`·
+  `_Unlock`이 없어 `overflow`부터 두 칸씩 앞에 있습니다(프로그램이 만든 버퍼도 그 차례로 부름).
+  `basic_stringbuf`가 68바이트, `basic_filebuf`가 76바이트입니다.
+- `ios_base`의 `_Stdstr`이 맨 뒤(`_Ploc` 다음, 36)에 있어 `_Mystate`가 4, `_Prec`·`_Wide`가 16·20입니다.
+  크기는 그대로 40바이트(`basic_ios` 52바이트)입니다. `_Addstd`는 정적이 아닌 멤버입니다.
+- `ctype<char>`의 `widen`·`narrow`가 가상이 아니라(C++98) vtable은 소멸자와 `do_tolower`·`do_toupper`
+  넷뿐이고, `num_put`·`num_get`에 `__int64`의 `do_put`·`do_get`이 없습니다(`operator<<(__int64)`도 없음).
+- `std::string`이 쓸 때 복사하는 문자열(위의 "msvcp60")이라 `str()`·`truename()`·`name()`이 그 꼴로
+  돌려줍니다(글이 있으면 `_Res + 2`바이트 덩어리, 수 0). `basic_stringbuf`의 `str(const string &)`도 그
+  꼴을 읽습니다.
+- 이름: `seekoff`·`pubseekoff`·`seekg`·`seekp`의 방향이 열거형 `ios_base::seekdir`(`W4seekdir@ios_base@2@`)이고,
+  `basic_ostream`·`basic_istream`의 생성자에 셋째 인자(`_Doinit`, `_Noinit`: `@_N1@Z`)가 있으며,
+  `_Getfacet`이 둘째 인자(`bool`)를 받고, 파일 버퍼와 파일 스트림의 `open`과 이름을 받는 생성자에 보호 인자가
+  없습니다. `ostream::sentry`는 헤더 안에서 `opfx`·`osfx`를, `istream`은 `ipfx`·`isfx`를 부릅니다.
+  `_Lockit`은 인자 없는 생성자와 소멸자입니다.
+
+`make check-pe`가 `tcppio.cpp`를 `-DMSVCP=60`으로(`t32io60.exe`, 40가지)와 `-DMSVCP=60 -DDLLBUF`로
+(`t32buf60.exe`, 65가지) x86에서 지어 msvcrt 위에서 돌립니다. 위 시험에 더해 `ios_base`의 배치, vtable
+바로 뒤의 버퍼 포인터, 쓸 때 복사하는 문자열을 돌려주는 `str()`(빈 것은 `_Nullstr`), 프로그램의 버퍼를
+`_Lock` 없는 차례로 부르기, 헤더 안의 `_Incref`·`_Decref`, `seekdir` 열거형의 `pubseekoff`를 봅니다.
+Visual C++ 6의 헤더가 없어 배치와 이름은 그 헤더(`<xiosbase>`, `<streambuf>`, `<ostream>`, `<xlocale>`)를
+따라 다시 적은 것입니다.
+
+아직 없는 것: `_Locimp`의 `_Name`이 Visual C++ 6의 문자열이 아님(헤더가 `name()`을 안에서 읽는
+프로그램은 틀림), `basic_filebuf`·`basic_stringbuf`의 안쪽 멤버(프로그램이 보지 않는 곳은 msvcp71의 것),
+`_Strstate`를 받는 `_Init`, `basic_ostream(_Uninitialized)`, 옛 꼴의 `ios_base::io_state`·`open_mode` 인자,
+넓은 문자 스트림.
 
 ## 구조적 예외
 
@@ -1097,10 +1131,9 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
   막대, 대화상자 리소스(`DialogBox`)가 없습니다.
 - **C++ 표준 라이브러리 DLL(msvcp)**: msvcp100~140의 스레드·잠금·시계·예외를 던지는 함수와
-  `char`의 iostream·로캘, msvcp71~90의 `std::string`·`std::wstring`이 있습니다(위의 "C++ 표준
-  라이브러리 DLL"), 32비트 msvcp71~90의 iostream도 있음). 넓은 문자 iostream, msvcp71~90이 내보내는
-  `basic_filebuf`·`basic_stringbuf`와 그 스트림, msvcp60의 `std::string`을
-  DLL에서 가져다 쓰는 프로그램은 그 함수를 부를 때
+  `char`의 iostream·로캘, msvcp60~90의 `std::string`·`std::wstring`이 있습니다(위의 "C++ 표준
+  라이브러리 DLL"; 32비트 msvcp60~90의 iostream과 그 DLL이 내보내는 `basic_filebuf`·`basic_stringbuf`와
+  그 스트림도 있음). 넓은 문자 iostream을 DLL에서 가져다 쓰는 프로그램은 그 함수를 부를 때
   멈춥니다. 자기 msvcp*.dll을 함께 가져온
   프로그램은 그것을 씁니다.
 - **COM(ole32), 레지스트리**: 메모리 스트림, OLE 클립보드처럼 Firefox가 쓰는 것 말고는

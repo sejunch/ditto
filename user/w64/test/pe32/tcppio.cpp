@@ -12,15 +12,18 @@
  * failed", is written with std::cout.  With -DMSVCP=100, 90, 80 or 71 the classes take
  * that Visual C++'s layouts and names (t32io100 ...; 71 to 90 for x86 only).  With
  * -DDLLBUF as well (71 to 90), the string and file buffers and streams are the DLL's
- * own (t32buf90 ...), on that Visual C++'s C runtime.
+ * own (t32buf90 ...), on that Visual C++'s C runtime.  -DMSVCP=60 -DDLLBUF is Visual C++ 6's
+ * (t32buf60, on msvcrt): its own layouts, names and copy-on-write std::string.
  * SPDX-License-Identifier: MIT */
 #define IMP __declspec(dllimport)
 #ifndef MSVCP
 #define MSVCP 140
 #endif
 /* the Visual C++ 2003 to 2010 layouts: a lock in basic_streambuf, facets without
- * _Facet_base; and from 2005, _Xsgetn_s */
-#define LOCKED (MSVCP <= 100)
+ * _Facet_base (Visual C++ 6 too); and from 2005, _Xsgetn_s */
+#define VC6 (MSVCP == 60)
+#define LOCKED (MSVCP >= 71 && MSVCP <= 100)
+#define NVFACET (MSVCP <= 100)
 #define XSGETN_S (MSVCP >= 80 && MSVCP <= 100)
 #if MSVCP <= 100
 #define STR_(v) #v
@@ -96,8 +99,8 @@ void operator delete(void *p, size_t) noexcept { free(p); }
 __asm__(".data\n.globl \"??_7type_info@@6B@\"\n\"??_7type_info@@6B@\":\n.long 0, 0\n.text\n");
 #endif
 
-#if MSVCP == 71
-typedef int _Mbstatet;                  /* Visual C++ 2003: mbstate_t is an int */
+#if MSVCP <= 71
+typedef int _Mbstatet;                  /* Visual C++ 6 and 2003: mbstate_t is an int */
 #else
 struct _Mbstatet { unsigned long _Wchar; unsigned short _Byte, _State; };
 #endif
@@ -127,12 +130,25 @@ public:
     basic_string(const char *);
     ~basic_string();
 #endif
+#if VC6
+    /* Visual C++ 6's copy-on-write string: no text yet is _Nullstr() */
+    const char *c_str() const { return _Ptr ? _Ptr : _Nullstr(); }
+private:
+    static const char *__cdecl _Nullstr();     /* private, as <xstring> has it */
+public:
+    allocator<char> _A;
+    char *_Ptr;
+    size_t _Len, _Res;
+    size_t size() const { return _Len; }
+#else
     const char *c_str() const { return _Myres > 15 ? _Bx._Ptr : _Bx._Buf; }
+    size_t size() const { return _Mysize; }
 #if MSVCP < 100
     allocator<char> _Alval;             /* Visual C++ 2003 to 2008: the allocator first */
 #endif
     union { char _Buf[16]; char *_Ptr; } _Bx;
     size_t _Mysize, _Myres;
+#endif
 };
 typedef basic_string<char, char_traits<char>, allocator<char>> string;
 
@@ -160,7 +176,7 @@ public:
     bool _DoFree;
 };
 
-#if !LOCKED
+#if !NVFACET
 class IMP _Facet_base {
 public:
     virtual ~_Facet_base() {}
@@ -181,7 +197,18 @@ public:
         size_t _Id;
     };
     class _Locimp;
-#if LOCKED
+#if VC6
+    class IMP facet {
+    public:
+        static size_t __cdecl _Getcat(const facet ** = 0);
+        void _Incref();
+        facet *_Decref();
+        size_t _Refs;
+    protected:
+        explicit facet(size_t refs = 0);
+        virtual ~facet();
+    };
+#elif NVFACET
     /* Visual C++ 2003 to 2010: no _Facet_base; _Incref and _Decref are not virtual */
     class IMP facet {
     public:
@@ -217,8 +244,12 @@ public:
     static const locale &__cdecl classic();
     static locale __cdecl global(const locale &);
     string name() const;
+#if VC6
+    const facet *_Getfacet(size_t, bool = false) const;     /* Visual C++ 6: from the DLL */
+#else
     /* as <xlocale> has it, inline: the facet at that id, else the global locale's */
     const facet *_Getfacet(size_t id) const;
+#endif
 #if MSVCP < 100
     static _Locimp *__cdecl _Init();
 #else
@@ -236,6 +267,7 @@ public:
     bool _Xparent;
 };
 
+#if !VC6
 inline const locale::facet *locale::_Getfacet(size_t id) const
 {
     const facet *f = id < _Ptr->_Facetcount ? _Ptr->_Facetvec[id] : 0;
@@ -243,12 +275,17 @@ inline const locale::facet *locale::_Getfacet(size_t id) const
     const _Locimp *g = _Getgloballocale();
     return id < g->_Facetcount ? g->_Facetvec[id] : 0;
 }
+#endif
 
 /* use_facet, as <xlocale> writes it (without the lazily made facets) */
 template <class _Facet> const _Facet &use_facet(const locale &loc)
 {
     const size_t id = _Facet::id;
+#if VC6
+    const locale::facet *f = loc._Getfacet(id, true);
+#else
     const locale::facet *f = loc._Getfacet(id);
+#endif
     return *static_cast<const _Facet *>(f);
 }
 
@@ -265,8 +302,13 @@ public:
     char tolower(char c) const { return do_tolower(c); }
     char toupper(char c) const { return do_toupper(c); }
     const char *toupper(char *f, const char *l) const { return do_toupper(f, l); }
+#if VC6
+    char widen(char c) const { return c; }              /* Visual C++ 6: not virtual */
+    char narrow(char c, char) const { return c; }
+#else
     char widen(char c) const { return do_widen(c); }
     char narrow(char c, char d) const { return do_narrow(c, d); }
+#endif
     static locale::id id;
 protected:
     ~ctype() override;
@@ -274,12 +316,18 @@ protected:
     virtual const char *do_tolower(char *, const char *) const;
     virtual char do_toupper(char) const;
     virtual const char *do_toupper(char *, const char *) const;
+#if !VC6
     virtual char do_widen(char) const;
     virtual const char *do_widen(const char *, const char *, char *) const;
     virtual char do_narrow(char, char) const;
     virtual const char *do_narrow(const char *, const char *, char, char *) const;
+#endif
 public:
+#if VC6
+    struct _Ctypevec { unsigned long _Hand; const short *_Table; int _Delfl; } _Ctype;
+#else
     struct _Ctypevec { unsigned long _Page; const short *_Table; int _Delfl; wchar_t *_LocaleName; } _Ctype;
+#endif
 };
 
 template <class _Elem> class numpunct;
@@ -314,13 +362,18 @@ public:
 
 class IMP ios_base {
 public:
+#if VC6
+    typedef int fmtflags, iostate, openmode;
+    enum seekdir { beg = 0, cur = 1, end = 2 };      /* Visual C++ 6: an enum of its own name */
+#else
     typedef int fmtflags, iostate, openmode, seekdir;
+    enum { beg = 0, cur = 1, end = 2 };
+#endif
     enum { skipws = 1, unitbuf = 2, uppercase = 4, showbase = 8, showpoint = 0x10, showpos = 0x20, left = 0x40,
            right = 0x80, internal = 0x100, dec = 0x200, oct = 0x400, hex = 0x800, scientific = 0x1000,
            fixed = 0x2000, boolalpha = 0x4000, adjustfield = 0x1c0, basefield = 0xe00, floatfield = 0x3000 };
     enum { goodbit = 0, eofbit = 1, failbit = 2, badbit = 4 };
     enum { in = 1, out = 2, ate = 4, app = 8, trunc = 0x10, binary = 0x20 };
-    enum { beg = 0, cur = 1, end = 2 };
     class failure : public exception {};
     fmtflags flags() const;
     fmtflags flags(fmtflags);
@@ -345,12 +398,17 @@ public:
 protected:
     ios_base();
 public:
+#if !VC6
     size_t _Stdstr;
+#endif
     iostate _Mystate, _Except;
     fmtflags _Fmtfl;
     streamsize _Prec, _Wide;
     void *_Arr, *_Calls;
     locale *_Ploc;
+#if VC6
+    size_t _Stdstr;                     /* Visual C++ 6: last */
+#endif
 };
 
 template <class _Elem, class _Traits> class basic_streambuf;
@@ -376,8 +434,10 @@ public:
     int sputc(char c) { return 0 < _Pnavail() ? (unsigned char)(*_Pninc() = c) : overflow((unsigned char)c); }
     int sgetc() { return 0 < _Gnavail() ? (unsigned char)*gptr() : underflow(); }
     int sbumpc() { return 0 < _Gnavail() ? (unsigned char)*_Gninc() : uflow(); }
+#if !VC6
     virtual void _Lock();
     virtual void _Unlock();
+#endif
 protected:
     char *eback() const { return *_IGfirst; }
     char *gptr() const { return *_IGnext; }
@@ -441,6 +501,21 @@ typedef basic_ios<char, char_traits<char>> ios;
 
 template <> class IMP basic_ostream<char, char_traits<char>> : virtual public ios {
 public:
+#if VC6
+    explicit basic_ostream(streambuf *, bool = false, bool = true);
+    ~basic_ostream() override;
+    /* Visual C++ 6's sentry, inline on opfx and osfx */
+    bool opfx();
+    void osfx();
+    class sentry {
+    public:
+        explicit sentry(basic_ostream &o) : _Ok(o.opfx()), _Ostr(o) {}
+        ~sentry() { _Ostr.osfx(); }
+        explicit operator bool() const { return _Ok; }
+        bool _Ok;
+        basic_ostream &_Ostr;
+    };
+#else
     explicit basic_ostream(streambuf *, bool = false);
     ~basic_ostream() override;
     class IMP _Sentry_base {
@@ -456,6 +531,7 @@ public:
         explicit operator bool() const;
         bool _Ok;
     };
+#endif
     basic_ostream &operator<<(basic_ostream &(__cdecl *)(basic_ostream &));
     basic_ostream &operator<<(ios_base &(__cdecl *)(ios_base &));
     basic_ostream &operator<<(bool);
@@ -465,8 +541,10 @@ public:
     basic_ostream &operator<<(unsigned int);
     basic_ostream &operator<<(long);
     basic_ostream &operator<<(unsigned long);
+#if !VC6                                /* Visual C++ 6: no __int64 insertion */
     basic_ostream &operator<<(long long);
     basic_ostream &operator<<(unsigned long long);
+#endif
     basic_ostream &operator<<(float);
     basic_ostream &operator<<(double);
     basic_ostream &operator<<(long double);
@@ -479,13 +557,20 @@ public:
 template <class _Elem, class _Traits> class basic_istream;
 template <> class IMP basic_istream<char, char_traits<char>> : virtual public ios {
 public:
+#if VC6
+    explicit basic_istream(streambuf *, bool = false, bool = false);
+    bool ipfx(bool = false);
+#else
     explicit basic_istream(streambuf *, bool = false);
-    ~basic_istream() override;
     bool _Ipfx(bool = false);
+#endif
+    ~basic_istream() override;
     basic_istream &operator>>(int &);
     basic_istream &operator>>(unsigned int &);
     basic_istream &operator>>(long &);
+#if !VC6
     basic_istream &operator>>(long long &);
+#endif
     basic_istream &operator>>(unsigned short &);
     basic_istream &operator>>(double &);
     basic_istream &operator>>(float &);
@@ -511,6 +596,11 @@ public:
 };
 typedef basic_iostream<char, char_traits<char>> iostream;
 
+#if VC6
+#define PROT                            /* Visual C++ 6: no protection argument */
+#else
+#define PROT , int = 0x40
+#endif
 #ifdef DLLBUF
 /* Visual C++ 2003 to 2008's <sstream> and <fstream>: the DLL has these (members public
  * here, for the checks) */
@@ -582,12 +672,14 @@ public:
     ~basic_filebuf() override;
     enum _Initfl { _Newfl, _Openfl, _Closefl };
     bool is_open() const;
-    basic_filebuf *open(const char *, ios_base::openmode, int = 0x40);
-    basic_filebuf *open(const wchar_t *, ios_base::openmode, int = 0x40);
+    basic_filebuf *open(const char *, ios_base::openmode PROT);
+    basic_filebuf *open(const wchar_t *, ios_base::openmode PROT);
     basic_filebuf *close();
 protected:
+#if !VC6
     void _Lock() override;
     void _Unlock() override;
+#endif
     int overflow(int = -1) override;
     int pbackfail(int = -1) override;
     int underflow() override;
@@ -614,12 +706,12 @@ template <class _Elem, class _Traits> class basic_ifstream;
 template <> class IMP basic_ifstream<char, char_traits<char>> : public istream {
 public:
     basic_ifstream();
-    explicit basic_ifstream(const char *, ios_base::openmode = ios_base::in, int = 0x40);
+    explicit basic_ifstream(const char *, ios_base::openmode = ios_base::in PROT);
     explicit basic_ifstream(FILE *);
     ~basic_ifstream() override;
     filebuf *rdbuf() const;
     bool is_open() const;
-    void open(const char *, ios_base::openmode = ios_base::in, int = 0x40);
+    void open(const char *, ios_base::openmode = ios_base::in PROT);
     void close();
     filebuf _Filebuffer;
 };
@@ -627,12 +719,12 @@ template <class _Elem, class _Traits> class basic_ofstream;
 template <> class IMP basic_ofstream<char, char_traits<char>> : public ostream {
 public:
     basic_ofstream();
-    explicit basic_ofstream(const char *, ios_base::openmode = ios_base::out, int = 0x40);
+    explicit basic_ofstream(const char *, ios_base::openmode = ios_base::out PROT);
     explicit basic_ofstream(FILE *);
     ~basic_ofstream() override;
     filebuf *rdbuf() const;
     bool is_open() const;
-    void open(const char *, ios_base::openmode = ios_base::out, int = 0x40);
+    void open(const char *, ios_base::openmode = ios_base::out PROT);
     void close();
     filebuf _Filebuffer;
 };
@@ -640,12 +732,12 @@ template <class _Elem, class _Traits> class basic_fstream;
 template <> class IMP basic_fstream<char, char_traits<char>> : public iostream {
 public:
     basic_fstream();
-    explicit basic_fstream(const char *, ios_base::openmode = ios_base::in | ios_base::out, int = 0x40);
+    explicit basic_fstream(const char *, ios_base::openmode = ios_base::in | ios_base::out PROT);
     explicit basic_fstream(FILE *);
     ~basic_fstream() override;
     filebuf *rdbuf() const;
     bool is_open() const;
-    void open(const char *, ios_base::openmode = ios_base::in | ios_base::out, int = 0x40);
+    void open(const char *, ios_base::openmode = ios_base::in | ios_base::out PROT);
     void close();
     filebuf _Filebuffer;
 };
@@ -676,7 +768,7 @@ template <class _Traits> basic_ostream<char, _Traits> &__cdecl my_endl(basic_ost
     return s;
 }
 
-#if MSVCP == 71
+#if MSVCP <= 71
 IMP FILE *__cdecl _Fiopen(const char *, ios_base::openmode);
 #else
 IMP FILE *__cdecl _Fiopen(const char *, ios_base::openmode, int);
@@ -705,8 +797,10 @@ protected:
     virtual obuf_it do_put(obuf_it, ios_base &, char, bool) const;
     virtual obuf_it do_put(obuf_it, ios_base &, char, long) const;
     virtual obuf_it do_put(obuf_it, ios_base &, char, unsigned long) const;
+#if !VC6
     virtual obuf_it do_put(obuf_it, ios_base &, char, long long) const;
     virtual obuf_it do_put(obuf_it, ios_base &, char, unsigned long long) const;
+#endif
     virtual obuf_it do_put(obuf_it, ios_base &, char, double) const;
     virtual obuf_it do_put(obuf_it, ios_base &, char, long double) const;
     virtual obuf_it do_put(obuf_it, ios_base &, char, const void *) const;
@@ -727,7 +821,7 @@ public:
     bool open(const char *name, int mode)
     {
         if (_Myfile) return false;
-        #if MSVCP == 71
+#if MSVCP <= 71
         FILE *f = std::_Fiopen(name, mode);
 #else
         FILE *f = std::_Fiopen(name, mode, 0x40);
@@ -1042,9 +1136,15 @@ static void formatting()
     o << std::boolalpha << false << ' ' << true << ' ';
     o.unsetf(ios_base::boolalpha);
     o << (short)-5 << ' ' << (unsigned short)65535 << ' ' << 4000000000u << ' ' << -2147483647L - 1 << ' '
-      << 18446744073709551615ull << ' ' << -9223372036854775807ll - 1 << ' ' << (const void *)0x1234;
+#if !VC6
+      << 18446744073709551615ull << ' ' << -9223372036854775807ll - 1 << ' '
+#endif
+      << (const void *)0x1234;
     o.put('!').write("xyz", 2).flush();
-#ifdef _M_IX86
+#if VC6
+    check_text(text(sb), "false true -5 65535 4000000000 -2147483648 00001234!xy",
+               "boolalpha, short, unsigned, long, a pointer, put, write");
+#elif defined _M_IX86
     check_text(text(sb), "false true -5 65535 4000000000 -2147483648 18446744073709551615 -9223372036854775808 00001234!xy",
                "boolalpha, short, unsigned, long, 64-bit, a pointer, put, write");
 #else
@@ -1083,7 +1183,11 @@ static void strings()
     is >> i;
     check(is.fail() && !is.eof(), "a number too big for an int: failbit");
     is.clear(0, false);
+#if VC6
+    long ll = 0;
+#else
     long long ll = 0;
+#endif
     is >> ll;
     is >> i;
     check(ll == 7 && is.fail() && is.eof(), "past the end: failbit and eofbit");
@@ -1151,7 +1255,7 @@ static void locales()
           "ctype<char>: toupper, tolower, widen, narrow through its vtable");
     const std::numpunct<char> &np = std::use_facet<std::numpunct<char>>(c);
     std::string tn = np.truename();
-    check(np.decimal_point() == '.' && np.thousands_sep() == ',' && same(tn.c_str(), "true") && tn._Mysize == 4,
+    check(np.decimal_point() == '.' && np.thousands_sep() == ',' && same(tn.c_str(), "true") && tn.size() == 4,
           "numpunct<char>: decimal point, separator, truename (a std::string)");
     size_t id1 = std::ctype<char>::id, id2 = std::numpunct<char>::id, id3 = std::codecvt<char, char, _Mbstatet>::id;
     check(id1 && id2 && id3 && id1 != id2 && id2 != id3 && id1 < c._Ptr->_Facetcount, "locale::id: a number each");
@@ -1208,6 +1312,61 @@ static void v100()
 }
 #endif
 
+#if VC6
+/* a program's own stream buffer: its vtable as Visual C++ 6 lays it out (no _Lock) */
+class upper_buf : public std::streambuf {
+public:
+    upper_buf() : n(0) {}
+    char b[32];
+    int n;
+protected:
+    int overflow(int c) override
+    {
+        if (c != -1 && n < 31) b[n++] = (char)(c >= 'a' && c <= 'z' ? c - 32 : c), b[n] = 0;
+        return c;
+    }
+};
+
+/* what is Visual C++ 6's own: no lock, _Stdstr last, the copy-on-write std::string,
+ * facets counted inline, a program's buffer called by the slots it has */
+static void v60()
+{
+    std::ostream &o = std::cout;
+    check(sizeof(std::ios_base) == 40 && (char *)&o._Mystate - (char *)static_cast<std::ios_base *>(&o) == 4 &&
+              (char *)&o._Stdstr - (char *)static_cast<std::ios_base *>(&o) == 36 && sizeof(std::ios) == 52,
+          "ios_base: Visual C++ 6's layout, _Stdstr after the locale");
+    istringstream_t is("abc");
+    std::streambuf *sb = is.rdbuf();
+    check((char *)&sb->_Gfirst - (char *)sb == 4 && sb->_IGfirst == &sb->_Gfirst && sb->sgetc() == 'a',
+          "basic_streambuf: the pointers straight after the vtable");
+#ifdef DLLBUF
+    std::string s = is.str();
+    check(s._Ptr && ((unsigned char *)s._Ptr)[-1] == 0 && s._Len == 3 && s._Res >= 31 && same(s.c_str(), "abc"),
+          "str(): a copy-on-write string of its own (count 0, room for 31)");
+    std::ostringstream e;
+    std::string none = e.str();
+    check(!none._Ptr && none.size() == 0 && same(none.c_str(), ""), "str() of nothing: no text, _Nullstr");
+#endif
+    std::locale c = std::locale::classic();
+    std::ctype<char> &ct = const_cast<std::ctype<char> &>(std::use_facet<std::ctype<char>>(c));
+    size_t r = ct._Refs;
+    ct._Incref();
+    bool up = ct._Refs == r + 1;
+    check(up && ct._Decref() == 0 && ct._Refs == r && ct.tolower('Q') == 'q', "facet: _Incref, _Decref on _Refs");
+    upper_buf ub;
+    std::ostream uo(&ub);
+    uo << "hi " << 42 << std::endl;
+    check(same(ub.b, "HI 42\n") && uo.good(), "an ostream on the program's buffer: overflow by Visual C++ 6's slot");
+#ifdef DLLBUF
+    std::istringstream ns("x 5");
+    std::streampos p = ns.rdbuf()->pubseekoff(2, std::ios_base::beg, std::ios_base::in);
+    int five = 0;
+    ns >> five;
+    check((streamoff)p == 2 && five == 5, "pubseekoff with Visual C++ 6's seekdir enum");
+#endif
+}
+#endif
+
 #ifdef DLLBUF
 /* the DLL's own buffers and streams: their layouts, the members the checks above do
  * not reach, and the deleting destructor through the virtual base */
@@ -1217,12 +1376,13 @@ static void dllbuf()
     std::istringstream is(std::string("5 6"));
     std::ostringstream os;
     std::stringstream ss;
-    check(sizeof(std::stringbuf) == 72 && (char *)&is._Stringbuffer - (char *)&is == 8 &&
+    const int lk = VC6 ? 0 : 4;          /* Visual C++ 6: no lock in basic_streambuf */
+    check(sizeof(std::stringbuf) == 68 + lk && (char *)&is._Stringbuffer - (char *)&is == 8 &&
               (char *)&os._Stringbuffer - (char *)&os == 4 && (char *)&ss._Stringbuffer - (char *)&ss == 12 &&
-              (char *)static_cast<std::ios *>(&is) - (char *)&is == 80 &&
-              (char *)static_cast<std::ios *>(&ss) - (char *)&ss == 84,
+              (char *)static_cast<std::ios *>(&is) - (char *)&is == 76 + lk &&
+              (char *)static_cast<std::ios *>(&ss) - (char *)&ss == 80 + lk,
           "basic_stringbuf and the string streams: Visual C++ 2008's sizes, the buffer before the virtual base");
-    check(sizeof(std::filebuf) == (MSVCP == 71 ? 80 : 84) && sizeof(std::fstream) == 12 + sizeof(std::filebuf) + 52,
+    check(sizeof(std::filebuf) == (MSVCP <= 71 ? 76 : 80) + lk && sizeof(std::fstream) == 12 + sizeof(std::filebuf) + 52,
           "basic_filebuf and basic_fstream: their sizes");
     int a = 0, b = 0;
     is >> a >> b;
@@ -1246,7 +1406,7 @@ static void dllbuf()
     check_text(text(c), "aXcd", "and the write lands there");
     for (int i = 0; i < 100; i++) c.sputc((char)('0' + i % 10));
     std::string big = c.str();
-    check(big._Mysize == 102 && c._Seekhigh && (c._Mystate & 1), "stringbuf: grown past its first buffer");
+    check(big.size() == 102 && c._Seekhigh && (c._Mystate & 1), "stringbuf: grown past its first buffer");
     c.str(std::string("new"));
     check(c.sgetc() == 'n' && same(text(c), "new"), "stringbuf::str(string): replaced");
 
@@ -1300,6 +1460,9 @@ extern "C" void start()
 #endif
 #if LOCKED
     v100();
+#endif
+#if VC6
+    v60();
 #endif
     objects();
     formatting();
