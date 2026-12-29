@@ -36,6 +36,7 @@ static void usage(FILE *o)
             "       settings user passwd 이름 [--stdin | --none] | shell 이름 셸 | admin 이름 on|off | full 이름 표시이름\n"
             "       settings ntp | auth [--self] | mount 장치 폴더 | umount 폴더 | fstab 장치 폴더 형식 on|off\n"
             "       settings --password-stdin ...   비밀번호를 입력의 첫 줄로 (설정 앱이 씁니다)\n"
+            "       settings install ...            관리자로 ditto install (설치 앱이 씁니다)\n"
             "Ditto의 설정을 보거나 바꿉니다. 설정 앱(dsettings)과 같은 설정, 같은 파일입니다.\n"
             "  /etc/ditto/settings.conf (컴퓨터 전체), ~/.config/ditto/settings.conf (사용자마다)\n");
 }
@@ -286,6 +287,22 @@ int main(int argc, char **argv)
         password_stdin = true;
         argv++;
         argc--;
+    }
+    /* settings install ARGS...: ditto install as root, for the installer
+     * app.  The rest of the input goes to it (the typed confirmations), so
+     * the password line is read without reading ahead. */
+    if (argc >= 2 && !strcmp(argv[1], "install")) {
+        setvbuf(stdin, NULL, _IONBF, 0);
+        authorize(false);
+        const char *a[64];
+        int n = 0;
+        a[n++] = "ditto";
+        a[n++] = "install";
+        for (int i = 2; i < argc && n < 63; i++) a[n++] = argv[i];
+        a[n] = NULL;
+        execv("/bin/ditto", (char *const *)a);
+        fprintf(stderr, "settings: /bin/ditto: %s\n", strerror(errno));
+        return 1;
     }
     /* What needs root asks for it below; the rest goes on as the user. */
     const char *c0 = argc >= 2 ? argv[1] : "";

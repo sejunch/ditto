@@ -27,7 +27,11 @@
  *      "윈도우로 보임" and EFI marks, the stick marked and not offered
  *   2. --dry-run in each mode, and the refusals (the ESP, ext4, swap, the
  *      stick, a wrong name typed, a wrong second confirmation): afterwards
- *      the disk image is byte for byte what it was
+ *      the disk image is byte for byte what it was.  Also the records the
+ *      installer app reads (--list and --dry-run with --porcelain: disks,
+ *      rows, flags, why a partition is refused, the confirmations to type),
+ *      --windows-boot-only, and settings install passing the typed
+ *      confirmation through after the password line; (a) runs that way
  *   3. mode (a) into the free space, (b) in place of the NTFS partition,
  *      (c) the whole disk, each on its own copy of the disk.  After each,
  *      on the host: both GPT headers and arrays valid with their CRCs,
@@ -775,6 +779,33 @@ int main(int argc, char **argv)
     vm_check("refuse-whole-name", st != 0 && has(d, "적은 것이 'nvme0n1'와 다릅니다"), d);
     d = run("echo sda | ditto install --disk nvme0n1 --free", &st);
     vm_check("refuse-free-name", st != 0 && has(d, "아무것도 쓰지 않았습니다"), d);
+
+    /* the records the installer app (user/win/dinstall.c) reads */
+    l = run("ditto install --list --porcelain", &st);
+    vm_check("porcelain.list-runs", st == 0 && has(l, "live\t1\n"), l);
+    vm_check("porcelain.disks", re_find("disk\tnvme0n1\t[0-9]+\t[^\t]+\tnvme\tQEMU NVMe Ctrl[^\t]*\tok\t", l, NULL, 0) &&
+             re_find("disk\tsda\t[0-9]+\t[^\t]+\tusb\t[^\t]*\tboot\tDitto가 켜진 디스크", l, NULL, 0), l);
+    vm_check("porcelain.rows", re_find("row\tlist\tnvme0n1p1\t[0-9]+\t[^\t]+\tEFI 시스템[^\t]*\tFAT32\t[^\t]*\tesp\tEFI 시스템 파티션은 지우지 않습니다", l, NULL, 0) &&
+             re_find("row\tlist\tnvme0n1p3\t[0-9]+\t[^\t]+\t[^\t]+\tNTFS\t[^\t]*\twindows\t\n", l, NULL, 0) &&
+             re_find("row\tlist\tnvme0n1p4\t[^\n]*\tlinux\t리눅스 파티션은 지우지 않습니다", l, NULL, 0) &&
+             re_find("row\tlist\t-\t[0-9]+\t[^\t]+\tfree\t", l, NULL, 0), l);
+    d = run("ditto install --disk nvme0n1 --replace nvme0n1p3 --remove-windows-boot --dry-run --porcelain", &st);
+    vm_check("porcelain.plan-replace", st == 0 && has(d, "plan\tnvme0n1\t") && has(d, "row\tbefore\tnvme0n1p3\t") &&
+             re_find("row\tafter\tnvme0n1p3\t[^\n]*\tditto,new\t", d, NULL, 0) && has(d, "do\tnvme0n1p3 (3.2 GB, NTFS, 윈도우로 보임)를 지웁니다") &&
+             re_find("\nconfirm\t[^\t\n]+\tnvme0n1p3\n", d, NULL, 0) && re_find("\nconfirm-later\t[^\t\n]+\t윈도우부트지움\n", d, NULL, 0) &&
+             has(d, "dry-run\t"), d);
+    d = run("ditto install --disk nvme0n1 --whole --dry-run --porcelain", &st);
+    vm_check("porcelain.plan-whole", st == 0 && re_find("\nconfirm\t[^\t\n]+\tnvme0n1\nconfirm\t[^\t\n]+\t지웁니다\n", d, NULL, 0), d);
+    d = run("ditto install --disk nvme0n1 --replace nvme0n1p4 --dry-run --porcelain", &st);
+    vm_check("porcelain.refuse", st != 0 && has(d, "리눅스 파티션은 지우지 않습니다") && !has(d, "\nconfirm\t"), d);
+    d = run("ditto install --disk nvme0n1 --windows-boot-only --dry-run --porcelain", &st);
+    vm_check("porcelain.winboot-only-plan", st == 0 && re_find("\nconfirm\t[^\t\n]+\t윈도우부트지움$", d, NULL, 0), d);
+    d = run("echo no | ditto install --disk nvme0n1 --windows-boot-only", &st);
+    vm_check("refuse-winboot-only", st != 0 && has(d, "적은 것이 '윈도우부트지움'와 다릅니다"), d);
+    /* the app's root path: settings install, the password line, then the
+       typed confirmations passed through to ditto install unread */
+    d = run("printf '\\nnvme0n2\\n' | settings --password-stdin install --disk nvme0n1 --free --porcelain", &st);
+    vm_check("settings-install.wrong-name", st != 0 && has(d, "적은 것이 'nvme0n1'와 다릅니다"), d);
     off();
     struct snap s1;
     snapshot(nvme, &s1);
@@ -785,7 +816,8 @@ int main(int argc, char **argv)
     char *cp = xasprintf("cp --sparse=always %s %s", nvme, img_a);
     run_sh(cp, NULL);
     if (!boot_usb(usb, img_a)) die("Ditto did not boot from the stick");
-    d = run("echo nvme0n1 | ditto install --disk nvme0n1 --free", &st);
+    /* as the installer app does it: through settings install */
+    d = run("printf '\\nnvme0n1\\n' | settings --password-stdin install --disk nvme0n1 --free --porcelain", &st);
     vm_check("free.runs", st == 0 && has(d, "끝났습니다"), d);
     off();
     int ch_a[] = { 6, 7 };

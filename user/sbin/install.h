@@ -14,6 +14,13 @@
  *     --from SOURCE                  the Ditto to install: an update file or a
  *                                    build folder (as ditto update takes); by
  *                                    default the one this USB boots
+ *     --porcelain                    --list and --dry-run as tab-separated
+ *                                    records for the installer app
+ *                                    (to come: user/win/dinstall.c; see list_porcelain,
+ *                                    print_rows, show_plan, plan_confirms)
+ *   ditto install --disk DEV --windows-boot-only
+ *                                    only the Windows Boot Manager step, on
+ *                                    its own (the app's separate step)
  *
  * The disk Ditto runs from (the USB stick: the disk of the root, or the
  * Ditto disk the kernel was loaded from) is never offered, nor a disk with
@@ -250,8 +257,70 @@ static void describe(const struct idisk *d, const struct gpt_part *p, struct pin
     else if (d->boot) pi->why_not = "Ditto가 켜진 디스크입니다";
 }
 
+/* --porcelain: what the installer app (to come, user/win/dinstall.c) reads instead
+ * of the tables: one record a line, its fields split by tabs (a tab or a
+ * newline inside a field becomes a space).  table_tag names the table a
+ * "row" belongs to (before, after). */
+static bool porcelain;
+static const char *table_tag = "list";
+
+static const char *pf(const char *s)
+{
+    static char buf[8][400];
+    static int k;
+    char *b = buf[k++ % 8];
+    size_t n = 0;
+    for (; s && *s && n + 1 < sizeof buf[0]; s++) b[n++] = *s == '\t' || *s == '\n' ? ' ' : *s;
+    b[n] = 0;
+    return b;
+}
+
+/* The table as records: "row TAG DEV SECTORS SIZE TYPE FS NAME FLAGS WHY",
+ * in disk order, a free range as DEV "-" and TYPE "free".  FLAGS: esp,
+ * windows, linux, ditto, new (made by the plan); WHY: why mode (b) may
+ * not take the partition, empty when it may. */
+static void print_rows(const struct idisk *d, const struct gpt *g, int mark_from, int mark_to)
+{
+    struct gpt_range fr[GPT_MAX_ENTRIES + 1];
+    int nf = gpt_free_ranges(g, fr, GPT_MAX_ENTRIES + 1, GPT_ALIGN);
+    int order[GPT_MAX_ENTRIES];
+    for (int i = 0; i < g->n; i++) order[i] = i;
+    for (int i = 1; i < g->n; i++)
+        for (int k = i; k > 0 && g->part[order[k]].first < g->part[order[k - 1]].first; k--) {
+            int t = order[k];
+            order[k] = order[k - 1];
+            order[k - 1] = t;
+        }
+    int f = 0;
+    for (int oi = 0; oi <= g->n; oi++) {
+        uint64_t lim = oi < g->n ? g->part[order[oi]].first : UINT64_MAX;
+        for (; f < nf && fr[f].first < lim; f++) {
+            uint64_t n = fr[f].last - fr[f].first + 1;
+            say("row\t%s\t-\t%llu\t%s\tfree\t\t\tfree\t\n", table_tag, (unsigned long long)n, human(n));
+        }
+        if (oi == g->n) break;
+        const struct gpt_part *p = &g->part[order[oi]];
+        struct pinfo pi;
+        describe(d, p, &pi);
+        char name[160] = "", flags[64] = "";
+        snprintf(name, sizeof name, "%s%s%s%s%s", p->name, p->name[0] && pi.fs.label[0] ? " " : "",
+                 pi.fs.label[0] ? "[" : "", pi.fs.label, pi.fs.label[0] ? "]" : "");
+        snprintf(flags, sizeof flags, "%s%s%s%s%s", pi.esp ? "esp," : "", pi.windows ? "windows," : "",
+                 pi.linux_ ? "linux," : "", pi.ditto ? "ditto," : "",
+                 mark_from && p->no >= mark_from && p->no <= mark_to ? "new," : "");
+        if (flags[0]) flags[strlen(flags) - 1] = 0;
+        uint64_t n = p->last - p->first + 1;
+        say("row\t%s\t%s\t%llu\t%s\t%s\t%s\t%s\t%s\t%s\n", table_tag, pname(d->name, p->no), (unsigned long long)n,
+            human(n), pf(pi.type), pf(pi.fs.name[0] ? pi.fs.name : "-"), pf(name), flags, pf(pi.why_not));
+    }
+}
+
 static void print_table(const struct idisk *d, const struct gpt *g, int mark_from, int mark_to)
 {
+    if (porcelain) {
+        print_rows(d, g, mark_from, mark_to);
+        return;
+    }
     say("    %-14s %10s  %-26s %-14s %s\n", "장치", "크기", "종류", "파일 시스템", "이름 / 표시");
     struct gpt_range fr[GPT_MAX_ENTRIES + 1];
     int nf = gpt_free_ranges(g, fr, GPT_MAX_ENTRIES + 1, GPT_ALIGN);
@@ -286,8 +355,42 @@ static void print_table(const struct idisk *d, const struct gpt *g, int mark_fro
     }
 }
 
+/* Running from a Ditto USB stick: a disk with Ditto's own MBR layout is
+ * the one Ditto started from. */
+static bool on_stick(void)
+{
+    for (int i = 0; i < n_idisks; i++)
+        if (idisks[i].boot && !memcmp(idisks[i].g.mbr + DITTO_MBR_MAGIC, "DTMB", 4)) return true;
+    return false;
+}
+
+/* --list --porcelain: "live 0|1", then for each disk
+ * "disk NAME SECTORS SIZE TRANSPORT MODEL STATE WHY" (STATE ok, nogpt
+ * (only the whole disk can be used), bad, boot, readonly, mounted; WHY in
+ * words) and its rows (print_rows). */
+static void list_porcelain(void)
+{
+    say("live\t%d\n", on_stick() ? 1 : 0);
+    for (int i = 0; i < n_idisks; i++) {
+        const struct idisk *d = &idisks[i];
+        const char *state = "ok", *why = "";
+        if (d->boot) state = "boot", why = "Ditto가 켜진 디스크입니다 (설치 대상 아님)";
+        else if (d->readonly) state = "readonly", why = "쓰기 금지입니다";
+        else if (d->mounted) state = "mounted", why = d->mounted_what;
+        else if (d->block != 512 || d->gpt_state < 0) state = "bad", why = d->gpt_why;
+        else if (d->gpt_state > 0) state = "nogpt", why = d->gpt_why;
+        say("disk\t%s\t%llu\t%s\t%s\t%s\t%s\t%s\n", d->name, (unsigned long long)d->sectors, human(d->sectors),
+            pf(d->transport), pf(d->model[0] ? d->model : "(모델 모름)"), state, pf(why));
+        if (!d->gpt_state) print_rows(d, &d->g, 0, 0);
+    }
+}
+
 static void list_disks(void)
 {
+    if (porcelain) {
+        list_porcelain();
+        return;
+    }
     say("디스크:\n");
     for (int i = 0; i < n_idisks; i++) {
         const struct idisk *d = &idisks[i];
@@ -436,20 +539,41 @@ static void make_plan(struct plan *p, enum imode mode, struct idisk *d, int free
     place_ditto(p, fr[hit].first, fr[hit].last);
 }
 
+/* One line of what the plan does: "    - ..." or, --porcelain, "do ...". */
+static void plan_do(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void plan_do(const char *fmt, ...)
+{
+    char line[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (porcelain) say("do\t%s\n", pf(line));
+    else say("    - %s\n", line);
+}
+
 static void show_plan(const struct plan *p)
 {
     const struct idisk *d = p->d;
-    say("\n%s (%s, %s %s)\n", d->dev, human(d->sectors), d->transport, d->model);
-    say("\n  지금:\n");
-    if (p->mode == MODE_WHOLE && d->gpt_state) say("    (%s)\n", d->gpt_why);
-    else print_table(d, &d->g, 0, 0);
-    say("\n  설치한 뒤:\n");
+    if (porcelain) say("plan\t%s\t%s\t%s\t%s\n", d->name, human(d->sectors), pf(d->transport), pf(d->model));
+    else say("\n%s (%s, %s %s)\n", d->dev, human(d->sectors), d->transport, d->model);
+    if (!porcelain) say("\n  지금:\n");
+    table_tag = "before";
+    if (p->mode == MODE_WHOLE && d->gpt_state) {
+        if (porcelain) say("row\tbefore\t-\t%llu\t%s\tnone\t\t%s\t\t\n", (unsigned long long)d->sectors, human(d->sectors), pf(d->gpt_why));
+        else say("    (%s)\n", d->gpt_why);
+    } else {
+        print_table(d, &d->g, 0, 0);
+    }
+    if (!porcelain) say("\n  설치한 뒤:\n");
+    table_tag = "after";
     int lo = p->boot_no < p->root_no ? p->boot_no : p->root_no, hi = p->boot_no > p->root_no ? p->boot_no : p->root_no;
     print_table(d, &p->after, p->mode == MODE_WHOLE ? 1 : lo, hi);
-    say("\n  하는 일:\n");
+    table_tag = "list";
+    if (!porcelain) say("\n  하는 일:\n");
     switch (p->mode) {
     case MODE_FREE:
-        say("    - 빈 공간 %s에 Ditto 파티션 둘을 만듭니다. 다른 파티션은 그대로입니다.\n", human(p->last - p->first + 1));
+        plan_do("빈 공간 %s에 Ditto 파티션 둘을 만듭니다. 다른 파티션은 그대로입니다.", human(p->last - p->first + 1));
         break;
     case MODE_REPLACE:
         for (int i = 0; i < p->nremoved; i++) {
@@ -458,23 +582,56 @@ static void show_plan(const struct plan *p)
                 if (d->g.part[k].no == p->removed[i]) gp = &d->g.part[k];
             struct pinfo pi;
             describe(d, gp, &pi);
-            say("    - %s (%s, %s%s)를 지웁니다. 안의 파일은 모두 사라집니다.\n", pname(d->name, gp->no),
-                human(gp->last - gp->first + 1), pi.fs.name[0] ? pi.fs.name : pi.type, pi.windows ? ", 윈도우로 보임" : "");
+            plan_do("%s (%s, %s%s)를 지웁니다. 안의 파일은 모두 사라집니다.", pname(d->name, gp->no),
+                    human(gp->last - gp->first + 1), pi.fs.name[0] ? pi.fs.name : pi.type, pi.windows ? ", 윈도우로 보임" : "");
         }
-        say("    - 그 자리(옆의 빈 공간 포함 %s)에 Ditto 파티션 둘을 만듭니다. 다른 파티션은 그대로입니다.\n",
-            human(p->last - p->first + 1));
+        plan_do("그 자리(옆의 빈 공간 포함 %s)에 Ditto 파티션 둘을 만듭니다. 다른 파티션은 그대로입니다.",
+                human(p->last - p->first + 1));
         break;
     case MODE_WHOLE:
-        say("    - 디스크 전체를 새 GPT로 덮어씁니다. 지금 디스크에 있는 것은 모두 사라집니다.\n");
-        say("    - 새 EFI 시스템 파티션(%s)을 만듭니다.\n", human(INST_ESP_SECTORS));
+        plan_do("디스크 전체를 새 GPT로 덮어씁니다. 지금 디스크에 있는 것은 모두 사라집니다.");
+        plan_do("새 EFI 시스템 파티션(%s)을 만듭니다.", human(INST_ESP_SECTORS));
         break;
     default: break;
     }
-    say("    - %s: Ditto 부트 (부트 메뉴와 커널, %s)\n", pname(d->name, p->boot_no), human(INST_BOOT_SECTORS));
-    say("    - %s: Ditto 루트 (DittoFS, %s)\n", pname(d->name, p->root_no), human(p->last - p->first + 1 - INST_BOOT_SECTORS));
-    say("    - %s (EFI 시스템 파티션)의 \\EFI\\Ditto\\ 에 Ditto의 UEFI 로더를 넣습니다. 다른 폴더는 건드리지 않습니다.\n",
-        pname(d->name, p->esp_no));
-    say("    - 펌웨어 부팅 순서 맨 앞에 \"Ditto\"를 넣습니다 (할 수 있으면).\n");
+    plan_do("%s: Ditto 부트 (부트 메뉴와 커널, %s)", pname(d->name, p->boot_no), human(INST_BOOT_SECTORS));
+    plan_do("%s: Ditto 루트 (DittoFS, %s)", pname(d->name, p->root_no), human(p->last - p->first + 1 - INST_BOOT_SECTORS));
+    plan_do("%s (EFI 시스템 파티션)의 \\EFI\\Ditto\\ 에 Ditto의 UEFI 로더를 넣습니다. 다른 폴더는 건드리지 않습니다.",
+            pname(d->name, p->esp_no));
+    plan_do("펌웨어 부팅 순서 맨 앞에 \"Ditto\"를 넣습니다 (할 수 있으면).");
+}
+
+/* The typed confirmations a plan asks for, in order: what is said, and
+ * what must be typed back.  The command asks them (confirm_typed), and
+ * --dry-run --porcelain lists them ("confirm WHAT EXPECT"), so the app
+ * asks the same. */
+struct confirm { char what[200]; char expect[48]; };
+
+static int plan_confirms(const struct plan *p, struct confirm *c, int max)
+{
+    const struct idisk *d = p->d;
+    int n = 0;
+    switch (p->mode) {
+    case MODE_FREE:
+        snprintf(c[n].what, sizeof c[n].what, "위 계획대로 빈 공간에 Ditto를 설치합니다.");
+        snprintf(c[n++].expect, sizeof c[0].expect, "%s", d->name);
+        break;
+    case MODE_REPLACE:
+        for (int i = 0; i < p->nremoved && n < max; i++) {
+            snprintf(c[n].what, sizeof c[n].what, "%s를 지우고 그 자리에 Ditto를 설치합니다. 되돌릴 수 없습니다.",
+                     pname(d->name, p->removed[i]));
+            snprintf(c[n++].expect, sizeof c[0].expect, "%s", pname(d->name, p->removed[i]));
+        }
+        break;
+    case MODE_WHOLE:
+        snprintf(c[n].what, sizeof c[n].what, "디스크 전체를 지우고 Ditto만 설치합니다. 다른 운영 체제와 파일이 모두 사라집니다.");
+        snprintf(c[n++].expect, sizeof c[0].expect, "%s", d->name);
+        snprintf(c[n].what, sizeof c[n].what, "정말로 지웁니까? 되돌릴 수 없습니다.");
+        snprintf(c[n++].expect, sizeof c[0].expect, "지웁니다");
+        break;
+    default: break;
+    }
+    return n;
 }
 
 /* A line from the console, without its newline; false at the end of input. */
@@ -1168,14 +1325,16 @@ static bool add_boot_entry(const struct plan *p)
     return true;
 }
 
+#define WINBOOT_WHAT "윈도우 부트 관리자도 지웁니다: EFI 파티션의 \\EFI\\Microsoft 폴더와 펌웨어의 \"Windows Boot Manager\" 항목.\n" \
+    "  윈도우 파티션이 남아 있어도 더는 켜지지 않습니다. 다른 폴더(리눅스의 GRUB 등)는 그대로입니다."
+#define WINBOOT_EXPECT "윈도우부트지움"
+
 /* The optional, separately confirmed step: \EFI\Microsoft and the Windows
  * Boot Manager entry. */
 static void remove_windows_boot(const struct plan *p)
 {
     const char *dev = pname(p->d->dev, p->esp_no);
-    confirm_typed("윈도우 부트 관리자도 지웁니다: EFI 파티션의 \\EFI\\Microsoft 폴더와 펌웨어의 \"Windows Boot Manager\" 항목.\n"
-                  "  윈도우 파티션이 남아 있어도 더는 켜지지 않습니다. 다른 폴더(리눅스의 GRUB 등)는 그대로입니다.",
-                  "윈도우부트지움");
+    confirm_typed(WINBOOT_WHAT, WINBOOT_EXPECT);
     mkdir(INST_ESP_DIR, 0700);
     if (mount(dev, INST_ESP_DIR, "vfat", 0, NULL) < 0) fail("EFI 파티션 %s를 붙이지 못했습니다: %s", dev, ko_strerror(errno));
     char path[256];
@@ -1256,7 +1415,7 @@ static int install_main(int argc, char **argv)
     const char *disk = NULL, *from = NULL;
     enum imode mode = MODE_NONE;
     int free_pick = 0;
-    bool dry = false, only_list = false, rm_windows = false;
+    bool dry = false, only_list = false, rm_windows = false, winboot_only = false;
     char *parts[16];
     int nparts = 0;
     for (int i = 2; i < argc; i++) {
@@ -1273,9 +1432,12 @@ static int install_main(int argc, char **argv)
         else if (!strcmp(a, "--dry-run")) dry = true;
         else if (!strcmp(a, "--list")) only_list = true;
         else if (!strcmp(a, "--remove-windows-boot")) rm_windows = true;
+        else if (!strcmp(a, "--windows-boot-only")) winboot_only = true;
+        else if (!strcmp(a, "--porcelain")) porcelain = true;
         else {
             fprintf(stderr, "쓰는 법: ditto install [--list] [--disk 장치] [--free [N] | --replace 파티션[,...] | --whole]\n"
-                            "                     [--dry-run] [--remove-windows-boot] [--from 업데이트파일|폴더]\n");
+                            "                     [--dry-run] [--remove-windows-boot] [--from 업데이트파일|폴더] [--porcelain]\n"
+                            "       ditto install --disk 장치 --windows-boot-only [--dry-run]\n");
             return 2;
         }
     }
@@ -1288,6 +1450,24 @@ static int install_main(int argc, char **argv)
     if (d->readonly) refuse("%s는 쓰기 금지입니다", d->dev);
     if (d->mounted) refuse("%s의 파티션이 붙어 있습니다 (%s). umount 한 뒤 다시 하세요", d->dev, d->mounted_what);
     if (d->block != 512) refuse("%s: %s", d->dev, d->gpt_why);
+    if (winboot_only) {
+        /* the Windows Boot Manager alone, after an install: the ESP of this disk */
+        if (d->gpt_state) refuse("%s: %s", d->dev, d->gpt_why);
+        struct plan wp;
+        memset(&wp, 0, sizeof wp);
+        wp.d = d;
+        wp.esp_no = find_esp(d, &d->g);
+        if (!wp.esp_no) refuse("%s에 EFI 시스템 파티션이 없습니다", d->dev);
+        if (dry) {
+            if (porcelain) say("confirm\t%s\t%s\n", pf(WINBOOT_WHAT), WINBOOT_EXPECT);
+            else say("\n%s\n\n--dry-run: 아무것도 쓰지 않았습니다.\n", WINBOOT_WHAT);
+            return 0;
+        }
+        remove_windows_boot(&wp);
+        sync();
+        say("\n끝났습니다.\n");
+        return 0;
+    }
     if (mode == MODE_NONE) {
         char buf[16];
         say("\n어떻게 설치할까요?\n"
@@ -1307,9 +1487,14 @@ static int install_main(int argc, char **argv)
     struct plan p;
     make_plan(&p, mode, d, free_pick, parts, nparts);
     show_plan(&p);
-    if (rm_windows) say("    - (따로 묻고) \\EFI\\Microsoft 와 \"Windows Boot Manager\" 항목을 지웁니다.\n");
+    struct confirm cf[GPT_MAX_ENTRIES + 2];
+    int ncf = plan_confirms(&p, cf, GPT_MAX_ENTRIES + 2);
+    if (porcelain) {
+        for (int i = 0; i < ncf; i++) say("confirm\t%s\t%s\n", pf(cf[i].what), cf[i].expect);
+        if (rm_windows) say("confirm-later\t%s\t%s\n", pf(WINBOOT_WHAT), WINBOOT_EXPECT);
+    } else if (rm_windows) say("    - (따로 묻고) \\EFI\\Microsoft 와 \"Windows Boot Manager\" 항목을 지웁니다.\n");
     if (dry) {
-        say("\n--dry-run: 계획만 보였습니다. 아무것도 쓰지 않았습니다.\n");
+        say(porcelain ? "dry-run\t아무것도 쓰지 않았습니다\n" : "\n--dry-run: 계획만 보였습니다. 아무것도 쓰지 않았습니다.\n");
         return 0;
     }
 
@@ -1328,23 +1513,7 @@ static int install_main(int argc, char **argv)
     say("\n설치할 Ditto: %s\n", pl.from);
 
     /* the typed confirmations */
-    switch (mode) {
-    case MODE_FREE:
-        confirm_typed("위 계획대로 빈 공간에 Ditto를 설치합니다.", d->name);
-        break;
-    case MODE_REPLACE:
-        for (int i = 0; i < p.nremoved; i++) {
-            char what[160];
-            snprintf(what, sizeof what, "%s를 지우고 그 자리에 Ditto를 설치합니다. 되돌릴 수 없습니다.", pname(d->name, p.removed[i]));
-            confirm_typed(what, pname(d->name, p.removed[i]));
-        }
-        break;
-    case MODE_WHOLE:
-        confirm_typed("디스크 전체를 지우고 Ditto만 설치합니다. 다른 운영 체제와 파일이 모두 사라집니다.", d->name);
-        confirm_typed("정말로 지웁니까? 되돌릴 수 없습니다.", "지웁니다");
-        break;
-    default: break;
-    }
+    for (int i = 0; i < ncf; i++) confirm_typed(cf[i].what, cf[i].expect);
 
     /* nothing may have changed since the plan was made */
     int fd = open(d->dev, O_RDWR | O_CLOEXEC);

@@ -326,6 +326,38 @@ sudo ditto install --disk nvme0n1 --whole              # (c) 디스크 전체
 6. (`--remove-windows-boot`, 따로 `윈도우부트지움`을 적은 뒤) `\EFI\Microsoft`와 설명이
    "Windows Boot Manager"인 펌웨어 항목을 지우고 `BootOrder`에서 뺍니다.
 
+**설치 앱이 쓰는 것 (`--porcelain`, `--windows-boot-only`, `settings install`).** 창으로
+설치하는 앱(만드는 중, `user/win/dinstall.c`)은 디스크를 직접 다루지 않고 `ditto install`을
+그대로 부릅니다. 그 앱이 읽도록
+`--list`와 `--dry-run`에 `--porcelain`을 붙이면 표 대신 한 줄에 하나씩, 탭으로 나눈 기록을
+냅니다:
+
+```
+live    1                                     # USB로 켰는지
+disk    이름 섹터수 크기 연결 모델 상태 이유  # 상태: ok, nogpt, bad, boot, readonly, mounted
+row     표 장치 섹터수 크기 종류 파일시스템 이름 표시 막는이유
+                                              # 표: list, before, after; 빈 공간은 장치 "-", 종류 "free"
+                                              # 표시: esp, windows, linux, ditto, new (쉼표로)
+                                              # 막는이유: (b)에서 고를 수 없는 까닭, 고를 수 있으면 빈칸
+plan    디스크 크기 연결 모델
+do      하는 일 한 줄
+confirm 할말 적을것                           # 명령이 묻는 확인, 묻는 차례대로
+confirm-later 할말 윈도우부트지움            # --remove-windows-boot: 설치 뒤에 따로 묻는 것
+dry-run 아무것도 쓰지 않았습니다
+```
+
+`confirm` 줄은 명령이 실제로 물을 확인과 같은 표(`plan_confirms`)에서 나오므로, 앱은 같은
+것을 같은 차례로 적게 하고, 사용자가 적은 그대로를 명령의 입력으로 넘깁니다. 명령은 그것을
+다시 맞춰 보므로 앱이 확인을 건너뛸 길은 없습니다. 거절은 그대로 `ditto install: …`(종료 상태
+1)입니다.
+
+`ditto install --disk nvme0n1 --windows-boot-only`는 설치가 끝난 디스크에서 6번 단계만
+따로 합니다(`윈도우부트지움`을 적은 뒤). `--dry-run`이면 확인할 것만 보입니다.
+
+관리자가 아닌 사용자의 앱은 setuid인 `settings`를 거칩니다: `settings --password-stdin install
+인자…`는 입력의 첫 줄을 비밀번호로 확인(wheel 그룹, 설정 앱과 같은 길)한 뒤 root로
+`/bin/ditto install 인자…`가 되고, 나머지 입력(적은 확인)은 읽지 않고 그대로 넘깁니다.
+
 **켜기.** 펌웨어가 `\EFI\Ditto\dittox64.efi`를 켜면 UEFI 로더(`boot/efi.c`)는
 `\EFI\Ditto\DITTO.CFG`를 읽고(없으면 USB처럼 `\DITTO\DITTO.CFG`), 디스크 0번 섹터가 보호
 MBR이면 GPT(머리 CRC를 확인)에서 `bootpart=`의 파티션(없으면 Ditto 부트 종류의 첫 파티션)을
@@ -384,7 +416,8 @@ make check-update      # 옛 디스크를 run.sh update로 옮기고, 두 로더
 make check-install     # ditto install: 윈도우와 리눅스가 든 NVMe 디스크(QEMU)에 세 방법으로
                        # 설치, 거절하는 경우, 호스트에서 GPT·파티션·ESP 확인, OVMF로
                        # 펌웨어 항목과 ESP 경로로 켜기, 설치한 디스크에서 ditto update와 전원 끊기,
-                       # 2번으로 되돌아가기, 펌웨어가 호출 중에 죽는 설치 (114가지)
+                       # 2번으로 되돌아가기, 펌웨어가 호출 중에 죽는 설치, 설치 앱이 읽는
+                       # --porcelain 기록과 settings install 길 (123가지)
 ```
 
 `check-install`의 NVMe 디스크는 시험 프로그램(`tools/installtest.c`)이 만듭니다: EFI
