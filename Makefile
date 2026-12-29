@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -75,7 +75,7 @@ $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
-SCREEN_NAMES := vktest screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
+SCREEN_NAMES := vktest screentest wintest fishtest settingstest dinstalltest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
 TEST_NAMES := gameiotest fusetest boottest pamtest updatetest installtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
@@ -324,7 +324,7 @@ $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLI
 # The graphical window system (user/win): the display server dwin and its
 # programs.  The terminal reuses the console's emulator and the Hangul
 # input method from the kernel's sources, compiled again for user space.
-WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dsettings dwbench dwl wltest wlbench kmstest
+WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dsettings dinstall dwbench dwl wltest wlbench kmstest
 WIN_BINS   := $(addprefix $(BUILD)/user/win/,$(WIN_PROGS))
 WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H) $(wildcard user/settings/*.h)
 WIN_KSRC   := kernel/core/term.c kernel/lib/utf8.c kernel/lib/hangul.c
@@ -385,6 +385,9 @@ $(SETTINGS): $(SETTINGS_BIN)
 $(DITTO_CPIO) $(BUILD)/test-initramfs.cpio: $(SETTINGS)
 $(BUILD)/user/settings/login: $(BUILD)/user/settings/login.o $(SET_OBJS)
 $(BUILD)/user/win/dsettings: $(BUILD)/user/win/dsettings.o $(BUILD)/user/win/ui.o $(BUILD)/user/win/image.o \
+	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
+# The installer app: ditto install through settings install (user/win/dinstall.c).
+$(BUILD)/user/win/dinstall: $(BUILD)/user/win/dinstall.o $(BUILD)/user/win/ui.o $(BUILD)/user/win/image.o \
 	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
 # The time zones Settings offers, from the build machine's tz database.
 ZONES := Asia/Seoul Asia/Pyongyang Asia/Tokyo Asia/Shanghai Asia/Hong_Kong Asia/Taipei Asia/Manila \
@@ -1700,6 +1703,23 @@ check-install: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkdi
 	@if [ -z "$(HAVE_EFI)" ]; then echo "check-install: skipped (needs clang and lld-link for BOOTX64.EFI)"; exit 0; fi; \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/installtest $(BUILD)/ditto.bin \
 	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BOOT_EFI) $(TOOLS_DIR)/mkdisk $(BUILD)/host/mkfs.dittofs $(TOOLS_DIR)/fatcheck $(TOOLS_DIR)/mkupdate
+
+# The installer app (user/win/dinstall.c), driven on the screen: installtest
+# makes the NVMe disk and the stick (--make-images), tools/dinstalltest.c
+# uses the app on them (the tile only when live, refused rows, a wrong name
+# keeping Install disabled, then a mode (b) install), and installtest
+# --check-app checks the installed disk on the host and boots it.
+DINSTALL_DIR := $(BUILD)/dinstall-test
+INSTALLTEST_ARGS = $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BOOT_EFI) $(TOOLS_DIR)/mkdisk \
+	$(BUILD)/host/mkfs.dittofs $(TOOLS_DIR)/fatcheck $(TOOLS_DIR)/mkupdate
+check-dinstall: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkdisk $(DFS_HOST) $(TOOLS_DIR)/fatcheck \
+               $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/installtest $(TOOLS_DIR)/dinstalltest $(if $(HAVE_EFI),$(BOOT_EFI))
+	@if [ -z "$(HAVE_EFI)" ]; then echo "check-dinstall: skipped (needs clang and lld-link for BOOTX64.EFI)"; exit 0; fi; \
+	rm -rf $(DINSTALL_DIR) && \
+	QEMU="$(QEMU)" timeout 600 $(TOOLS_DIR)/installtest --make-images $(DINSTALL_DIR) $(INSTALLTEST_ARGS) && \
+	QEMU="$(QEMU)" timeout 1500 $(TOOLS_DIR)/dinstalltest $(BUILD)/ditto.bin $(DITTO_CPIO) $(DINSTALL_DIR) $(FONT_SRC) && \
+	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/installtest --check-app $(DINSTALL_DIR) $(INSTALLTEST_ARGS) && \
+	rm -rf $(DINSTALL_DIR)
 
 # The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
 # machines: q35 with the kernel put in place by the loader, and the older

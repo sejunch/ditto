@@ -16,7 +16,7 @@
  *                                    default the one this USB boots
  *     --porcelain                    --list and --dry-run as tab-separated
  *                                    records for the installer app
- *                                    (to come: user/win/dinstall.c; see list_porcelain,
+ *                                    (user/win/dinstall.c; see list_porcelain,
  *                                    print_rows, show_plan, plan_confirms)
  *   ditto install --disk DEV --windows-boot-only
  *                                    only the Windows Boot Manager step, on
@@ -257,7 +257,7 @@ static void describe(const struct idisk *d, const struct gpt_part *p, struct pin
     else if (d->boot) pi->why_not = "Ditto가 켜진 디스크입니다";
 }
 
-/* --porcelain: what the installer app (to come, user/win/dinstall.c) reads instead
+/* --porcelain: what the installer app (user/win/dinstall.c) reads instead
  * of the tables: one record a line, its fields split by tabs (a tab or a
  * newline inside a field becomes a space).  table_tag names the table a
  * "row" belongs to (before, after). */

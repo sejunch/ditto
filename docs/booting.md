@@ -327,7 +327,7 @@ sudo ditto install --disk nvme0n1 --whole              # (c) 디스크 전체
    "Windows Boot Manager"인 펌웨어 항목을 지우고 `BootOrder`에서 뺍니다.
 
 **설치 앱이 쓰는 것 (`--porcelain`, `--windows-boot-only`, `settings install`).** 창으로
-설치하는 앱(만드는 중, `user/win/dinstall.c`)은 디스크를 직접 다루지 않고 `ditto install`을
+설치하는 앱(`user/win/dinstall.c`, 아래 "설치 앱")은 디스크를 직접 다루지 않고 `ditto install`을
 그대로 부릅니다. 그 앱이 읽도록
 `--list`와 `--dry-run`에 `--porcelain`을 붙이면 표 대신 한 줄에 하나씩, 탭으로 나눈 기록을
 냅니다:
@@ -357,6 +357,30 @@ dry-run 아무것도 쓰지 않았습니다
 관리자가 아닌 사용자의 앱은 setuid인 `settings`를 거칩니다: `settings --password-stdin install
 인자…`는 입력의 첫 줄을 비밀번호로 확인(wheel 그룹, 설정 앱과 같은 길)한 뒤 root로
 `/bin/ditto install 인자…`가 되고, 나머지 입력(적은 확인)은 읽지 않고 그대로 넘깁니다.
+
+**설치 앱 ("Ditto 설치", `user/win/dinstall.c`).** USB로 켰을 때만 앱 런처에 타일이 보입니다:
+init이 루트 디스크(루트가 메모리면 아무 디스크)의 0번 섹터에 USB의 표시(`DTMB`, 1번 파티션 종류
+0xDA)가 있으면 `/run/ditto/live-usb`를 만들고, dwin은 런처를 열 때 이 파일을 봅니다(시험에서는
+`DWIN_LIVE_USB=1`/`0`이 대신함). 앱은 위의 기록만으로 화면을 만들고 스스로 정하는 것이 없습니다.
+
+1. 디스크 화면: `--list --porcelain`의 디스크와 행. 상태가 `ok`가 아닌 디스크(USB, 붙어 있거나
+   쓰기 금지인 것)는 흐리게 그 이유와 함께, `nogpt`는 디스크 전체로만. 세 방법 단추, (a)에서는
+   빈 공간 하나(안 고르면 가장 큰 곳: `--free N`), (b)에서는 막는이유가 빈 파티션만 고를 수 있고
+   나머지는 흐리게 막는이유를 보이며 눌러도 고르지 않습니다.
+2. 계획 화면: `--dry-run --porcelain`의 지금·설치한 뒤 표, 하는 일, 그리고 `confirm` 줄마다 확인
+   칸 하나. 모든 칸이 그 줄의 적을것과 바이트까지 같을 때만 "설치"가 켜집니다. 거절이면 명령의
+   `ditto install: …`를 상태 줄에 보이고 디스크 화면에 남습니다.
+3. 비밀번호: 앱을 열 때 `settings --password-stdin install --list --porcelain`이 비밀번호를
+   요구하면(root가 아닌 관리자) 묻고, 앱이 열려 있는 동안 기억합니다. 틀리면 다시 묻습니다.
+4. 진행: `settings --password-stdin install --disk … --porcelain`에 비밀번호 줄, 그리고 칸에 적은
+   그대로를 한 줄씩 넣고, 출력의 "N. " 단계 줄로 다섯 단계를 보입니다.
+5. 결과: "끝났습니다"와 5단계(펌웨어 부팅 항목) 뒤의 출력, 넣지 못했으면 직접 넣는 법. 실패면
+   명령이 말한 까닭.
+6. "윈도우 부팅 지우기…": 따로 디스크를 고르고 `--windows-boot-only --dry-run --porcelain`의 확인
+   (`윈도우부트지움`)을 적은 뒤 `--windows-boot-only`를 돌립니다.
+
+`DINSTALL_DEBUG=파일`이면 그릴 때마다 단추와 칸의 자리와 상태(`at 이름 x y w h on|off|sel`)와
+앱의 상태를 적습니다(`tools/dinstalltest.c`가 이것으로 누름).
 
 **켜기.** 펌웨어가 `\EFI\Ditto\dittox64.efi`를 켜면 UEFI 로더(`boot/efi.c`)는
 `\EFI\Ditto\DITTO.CFG`를 읽고(없으면 USB처럼 `\DITTO\DITTO.CFG`), 디스크 0번 섹터가 보호
@@ -400,7 +424,7 @@ efi: the firmware faulted in a runtime service call (page fault, vector 14, erro
 단계에서 부팅 항목 넣는 법을 보이고 끝납니다. 이런 PC에서 다음부터는 로더에서 `E`를 눌러
 명령줄에 `efi=noruntime`을 넣으면 처음부터 펌웨어를 부르지 않습니다.
 
-**아직 없는 것.** 4K 섹터 디스크, 보안 부팅, 창으로 고르는 설치 앱, 전 UEFI 로더
+**아직 없는 것.** 4K 섹터 디스크, 보안 부팅, 전 UEFI 로더
 (`dittox64.old.efi`)의 펌웨어 부팅 항목(지금은 펌웨어의 "Boot from file"로 켬).
 
 ## 시험
@@ -417,7 +441,10 @@ make check-install     # ditto install: 윈도우와 리눅스가 든 NVMe 디�
                        # 설치, 거절하는 경우, 호스트에서 GPT·파티션·ESP 확인, OVMF로
                        # 펌웨어 항목과 ESP 경로로 켜기, 설치한 디스크에서 ditto update와 전원 끊기,
                        # 2번으로 되돌아가기, 펌웨어가 호출 중에 죽는 설치, 설치 앱이 읽는
-                       # --porcelain 기록과 settings install 길 (123가지)
+                       # --porcelain 기록과 settings install 길, USB로 켰을 때만의 live-usb 표시 (128가지)
+make check-dinstall    # 설치 앱: USB로 켰을 때만 타일, 막힌 행은 고를 수 없음, 틀린 이름이면
+                       # "설치"가 꺼져 있음, 윈도우 부팅 화면의 확인, 앱으로 (b) 설치, 호스트에서
+                       # GPT·파티션·ESP 확인과 OVMF로 켜기 (installtest --make-images/--check-app, 41가지)
 ```
 
 `check-install`의 NVMe 디스크는 시험 프로그램(`tools/installtest.c`)이 만듭니다: EFI

@@ -504,6 +504,8 @@ static void check_boot(const char *name, const char *nvme, const char *vars)
     }
     char *r = run("cat /run/ditto/root", NULL);
     vm_check(xasprintf("%s.root-on-nvme", name), has(r, "/dev/nvme0n1p"), r);
+    r = run("test -e /run/ditto/live-usb && echo live || echo installed", NULL);
+    vm_check(xasprintf("%s.not-marked-live", name), has(r, "installed"), r);
     char *m = run("cat /root/marker.txt; stat -c '%U %a' /home/user/mine.txt; cat /root/link.txt; stat -c %h /root/marker.txt", NULL);
     vm_check(xasprintf("%s.root-copied", name), has(m, "Ditto 설치 시험") && has(m, "user 640") && has(m, "\n2"), m);
     off();
@@ -709,24 +711,10 @@ static void check_update(const char *nvme, const char *vars)
     unlink(k3);
 }
 
-int main(int argc, char **argv)
+/* The first boot from the stick: the long-named folders on the ESP, files
+   in the stick's root to see copied; init marks Ditto as running live. */
+static void first_boot(const char *usb, const char *nvme)
 {
-    if (argc != 10) {
-        fprintf(stderr, "usage: installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK MKUPDATE\n");
-        return 2;
-    }
-    kernel = argv[1], initrd = argv[2], mbr_bin = argv[3], loader_bin = argv[4], efi_bin = argv[5];
-    mkdisk = argv[6], mkfs = argv[7], fatcheck = argv[8], mkupdate = argv[9];
-    ovmf_code = getenv("OVMF_CODE"), ovmf_vars = getenv("OVMF_VARS");
-    if (ovmf_code && !*ovmf_code) ovmf_code = NULL;
-    if (ovmf_vars && !*ovmf_vars) ovmf_vars = NULL;
-    check_prefix = "install";
-    tmp = make_temp_dir("installtest");
-    char *nvme = xasprintf("%s/nvme.img", tmp);
-    make_nvme(nvme);
-    char *usb = make_usb();
-
-    /* the first boot: the long-named folder on the ESP, the stick's root */
     if (!boot_usb(usb, nvme)) die("Ditto did not boot from the stick");
     run("mkdir -p /mnt/esp && mount -t vfat /dev/nvme0n1p1 /mnt/esp && mkdir /mnt/esp/EFI/arch-grub && "
         "dd if=/dev/urandom of=/mnt/esp/EFI/arch-grub/grubx64.efi bs=4096 count=40 2>/dev/null && "
@@ -736,7 +724,63 @@ int main(int argc, char **argv)
     run("echo 'Ditto 설치 시험' > /root/marker.txt && ln /root/marker.txt /root/hard.txt && "
         "ln -s /root/marker.txt /root/link.txt && echo mine > /home/user/mine.txt && "
         "chown user:user /home/user/mine.txt && chmod 640 /home/user/mine.txt && sync", NULL);
+    char *r = run("cat /run/ditto/live-usb", NULL);
+    vm_check("live.marked-on-the-stick", has(r, "/dev/sda2"), r);
     off();
+}
+
+int main(int argc, char **argv)
+{
+    /* for check-dinstall: --make-images DIR writes the NVMe disk and the
+       stick after the first boot (DIR/nvme.img, DIR/usb.img); --check-app
+       DIR checks DIR/nvme-app.img, nvme.img installed by the app in mode
+       (b) in place of nvme0n1p3, as the checks after (b) here do */
+    const char *only = NULL, *dir = NULL;
+    if (argc == 12 && (!strcmp(argv[1], "--make-images") || !strcmp(argv[1], "--check-app"))) {
+        only = argv[1], dir = argv[2];
+        argv += 2, argc -= 2;
+    }
+    if (argc != 10) {
+        fprintf(stderr, "usage: installtest [--make-images|--check-app DIR] KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK MKUPDATE\n");
+        return 2;
+    }
+    kernel = argv[1], initrd = argv[2], mbr_bin = argv[3], loader_bin = argv[4], efi_bin = argv[5];
+    mkdisk = argv[6], mkfs = argv[7], fatcheck = argv[8], mkupdate = argv[9];
+    ovmf_code = getenv("OVMF_CODE"), ovmf_vars = getenv("OVMF_VARS");
+    if (ovmf_code && !*ovmf_code) ovmf_code = NULL;
+    if (ovmf_vars && !*ovmf_vars) ovmf_vars = NULL;
+    check_prefix = "install";
+    if (only && !strcmp(only, "--make-images")) {
+        tmp = xstrdup(dir);
+        dirs_make(tmp);
+        char *nv = xasprintf("%s/nvme.img", tmp);
+        make_nvme(nv);
+        first_boot(make_usb(), nv);
+        char *stage = xasprintf("%s/usbstage", tmp);
+        remove_tree(stage);
+        printf("install: %d passed, %d failed\n", checks_passed, checks_failed);
+        return checks_failed ? 1 : 0;
+    }
+    if (only) {
+        tmp = make_temp_dir("installtest");
+        char *nv = xasprintf("%s/nvme.img", dir), *app = xasprintf("%s/nvme-app.img", dir);
+        struct snap s0;
+        snapshot(nv, &s0);
+        char *esp0 = xasprintf("%s/esp-before", tmp);
+        struct buf ck = {0};
+        if (!esp_extract(nv, layout[0].first, layout[0].last, esp0, &ck)) die("the test ESP does not check: %s", ck.data);
+        int ch[] = { 3, 6 };
+        check_after("app", app, &s0, ch, 2, false, esp0);
+        check_boot("app", app, NULL);
+        remove_tree(tmp);
+        printf("install: %d passed, %d failed\n", checks_passed, checks_failed);
+        return checks_failed ? 1 : 0;
+    }
+    tmp = make_temp_dir("installtest");
+    char *nvme = xasprintf("%s/nvme.img", tmp);
+    make_nvme(nvme);
+    char *usb = make_usb();
+    first_boot(usb, nvme);
     struct snap s0;
     snapshot(nvme, &s0);
     char *esp0 = xasprintf("%s/esp-before", tmp);

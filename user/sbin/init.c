@@ -441,6 +441,63 @@ static void find_root(void)
     }
 }
 
+/* Does the disk (sda, nvme0n1) carry the USB stick's boot record: an MBR
+ * with Ditto's mark ("DTMB" at byte 432, boot/bootfmt.h) and partition 1
+ * of Ditto's type 0xDA?  A disk ditto install wrote has a protective MBR. */
+static bool stick_disk(const char *disk)
+{
+    char dev[64];
+    snprintf(dev, sizeof dev, "/dev/%s", disk);
+    int fd = open(dev, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    unsigned char m[512];
+    bool ok = pread(fd, m, sizeof m, 0) == (ssize_t)sizeof m && m[510] == 0x55 && m[511] == 0xAA &&
+              !memcmp(m + 432, "DTMB", 4) && m[446 + 4] == 0xDA;
+    close(fd);
+    return ok;
+}
+
+/* The disk a partition is on: /dev/sda2 sda, /dev/nvme0n1p2 nvme0n1. */
+static void disk_of_part(const char *part, char *out, size_t len)
+{
+    snprintf(out, len, "%s", strncmp(part, "/dev/", 5) ? part : part + 5);
+    size_t n = strlen(out);
+    while (n && out[n - 1] >= '0' && out[n - 1] <= '9') n--;
+    if (!strncmp(out, "nvme", 4) || !strncmp(out, "mmcblk", 6)) {
+        if (n && out[n - 1] == 'p') n--;
+        else n = strlen(out);
+    }
+    out[n] = 0;
+}
+
+/* /run/ditto/live-usb: Ditto runs from its USB stick (the launcher then
+ * shows the installer, user/win/dinstall.c).  The root's disk carries the
+ * stick's boot record; with the root in memory, any disk that does. */
+static void mark_live_usb(void)
+{
+    bool live = false;
+    if (root_dev[0]) {
+        char disk[64];
+        disk_of_part(root_dev, disk, sizeof disk);
+        live = stick_disk(disk);
+    } else {
+        FILE *f = fopen("/proc/ditto/disks", "r");
+        char line[256], name[32];
+        while (f && !live && fgets(line, sizeof line, f))
+            if (sscanf(line, "%31s", name) == 1) live = stick_disk(name);
+        if (f) fclose(f);
+    }
+    if (live) {
+        FILE *f = fopen("/run/ditto/live-usb", "w");
+        if (f) {
+            fprintf(f, "%s\n", root_dev[0] ? root_dev : "ram");
+            fclose(f);
+        }
+    } else {
+        unlink("/run/ditto/live-usb");
+    }
+}
+
 /* What every boot needs, on either root: /run's folders, the user's home. */
 static void prepare_run(void)
 {
@@ -463,6 +520,7 @@ static void prepare_run(void)
             fclose(f);
         }
     }
+    mark_live_usb();
     /* FUSE (AppImages): its control files where Linux has them,
      * /sys/fs/fuse/connections (a small tmpfs holds /sys's folders), and
      * /etc/mtab, which fusermount reads, as the kernel's list of mounts. */

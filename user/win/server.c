@@ -480,21 +480,23 @@ struct app {
     uint32_t color;
     const char *program;
     const char *arg1, *arg2;        /* for installed Linux programs: how to run it */
+    bool live_only;                 /* shown only when Ditto runs from its USB stick */
 };
 static const struct app apps[] = {
-    { "터미널", "terminal shell dterm 명령 셸", ">_", 0x374151, "/bin/dterm", NULL, NULL },
-    { "시계", "clock time dclock 시간", "시", 0xf59e0b, "/bin/dclock", NULL, NULL },
-    { "시스템 정보", "system monitor info dmon cpu 메모리", "정", 0x10b981, "/bin/dmon", NULL, NULL },
-    { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint", NULL, NULL },
-    { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles", NULL, NULL },
-    { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit", NULL, NULL },
+    { "터미널", "terminal shell dterm 명령 셸", ">_", 0x374151, "/bin/dterm", NULL, NULL, false },
+    { "시계", "clock time dclock 시간", "시", 0xf59e0b, "/bin/dclock", NULL, NULL, false },
+    { "시스템 정보", "system monitor info dmon cpu 메모리", "정", 0x10b981, "/bin/dmon", NULL, NULL, false },
+    { "그림판", "paint draw dpaint 그림", "그", 0xec4899, "/bin/dpaint", NULL, NULL, false },
+    { "파일", "파일 관리자 file manager files dfiles 폴더 탐색기 explorer", "파", 0xca8a04, "/bin/dfiles", NULL, NULL, false },
+    { "텍스트 편집기", "텍스트 편집기 메모장 text editor notepad dedit 글", "글", 0x3b82f6, "/bin/dedit", NULL, NULL, false },
     { "Firefox", "firefox 파이어폭스 웹 브라우저 browser 인터넷 internet web", "웹", 0xea580c,
-      "/usr/lib/ditto/bin/firefox", NULL, NULL },   /* Ditto's, not the Linux /usr/bin/firefox it starts */
-    { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave", NULL, NULL },
-    { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe", NULL, NULL },
-    { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe", NULL, NULL },
-    { "광선추적", "한랭 hanlang 레이 트레이싱 ray tracer GPU 광선 추적 3D", "광", 0x0d9488, "/bin/hanray", NULL, NULL },
-    { "설정", "설정 settings 제어판 control panel 환경 설정 dsettings 시스템 화면 네트워크 소리", "설", 0x64748b, "/bin/dsettings", NULL, NULL },
+      "/usr/lib/ditto/bin/firefox", NULL, NULL, false },   /* Ditto's, not the Linux /usr/bin/firefox it starts */
+    { "빛 동굴", "빛 동굴 3D 게임 cave game dcave", "빛", 0x8b5cf6, "/bin/dcave", NULL, NULL, false },
+    { "동굴 .exe", "빛 동굴 윈도우판 Windows 게임 cave game exe", "W", 0x6366f1, "/bin/dcave.exe", NULL, NULL, false },
+    { "동굴 OpenGL", "빛 동굴 OpenGL판 게임 cave game gl", "GL", 0x0ea5e9, "/bin/dcave_gl.exe", NULL, NULL, false },
+    { "광선추적", "한랭 hanlang 레이 트레이싱 ray tracer GPU 광선 추적 3D", "광", 0x0d9488, "/bin/hanray", NULL, NULL, false },
+    { "설정", "설정 settings 제어판 control panel 환경 설정 dsettings 시스템 화면 네트워크 소리", "설", 0x64748b, "/bin/dsettings", NULL, NULL, false },
+    { "Ditto 설치", "Ditto 설치 install 디스크에 설치 installer 하드 디스크 SSD", "D", 0x0f766e, "/bin/dinstall", NULL, NULL, true },
 };
 #define NSTATIC ((int)(sizeof apps / sizeof apps[0]))
 
@@ -590,7 +592,7 @@ static void read_linux_apps(void)
             for (const char *q = e.name; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
             linux_apps[nlinux] = (struct app){ t[0], t[1], t[2], colors[h % 8], "/lib/ditto/linux-app",
                                                dirs[d].arch ? (e.terminal ? "arch-terminal" : "arch-window")
-                                                            : (e.terminal ? "terminal" : "window"), t[3] };
+                                                            : (e.terminal ? "terminal" : "window"), t[3], false };
             nlinux++;
         }
         closedir(dp);
@@ -702,7 +704,7 @@ static void read_reg_apps(const char *file, uint32_t const *colors)
                     uint32_t h = 2166136261u;
                     for (const char *q = name; *q; q++) h = (h ^ (uint8_t)*q) * 16777619u;
                     linux_apps[nlinux] = (struct app){ t[0], t[1], t[2], colors[h % 8], "/lib/ditto/windows-app",
-                                                       "window", t[3] };
+                                                       "window", t[3], false };
                     nlinux++;
                 }
             }
@@ -1930,6 +1932,16 @@ static void launch(const char *program, const char *arg1, const char *arg2)
     }
 }
 
+/* Running from the USB stick: init leaves /run/ditto/live-usb when the
+ * root's disk carries the stick's boot record.  DWIN_LIVE_USB=1 or 0
+ * says so instead (tests, and a person trying the installer's tile). */
+static bool live_usb(void)
+{
+    const char *e = getenv("DWIN_LIVE_USB");
+    if (e && *e) return *e == '1';
+    return access("/run/ditto/live-usb", F_OK) == 0;
+}
+
 static void toggle_menu(void)
 {
     if (!menu_open) commit_preedit();           /* the window gets what was typed */
@@ -1941,7 +1953,15 @@ static void toggle_menu(void)
         query_preedit = 0;
         sel = 0;
         read_linux_apps();
-        for (int i = 0; i < NSTATIC + nlinux; i++) app_there[i] = access(app_at(i)->program, X_OK) == 0;
+        bool live = live_usb();
+        for (int i = 0; i < NSTATIC + nlinux; i++)
+            app_there[i] = access(app_at(i)->program, X_OK) == 0 && (!app_at(i)->live_only || live);
+        if (debug_fd >= 0) {
+            int shown[NAPPS], n = shown_apps(shown);
+            dprintf(debug_fd, "dwin: tiles");
+            for (int k = 0; k < n; k++) dprintf(debug_fd, "%s%s", k ? "|" : " ", app_at(shown[k])->name);
+            dprintf(debug_fd, "\n");
+        }
     }
     damage_add(launcher_extent());
     damage_add(start_rect());
