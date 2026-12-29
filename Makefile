@@ -1692,12 +1692,13 @@ check-update: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/updatetest
 
 # ditto install (tools/installtest.c): an emulated NVMe disk with an ESP, Windows
 # and Linux partitions and free space; listing, dry runs, refusals, the three
-# modes, each checked on the host and booted from the NVMe disk through OVMF.
+# modes, each checked on the host and booted from the NVMe disk through OVMF;
+# then ditto update on the installed disk (a power cut mid-way, rollback).
 check-install: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkdisk $(DFS_HOST) $(TOOLS_DIR)/fatcheck \
-               $(TOOLS_DIR)/installtest $(if $(HAVE_EFI),$(BOOT_EFI))
+               $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/installtest $(if $(HAVE_EFI),$(BOOT_EFI))
 	@if [ -z "$(HAVE_EFI)" ]; then echo "check-install: skipped (needs clang and lld-link for BOOTX64.EFI)"; exit 0; fi; \
 	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/installtest $(BUILD)/ditto.bin \
-	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BOOT_EFI) $(TOOLS_DIR)/mkdisk $(BUILD)/host/mkfs.dittofs $(TOOLS_DIR)/fatcheck
+	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BOOT_EFI) $(TOOLS_DIR)/mkdisk $(BUILD)/host/mkfs.dittofs $(TOOLS_DIR)/fatcheck $(TOOLS_DIR)/mkupdate
 
 # The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
 # machines: q35 with the kernel put in place by the loader, and the older

@@ -30,7 +30,10 @@
  * loader copy in use, the entries' kernel and initramfs) counts from the
  * start of the disk.  BOOTX64.EFI, as \EFI\Ditto\dittox64.efi on the ESP,
  * finds the partition by the GUID that \EFI\Ditto\DITTO.CFG's bootpart=
- * names.  Only the UEFI loader boots such a disk.
+ * names.  Only the UEFI loader boots such a disk.  ditto update finds the
+ * partition by its type and updates it as above, writing nowhere else on
+ * the disk; on the ESP it changes only \EFI\Ditto\dittox64.efi (keeping
+ * the one before as dittox64.old.efi).
  *
  * Disks made before this layout have one loader at LBA 1 with a header
  * "DTOLDR01" for one kernel (the DITTO_V1_ offsets) and sector 0 without

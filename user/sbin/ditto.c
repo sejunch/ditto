@@ -43,8 +43,24 @@
  * kernel) is moved to it by the same steps, its kernel becoming the way
  * back.
  *
- * For tests, DITTO_UPDATE_STOP=data or =loader stops after that step and
- * waits, so that power can be cut there (tools/updatetest.c).
+ * A GPT disk that ditto install put Ditto on (install.h) is updated the
+ * same way inside Ditto's boot partition, found by its GPT type (and,
+ * with more than one, by the bootpart= of \EFI\Ditto\DITTO.CFG): the
+ * partition's first sector plays sector 0, the loader copies are its
+ * sectors 1..64 and 65..128, the kernels go to free room from 1 MiB in.
+ * Every write is checked to fall inside that partition before it is
+ * made; the GPT, sector 0 and every other partition are only read.  On
+ * the ESP only \EFI\Ditto\ changes: the new loader is written as
+ * dittox64.new and read back, the loader in use is copied to
+ * dittox64.old.efi (a way back for the firmware's boot-from-file menu),
+ * and dittox64.new is renamed over dittox64.efi, so that a dittox64.efi
+ * is there at every moment.  No partition is ever added on such a disk:
+ * the boot partition (512 MiB) has room for the two kernels the menu
+ * keeps and a third.
+ *
+ * For tests, DITTO_UPDATE_STOP=data, =efi or =loader stops after that
+ * step and waits, so that power can be cut there (tools/updatetest.c,
+ * tools/installtest.c).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -60,9 +76,11 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "../../boot/bootfmt.h"
+#include "gpt.h"
 #include "../lib/ko.h"
 #include "../tls/crypto.h"
 
@@ -396,6 +414,12 @@ struct disk {
     uint32_t timeout, def, n;
     struct entry e[DITTO_MAX_ENTRIES];
     struct { uint8_t type; uint64_t lba, len; } part[4];
+    /* a GPT disk (ditto install): the menu is in Ditto's boot partition, mbr
+       above is that partition's first sector and part[] is empty */
+    bool gpt;
+    uint64_t base, base_len;    /* the boot partition: first sector, length */
+    int boot_no;                /* its GPT entry number */
+    int esp_no[4], n_esp;       /* the EFI system partitions */
 };
 
 static void entry_from(struct entry *e, const uint8_t *p)
@@ -462,6 +486,138 @@ static char *part_dev(const struct disk *d, int no)
     return p;
 }
 
+#define ALIGN 8                 /* sectors: 4 KiB */
+static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+static uint64_t sectors_of(uint64_t bytes) { return (bytes + SECTOR - 1) / SECTOR; }
+
+/* ---- a GPT disk: Ditto installed with ditto install ---- */
+
+#define ESP_DIR "/run/ditto/esp"
+
+/* Where dev is mounted already, from /proc/mounts. */
+static bool mounted_dir(const char *dev, char *dir, size_t len)
+{
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return false;
+    char line[1024];
+    bool hit = false;
+    while (!hit && fgets(line, sizeof line, f)) {
+        char src[256], at[512];
+        if (sscanf(line, "%255s %511s", src, at) == 2 && !strcmp(src, dev)) {
+            snprintf(dir, len, "%s", at);
+            hit = true;
+        }
+    }
+    fclose(f);
+    return hit;
+}
+
+/* An EFI partition's files: where it is mounted, or mounted at ESP_DIR
+ * (then *ours, to unmount it after). */
+static bool esp_open(const char *dev, bool rw, char *dir, size_t len, bool *ours)
+{
+    *ours = false;
+    if (mounted_dir(dev, dir, len)) return true;
+    mkdir("/run/ditto", 0755);
+    mkdir(ESP_DIR, 0700);
+    if (mount(dev, ESP_DIR, "vfat", rw ? 0 : MS_RDONLY, NULL) < 0) return false;
+    snprintf(dir, len, "%s", ESP_DIR);
+    *ours = true;
+    return true;
+}
+
+static void esp_close(const char *dir, bool ours)
+{
+    if (ours && umount(dir) < 0) say("  umount %s: %s\n", dir, ko_strerror(errno));
+}
+
+/* bootpart= of \EFI\Ditto\DITTO.CFG on one of the disk's EFI partitions. */
+static bool cfg_bootpart(const struct disk *d, uint8_t guid[16])
+{
+    for (int i = 0; i < d->n_esp; i++) {
+        char dir[512], p[640];
+        bool ours;
+        if (!esp_open(part_dev(d, d->esp_no[i]), false, dir, sizeof dir, &ours)) continue;
+        snprintf(p, sizeof p, "%s/EFI/Ditto/DITTO.CFG", dir);
+        size_t n;
+        uint8_t *b = read_path(p, &n);
+        esp_close(dir, ours);
+        if (!b) continue;
+        char *t = realloc(b, n + 1);
+        t[n] = 0;
+        bool ok = false;
+        for (char *l = t; l && *l && !ok; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+            if (!strncmp(l, "bootpart=", 9) && strcspn(l + 9, "\r\n") >= 36) {
+                char g[37];
+                memcpy(g, l + 9, 36);
+                g[36] = 0;
+                ok = gpt_guid_parse(g, guid);
+            }
+        free(t);
+        if (ok) return true;
+    }
+    return false;
+}
+
+/* Sector 0 is a protective MBR: read the GPT, find Ditto's boot partition
+ * and its first sector (into d->mbr).  Nothing is written here or later
+ * outside that partition and \EFI\Ditto\. */
+static void open_gpt(struct disk *d)
+{
+    struct gpt g;
+    char why[256];
+    int st = gpt_read(d->fd, d->sectors, &g, why, sizeof why);
+    if (st)
+        fail(TR("%s: GPT를 읽을 수 없어 아무것도 바꾸지 않습니다: %s", "%s: cannot read the GPT, so nothing is changed: %s"),
+             d->dev, why);
+    d->gpt = true;
+    int boots[GPT_MAX_ENTRIES], nb = 0;
+    for (int i = 0; i < g.n; i++) {
+        const struct gpt_type_name *t = gpt_type_of(g.part[i].type);
+        if (t && t->kind == GK_DITTO_BOOT) boots[nb++] = i;
+        if (t && t->kind == GK_ESP && d->n_esp < 4) d->esp_no[d->n_esp++] = g.part[i].no;
+    }
+    if (!nb)
+        fail(TR("%s: GPT 디스크에 Ditto 부트 파티션이 없습니다 (ditto install로 설치한 디스크가 아님)",
+                "%s: the GPT disk has no Ditto boot partition (not a disk ditto install wrote)"),
+             d->dev);
+    int pick = boots[0];
+    if (nb > 1) {
+        uint8_t want[16];
+        pick = -1;
+        if (cfg_bootpart(d, want))
+            for (int k = 0; k < nb; k++)
+                if (!memcmp(g.part[boots[k]].uuid, want, 16)) pick = boots[k];
+        if (pick < 0)
+            fail(TR("%s: Ditto 부트 파티션이 %d개인데 \\EFI\\Ditto\\DITTO.CFG의 bootpart=로 고르지 못했습니다",
+                    "%s: %d Ditto boot partitions and \\EFI\\Ditto\\DITTO.CFG's bootpart= names none of them"),
+                 d->dev, nb);
+    }
+    const struct gpt_part *p = &g.part[pick];
+    d->boot_no = p->no;
+    d->base = p->first;
+    d->base_len = p->last - p->first + 1;
+    free(g.raw);
+    if (d->base_len < DITTO_FIRST_PART_LBA * 2)
+        fail(TR("%s: Ditto 부트 파티션(%d번)이 너무 작습니다", "%s: Ditto's boot partition (%d) is too small"), d->dev,
+             d->boot_no);
+    pread_all(d->fd, d->mbr, SECTOR, d->base * SECTOR, d->dev);
+    if (d->mbr[510] != 0x55 || d->mbr[511] != 0xAA || memcmp(d->mbr + DITTO_MBR_MAGIC, "DTMB", 4))
+        fail(TR("%s: Ditto 부트 파티션(%s)의 첫 섹터에 부트 메뉴가 없습니다", "%s: the first sector of Ditto's boot partition (%s) has no boot menu"),
+             d->dev, part_dev(d, d->boot_no));
+}
+
+/* Every write on a GPT disk falls inside the boot partition. */
+static void check_inside(const struct disk *d, uint64_t lba, uint64_t bytes, const char *what)
+{
+    if (!d->gpt) return;
+    uint64_t end = lba + sectors_of(bytes);
+    if (lba < d->base || end > d->base + d->base_len || end < lba)
+        fail(TR("%s: 부트 파티션 밖(섹터 %llu)에 쓰려 했습니다. 아무것도 쓰지 않고 멈춥니다",
+                "%s: would write outside the boot partition (sector %llu); stopping without writing"),
+             what, (unsigned long long)lba);
+}
+
 static void open_disk(struct disk *d, const char *dev, bool write)
 {
     memset(d, 0, sizeof *d);
@@ -475,17 +631,27 @@ static void open_disk(struct disk *d, const char *dev, bool write)
     }
     d->sectors = bytes / SECTOR;
     pread_all(d->fd, d->mbr, SECTOR, 0, dev);
-    if (d->mbr[510] != 0x55 || d->mbr[511] != 0xAA || d->mbr[DITTO_PART_TABLE + 4] != DITTO_PART_BOOT)
-        fail(TR("%s: Ditto 디스크가 아닙니다 (1번 파티션이 0xDA가 아님)", "%s: not a Ditto disk (partition 1 is not 0xDA)"), dev);
-    for (int i = 0; i < 4; i++) {
-        const uint8_t *p = d->mbr + DITTO_PART_TABLE + 16 * i;
-        d->part[i].type = p[4];
-        d->part[i].lba = get32(p + 8);
-        d->part[i].len = get32(p + 12);
+    /* a protective MBR (an 0xEE entry), not Ditto's own: a GPT disk */
+    bool protective = false;
+    for (int i = 0; i < 4; i++) protective |= d->mbr[DITTO_PART_TABLE + 16 * i + 4] == 0xEE;
+    protective = protective && d->mbr[510] == 0x55 && d->mbr[511] == 0xAA && d->mbr[DITTO_PART_TABLE + 4] != DITTO_PART_BOOT;
+    if (protective) {
+        open_gpt(d);
+    } else {
+        if (d->mbr[510] != 0x55 || d->mbr[511] != 0xAA || d->mbr[DITTO_PART_TABLE + 4] != DITTO_PART_BOOT)
+            fail(TR("%s: Ditto 디스크가 아닙니다 (1번 파티션이 0xDA가 아니고 Ditto를 설치한 GPT도 아님)",
+                    "%s: not a Ditto disk (partition 1 is not 0xDA, and no GPT with Ditto installed)"),
+                 dev);
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *p = d->mbr + DITTO_PART_TABLE + 16 * i;
+            d->part[i].type = p[4];
+            d->part[i].lba = get32(p + 8);
+            d->part[i].len = get32(p + 12);
+        }
     }
     d->v2 = !memcmp(d->mbr + DITTO_MBR_MAGIC, "DTMB", 4);
     d->active = d->v2 ? get64(d->mbr + DITTO_MBR_LOADER_LBA) : DITTO_LOADER_A;
-    if (d->active != DITTO_LOADER_A && d->active != DITTO_LOADER_B)
+    if (d->active != d->base + DITTO_LOADER_A && d->active != d->base + DITTO_LOADER_B)
         fail(TR("%s: 0번 섹터가 가리키는 부트로더 자리가 이상합니다 (%llu)", "%s: sector 0 names an odd loader place (%llu)"),
              dev, (unsigned long long)d->active);
     pread_all(d->fd, d->loader, sizeof d->loader, d->active * SECTOR, dev);
@@ -551,6 +717,10 @@ static void list(const struct disk *d)
     say(TR("%s의 부트 메뉴 (%s, 기다리는 시간 %u초):\n", "boot menu on %s (%s, waits %u s):\n"), d->dev,
         d->v2 ? TR("새 형식", "current layout") : TR("옛 형식: ditto update로 바꿉니다", "old layout: ditto update moves it"),
         d->timeout);
+    if (d->gpt)
+        say(TR("  (GPT 디스크: Ditto 부트 파티션 %s, 섹터 %llu부터 %llu MiB)\n",
+               "  (a GPT disk: Ditto's boot partition %s, from sector %llu, %llu MiB)\n"),
+            part_dev(d, d->boot_no), (unsigned long long)d->base, (unsigned long long)(d->base_len / 2048));
     for (uint32_t i = 0; i < d->n; i++) {
         const struct entry *e = &d->e[i];
         say("  %u. %s%s%s\n", i + 1, e->name, i == d->def ? TR("   [기본]", "   [default]") : "",
@@ -563,10 +733,6 @@ static void list(const struct disk *d)
 }
 
 /* ---- room ---- */
-
-#define ALIGN 8                 /* sectors: 4 KiB */
-static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
-static uint64_t sectors_of(uint64_t bytes) { return (bytes + SECTOR - 1) / SECTOR; }
 
 struct range { uint64_t a, b; };    /* sectors [a, b) */
 
@@ -600,8 +766,89 @@ static bool same_file(const char *path, const struct item *it)
     return same;
 }
 
+static void write_file_checked(const char *path, const uint8_t *data, size_t n)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (fd < 0) fail("%s: %s", path, ko_strerror(errno));
+    pwrite_all(fd, data, n, 0, path);
+    if (fsync(fd) < 0 || close(fd) < 0) fail("%s: %s", path, ko_strerror(errno));
+    struct item it = { (uint8_t *)data, n, { 0 } };
+    if (!same_file(path, &it)) fail(TR("%s: 다시 읽은 것이 다릅니다", "%s: reads back differently"), path);
+}
+
+static off_t file_size(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) ? st.st_size : 0;
+}
+
+/* A GPT disk: \EFI\Ditto\dittox64.efi on the EFI partition that has
+ * \EFI\Ditto\, and nothing else there or anywhere on the ESP. */
+static void update_efi_gpt(struct disk *d, const struct item *efi)
+{
+    if (!efi->data) {
+        say("%s", TR("  업데이트에 UEFI 로더가 없어 \\EFI\\Ditto\\dittox64.efi는 그대로 둡니다\n",
+                     "  the update brings no UEFI loader; \\EFI\\Ditto\\dittox64.efi stays as it was\n"));
+        return;
+    }
+    char dir[512] = "";
+    bool ours = false, found = false;
+    const char *dev = "";
+    for (int i = 0; i < d->n_esp && !found; i++) {
+        dev = part_dev(d, d->esp_no[i]);
+        if (!esp_open(dev, true, dir, sizeof dir, &ours)) continue;
+        char p[640];
+        struct stat st;
+        snprintf(p, sizeof p, "%s/EFI/Ditto", dir);
+        found = stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+        if (!found) esp_close(dir, ours);
+    }
+    if (!found) {
+        say("%s", TR("  EFI 파티션에서 \\EFI\\Ditto\\를 찾지 못해 UEFI 로더는 그대로 둡니다\n",
+                     "  no EFI partition with \\EFI\\Ditto\\; the UEFI loader stays as it was\n"));
+        return;
+    }
+    char cur[640], tmp[640], old[640];
+    snprintf(cur, sizeof cur, "%s/EFI/Ditto/dittox64.efi", dir);
+    snprintf(tmp, sizeof tmp, "%s/EFI/Ditto/dittox64.new", dir);
+    snprintf(old, sizeof old, "%s/EFI/Ditto/dittox64.old.efi", dir);
+    if (same_file(cur, efi)) {
+        unlink(tmp);            /* only ever ours: left by an update cut short */
+        say("%s", TR("  UEFI 로더(\\EFI\\Ditto\\dittox64.efi)는 이미 새 것입니다\n",
+                     "  the UEFI loader (\\EFI\\Ditto\\dittox64.efi) is already the new one\n"));
+        esp_close(dir, ours);
+        return;
+    }
+    /* room for both files first, so that nothing is half done for want of it */
+    size_t cn = 0;
+    uint8_t *cb = read_path(cur, &cn);
+    struct statvfs sv;
+    uint64_t need = efi->size + cn + (64 << 10), have_back = (uint64_t)file_size(tmp) + (uint64_t)file_size(old);
+    if (statvfs(dir, &sv) == 0 && (uint64_t)sv.f_bavail * sv.f_frsize + have_back < need) {
+        esp_close(dir, ours);
+        fail(TR("EFI 파티션 %s에 자리가 모자랍니다 (%llu KiB 필요). 부팅은 그대로입니다",
+                "the EFI partition %s is short of room (%llu KiB needed); booting is unchanged"),
+             dev, (unsigned long long)(need >> 10));
+    }
+    write_file_checked(tmp, efi->data, efi->size);
+    if (cb) write_file_checked(old, cb, cn);
+    free(cb);
+    sync();
+    if (rename(tmp, cur) < 0) fail("%s: %s", cur, ko_strerror(errno));
+    sync();
+    if (!same_file(cur, efi)) fail(TR("%s: 다시 읽은 것이 다릅니다", "%s: reads back differently"), cur);
+    say(TR("  %s: \\EFI\\Ditto\\dittox64.efi를 바꿨습니다 (전 것은 dittox64.old.efi)\n",
+           "  %s: replaced \\EFI\\Ditto\\dittox64.efi (the one before is dittox64.old.efi)\n"),
+        dev);
+    esp_close(dir, ours);
+}
+
 static void update_efi(struct disk *d, const struct item *efi)
 {
+    if (d->gpt) {
+        update_efi_gpt(d, efi);
+        return;
+    }
     int no = 0;
     for (int i = 0; i < 4; i++)
         if (d->part[i].type == DITTO_PART_ESP) no = i + 1;
@@ -702,6 +949,15 @@ static int update(struct disk *d, const struct source *s)
     for (int i = 0; i < 4 && !room; i++)
         if (d->part[i].type == DITTO_PART_BOOT && d->part[i].len)
             room = find_room(d->part[i].lba, d->part[i].lba + d->part[i].len, used, nu, need, &at);
+    if (d->gpt) {
+        /* the boot partition from 1 MiB in, and nothing more: another
+           partition is never made or moved on a disk shared with others */
+        room = find_room(d->base + DITTO_FIRST_PART_LBA, d->base + d->base_len, used, nu, need, &at);
+        if (!room)
+            fail(TR("%s: Ditto 부트 파티션(%s)에 새 커널(%llu MiB)을 둘 자리가 없습니다. 아무것도 바꾸지 않았습니다",
+                    "%s: Ditto's boot partition (%s) has no room for the new kernel (%llu MiB); nothing was changed"),
+                 d->dev, part_dev(d, d->boot_no), (unsigned long long)(need / 2048 + 1));
+    }
     uint8_t mbr[SECTOR];
     memcpy(mbr, d->mbr, SECTOR);
     if (!room) {
@@ -733,6 +989,8 @@ static int update(struct disk *d, const struct source *s)
         new_part = 4;
     }
     uint64_t klba = at, ilba = at + up(sectors_of(ki.size), ALIGN);
+    check_inside(d, klba, ki.size, TR("커널", "the kernel"));
+    check_inside(d, ilba, ird->size, "initramfs");
 
     say(TR("%s 를 %s 에 넣습니다\n", "installing %s on %s\n"), s->label, d->dev);
     say(TR("  1. 커널 %zu KiB, initramfs %zu KiB를 섹터 %llu에 씁니다%s\n",
@@ -745,6 +1003,7 @@ static int update(struct disk *d, const struct source *s)
 
     say("%s", TR("  2. UEFI 로더\n", "  2. the UEFI loader\n"));
     update_efi(d, &s->it[IT_EFI]);
+    stop_here("efi");
 
     /* the new menu: the new kernel, then the way back */
     struct entry ne = { 0 };
@@ -774,7 +1033,9 @@ static int update(struct disk *d, const struct source *s)
     put32(loader + DITTO_HDR_DEFAULT, 0);
     entry_to(&ne, loader + DITTO_HDR_ENTRIES);
     entry_to(&back, loader + DITTO_HDR_ENTRIES + DITTO_ENTRY_SIZE);
-    uint64_t other = d->v2 && d->active == DITTO_LOADER_B ? DITTO_LOADER_A : DITTO_LOADER_B;
+    uint64_t other = d->base + (d->v2 && d->active == d->base + DITTO_LOADER_B ? DITTO_LOADER_A : DITTO_LOADER_B);
+    check_inside(d, other, sizeof loader, TR("부트로더", "the loader"));
+    check_inside(d, d->base, SECTOR, TR("부트 파티션의 첫 섹터", "the boot partition's first sector"));
     say(TR("  3. 부트로더의 다른 벌(섹터 %llu)에 새 메뉴를 씁니다: 1. %s  2. %s\n",
            "  3. writing the new menu into the other loader copy (sector %llu): 1. %s  2. %s\n"),
         (unsigned long long)other, ne.name, back.name);
@@ -793,8 +1054,15 @@ static int update(struct disk *d, const struct source *s)
     dap[4] = 0x00, dap[5] = 0x80;       /* offset 0x8000, segment 0 */
     put64(mbr + DITTO_MBR_LOADER_LBA, other);
     memcpy(mbr + DITTO_MBR_MAGIC, "DTMB", 4);
-    say("%s", TR("  4. 0번 섹터를 바꿔 새 메뉴로 넘어갑니다\n", "  4. switching sector 0 to the new menu\n"));
-    write_verified(d, mbr, SECTOR, 0, TR("0번 섹터", "sector 0"));
+    if (d->gpt) {
+        say(TR("  4. 부트 파티션의 첫 섹터(%llu)를 바꿔 새 메뉴로 넘어갑니다\n",
+               "  4. switching the boot partition's first sector (%llu) to the new menu\n"),
+            (unsigned long long)d->base);
+        write_verified(d, mbr, SECTOR, d->base, TR("부트 파티션의 첫 섹터", "the boot partition's first sector"));
+    } else {
+        say("%s", TR("  4. 0번 섹터를 바꿔 새 메뉴로 넘어갑니다\n", "  4. switching sector 0 to the new menu\n"));
+        write_verified(d, mbr, SECTOR, 0, TR("0번 섹터", "sector 0"));
+    }
     sync();
     say(TR("끝났습니다. 다음에 켜면 %s 로 켜집니다. 안 되면 부트 메뉴에서 2를 누르면 %s 로 켜집니다\n",
            "done: the next boot starts %s; if it fails, press 2 in the boot menu for %s\n"),

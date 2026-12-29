@@ -223,6 +223,29 @@ make update-disk DISK=~/ditto/ditto.qcow2   # QEMU가 창 없이 켜져서 업�
 새 메뉴로 켭니다. USB에 `dd`로 쓴 디스크는 대개 이미지보다 커서 끝에 4번 파티션이
 들어갈 자리가 있습니다.
 
+**설치한 디스크(GPT).** `ditto install`로 PC 디스크에 넣은 Ditto에서도 같은 명령입니다.
+`ditto update`는 0번 섹터가 보호 MBR이면 GPT를 읽어(두 사본과 CRC가 맞지 않으면 아무것도
+바꾸지 않고 멈춤) Ditto 부트 종류(`…DA01`)의 파티션을 찾고(여럿이면 `\EFI\Ditto\DITTO.CFG`의
+`bootpart=`로 고름), 그 첫 섹터를 USB의 0번 섹터처럼 다룹니다. 위의 다섯 단계가 그대로
+돌되 자리가 다릅니다.
+
+- 커널과 initramfs는 부트 파티션 안, 1 MiB부터의 빈자리에만 씁니다. 메뉴가 두 칸만 남기므로
+  512 MiB면 늘 자리가 있고, 그래도 모자라면 아무것도 바꾸지 않고 멈춥니다(다른 디스크와
+  달리 파티션을 새로 만들지 않음).
+- UEFI 로더는 ESP의 `\EFI\Ditto\`에서만 바꿉니다: 새 로더를 `dittox64.new`로 쓰고 다시
+  읽어 본 뒤, 쓰던 로더를 `dittox64.old.efi`로 복사해 두고, `dittox64.new`를 `dittox64.efi`
+  위로 이름을 바꿔 덮습니다. 어느 순간에도 `dittox64.efi`는 있습니다. `\EFI\BOOT`,
+  `\EFI\Microsoft`, 리눅스의 폴더, `DITTO.CFG`, 펌웨어의 부팅 항목은 건드리지 않습니다.
+- 로더의 다른 벌은 부트 파티션의 1..64 또는 65..128 섹터, 넘어가는 한 번의 쓰기는 부트
+  파티션의 첫 섹터입니다.
+
+쓰기마다 부트 파티션 안인지 먼저 확인하므로 GPT, 디스크의 0번 섹터, 다른 파티션은 읽기만
+합니다. 전원이 나가도 USB와 똑같이 그 앞이면 전 메뉴로, 뒤면 새 메뉴로 켜지고, 새 커널이
+안 되면 UEFI 로더의 메뉴에서 **2**를 누릅니다. 새 UEFI 로더가 아예 켜지지 않으면 펌웨어의
+"Boot from file"로 `\EFI\Ditto\dittox64.old.efi`를 켭니다. `/etc`는 USB와 같이 새 이미지로
+켤 때 init이 맞춰 넣습니다(바꾼 파일은 그대로, 새 판은 `이름.ditto-new`).
+`ditto update --list`는 어느 파티션의 메뉴인지도 보입니다.
+
 | 명령줄 | 뜻 |
 |------|----|
 | `ditto.boot=N` | 로더가 붙임: 메뉴의 어느 칸(일련번호)으로 켰는지 |
@@ -316,8 +339,8 @@ GetNextVariableName, SetVariable을 부릅니다. 리눅스처럼 `efivarfs`로
 제자리 주소로 불리므로, 그렇게 불리면 멈추는 펌웨어가 있을 수 있습니다. 그런 PC에서는 로더에서
 `E`를 눌러 명령줄에 `efi=noruntime`을 넣고, 부팅 항목은 펌웨어 설정에서 직접 넣습니다.
 
-**아직 없는 것.** 설치한 디스크(GPT)에서의 `ditto update`(지금은 USB의 MBR 모양만 압니다),
-4K 섹터 디스크, 보안 부팅, 창으로 고르는 설치 앱.
+**아직 없는 것.** 4K 섹터 디스크, 보안 부팅, 창으로 고르는 설치 앱, 전 UEFI 로더
+(`dittox64.old.efi`)의 펌웨어 부팅 항목(지금은 펌웨어의 "Boot from file"로 켬).
 
 ## 시험
 
@@ -331,7 +354,8 @@ make check-update      # 옛 디스크를 run.sh update로 옮기고, 두 로더
                        # 2번으로 되돌아가기, 업데이트 중 전원 끊기 (31가지)
 make check-install     # ditto install: 윈도우와 리눅스가 든 NVMe 디스크(QEMU)에 세 방법으로
                        # 설치, 거절하는 경우, 호스트에서 GPT·파티션·ESP 확인, OVMF로
-                       # 펌웨어 항목과 ESP 경로로 켜기 (66가지)
+                       # 펌웨어 항목과 ESP 경로로 켜기, 설치한 디스크에서 ditto update와 전원 끊기,
+                       # 2번으로 되돌아가기 (93가지)
 ```
 
 `check-install`의 NVMe 디스크는 시험 프로그램(`tools/installtest.c`)이 만듭니다: EFI
@@ -344,6 +368,15 @@ NTFS, ext4, 스왑, 빈 공간. 드라이 런과 거절(ESP, ext4, 스왑, USB, 
 펌웨어 항목으로 켜지는지, 심어 둔 "Windows Boot Manager" 항목과 `\EFI\Microsoft`가
 지워지는지도 봅니다. (a)와 (c)는 `-kernel`로 켜서(펌웨어 변수 없음) UEFI 셸에서 ESP 경로로
 켭니다.
+
+끝으로 (b)로 설치한 디스크에서 `ditto update`를 합니다. 업데이트 파일(버전이 6.6.0-dv3x0인
+커널, 뒤에 바이트를 붙여 설치한 것과 다르게 만든 UEFI 로더)을 virtio 디스크로 달고 펌웨어
+항목으로 켭니다. 먼저 커널을 쓴 뒤(`DITTO_UPDATE_STOP=data`, ESP는 바이트 그대로인지도 봄)와
+새 메뉴를 쓴 뒤 넘어가기 전에(`=loader`) QEMU를 죽여도 전 커널과 전 메뉴로 켜지는지, 다음에 끝까지 한 뒤 호스트에서 GPT와 0번 섹터, Ditto의
+두 파티션과 ESP 밖의 모든 파티션이 바이트 그대로인지, ESP의 `\EFI\Ditto\` 밖 파일이 그대로이고
+`dittox64.efi`가 새 로더, `dittox64.old.efi`가 전 로더, `DITTO.CFG`가 그대로인지 봅니다.
+그리고 새 커널이 1번(기본, 지금 켠 것)으로 켜지고, UEFI 로더의 메뉴에서 2를 누르면 전
+커널로 켜지는지 봅니다.
 
 `check-boot-uefi`는 먼저 `tools/fat32test.c`의 자체 시험과 `tools/fatcheck.c`
 검사를 돌리고, OVMF로 두 번 부팅합니다. q35 기계에서는 로더가 커널을

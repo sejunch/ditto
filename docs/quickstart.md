@@ -315,6 +315,19 @@ USB로 켠 Ditto를 PC의 내장 디스크(NVMe SSD 등)에 설치합니다. 윈
    올립니다. 펌웨어 항목을 넣지 못했다면 `ditto install`이 그 이유와 함께 넣는 법
    (펌웨어 설정의 "Add Boot Option"에서 EFI 파티션의 `\EFI\Ditto\dittox64.efi`를
    고르기, 또는 리눅스에서 `efibootmgr`)을 알려 줍니다.
+10. 설치한 뒤의 업데이트는 USB와 같습니다. 새 `ditto-update.img`를 USB 메모리에 넣거나
+    내려받아 설치한 Ditto에서
+
+    ```sh
+    sudo ditto update /mnt/usb/ditto-update.img
+    ```
+
+    를 하면 Ditto 부트 파티션의 메뉴에 새 커널이 1번(기본)으로, 지금 켠 커널이 2번으로
+    들어가고, EFI 파티션의 `\EFI\Ditto\dittox64.efi`가 새 로더로 바뀝니다(전 것은 같은
+    폴더의 `dittox64.old.efi`). 다른 파티션과 EFI 파티션의 다른 폴더는 건드리지 않습니다.
+    새것이 잘 안 되면 켤 때 Ditto 메뉴에서 **2**를 누릅니다. 새 로더 자체가 켜지지 않으면
+    펌웨어의 부팅 메뉴에서 "파일로 부팅(Boot from file)"을 골라
+    `\EFI\Ditto\dittox64.old.efi`를 켜거나 USB로 켭니다.
 
 ## 5. 알려진 문제
 

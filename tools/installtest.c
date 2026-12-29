@@ -2,7 +2,7 @@
  * installtest: `ditto install` on an emulated NVMe disk that looks like a
  * laptop's with Windows and Linux on it (make check-install).
  *
- *   installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK
+ *   installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK MKUPDATE
  *
  * The NVMe disk (12 GiB, sparse) is built here: a GPT with
  *
@@ -43,8 +43,23 @@
  *      the Boot#### entry ditto install writes (efivarfs) is what the
  *      firmware starts next, \EFI\Microsoft and the Windows entry are gone.
  *
- * OVMF_CODE and OVMF_VARS name the firmware; without them step 3's boots
- * are skipped.
+ *   4. on the disk installed in (b), ditto update from the installed system
+ *      with a newer kernel (uname -r 6.6.0-dv3x0, made as tools/updatetest.c
+ *      makes it) and a UEFI loader that differs from the installed one,
+ *      the update file attached as a virtio disk.  First cut off (QEMU
+ *      killed) after the kernel is written (the ESP still byte for byte
+ *      as it was), then after the new menu is written and before the
+ *      switch: each time the disk boots the kernel before with the menu
+ *      unchanged.  Then whole, and on the host: the GPT, sector 0 and
+ *      every partition other than Ditto's two and the ESP byte for byte
+ *      as before, the ESP checked with every file outside \EFI\Ditto\ the
+ *      same, dittox64.efi the new loader, dittox64.old.efi the one before,
+ *      DITTO.CFG unchanged.  The firmware's entry then boots the new kernel
+ *      (entry 1, running), and 2 in the UEFI loader's menu the kernel
+ *      before.
+ *
+ * OVMF_CODE and OVMF_VARS name the firmware; without them the boots of
+ * steps 3 and 4 are skipped.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -52,11 +67,12 @@
 #include "fat32.h"
 #include "../user/sbin/gpt.h"
 
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
 static struct vm vm;
-static const char *kernel, *initrd, *mbr_bin, *loader_bin, *efi_bin, *mkdisk, *mkfs, *fatcheck;
+static const char *kernel, *initrd, *mbr_bin, *loader_bin, *efi_bin, *mkdisk, *mkfs, *fatcheck, *mkupdate;
 static const char *ovmf_code, *ovmf_vars;
 static char *tmp;
 static const char *const APPEND = "console=ttyS0 ditto.shell=/usr/lib/ditto/bin/dsh ditto.root=/dev/sda2";
@@ -471,14 +487,214 @@ static void check_boot(const char *name, const char *nvme, const char *vars)
     off();
 }
 
+/* ---- ditto update on the installed disk ---- */
+
+/* A copy of the kernel whose uname -r says 6.6.0-VER (VER as long as
+   "ditto"), as tools/updatetest.c makes them. */
+static char *kernel_variant(const char *ver)
+{
+    size_t n;
+    uint8_t *k = read_file(kernel, &n);
+    int hits = 0;
+    for (size_t i = 0; i + 11 <= n; i++)
+        if (!memcmp(k + i, "6.6.0-ditto", 11)) {
+            memcpy(k + i + 6, ver, 5);
+            hits++;
+        }
+    if (!hits) die("no version string in %s", kernel);
+    char *out = xasprintf("%s/ditto-%s.bin", tmp, ver);
+    write_file(out, k, n);
+    free(k);
+    return out;
+}
+
+/* The installed NVMe disk through OVMF and the firmware's entry (vars);
+   upd, when not NULL, is attached as a virtio disk for ditto update to
+   find; key, when not 0, is pressed in the UEFI loader's menu. */
+static bool boot_installed(const char *nvme, const char *vars, const char *upd, char key)
+{
+    char *n = xasprintf("file=%s,if=none,id=nv,format=raw", nvme);
+    char *u = upd ? xasprintf("file=%s,if=none,id=up,format=raw,readonly=on", upd) : NULL;
+    const char *devs[] = { "-drive", n, "-device", "nvme,drive=nv,serial=DITTO0001", u ? "-drive" : NULL, u,
+                           "-device", "virtio-blk-pci,drive=up", NULL };
+    spawn_uefi(vars, devs);
+    free(n), free(u);
+    if (!vm_wait_re(&vm, "BdsDxe: starting Boot[0-9A-F]{4} \"Ditto\"", 120, NULL)) return false;
+    if (key) {
+        if (!vm_wait_str(&vm, "to choose, E to edit the command line", 60)) return false;
+        char k[2] = { key, 0 };
+        vm_puts(&vm, k);
+    }
+    char *out = ditto_wait(&vm, "# ", 180);
+    if (!out) return false;
+    free(out);
+    return true;
+}
+
+static char *uname_r(void)
+{
+    char *r = run("uname -r", NULL);
+    char *nl = strchr(r, '\n');
+    if (nl) *nl = 0;
+    return r;
+}
+
+static void boot_failed(const char *what)
+{
+    vm_check(what, false, "");
+    print_last_lines("      ", (const char *)vm.seen.data, 30);
+    vm_close(&vm);
+}
+
+/* After the install (b): ditto update from the installed system with a
+   newer kernel and UEFI loader, cut off once between writing the new menu
+   and switching to it; then the host checks that only Ditto's boot
+   partition and \EFI\Ditto\ changed, and the disk boots the new kernel,
+   and the one before when 2 is pressed. */
+static void check_update(const char *nvme, const char *vars)
+{
+    char *k3 = kernel_variant("dv3x0");
+    /* a UEFI loader that differs from the installed one: the same with
+       bytes after its image, which the firmware's PE loader leaves alone */
+    size_t en;
+    uint8_t *e = read_file(efi_bin, &en);
+    uint8_t *e2 = xmalloc(en + 4096);
+    memcpy(e2, e, en);
+    rnd(e2 + en, 4096, 9);
+    char *efi2 = xasprintf("%s/BOOTX64-v3.EFI", tmp);
+    write_file(efi2, e2, en + 4096);
+    char *upd = xasprintf("%s/ditto-update-v3.img", tmp);
+    char *mk[] = { (char *)mkupdate, "--kernel", k3, "--initrd", (char *)initrd, "--mbr", (char *)mbr_bin, "--loader",
+                   (char *)loader_bin, "--efi", efi2, "--label", "Ditto v3", "-o", upd, NULL };
+    struct buf o = {0};
+    if (run_prog(mk, &o, ERR_MERGE)) die("mkupdate failed: %s", o.data);
+    buf_free(&o);
+
+    struct snap before;
+    snapshot(nvme, &before);
+    const struct gpt_part *bootp = NULL, *rootp = NULL, *esp = NULL;
+    for (int i = 0; i < before.g.n; i++) {
+        const struct gpt_type_name *t = gpt_type_of(before.g.part[i].type);
+        if (t && t->kind == GK_DITTO_BOOT) bootp = &before.g.part[i];
+        if (t && t->kind == GK_DITTO_ROOT) rootp = &before.g.part[i];
+        if (t && t->kind == GK_ESP) esp = &before.g.part[i];
+    }
+    if (!bootp || !rootp || !esp) die("the installed disk has no Ditto boot, root or ESP");
+    char *esp_pre = xasprintf("%s/esp-pre-update", tmp);
+    struct buf ck = {0};
+    if (!esp_extract(nvme, esp->first, esp->last, esp_pre, &ck)) die("the ESP does not check: %s", ck.data);
+    int st;
+    char *r;
+
+    /* 1. cut off after the kernel is written (the ESP not yet touched), and
+          after the new menu is written, before the switch */
+    static const char *const steps[] = { "data", "loader" };
+    for (int i = 0; i < 2; i++) {
+        const char *sp = steps[i];
+        if (!boot_installed(nvme, vars, upd, 0)) { boot_failed(xasprintf("update.%s.boots-installed", sp)); return; }
+        if (!i) {
+            r = run("ditto update --list", &st);
+            vm_check("update.list-gpt", st == 0 && has(r, "GPT 디스크: Ditto 부트 파티션 /dev/nvme0n1p") && has(r, "1. ") &&
+                                            !has(r, "2. "), r);
+        }
+        char *cmd = xasprintf("DITTO_UPDATE_STOP=%s ditto update\n", sp);
+        vm_puts(&vm, cmd);
+        char *pat = xasprintf("ditto-update: stopped after %s|ditto update: [^\r\n]*", sp);
+        struct vm_match m;
+        bool stopped = vm_wait_re(&vm, pat, 300, &m) && has(vm_group(&vm, &m, 0), "stopped after");
+        vm_check(xasprintf("update.%s.cut", sp), stopped, (char *)vm.seen.data + (vm.seen.len > 3000 ? vm.seen.len - 3000 : 0));
+        kill(vm.pid, SIGKILL);
+        vm_wait_exit(&vm, 30);
+        if (!i) {
+            char *esp_cut = xasprintf("%s/esp-cut", tmp);
+            char bad0[200] = "";
+            bool ok = esp_extract(nvme, esp->first, esp->last, esp_cut, &ck) && tree_kept(esp_pre, esp_cut, "", bad0, sizeof bad0) &&
+                      tree_kept(esp_cut, esp_pre, "", bad0, sizeof bad0);
+            vm_check("update.data.cut-esp-untouched", ok, bad0);
+        }
+        if (!boot_installed(nvme, vars, NULL, 0)) { boot_failed(xasprintf("update.%s.cut-still-boots", sp)); return; }
+        vm_check(xasprintf("update.%s.cut-still-boots", sp), true, "");
+        r = uname_r();
+        vm_check(xasprintf("update.%s.cut-runs-the-kernel-before", sp), !strcmp(r, "6.6.0-ditto"), r);
+        r = run("ditto update --list", &st);
+        vm_check(xasprintf("update.%s.cut-menu-unchanged", sp), st == 0 && !has(r, "v3") && !has(r, "2. "), r);
+        off();
+    }
+
+    /* 2. the update, whole */
+    if (!boot_installed(nvme, vars, upd, 0)) { boot_failed("update.boots-installed-again"); return; }
+    r = run("ditto update", &st);
+    vm_check("update.runs", st == 0 && has(r, "Ditto v3") && has(r, "부트 파티션의 첫 섹터") &&
+                                has(r, "dittox64.efi") && has(r, "끝났습니다"), r);
+    r = run("ditto update", &st);
+    vm_check("update.second-time-nothing-to-do", st == 0 && has(r, "바꿀 것이 없습니다") && has(r, "이미 새 것"), r);
+    off();
+
+    /* 3. on the host: the GPT, every other partition, the ESP's other files */
+    struct snap after;
+    snapshot(nvme, &after);
+    bool same_gpt = after.g.count == before.g.count && after.g.esize == before.g.esize &&
+                    !memcmp(after.g.raw, before.g.raw, (size_t)before.g.count * before.g.esize) &&
+                    !memcmp(after.g.mbr, before.g.mbr, 512);
+    vm_check("update.gpt-and-sector-0-same", same_gpt, "");
+    bool data = true;
+    char bad[200] = "";
+    int fd = open(nvme, O_RDONLY);
+    for (int i = 0; i < before.g.n; i++) {
+        const struct gpt_part *p = &before.g.part[i];
+        if (p->no == bootp->no || p->no == rootp->no || p->no == esp->no) continue;
+        if (hash_range(fd, p->first, p->last) != before.part_hash[p->no - 1]) {
+            data = false;
+            snprintf(bad, sizeof bad, "partition %d", p->no);
+        }
+    }
+    close(fd);
+    vm_check("update.other-partitions-same", data, bad);
+    char *esp_post = xasprintf("%s/esp-post-update", tmp);
+    bool ok = esp_extract(nvme, esp->first, esp->last, esp_post, &ck);
+    vm_check("update.esp-fatcheck", ok, ck.data ? (char *)ck.data : "");
+    tree_skip = "EFI/Ditto";
+    bool kept = tree_kept(esp_pre, esp_post, "", bad, sizeof bad);
+    tree_skip = NULL;
+    vm_check("update.esp-other-files-same", kept, bad);
+    char *p_new = xasprintf("%s/EFI/Ditto/dittox64.efi", esp_post), *p_old = xasprintf("%s/EFI/Ditto/dittox64.old.efi", esp_post);
+    char *cfg0 = xasprintf("%s/EFI/Ditto/DITTO.CFG", esp_pre), *cfg1 = xasprintf("%s/EFI/Ditto/DITTO.CFG", esp_post);
+    char *p_tmp = xasprintf("%s/EFI/Ditto/dittox64.new", esp_post);
+    struct stat tst;
+    vm_check("update.esp-new-loader", same_file(p_new, efi2), "");
+    vm_check("update.esp-old-loader-kept", same_file(p_old, efi_bin), "");
+    vm_check("update.esp-cfg-same", same_file(cfg0, cfg1), "");
+    vm_check("update.esp-no-temp-file", stat(p_tmp, &tst) < 0, "");
+
+    /* 4. the new kernel by the firmware's entry, the one before with 2 */
+    if (!boot_installed(nvme, vars, NULL, 0)) { boot_failed("update.boots-new"); return; }
+    vm_check("update.boots-new", true, "");
+    r = uname_r();
+    vm_check("update.runs-new-kernel", !strcmp(r, "6.6.0-dv3x0"), r);
+    r = run("cat /proc/cmdline; ditto update --list; cat /run/ditto/root; cat /root/marker.txt", &st);
+    vm_check("update.menu-new-first-old-second",
+             re_find("1\\. Ditto v3 +\\[기본\\] +\\[지금 켠 것\\]", r, NULL, 0) && has(r, "2. ") && has(r, "ditto.boot=2"), r);
+    vm_check("update.root-kept", has(r, "/dev/nvme0n1p") && has(r, "Ditto 설치 시험"), r);
+    off();
+    if (!boot_installed(nvme, vars, NULL, '2')) { boot_failed("update.entry-2-boots"); return; }
+    vm_check("update.entry-2-boots", true, "");
+    r = uname_r();
+    vm_check("update.entry-2-is-the-kernel-before", !strcmp(r, "6.6.0-ditto"), r);
+    r = run("cat /proc/cmdline", NULL);
+    vm_check("update.entry-2-serial", has(r, "ditto.boot=1"), r);
+    off();
+    unlink(upd);
+    unlink(k3);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 9) {
-        fprintf(stderr, "usage: installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK\n");
+    if (argc != 10) {
+        fprintf(stderr, "usage: installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK MKUPDATE\n");
         return 2;
     }
     kernel = argv[1], initrd = argv[2], mbr_bin = argv[3], loader_bin = argv[4], efi_bin = argv[5];
-    mkdisk = argv[6], mkfs = argv[7], fatcheck = argv[8];
+    mkdisk = argv[6], mkfs = argv[7], fatcheck = argv[8], mkupdate = argv[9];
     ovmf_code = getenv("OVMF_CODE"), ovmf_vars = getenv("OVMF_VARS");
     if (ovmf_code && !*ovmf_code) ovmf_code = NULL;
     if (ovmf_vars && !*ovmf_vars) ovmf_vars = NULL;
@@ -599,6 +815,8 @@ int main(int argc, char **argv)
         free(ms);
     }
     check_boot("replace", img_b, vars_b);
+    if (vars_b) check_update(img_b, vars_b);
+    else printf("    skip update (no OVMF)\n");
     unlink(img_b);
 
     /* 3c: the whole disk */

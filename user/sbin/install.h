@@ -644,7 +644,11 @@ static void payload_from_disk(struct payload *pl, const char *dev)
     int esp = 0;
     for (int i = 0; i < 4; i++)
         if (d.part[i].type == DITTO_PART_ESP) esp = i + 1;
-    if (!esp || !read_esp_file(part_dev(&d, esp), "EFI/BOOT/BOOTX64.EFI", &pl->efi, &pl->efi_size))
+    /* a disk Ditto was installed on: its \EFI\Ditto\ */
+    bool got = false;
+    for (int i = 0; d.gpt && i < d.n_esp && !got; i++)
+        got = read_esp_file(part_dev(&d, d.esp_no[i]), "EFI/Ditto/dittox64.efi", &pl->efi, &pl->efi_size);
+    if (!got && (!esp || !read_esp_file(part_dev(&d, esp), "EFI/BOOT/BOOTX64.EFI", &pl->efi, &pl->efi_size)))
         fail("%s: EFI 파티션에서 BOOTX64.EFI를 읽지 못했습니다", dev);
     snprintf(pl->from, sizeof pl->from, "%s (%s)", dev, pl->e.name);
     close(d.fd);
