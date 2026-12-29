@@ -14,11 +14,16 @@
  *   \DITTO\DITTO.BIN     the kernel
  *   \DITTO\INITRD.CPI    the initramfs
  *
+ * (on a GPT disk Ditto was installed on, \EFI\Ditto\DITTO.CFG, whose
+ * bootpart= names the partition with the boot menu; see bootfmt.h)
  * then waits a moment for a key (E edits the command line, Enter boots at
  * once), picks a graphics mode through the Graphics Output Protocol
  * (fb=WxH on the command line, 1024x768 if the screen has it, else what
  * it shows now), tells the kernel where the ACPI tables are
- * (acpi_rsdp=, since there is no BIOS area to search), turns UEFI's
+ * (acpi_rsdp=, since there is no BIOS area to search), where the runtime
+ * services are (efi_rt=, a page of runtime memory naming the system table
+ * and the runtime regions, for the firmware's variables in
+ * kernel/core/efi.c), turns UEFI's
  * memory map into a Multiboot one, leaves boot services, and jumps
  * through boot/efitramp.S, which drops from long mode to protected mode.
  *
@@ -804,6 +809,25 @@ static uint32_t mb_type(uint32_t t)
     }
 }
 
+/* The page the kernel finds through efi_rt=: "DTEFIRT1", the system
+ * table, the descriptor size and count, then every descriptor of a
+ * region runtime services use (EFI_MEMORY_RUNTIME).  Writing it does not
+ * change the memory map. */
+static void runtime_page(uint8_t *p, const uint8_t *map, uint64_t size, uint64_t dsz)
+{
+    memcpy(p, "DTEFIRT1", 8);
+    *(uint64_t *)(p + 8) = (uint64_t)ST;
+    *(uint32_t *)(p + 16) = (uint32_t)dsz;
+    uint32_t n = 0;
+    for (uint64_t off = 0; off < size && 24 + (n + 1) * dsz <= 4096; off += dsz) {
+        const struct memory_descriptor *d = (const void *)(map + off);
+        if (!(d->attr & (1ull << 63))) continue;
+        memcpy(p + 24 + n * dsz, d, dsz);
+        n++;
+    }
+    *(uint32_t *)(p + 20) = n;
+}
+
 /* Is [a, b) free once boot services are gone? */
 static bool free_after_exit(const uint8_t *map, uint64_t size, uint64_t dsz, uint64_t a, uint64_t b)
 {
@@ -1029,6 +1053,16 @@ efi_status EFIAPI efi_main(efi_handle image, struct system_table *st)
         append(b);
     }
 
+    /* a page of the firmware's runtime memory, which the kernel keeps: the
+       system table and the regions runtime services need (filled in with
+       the last memory map below; kernel/core/efi.c reads it) */
+    uint8_t *rtinfo = low_pages_typed(4096, MEM_RT_DATA);
+    if (rtinfo) {
+        char b[48] = " efi_rt=0x";
+        fmt_u(b + 10, (uint64_t)rtinfo, 16);
+        append(b);
+    }
+
     /* everything the kernel reads lives in two low pages */
     uint8_t *info = low_pages(8192);
     struct tramp_args *ta = low_pages_typed(4096, MEM_LOADER_CODE);
@@ -1095,6 +1129,7 @@ efi_status EFIAPI efi_main(efi_handle image, struct system_table *st)
             fail("the firmware keeps memory at 1 MiB, where the kernel must go", 0);
             return 1;
         }
+        if (rtinfo) runtime_page(rtinfo, map, msize, dsz);
         s = BS->exit_boot_services(image, key);
         if (!EFI_ERROR(s)) break;
         if (tries >= 3) { fail("the firmware would not let go", s); return s; }

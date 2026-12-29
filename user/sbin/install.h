@@ -1036,6 +1036,27 @@ static void print_manual_entry(const struct plan *p)
         pname(p->d->dev, p->esp_no), p->d->dev, p->esp_no);
 }
 
+/* Which Boot#### variables there are, from the efivarfs folder: one
+ * listing, not a firmware call for each of 65536 numbers. */
+static uint8_t boot_have[0x10000];
+
+static void boot_numbers(void)
+{
+    memset(boot_have, 0, sizeof boot_have);
+    DIR *d = opendir(EFIVARS);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        const char *n = de->d_name;
+        if (strncmp(n, "Boot", 4) || strlen(n) != 8 + 37 || strcmp(n + 8, "-" EFI_GLOBAL)) continue;
+        char *end;
+        char hexs[5] = { n[4], n[5], n[6], n[7], 0 };
+        unsigned long v = strtoul(hexs, &end, 16);
+        if (!*end) boot_have[v] = 1;
+    }
+    closedir(d);
+}
+
 /* Boot#### for Ditto, first in BootOrder.  An entry of ours already there
  * (an earlier install) is reused. */
 static bool add_boot_entry(const struct plan *p)
@@ -1054,7 +1075,9 @@ static bool add_boot_entry(const struct plan *p)
     size_t order_len = 0;
     uint8_t *order = efivar_get("BootOrder", &order_len, NULL);
     int slot = -1;
-    for (int n = 0; n < 0x1000 && slot < 0; n++) {
+    boot_numbers();
+    for (int n = 0; n < 0x10000 && slot < 0; n++) {
+        if (!boot_have[n]) continue;
         char name[16];
         snprintf(name, sizeof name, "Boot%04X", n);
         size_t len;
@@ -1065,15 +1088,8 @@ static bool add_boot_entry(const struct plan *p)
         if (!strcmp(desc, "Ditto")) slot = n;
         free(v);
     }
-    if (slot < 0)
-        for (int n = 0; n < 0x1000 && slot < 0; n++) {
-            char name[16];
-            snprintf(name, sizeof name, "Boot%04X", n);
-            size_t len;
-            uint8_t *v = efivar_get(name, &len, NULL);
-            if (!v) slot = n;
-            free(v);
-        }
+    for (int n = 0; n < 0x10000 && slot < 0; n++)
+        if (!boot_have[n]) slot = n;
     char name[16];
     snprintf(name, sizeof name, "Boot%04X", slot);
     if (!efivar_set(name, opt, olen)) {
@@ -1129,7 +1145,9 @@ static void remove_windows_boot(const struct plan *p)
     }
     size_t order_len = 0;
     uint8_t *order = efivar_get("BootOrder", &order_len, NULL);
-    for (int n = 0; n < 0x1000; n++) {
+    boot_numbers();
+    for (int n = 0; n < 0x10000; n++) {
+        if (!boot_have[n]) continue;
         char name[16];
         snprintf(name, sizeof name, "Boot%04X", n);
         size_t len;

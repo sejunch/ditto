@@ -158,6 +158,7 @@ fbcon: 1024x768, 32비트 (UEFI GOP), 글자 128x48칸, 글꼴 161구간
 | `ditto.root=ram` | 디스크의 루트를 쓰지 않고 부팅 이미지(램디스크)로만 켬. 끄면 바뀐 것이 사라짐 |
 | `ditto.root=/dev/vda2` | 이 장치를 루트로 (없으면 Ditto 디스크의 2번 파티션을 찾음, [filesystems.md](filesystems.md)) |
 | `ditto.shell=경로` | 콘솔의 셸 (기본: 관리자의 로그인 셸, 보통 fish) |
+| `efi=noruntime` | UEFI 런타임 서비스(펌웨어 변수)를 쓰지 않음. `/sys/firmware/efi`가 생기지 않고 `ditto install`은 부팅 항목 넣는 법만 알려 줌 |
 
 이미지에 넣을 기본 명령줄은 `make disk DISK_CMDLINE="console=ttyS0"`,
 기다리는 시간은 `DISK_TIMEOUT=0`(기다리지 않음)으로 바꿉니다. 두 값은
@@ -228,17 +229,121 @@ make update-disk DISK=~/ditto/ditto.qcow2   # QEMU가 창 없이 켜져서 업�
 | `ditto.update=auto` | 부팅하자마자 붙은 디스크의 업데이트 파일을 넣음 (`=장치`나 `=경로`도) |
 | `ditto.update.then=poweroff` | 업데이트 뒤에 끔 |
 
+## 디스크에 설치 (`ditto install`)
+
+USB로 켠 Ditto를 PC의 내장 디스크(GPT, 512바이트 섹터)에 설치합니다
+(`user/sbin/install.h`, GPT는 `user/sbin/gpt.h`). 쓰는 순서와 주의할 것은
+[quickstart.md](quickstart.md#pc-디스크에-설치하기-ditto-install)에 있습니다.
+
+```sh
+ditto install --list                                   # 디스크와 파티션만
+sudo ditto install                                     # 묻는 대로
+sudo ditto install --disk nvme0n1 --free [N]           # (a) 빈 공간에 (가장 큰 곳, 또는 N번째)
+sudo ditto install --disk nvme0n1 --replace nvme0n1p3  # (b) 고른 파티션 자리에
+sudo ditto install --disk nvme0n1 --whole              # (c) 디스크 전체
+... --dry-run                                          # 계획만 보이고 끝
+... --remove-windows-boot                              # \EFI\Microsoft와 Windows Boot Manager 항목도 (따로 물음)
+... --from ditto-update.img                            # USB의 것 대신 이 Ditto를
+```
+
+**목록.** 디스크마다 모델, 크기, 연결(`nvme`, `sata`, `usb`, `virtio`: 커널의
+`/proc/ditto/disks`)과 GPT 파티션(번호, 크기, 종류 GUID의 이름, 첫머리로 알아본 파일
+시스템과 이름표: ext2/3/4, btrfs, xfs, f2fs, NTFS, FAT, exFAT, 스왑, LUKS, LVM, DittoFS)을
+보입니다. NTFS가 든 기본 데이터 파티션과 마이크로소프트 예약·복구·LDM 파티션에는 "윈도우로
+보임", EFI 시스템 파티션에는 "EFI 시스템 파티션", 리눅스 종류이거나 리눅스 파일 시스템이 든
+파티션에는 "리눅스"가 붙고, 빈 공간(1 MiB 경계로 자른 것)도 차례대로 나옵니다. Ditto가 켜진
+디스크(루트가 있는 디스크, 또는 Ditto 자신의 MBR 모양인 USB)는 "Ditto가 켜진 디스크"로
+표시되고 설치 대상이 되지 않습니다. 파티션이 붙어 있는(mount) 디스크도 거절합니다.
+
+**막는 것.** (b)에서 EFI 시스템 파티션, 리눅스 파티션(리눅스의 모든 종류 GUID, BIOS 부트,
+또는 리눅스 파일 시스템·스왑·LUKS·LVM이 든 것), Ditto가 켜진 디스크는 고를 수 없습니다.
+고른 파티션들이 서로 떨어져 있으면(사이에 다른 파티션) 거절합니다. GPT가 없거나 두 사본 중
+하나라도 CRC가 틀리거나 서로 다르거나 예비 머리가 디스크 끝에 없으면, (c) 말고는 거절하고
+리눅스의 `gdisk`로 고치라고 합니다. 4K 섹터 디스크는 아직 거절합니다.
+
+**확인.** 세 방법 모두 지금의 표와 설치한 뒤의 표를 보인 뒤 직접 적은 확인을 받습니다.
+(a)는 디스크 이름(`nvme0n1`), (b)는 지울 파티션마다 그 이름(`nvme0n1p3`), (c)는 디스크
+이름과 `지웁니다`. 다르면 아무것도 쓰지 않고 끝납니다. 쓰기 바로 전에 표를 다시 읽어 계획을
+세운 뒤에 바뀌었으면 그만둡니다.
+
+**쓰는 것.**
+
+1. GPT: 예비 항목 표와 예비 머리를 먼저, 그다음 주 항목 표와 주 머리(둘 다 CRC-32), 그리고
+   fsync. 도중에 끊기면 모두가 먼저 읽는 주 사본이 옛것 그대로 남습니다. 계획이 지목하지
+   않은 항목은 디스크에서 읽은 바이트 그대로(이름, 속성까지) 돌아가고, 보호 MBR은 (c)에서만
+   새로 씁니다. 새 파티션은 1 MiB 경계에 놓고, 종류 GUID와 무작위 고유 GUID(버전 4)를 줍니다.
+   다시 읽어 맞춰 보고, 커널에 `BLKRRPART`로 표를 다시 읽게 합니다(자리가 그대로인 파티션은
+   건드리지 않음).
+2. **Ditto 부트** 파티션(종류 `D1770B00-7DA0-4C0F-9E5A-0B0071D0DA01`, 512 MiB): USB와 같은
+   부트 메뉴를 파티션 첫머리에 둡니다. 첫 섹터가 쓰고 있는 로더 벌을 가리키고("DTMB"),
+   1..64와 65..128 섹터에 로더와 메뉴 두 벌, 1 MiB부터 커널과 initramfs. 메뉴의 주소는 디스크
+   전체의 LBA입니다. 커널과 initramfs는 USB 메뉴에서 지금 켠 칸(CRC-32를 맞춰 봄)의 것이고,
+   명령줄은 USB의 것에서 `ditto.root=`, `ditto.boot=`를 빼고 `ditto.root=PARTUUID=…`를 붙인
+   것입니다. 쓴 것은 모두 다시 읽어 맞춰 봅니다.
+3. **Ditto 루트**(종류 `…DA02`, 나머지 전부, 2 GiB 이상): `mkfs.dittofs`로 만들고, 지금의
+   루트(`/`, USB의 2번 파티션)를 파일 하나하나 옮깁니다. 소유자, 권한, 시간, 심볼릭 링크,
+   하드 링크, 장치 파일을 그대로 두고, 빈 구멍은 구멍으로 둡니다. 다른 파일 시스템(`/proc`,
+   `/dev`, `/run`, 붙인 디스크)은 폴더만 만듭니다. USB가 메모리로 켜져 있으면(루트가 램디스크)
+   빈 채로 두고, 처음 켤 때 init이 새 루트를 만듭니다.
+4. **EFI 시스템 파티션**: `\EFI\Ditto\dittox64.efi`(USB의 `BOOTX64.EFI`)와
+   `\EFI\Ditto\DITTO.CFG`(`bootpart=` 부트 파티션의 고유 GUID)만 씁니다. 다른 폴더(리눅스의
+   GRUB이나 systemd-boot, `\EFI\Microsoft`, `\EFI\BOOT`)는 건드리지 않습니다. (c)에서는 새
+   ESP(512 MiB, FAT32, 4 KiB 클러스터)를 만듭니다.
+5. **펌웨어 부팅 항목**: `/sys/firmware/efi/efivars`가 있으면 `Boot####`("Ditto",
+   GPT 하드 디스크 노드와 파일 경로 `\EFI\Ditto\dittox64.efi`, efibootmgr가 만드는 모양)을
+   쓰고 `BootOrder` 맨 앞에 둡니다. 예전 설치의 "Ditto" 항목이 있으면 그 번호를 다시 씁니다.
+   쓸 수 없으면(BIOS나 `-kernel`로 켰거나 펌웨어가 런타임 서비스를 주지 않으면) 이유와 함께
+   펌웨어 설정의 "Add Boot Option"이나 리눅스의 `efibootmgr --create --disk /dev/nvme0n1
+   --part N --label Ditto --loader '\EFI\Ditto\dittox64.efi'`로 넣는 법을 보입니다.
+6. (`--remove-windows-boot`, 따로 `윈도우부트지움`을 적은 뒤) `\EFI\Microsoft`와 설명이
+   "Windows Boot Manager"인 펌웨어 항목을 지우고 `BootOrder`에서 뺍니다.
+
+**켜기.** 펌웨어가 `\EFI\Ditto\dittox64.efi`를 켜면 UEFI 로더(`boot/efi.c`)는
+`\EFI\Ditto\DITTO.CFG`를 읽고(없으면 USB처럼 `\DITTO\DITTO.CFG`), 디스크 0번 섹터가 보호
+MBR이면 GPT(머리 CRC를 확인)에서 `bootpart=`의 파티션(없으면 Ditto 부트 종류의 첫 파티션)을
+찾아 그 첫 섹터를 USB의 0번 섹터처럼 읽습니다. 그다음은 USB와 같습니다. init은
+`ditto.root=PARTUUID=`를 디스크마다의 GPT에서 찾아(10초까지 기다림) 루트로 삼습니다. 장치
+이름이 USB를 꽂고 뽑는 데 따라 바뀌어도 같은 파티션을 찾습니다.
+
+**UEFI 변수.** UEFI 로더는 펌웨어의 런타임 메모리 한 쪽에 시스템 표의 주소와 런타임
+영역들(`EFI_MEMORY_RUNTIME`)의 목록을 적어 `efi_rt=`로 넘깁니다. 커널(`kernel/core/efi.c`)은
+그 영역들을 제자리 주소 그대로(SetVirtualAddressMap 없이) 따로 둔 페이지 표에 싣고, 부를 때마다
+그 표로 바꿔 인터럽트를 끄고 FPU 상태를 비켜 둔 채 한 번에 하나씩 GetVariable,
+GetNextVariableName, SetVariable을 부릅니다. 리눅스처럼 `efivarfs`로
+`/sys/firmware/efi/efivars/이름-GUID`(속성 4바이트 + 값)에 보이고, init이 켤 때 붙입니다.
+그래서 리눅스의 `efibootmgr`도 Ditto에서 돕니다. 런타임 서비스가 없으면 붙지 않고(ENODEV),
+`/sys/firmware/efi`도 생기지 않습니다. 런타임 코드는 운영 체제가 보통 하는 SetVirtualAddressMap 없이
+제자리 주소로 불리므로, 그렇게 불리면 멈추는 펌웨어가 있을 수 있습니다. 그런 PC에서는 로더에서
+`E`를 눌러 명령줄에 `efi=noruntime`을 넣고, 부팅 항목은 펌웨어 설정에서 직접 넣습니다.
+
+**아직 없는 것.** 설치한 디스크(GPT)에서의 `ditto update`(지금은 USB의 MBR 모양만 압니다),
+4K 섹터 디스크, 보안 부팅, 창으로 고르는 설치 앱.
+
 ## 시험
 
 ```sh
 make check-boot        # QEMU -kernel로 부팅해서 셸을 써 봄 (21가지)
 make check-boot-disk   # BIOS와 Ditto 부트로더로 부팅, 로더 편집기로 명령줄을
                        # 바꾼 뒤 같은 시험 (28가지, VESA 화면 포함)
-make check-boot-uefi   # 같은 디스크를 UEFI 펌웨어(OVMF)로: q35 기계 33가지,
-                       # pc 기계 30가지
+make check-boot-uefi   # 같은 디스크를 UEFI 펌웨어(OVMF)로: q35 기계 34가지,
+                       # pc 기계 31가지
 make check-update      # 옛 디스크를 run.sh update로 옮기고, 두 로더의 메뉴,
                        # 2번으로 되돌아가기, 업데이트 중 전원 끊기 (31가지)
+make check-install     # ditto install: 윈도우와 리눅스가 든 NVMe 디스크(QEMU)에 세 방법으로
+                       # 설치, 거절하는 경우, 호스트에서 GPT·파티션·ESP 확인, OVMF로
+                       # 펌웨어 항목과 ESP 경로로 켜기 (66가지)
 ```
+
+`check-install`의 NVMe 디스크는 시험 프로그램(`tools/installtest.c`)이 만듭니다: EFI
+시스템 파티션(`\EFI\BOOT`, `\EFI\Microsoft\Boot`, `\EFI\arch-grub`), 마이크로소프트 예약,
+NTFS, ext4, 스왑, 빈 공간. 드라이 런과 거절(ESP, ext4, 스왑, USB, 틀리게 적은 이름, 두 번째
+확인) 뒤에는 디스크 이미지가 바이트 하나 다르지 않은지 봅니다. 설치마다 호스트에서 두 GPT
+사본과 CRC, 계획이 지목하지 않은 항목과 파티션의 바이트, ESP의 다른 파일(`fatcheck`)을 맞춰
+보고, NVMe 디스크만 단 채 OVMF로 켜서 루트가 NVMe에 있고 USB의 파일(소유자, 하드 링크,
+심볼릭 링크)이 옮겨졌는지 봅니다. (b)는 USB를 OVMF로 켜서 하므로 `ditto install`이 쓴
+펌웨어 항목으로 켜지는지, 심어 둔 "Windows Boot Manager" 항목과 `\EFI\Microsoft`가
+지워지는지도 봅니다. (a)와 (c)는 `-kernel`로 켜서(펌웨어 변수 없음) UEFI 셸에서 ESP 경로로
+켭니다.
 
 `check-boot-uefi`는 먼저 `tools/fat32test.c`의 자체 시험과 `tools/fatcheck.c`
 검사를 돌리고, OVMF로 두 번 부팅합니다. q35 기계에서는 로더가 커널을

@@ -34,10 +34,14 @@
  *      every entry the plan did not name unchanged, every untouched
  *      partition's bytes unchanged, the ESP checked (fatcheck) with every
  *      file of the other systems identical and \EFI\Ditto\ added; then the
- *      NVMe disk alone boots through OVMF: its firmware has no entry for
- *      Ditto here (the install ran without UEFI), so the ESP path is
- *      started from the UEFI shell, and Ditto comes up with the root on
- *      the NVMe disk and the stick's files in it.
+ *      NVMe disk alone boots through OVMF and Ditto comes up with the root
+ *      on the NVMe disk and the stick's files in it.  (a) and (c) run from
+ *      a stick booted with -kernel, so without UEFI variables: the NVMe
+ *      disk is then started through the ESP path, from the UEFI shell.
+ *      (b) runs from the stick booted through OVMF, with
+ *      --remove-windows-boot and a planted "Windows Boot Manager" entry:
+ *      the Boot#### entry ditto install writes (efivarfs) is what the
+ *      firmware starts next, \EFI\Microsoft and the Windows entry are gone.
  *
  * OVMF_CODE and OVMF_VARS name the firmware; without them step 3's boots
  * are skipped.
@@ -216,6 +220,8 @@ static bool same_file(const char *a, const char *b)
 }
 
 /* Every file under before (relative paths) is in after with the same bytes. */
+static const char *tree_skip;       /* a folder (relative path) left out of tree_kept */
+
 static bool tree_kept(const char *before, const char *after, const char *rel, char *bad, size_t blen)
 {
     char *d = xasprintf("%s/%s", before, rel);
@@ -224,6 +230,10 @@ static bool tree_kept(const char *before, const char *after, const char *rel, ch
     bool ok = true;
     for (int i = 0; i < n && ok; i++) {
         char *r = rel[0] ? xasprintf("%s/%s", rel, names[i]) : xstrdup(names[i]);
+        if (tree_skip && !strcmp(r, tree_skip)) {
+            free(r);
+            continue;
+        }
         char *pb = xasprintf("%s/%s", before, r), *pa = xasprintf("%s/%s", after, r);
         struct stat st;
         if (stat(pb, &st) == 0 && S_ISDIR(st.st_mode)) ok = tree_kept(before, after, r, bad, blen);
@@ -243,7 +253,26 @@ static char *make_usb(void)
     int fd = open(root, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0 || ftruncate(fd, 256 << 20) < 0) die_errno("%s", root);
     close(fd);
-    char *mk[] = { (char *)mkfs, "-q", root, NULL };
+    /* /root/winboot.efivar: a "Windows Boot Manager" load option as efivarfs
+       takes it (attributes, then the value), for the test to plant */
+    char *stage = xasprintf("%s/usbstage", tmp);
+    dirs_make(xasprintf("%s/root", stage));
+    uint8_t v[256] = {0};
+    size_t k = 4;
+    gpt_put32(v, 7);
+    gpt_put32(v + k, 1), k += 6;
+    for (const char *c = "Windows Boot Manager"; *c; c++) v[k++] = (uint8_t)*c, v[k++] = 0;
+    v[k++] = 0, v[k++] = 0;
+    size_t path = k;
+    const char *file = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+    size_t fl = 4 + 2 * (strlen(file) + 1);
+    v[k] = 4, v[k + 1] = 4, v[k + 2] = (uint8_t)fl, v[k + 3] = 0;
+    for (size_t i = 0; file[i]; i++) v[k + 4 + 2 * i] = (uint8_t)file[i];
+    k += fl;
+    v[k++] = 0x7F, v[k++] = 0xFF, v[k++] = 4, v[k++] = 0;
+    v[8] = (uint8_t)(k - path), v[9] = (uint8_t)((k - path) >> 8);
+    write_file(xasprintf("%s/root/winboot.efivar", stage), v, k);
+    char *mk[] = { (char *)mkfs, "-q", "-d", stage, root, NULL };
     if (run_prog(mk, NULL, ERR_KEEP)) die("mkfs.dittofs failed");
     char *usb = xasprintf("%s/usb.img", tmp);
     char *md[] = { (char *)mkdisk, "--mbr", (char *)mbr_bin, "--loader", (char *)loader_bin, "--kernel", (char *)kernel,
@@ -284,27 +313,62 @@ static void off(void)
     if (!ditto_poweroff(&vm, 120)) vm_close(&vm);
 }
 
-/* The NVMe disk alone through OVMF; Ditto's loader started from the shell. */
-static bool boot_nvme_uefi(const char *nvme)
+/* QEMU with OVMF: vars is the firmware's variable store, kept between
+   boots; the disks given as -drive/-device pairs. */
+static void spawn_uefi(const char *vars, const char *const *devs)
 {
-    char *vars = xasprintf("%s/vars.fd", tmp);
-    copy_file(ovmf_vars, vars);
     struct argv a = {0};
     argv_add(&a, env_or("QEMU", "qemu-system-x86_64"));
     const char *args[] = { "-machine", "q35", "-m", "1536M", "-display", "none", "-serial", "stdio", "-monitor", "none",
-                           "-no-reboot", "-net", "none", "-device", "nvme,drive=nv,serial=DITTO0001", NULL };
+                           "-no-reboot", "-net", "none", NULL };
     argv_add(&a, "-drive");
     argv_addf(&a, "if=pflash,format=raw,readonly=on,file=%s", ovmf_code);
     argv_add(&a, "-drive");
     argv_addf(&a, "if=pflash,format=raw,file=%s", vars);
-    argv_add(&a, "-drive");
-    argv_addf(&a, "file=%s,if=none,id=nv,format=raw", nvme);
     for (int i = 0; args[i]; i++) argv_add(&a, args[i]);
+    for (int i = 0; devs[i]; i++) argv_add(&a, devs[i]);
     vm_spawn(&vm, argv_get(&a));
     if (getenv("INSTALLTEST_DUMP")) vm.log = stdout;
-    if (!vm_wait_str(&vm, "Shell>", 120)) return false;
-    sleep_s(0.5);
-    vm_type(&vm, "fs0:\\EFI\\Ditto\\dittox64.efi");
+}
+
+/* The stick through OVMF (it boots first), the NVMe disk beside it: Ditto
+   with UEFI's runtime services, so ditto install can add the boot entry. */
+static bool boot_usb_uefi(const char *usb, const char *nvme, const char *vars)
+{
+    char *u = xasprintf("file=%s,if=none,id=stick,format=raw", usb);
+    char *n = xasprintf("file=%s,if=none,id=nv,format=raw", nvme);
+    const char *devs[] = { "-drive", u, "-drive", n, "-device", "qemu-xhci,id=xhci", "-device",
+                           "usb-storage,bus=xhci.0,drive=stick,bootindex=0", "-device", "nvme,drive=nv,serial=DITTO0001", NULL };
+    spawn_uefi(vars, devs);
+    char *out = ditto_wait(&vm, "# ", 240);
+    free(u), free(n);
+    if (!out) return false;
+    free(out);
+    return true;
+}
+
+/* The NVMe disk alone through OVMF.  With the variable store the install
+   wrote (vars), the firmware's own boot entry must start Ditto; without it
+   (a fresh store), Ditto's loader is started from the UEFI shell, the path
+   to use when the entry could not be written. */
+static bool boot_nvme_uefi(const char *nvme, const char *vars)
+{
+    char *fresh = NULL;
+    if (!vars) {
+        fresh = xasprintf("%s/vars.fd", tmp);
+        copy_file(ovmf_vars, fresh);
+    }
+    char *n = xasprintf("file=%s,if=none,id=nv,format=raw", nvme);
+    const char *devs[] = { "-drive", n, "-device", "nvme,drive=nv,serial=DITTO0001", NULL };
+    spawn_uefi(vars ? vars : fresh, devs);
+    free(n);
+    if (!vars) {
+        if (!vm_wait_str(&vm, "Shell>", 120)) return false;
+        sleep_s(0.5);
+        vm_type(&vm, "fs0:\\EFI\\Ditto\\dittox64.efi");
+    } else if (!vm_wait_re(&vm, "BdsDxe: starting Boot[0-9A-F]{4} \"Ditto\"", 120, NULL)) {
+        return false;
+    }
     char *out = ditto_wait(&vm, "# ", 180);
     if (!out) return false;
     free(out);
@@ -387,14 +451,14 @@ static void check_after(const char *name, const char *nvme, const struct snap *b
 }
 
 /* Boot the installed disk; the root must be the NVMe one, with the files. */
-static void check_boot(const char *name, const char *nvme)
+static void check_boot(const char *name, const char *nvme, const char *vars)
 {
     if (!ovmf_code || !ovmf_vars) {
         printf("    skip %s.boot (no OVMF)\n", name);
         return;
     }
-    bool up = boot_nvme_uefi(nvme);
-    vm_check(xasprintf("%s.boots-from-nvme", name), up, "");
+    bool up = boot_nvme_uefi(nvme, vars);
+    vm_check(xasprintf(vars ? "%s.boots-from-nvme-by-entry" : "%s.boots-from-nvme-by-esp-path", name), up, "");
     if (!up) {
         print_last_lines("      ", (const char *)vm.seen.data, 30);
         vm_close(&vm);
@@ -492,20 +556,49 @@ int main(int argc, char **argv)
     off();
     int ch_a[] = { 6, 7 };
     check_after("free", img_a, &s0, ch_a, 2, false, esp0);
-    check_boot("free", img_a);
+    check_boot("free", img_a, NULL);
     unlink(img_a);
 
     /* 3b: in place of the NTFS partition */
     char *img_b = xasprintf("%s/nvme-b.img", tmp);
     cp = xasprintf("cp --sparse=always %s %s", nvme, img_b);
     run_sh(cp, NULL);
-    if (!boot_usb(usb, img_b)) die("Ditto did not boot from the stick");
-    d = run("echo nvme0n1p3 | ditto install --disk nvme0n1 --replace nvme0n1p3", &st);
-    vm_check("replace.runs", st == 0 && has(d, "끝났습니다"), d);
+    /* through UEFI when there is OVMF: the firmware entry, and the Windows Boot Manager removed */
+    char *vars_b = NULL;
+    if (ovmf_code && ovmf_vars) {
+        vars_b = xasprintf("%s/vars-b.fd", tmp);
+        copy_file(ovmf_vars, vars_b);
+        if (!boot_usb_uefi(usb, img_b, vars_b)) die("Ditto did not boot from the stick through OVMF");
+        char *e = run("ls /sys/firmware/efi/efivars | grep -c ^Boot", &st);
+        vm_check("replace.efivars", st == 0 && atoi(e) > 0, e);
+        run("cp /root/winboot.efivar /sys/firmware/efi/efivars/Boot0042-8be4df61-93ca-11d2-aa0d-00e098032b8c", &st);
+        e = run("ls /sys/firmware/efi/efivars | grep -c ^Boot0042", NULL);
+        vm_check("replace.fake-windows-entry", atoi(e) == 1, e);
+        d = run("printf 'nvme0n1p3\\n윈도우부트지움\\n' | ditto install --disk nvme0n1 --replace nvme0n1p3 --remove-windows-boot", &st);
+        vm_check("replace.runs", st == 0 && has(d, "끝났습니다"), d);
+        vm_check("replace.boot-entry-written", re_find("부팅 항목 Boot[0-9A-F]{4} \"Ditto\"를 넣고 부팅 순서 맨 앞에", d, NULL, 0), d);
+        vm_check("replace.windows-boot-removed", has(d, "\\EFI\\Microsoft 를 지웠습니다"), d);
+        vm_check("replace.windows-entry-removed", has(d, "펌웨어 항목 Boot0042 \"Windows Boot Manager\"를 지웠습니다"), d);
+        e = run("ls /sys/firmware/efi/efivars | grep -c ^Boot0042; true", NULL);
+        vm_check("replace.windows-entry-gone", atoi(e) == 0, e);
+    } else {
+        if (!boot_usb(usb, img_b)) die("Ditto did not boot from the stick");
+        d = run("echo nvme0n1p3 | ditto install --disk nvme0n1 --replace nvme0n1p3", &st);
+        vm_check("replace.runs", st == 0 && has(d, "끝났습니다"), d);
+        vm_check("replace.says-how-to-add-the-entry", has(d, "efibootmgr --create --disk /dev/nvme0n1 --part 1"), d);
+    }
     off();
     int ch_b[] = { 3, 6 };
+    tree_skip = vars_b ? "EFI/Microsoft" : NULL;
     check_after("replace", img_b, &s0, ch_b, 2, false, esp0);
-    check_boot("replace", img_b);
+    tree_skip = NULL;
+    if (vars_b) {
+        char *ms = xasprintf("%s/esp-replace/EFI/Microsoft", tmp);
+        struct stat mst;
+        vm_check("replace.esp-microsoft-gone", stat(ms, &mst) < 0, ms);
+        free(ms);
+    }
+    check_boot("replace", img_b, vars_b);
     unlink(img_b);
 
     /* 3c: the whole disk */
@@ -517,7 +610,7 @@ int main(int argc, char **argv)
     vm_check("whole.runs", st == 0 && has(d, "끝났습니다"), d);
     off();
     check_after("whole", img_c, &s0, NULL, 0, true, NULL);
-    check_boot("whole", img_c);
+    check_boot("whole", img_c, NULL);
     unlink(img_c);
 
     unlink(nvme);

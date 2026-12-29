@@ -470,6 +470,17 @@ static void prepare_run(void)
     mkdir("/sys", 0555);
     if (stat("/", &rs) == 0 && stat("/sys", &ss) == 0 && rs.st_dev == ss.st_dev)
         if (mount("sys", "/sys", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0) chmod("/sys", 0555);
+    /* UEFI's variables where Linux has them (efibootmgr, ditto install);
+     * without runtime services (a BIOS, -kernel) there is no
+     * /sys/firmware/efi, which is how programs tell */
+    mkdir("/sys/firmware", 0755);
+    mkdir("/sys/firmware/efi", 0755);
+    mkdir("/sys/firmware/efi/efivars", 0755);
+    if (mount("efivarfs", "/sys/firmware/efi/efivars", "efivarfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) {
+        rmdir("/sys/firmware/efi/efivars");
+        rmdir("/sys/firmware/efi");
+        rmdir("/sys/firmware");
+    }
     mkdir("/sys/fs", 0755);
     mkdir("/sys/fs/fuse", 0755);
     mkdir("/sys/fs/fuse/connections", 0755);

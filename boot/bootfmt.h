@@ -22,6 +22,16 @@
  * 0 alone: a disk loses power before or after that one write, never in the
  * middle of a switch.
  *
+ * A GPT disk Ditto was installed on (ditto install, user/sbin/install.h)
+ * has the same pieces inside Ditto's boot partition (GPT type
+ * D1770B00-7DA0-4C0F-9E5A-0B0071D0DA01): its first sector holds what
+ * sector 0 holds above, the two loader copies follow at partition sectors
+ * 1..64 and 65..128, the kernels from 1 MiB in.  Every LBA in them (the
+ * loader copy in use, the entries' kernel and initramfs) counts from the
+ * start of the disk.  BOOTX64.EFI, as \EFI\Ditto\dittox64.efi on the ESP,
+ * finds the partition by the GUID that \EFI\Ditto\DITTO.CFG's bootpart=
+ * names.  Only the UEFI loader boots such a disk.
+ *
  * Disks made before this layout have one loader at LBA 1 with a header
  * "DTOLDR01" for one kernel (the DITTO_V1_ offsets) and sector 0 without
  * "DTMB"; ditto update reads them and moves them over.

@@ -29,6 +29,7 @@
 #include <arch/io.h>
 #include <arch/apic.h>
 #include <kernel/acpi.h>
+#include <kernel/efi.h>
 #include <kernel/irq.h>
 #include <kernel/time.h>
 #include <kernel/timer.h>
@@ -61,6 +62,7 @@ static void mount_initial_filesystems(void)
     devfs_init();
     extern void fuse_register(void);
     fuse_register();                /* FUSE, /dev/fuse and fusectl */
+    efivarfs_register();            /* /sys/firmware/efi/efivars, with UEFI runtime services */
     futex_init();
     vfs_mkdir_at(vfs_root(), "/tmp", 01777);
     vfs_mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
@@ -167,6 +169,7 @@ void kmain(uint32_t magic, paddr_t mbi)
     pmm_dump();
 
     acpi_init();
+    efi_init();
     time_init();
     lapic_init();
     cpus[0].apic_id = lapic_id();
