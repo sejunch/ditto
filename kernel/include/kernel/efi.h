@@ -13,6 +13,10 @@
  * the page allocator works; nothing when there are none. */
 void efi_init(void);
 bool efi_runtime(void);
+/* An exception from the kernel: true if it came from the firmware inside a
+ * runtime services call, which is then abandoned (idt.c calls this first). */
+struct trap_frame;
+bool efi_fault(struct trap_frame *f);
 void efivarfs_register(void);
 
 #endif

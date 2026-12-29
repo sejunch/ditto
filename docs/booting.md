@@ -159,6 +159,7 @@ fbcon: 1024x768, 32비트 (UEFI GOP), 글자 128x48칸, 글꼴 161구간
 | `ditto.root=/dev/vda2` | 이 장치를 루트로 (없으면 Ditto 디스크의 2번 파티션을 찾음, [filesystems.md](filesystems.md)) |
 | `ditto.shell=경로` | 콘솔의 셸 (기본: 관리자의 로그인 셸, 보통 fish) |
 | `efi=noruntime` | UEFI 런타임 서비스(펌웨어 변수)를 쓰지 않음. `/sys/firmware/efi`가 생기지 않고 `ditto install`은 부팅 항목 넣는 법만 알려 줌 |
+| `efi=test-fault-set` | 시험용: 첫 SetVariable 호출을 펌웨어가 낸 페이지 폴트처럼 일부러 실패시킴(`make check-install`). 런타임 서비스가 꺼지고 `ditto install`은 부팅 항목 넣는 법을 보임 |
 
 이미지에 넣을 기본 명령줄은 `make disk DISK_CMDLINE="console=ttyS0"`,
 기다리는 시간은 `DISK_TIMEOUT=0`(기다리지 않음)으로 바꿉니다. 두 값은
@@ -318,6 +319,10 @@ sudo ditto install --disk nvme0n1 --whole              # (c) 디스크 전체
    쓸 수 없으면(BIOS나 `-kernel`로 켰거나 펌웨어가 런타임 서비스를 주지 않으면) 이유와 함께
    펌웨어 설정의 "Add Boot Option"이나 리눅스의 `efibootmgr --create --disk /dev/nvme0n1
    --part N --label Ditto --loader '\EFI\Ditto\dittox64.efi'`로 넣는 법을 보입니다.
+   변수를 읽거나 쓰다 펌웨어가 오류를 내도(EIO) 마찬가지이고, 그때는 그 뒤로 펌웨어 변수를
+   더 건드리지 않습니다. 읽지 못한 `BootOrder`를 "없음"으로 여겨 다른 항목을 지우는 일은
+   없습니다. 이 단계는 맨 끝이라, 그 전에 쓴 파티션 표와 파티션, ESP는 이미 다 쓰고 sync한
+   뒤입니다. 디스크는 항목 없이도 펌웨어의 "Boot from file"(`FIDittodittox64.efi`)로 켜집니다.
 6. (`--remove-windows-boot`, 따로 `윈도우부트지움`을 적은 뒤) `\EFI\Microsoft`와 설명이
    "Windows Boot Manager"인 펌웨어 항목을 지우고 `BootOrder`에서 뺍니다.
 
@@ -335,9 +340,33 @@ MBR이면 GPT(머리 CRC를 확인)에서 `bootpart=`의 파티션(없으면 Dit
 GetNextVariableName, SetVariable을 부릅니다. 리눅스처럼 `efivarfs`로
 `/sys/firmware/efi/efivars/이름-GUID`(속성 4바이트 + 값)에 보이고, init이 켤 때 붙입니다.
 그래서 리눅스의 `efibootmgr`도 Ditto에서 돕니다. 런타임 서비스가 없으면 붙지 않고(ENODEV),
-`/sys/firmware/efi`도 생기지 않습니다. 런타임 코드는 운영 체제가 보통 하는 SetVirtualAddressMap 없이
-제자리 주소로 불리므로, 그렇게 불리면 멈추는 펌웨어가 있을 수 있습니다. 그런 PC에서는 로더에서
-`E`를 눌러 명령줄에 `efi=noruntime`을 넣고, 부팅 항목은 펌웨어 설정에서 직접 넣습니다.
+`/sys/firmware/efi`도 생기지 않습니다.
+
+펌웨어의 영역은 메모리 지도의 종류와 속성대로 싣습니다: 장치 메모리(MMIO, MMIO 포트)는
+캐시 없이, 실행할 수 없게(NX), RAM은 지도가 허락하면 write-back으로. 런타임 코드와 데이터는
+쓰기와 실행을 둘 다 허락합니다. 데이터 영역에서 코드를 돌리는 펌웨어가 있어서, 리눅스도 메모리
+속성 표가 없으면 그렇게 합니다. 부를 때는 펌웨어만의 128 KiB 스택(UEFI가 요구하는 크기, 위아래에
+가드 페이지)으로 바꾸고, FPU는 비켜 둔 뒤 초기 상태(FNINIT, MXCSR 0x1F80)로 넘깁니다.
+펌웨어가 인터럽트를 켜고 돌아오면 다시 끄고 로그에 한 번 적습니다.
+
+**펌웨어가 호출 중에 죽으면.** 런타임 코드는 운영 체제가 보통 하는 SetVirtualAddressMap 없이
+제자리 주소로 불리므로, 그렇게 불리면 엉뚱한 곳을 건드리는 펌웨어가 있을 수 있습니다. 호출 중의
+CPU 예외(페이지 폴트, #GP, #UD, 펌웨어 스택을 넘친 이중 폴트)는 커널을 멈추지 않습니다.
+리눅스의 `efi_crash_gracefully_on_page_fault`처럼, 예외 처리기(`idt.c`가 맨 먼저 `efi_fault`에
+물음)가 그 CPU가 펌웨어 페이지 표 위에서 호출 중인 것을 알아보고, 커널의 CR3와 스택과
+레지스터(`efi_call.S`가 호출 전에 적어 둔 것)로 돌아가 그 호출을 EFI_ABORTED로 끝냅니다.
+그리고 이번 부팅 동안 런타임 서비스를 끄고(리눅스의 `EFI_RUNTIME_SERVICES`를 지우는 것과 같음),
+로그에 한국어와 영어로 한 줄씩 적습니다:
+
+```
+efi: 펌웨어가 런타임 서비스 호출 중에 CPU 예외(page fault)를 냈습니다. 이번 부팅에서는 UEFI 변수를 쓰지 않습니다 (부팅 항목은 펌웨어 설정에서 넣으세요)
+efi: the firmware faulted in a runtime service call (page fault, vector 14, error 0, rip 0x..., at 0x...): runtime services are disabled for the rest of this boot
+```
+
+그 뒤로는 펌웨어를 다시 부르지 않습니다(상태를 알 수 없으므로). 붙어 있던 efivarfs는 읽기,
+쓰기, 찾기, 목록 모두 EIO를 돌려주고, 새로 붙이지도 않습니다(ENODEV). `ditto install`은 그
+단계에서 부팅 항목 넣는 법을 보이고 끝납니다. 이런 PC에서 다음부터는 로더에서 `E`를 눌러
+명령줄에 `efi=noruntime`을 넣으면 처음부터 펌웨어를 부르지 않습니다.
 
 **아직 없는 것.** 4K 섹터 디스크, 보안 부팅, 창으로 고르는 설치 앱, 전 UEFI 로더
 (`dittox64.old.efi`)의 펌웨어 부팅 항목(지금은 펌웨어의 "Boot from file"로 켬).
@@ -355,7 +384,7 @@ make check-update      # 옛 디스크를 run.sh update로 옮기고, 두 로더
 make check-install     # ditto install: 윈도우와 리눅스가 든 NVMe 디스크(QEMU)에 세 방법으로
                        # 설치, 거절하는 경우, 호스트에서 GPT·파티션·ESP 확인, OVMF로
                        # 펌웨어 항목과 ESP 경로로 켜기, 설치한 디스크에서 ditto update와 전원 끊기,
-                       # 2번으로 되돌아가기 (93가지)
+                       # 2번으로 되돌아가기, 펌웨어가 호출 중에 죽는 설치 (114가지)
 ```
 
 `check-install`의 NVMe 디스크는 시험 프로그램(`tools/installtest.c`)이 만듭니다: EFI
@@ -367,7 +396,13 @@ NTFS, ext4, 스왑, 빈 공간. 드라이 런과 거절(ESP, ext4, 스왑, USB, 
 심볼릭 링크)이 옮겨졌는지 봅니다. (b)는 USB를 OVMF로 켜서 하므로 `ditto install`이 쓴
 펌웨어 항목으로 켜지는지, 심어 둔 "Windows Boot Manager" 항목과 `\EFI\Microsoft`가
 지워지는지도 봅니다. (a)와 (c)는 `-kernel`로 켜서(펌웨어 변수 없음) UEFI 셸에서 ESP 경로로
-켭니다.
+켭니다. (d)는 USB를 OVMF로 켜며 UEFI 로더의 편집기에서 명령줄에 `efi=test-fault-set`을 덧붙이고 빈 공간에 설치합니다:
+`BootOrder`와 항목은 읽히고 첫 SetVariable에서 펌웨어가 페이지 폴트를 낸 것처럼 됩니다. 커널은
+살아 있고, 로그에 두 줄이 있고, efivarfs가 EIO를 주고 다시 붙지 않으며, 설치는 "끝났습니다"와
+부팅 항목 넣는 법으로 끝나고, 디스크는 (a)처럼 확인한 뒤 ESP 경로로 켜집니다.
+커널 쪽은 `make check`의 `efi_runtime_fault_recovers`가 가짜 펌웨어 함수로 봅니다: 다섯 인자와
+펌웨어 스택·페이지 표, 그 위의 efivarfs, 그리고 페이지 폴트, #GP, #UD, 스택 넘침(이중 폴트)
+뒤에 커널이 살아 있고 런타임 서비스가 꺼지고 EIO가 나오는지.
 
 끝으로 (b)로 설치한 디스크에서 `ditto update`를 합니다. 업데이트 파일(버전이 6.6.0-dv3x0인
 커널, 뒤에 바이트를 붙여 설치한 것과 다르게 만든 UEFI 로더)을 virtio 디스크로 달고 펌웨어

@@ -952,14 +952,26 @@ static void write_esp(const struct plan *p, const struct payload *pl)
 /* ---- the firmware's boot entries (efivarfs, as on Linux: a file per
  * variable, four bytes of attributes and then the value) ---- */
 
+/* A variable's value (*len bytes, malloc'd) and attributes.  NULL with
+ * errno ENOENT when there is no such variable; NULL with another errno is
+ * an error, never to be taken for "not there" (EIO once the firmware
+ * faulted in a call and the kernel turned runtime services off). */
 static uint8_t *efivar_get(const char *name, size_t *len, uint32_t *attrs)
 {
     char p[256];
     snprintf(p, sizeof p, "%s/%s-%s", EFIVARS, name, EFI_GLOBAL);
-    size_t n;
-    uint8_t *b = read_path(p, &n);
-    if (!b || n < 4) {
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    size_t cap = (64 << 10) + 8, n = 0;
+    uint8_t *b = xmalloc(cap);
+    ssize_t r = 0;
+    while (n < cap && ((r = read(fd, b + n, cap - n)) > 0 || (r < 0 && errno == EINTR)))
+        if (r > 0) n += (size_t)r;
+    int e = errno;
+    close(fd);
+    if (r < 0 || n < 4) {
         free(b);
+        errno = r < 0 ? e : EIO;
         return NULL;
     }
     if (attrs) *attrs = get32(b);
@@ -1040,16 +1052,35 @@ static void print_manual_entry(const struct plan *p)
         pname(p->d->dev, p->esp_no), p->d->dev, p->esp_no);
 }
 
+/* A firmware variable could not be read or written: say why when the
+ * kernel knows (EIO: the firmware faulted, or failed, in a runtime call;
+ * the kernel log says which), then how to add the entry by hand.  Every
+ * disk write is done and synced before this step, so the disk boots
+ * either way. */
+static bool efivars_broken;          /* the firmware failed a call: leave its variables alone */
+
+static void efivar_failed(const struct plan *p, const char *what)
+{
+    int e = errno;
+    if (e == EIO) efivars_broken = true;
+    say("  %s: %s\n", what, ko_strerror(e));
+    if (e == EIO)
+        say("  펌웨어가 UEFI 변수를 다루다 오류를 냈습니다. 펌웨어 변수는 더 건드리지 않습니다 (커널 로그: dmesg | grep efi).\n"
+            "  설치한 것은 모두 디스크에 써 두었으니, 부팅 항목만 넣으면 됩니다.\n");
+    print_manual_entry(p);
+}
+
 /* Which Boot#### variables there are, from the efivarfs folder: one
  * listing, not a firmware call for each of 65536 numbers. */
 static uint8_t boot_have[0x10000];
 
-static void boot_numbers(void)
+static bool boot_numbers(void)
 {
     memset(boot_have, 0, sizeof boot_have);
     DIR *d = opendir(EFIVARS);
-    if (!d) return;
+    if (!d) return false;
     struct dirent *de;
+    errno = 0;
     while ((de = readdir(d))) {
         const char *n = de->d_name;
         if (strncmp(n, "Boot", 4) || strlen(n) != 8 + 37 || strcmp(n + 8, "-" EFI_GLOBAL)) continue;
@@ -1057,8 +1088,12 @@ static void boot_numbers(void)
         char hexs[5] = { n[4], n[5], n[6], n[7], 0 };
         unsigned long v = strtoul(hexs, &end, 16);
         if (!*end) boot_have[v] = 1;
+        errno = 0;
     }
+    int e = errno;
     closedir(d);
+    errno = e;
+    return !e;
 }
 
 /* Boot#### for Ditto, first in BootOrder.  An entry of ours already there
@@ -1078,14 +1113,27 @@ static bool add_boot_entry(const struct plan *p)
     size_t olen = make_load_option(opt, esp, "Ditto", "\\EFI\\Ditto\\dittox64.efi");
     size_t order_len = 0;
     uint8_t *order = efivar_get("BootOrder", &order_len, NULL);
+    if (!order && errno != ENOENT) {
+        efivar_failed(p, "BootOrder를 읽지 못했습니다");
+        return false;
+    }
     int slot = -1;
-    boot_numbers();
+    if (!boot_numbers()) {
+        efivar_failed(p, "펌웨어 변수 목록을 읽지 못했습니다");
+        free(order);
+        return false;
+    }
     for (int n = 0; n < 0x10000 && slot < 0; n++) {
         if (!boot_have[n]) continue;
         char name[16];
         snprintf(name, sizeof name, "Boot%04X", n);
         size_t len;
         uint8_t *v = efivar_get(name, &len, NULL);
+        if (!v && errno != ENOENT) {
+            efivar_failed(p, name);
+            free(order);
+            return false;
+        }
         if (!v) continue;
         char desc[80];
         load_option_desc(v, len, desc, sizeof desc);
@@ -1097,8 +1145,9 @@ static bool add_boot_entry(const struct plan *p)
     char name[16];
     snprintf(name, sizeof name, "Boot%04X", slot);
     if (!efivar_set(name, opt, olen)) {
-        say("  %s를 쓰지 못했습니다: %s\n", name, ko_strerror(errno));
-        print_manual_entry(p);
+        char what[48];
+        snprintf(what, sizeof what, "%s를 쓰지 못했습니다", name);
+        efivar_failed(p, what);
         free(order);
         return false;
     }
@@ -1112,8 +1161,7 @@ static bool add_boot_entry(const struct plan *p)
     free(no);
     free(order);
     if (!ok) {
-        say("  BootOrder를 쓰지 못했습니다: %s\n", ko_strerror(errno));
-        print_manual_entry(p);
+        efivar_failed(p, "BootOrder를 쓰지 못했습니다");
         return false;
     }
     say("  펌웨어에 부팅 항목 %s \"Ditto\"를 넣고 부팅 순서 맨 앞에 두었습니다\n", name);
@@ -1143,13 +1191,17 @@ static void remove_windows_boot(const struct plan *p)
     sync();
     umount(INST_ESP_DIR);
     struct stat vs;
-    if (stat(EFIVARS, &vs) < 0) {
+    if (stat(EFIVARS, &vs) < 0 || efivars_broken) {
         say("  펌웨어 변수를 쓸 수 없어 \"Windows Boot Manager\" 항목은 펌웨어 설정에서 지워 주세요\n");
         return;
     }
     size_t order_len = 0;
     uint8_t *order = efivar_get("BootOrder", &order_len, NULL);
-    boot_numbers();
+    if ((!order && errno != ENOENT) || !boot_numbers()) {
+        say("  펌웨어 변수를 읽지 못했습니다 (%s). \"Windows Boot Manager\" 항목은 펌웨어 설정에서 지워 주세요\n", ko_strerror(errno));
+        free(order);
+        return;
+    }
     for (int n = 0; n < 0x10000; n++) {
         if (!boot_have[n]) continue;
         char name[16];

@@ -2,7 +2,8 @@
  * idt.c: the interrupt descriptor table and trap dispatch.
  *
  * Exceptions (vectors 0..31) from the kernel are fatal and end in a panic
- * with a register dump and backtrace; from user mode they are handed to
+ * with a register dump and backtrace (but for one inside a UEFI runtime
+ * services call, which efi.c recovers from); from user mode they are handed to
  * the process layer (which turns them into signals).  Vectors 32..255 go
  * to whatever handler a driver registered.
  *
@@ -100,6 +101,7 @@ __attribute__((weak)) void user_exception(struct trap_frame *f) { (void)f; }
 __attribute__((weak)) void trap_exit_to_user(struct trap_frame *f) { (void)f; }
 __attribute__((weak)) void irq_exit(struct trap_frame *f) { (void)f; }
 __attribute__((weak)) const char *ksym_lookup(uint64_t addr, uint64_t *off) { (void)addr; (void)off; return NULL; }
+__attribute__((weak)) bool efi_fault(struct trap_frame *f) { (void)f; return false; }
 
 static void describe_page_fault(uint64_t err, uint64_t addr)
 {
@@ -150,6 +152,10 @@ void trap_dispatch(struct trap_frame *f)
         trap_early_t e = __atomic_load_n(&early[v], __ATOMIC_ACQUIRE);
         if (e && e(f)) return;
     }
+    /* An exception inside a UEFI runtime services call is the firmware's: the
+     * call is abandoned, not the kernel (efi.c).  Asked before anything
+     * else, since the firmware's page table is still loaded. */
+    if (v < 32 && v != VEC_MC && !trap_from_user(f) && efi_fault(f)) return;
     bool took = bkl_enter();
 
     if (v < 32) {

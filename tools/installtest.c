@@ -42,6 +42,12 @@
  *      --remove-windows-boot and a planted "Windows Boot Manager" entry:
  *      the Boot#### entry ditto install writes (efivarfs) is what the
  *      firmware starts next, \EFI\Microsoft and the Windows entry are gone.
+ *      (d) into the free space again, from the stick booted through OVMF
+ *      with efi=test-fault-set typed in the UEFI loader's editor: the
+ *      first SetVariable faults as a broken firmware would.  The kernel
+ *      lives on with runtime services off (its log says so), efivarfs
+ *      answers EIO and does not mount again, ditto install finishes with
+ *      the manual steps, and the disk boots through the ESP path.
  *
  *   4. on the disk installed in (b), ditto update from the installed system
  *      with a newer kernel (uname -r 6.6.0-dv3x0, made as tools/updatetest.c
@@ -348,16 +354,28 @@ static void spawn_uefi(const char *vars, const char *const *devs)
 }
 
 /* The stick through OVMF (it boots first), the NVMe disk beside it: Ditto
-   with UEFI's runtime services, so ditto install can add the boot entry. */
-static bool boot_usb_uefi(const char *usb, const char *nvme, const char *vars)
+   with UEFI's runtime services, so ditto install can add the boot entry.
+   With extra, that is typed at the end of the command line in the UEFI
+   loader's editor. */
+static bool boot_usb_uefi(const char *usb, const char *nvme, const char *vars, const char *extra)
 {
     char *u = xasprintf("file=%s,if=none,id=stick,format=raw", usb);
     char *n = xasprintf("file=%s,if=none,id=nv,format=raw", nvme);
     const char *devs[] = { "-drive", u, "-drive", n, "-device", "qemu-xhci,id=xhci", "-device",
                            "usb-storage,bus=xhci.0,drive=stick,bootindex=0", "-device", "nvme,drive=nv,serial=DITTO0001", NULL };
     spawn_uefi(vars, devs);
-    char *out = ditto_wait(&vm, "# ", 240);
     free(u), free(n);
+    if (extra) {
+        if (!vm_wait_str(&vm, "Press E to edit the command line", 120)) return false;
+        vm_puts(&vm, "e");
+        if (!vm_wait_str(&vm, "Command line (Enter boots", 10)) return false;
+        for (const char *c = extra; *c; c++) {
+            vm_write(&vm, c, 1);
+            sleep_s(0.03);
+        }
+        vm_write(&vm, "\r", 1);
+    }
+    char *out = ditto_wait(&vm, "# ", 240);
     if (!out) return false;
     free(out);
     return true;
@@ -784,7 +802,7 @@ int main(int argc, char **argv)
     if (ovmf_code && ovmf_vars) {
         vars_b = xasprintf("%s/vars-b.fd", tmp);
         copy_file(ovmf_vars, vars_b);
-        if (!boot_usb_uefi(usb, img_b, vars_b)) die("Ditto did not boot from the stick through OVMF");
+        if (!boot_usb_uefi(usb, img_b, vars_b, NULL)) die("Ditto did not boot from the stick through OVMF");
         char *e = run("ls /sys/firmware/efi/efivars | grep -c ^Boot", &st);
         vm_check("replace.efivars", st == 0 && atoi(e) > 0, e);
         run("cp /root/winboot.efivar /sys/firmware/efi/efivars/Boot0042-8be4df61-93ca-11d2-aa0d-00e098032b8c", &st);
@@ -830,6 +848,43 @@ int main(int argc, char **argv)
     check_after("whole", img_c, &s0, NULL, 0, true, NULL);
     check_boot("whole", img_c, NULL);
     unlink(img_c);
+
+    /* 3d: a firmware that faults in a runtime call (efi=test-fault-set: the
+       first SetVariable, after BootOrder and the entries were read) during
+       an install into the free space: the kernel lives on with runtime
+       services off, efivarfs answers EIO, the installer ends saying how to
+       add the entry by hand, and the disk, written and synced before that
+       step, boots through the ESP path */
+    if (ovmf_code && ovmf_vars) {
+        char *img_d = xasprintf("%s/nvme-d.img", tmp);
+        cp = xasprintf("cp --sparse=always %s %s", nvme, img_d);
+        run_sh(cp, NULL);
+        char *vars_d = xasprintf("%s/vars-d.fd", tmp);
+        copy_file(ovmf_vars, vars_d);
+        if (!boot_usb_uefi(usb, img_d, vars_d, " efi=test-fault-set")) die("Ditto did not boot from the stick through OVMF");
+        char *e = run("ls /sys/firmware/efi/efivars | grep -c ^Boot", &st);
+        vm_check("fault.efivars-before", st == 0 && atoi(e) > 0, e);
+        d = run("echo nvme0n1 | ditto install --disk nvme0n1 --free", &st);
+        vm_check("fault.install-finishes", st == 0 && has(d, "끝났습니다"), d);
+        vm_check("fault.says-firmware-failed", has(d, "Boot") && has(d, "를 쓰지 못했습니다") && has(d, "펌웨어가 UEFI 변수를 다루다 오류를 냈습니다"), d);
+        vm_check("fault.says-how-to-add-the-entry", has(d, "efibootmgr --create --disk /dev/nvme0n1 --part 1"), d);
+        vm_check("fault.no-entry-claimed", !has(d, "넣고 부팅 순서 맨 앞에 두었습니다"), d);
+        e = run("dmesg | grep 'efi: '", &st);
+        vm_check("fault.kernel-log", has(e, "runtime services are disabled for the rest of this boot") &&
+                 has(e, "page fault") && has(e, "펌웨어가 런타임 서비스 호출 중에"), e);
+        e = run("cat /sys/firmware/efi/efivars/BootOrder-8be4df61-93ca-11d2-aa0d-00e098032b8c > /dev/null || echo cat-failed", &st);
+        vm_check("fault.efivarfs-eio", has(e, "cat-failed") && (has(e, "I/O") || has(e, "Input/output") || has(e, "입출력")), e);
+        e = run("mount -t efivarfs none /mnt 2>&1 || echo mount-failed", &st);
+        vm_check("fault.efivarfs-no-new-mount", has(e, "mount-failed") && has(e, "그런 장치가 없습니다"), e);
+        e = run("echo alive; uname -s", &st);
+        vm_check("fault.kernel-alive", st == 0 && has(e, "alive"), e);
+        off();
+        check_after("fault", img_d, &s0, ch_a, 2, false, esp0);
+        check_boot("fault", img_d, NULL);
+        unlink(img_d);
+    } else {
+        printf("    skip fault (no OVMF)\n");
+    }
 
     unlink(nvme);
     unlink(usb);
