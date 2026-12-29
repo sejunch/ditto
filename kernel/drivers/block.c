@@ -13,6 +13,7 @@
 #include <kernel/errno.h>
 #include <kernel/printk.h>
 #include <kernel/slab.h>
+#include <kernel/userns.h>
 #include <kernel/vfs.h>
 #include <kernel/wait.h>
 #include <lib/format.h>
@@ -23,6 +24,10 @@
 static struct deck devices = DECK_INIT(devices);
 static struct mutex reg_lock = MUTEX_INIT(reg_lock);
 static int ndisks;
+
+/* the buffer cache's, when it is linked in (weak defaults below) */
+int bcache_sync_dev(struct blkdev *bd);
+void bcache_forget_dev(struct blkdev *bd);
 
 struct blkdev *blk_by_dev(uint64_t dev)
 {
@@ -67,10 +72,34 @@ int blk_flush(struct blkdev *bd)
 
 /* ---- partition tables ---- */
 
-static void add_partition(struct blkdev *disk, int no, uint64_t start, uint64_t len)
+struct pslot { uint64_t start, len; };     /* [no - 1]; len 0: no partition */
+#define MAX_PARTS 15                        /* minor = disk * 16 + number */
+
+/* Make partition `no` cover [start, start + len), or drop it (len 0).  A
+ * partition's blkdev is kept for good once made (open files point at it);
+ * a rescan only changes its place. */
+static void set_partition(struct blkdev *disk, int no, uint64_t start, uint64_t len, struct blkdev *have)
 {
-    if (no > 15 || len == 0 || start >= disk->nsectors) return;
+    if (len && start >= disk->nsectors) len = 0;
     if (len > disk->nsectors - start) len = disk->nsectors - start;
+    if (have) {
+        if (!len) {
+            if (!have->gone) printk("block: %s: gone from the partition table\n", have->name);
+            have->gone = true;
+            have->nsectors = 0;
+            bcache_forget_dev(have);
+            return;
+        }
+        if (!have->gone && have->start == start && have->nsectors == len) return;
+        bcache_forget_dev(have);
+        have->start = start;
+        have->nsectors = len;
+        have->gone = false;
+        printk("block: %s: sectors %lu-%lu (%lu MiB)\n", have->name, (unsigned long)start,
+               (unsigned long)(start + len - 1), (unsigned long)(len / 2048));
+        return;
+    }
+    if (!len) return;
     struct blkdev *p = kzalloc(sizeof *p);
     if (!p) return;
     /* nvme0n1 -> nvme0n1p1, as Linux names them: a digit then a digit reads badly */
@@ -84,7 +113,9 @@ static void add_partition(struct blkdev *disk, int no, uint64_t start, uint64_t 
     p->partno = no;
     p->readonly = disk->readonly;
     deck_node_init(&p->node);
+    mutex_lock(&reg_lock);
     deck_push_back(&devices, &p->node);
+    mutex_unlock(&reg_lock);
     devfs_add(p->name, S_IFBLK | 0660, p->dev);
     devfs_set_owner(p->name, 0660, GID_DISK);
     printk("block: %s: sectors %lu-%lu (%lu MiB)\n", p->name, (unsigned long)start,
@@ -94,7 +125,7 @@ static void add_partition(struct blkdev *disk, int no, uint64_t start, uint64_t 
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t le64(const uint8_t *p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
 
-static void scan_gpt(struct blkdev *disk, uint8_t *buf)
+static void scan_gpt(struct blkdev *disk, uint8_t *buf, struct pslot *t)
 {
     /* header at LBA 1 */
     if (blk_rw(disk, 1, 1, buf, false) || memcmp(buf, "EFI PART", 8) != 0) return;
@@ -110,13 +141,20 @@ static void scan_gpt(struct blkdev *disk, uint8_t *buf)
             static const uint8_t zero[16];
             if (memcmp(e, zero, 16) == 0) continue;     /* unused entry */
             uint64_t first = le64(e + 32), last = le64(e + 40);
-            if (last >= first) add_partition(disk, no, first, last - first + 1);
+            if (last < first) continue;
+            if (no > MAX_PARTS) {
+                printk("block: %s: GPT entry %d is past the %d partitions Ditto names; not used\n", disk->name, no,
+                       MAX_PARTS);
+                continue;
+            }
+            t[no - 1] = (struct pslot){ first, last - first + 1 };
         }
     }
 }
 
-static void scan_partitions(struct blkdev *disk)
+static void read_table(struct blkdev *disk, struct pslot *t)
 {
+    memset(t, 0, sizeof(struct pslot) * MAX_PARTS);
     uint8_t *buf = kmalloc(SECTOR_SIZE);
     if (!buf) return;
     if (blk_rw(disk, 0, 1, buf, false) == 0 && buf[510] == 0x55 && buf[511] == 0xAA) {
@@ -124,7 +162,7 @@ static void scan_partitions(struct blkdev *disk)
         for (int i = 0; i < 4; i++)
             if (buf[446 + 16 * i + 4] == 0xEE) gpt = true;
         if (gpt) {
-            scan_gpt(disk, buf);
+            scan_gpt(disk, buf, t);
         } else {
             /* a file system can start at sector 0 and end in 55 AA by chance:
              * accept only entries that lie inside the disk */
@@ -137,11 +175,36 @@ static void scan_partitions(struct blkdev *disk)
                 if (!type || type == 0x05 || type == 0x0F || type == 0x85) continue;
                 if (e[0] != 0 && e[0] != 0x80) continue;
                 if (start == 0 || start + len > disk->nsectors) continue;
-                add_partition(disk, i + 1, start, len);
+                t[i] = (struct pslot){ start, len };
             }
         }
     }
     kfree(buf);
+}
+
+static void scan_partitions(struct blkdev *disk)
+{
+    struct pslot t[MAX_PARTS];
+    read_table(disk, t);
+    for (int no = 1; no <= MAX_PARTS; no++) set_partition(disk, no, t[no - 1].start, t[no - 1].len, NULL);
+}
+
+/* BLKRRPART: partitions that keep their place are left alone (a mounted
+ * one among them); the caller makes sure nothing it moves or drops is in
+ * use, as `ditto install` does before it writes a table. */
+int blk_rescan(struct blkdev *disk)
+{
+    if (disk->disk != disk) return -EINVAL;
+    static struct mutex scan_lock = MUTEX_INIT(scan_lock);
+    mutex_lock(&scan_lock);
+    bcache_sync_dev(disk);
+    struct pslot t[MAX_PARTS];
+    read_table(disk, t);
+    for (int no = 1; no <= MAX_PARTS; no++)
+        set_partition(disk, no, t[no - 1].start, t[no - 1].len, blk_by_dev(disk->dev + (uint64_t)no));
+    mutex_unlock(&scan_lock);
+    printk("block: %s: partition table read again\n", disk->name);
+    return 0;
 }
 
 void blk_sd_name(char *out, size_t size)
@@ -175,12 +238,26 @@ int blk_register_disk(struct blkdev *disk)
     return 0;
 }
 
+/* /proc/ditto/disks: one line a disk, for ditto install:
+ *   name sectors block-size transport model */
+void blk_describe_disks(struct sbuf *s)
+{
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &devices) {
+        struct blkdev *b = deck_entry(pos, struct blkdev, node);
+        if (b->disk != b) continue;
+        sb_printf(s, "%s %lu %u %s %s%s\n", b->name, (unsigned long)b->nsectors, b->block_size ? b->block_size : SECTOR_SIZE,
+                  b->transport ? b->transport : "-", b->model[0] ? b->model : "-", b->readonly ? " (ro)" : "");
+    }
+}
+
 void blk_describe_partitions(struct sbuf *s)
 {
     sb_printf(s, "major minor  #blocks  name\n\n");
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &devices) {
         struct blkdev *b = deck_entry(pos, struct blkdev, node);
+        if (b->gone) continue;
         sb_printf(s, "%5u %5u %10lu %s\n", MAJOR(b->dev), MINOR(b->dev), (unsigned long)(b->nsectors / 2), b->name);
     }
 }
@@ -197,7 +274,7 @@ static struct blkdev *file_bdev(struct file *f) { return f->priv; }
 static int bd_open(struct inode *ino, struct file *f)
 {
     struct blkdev *bd = blk_by_dev(ino->rdev);
-    if (!bd) return -ENXIO;
+    if (!bd || bd->gone) return -ENXIO;
     if ((f->flags & O_ACCMODE) != O_RDONLY && bd->readonly) return -EROFS;
     f->priv = bd;
     return 0;
@@ -286,6 +363,10 @@ static int64_t bd_ioctl(struct file *f, uint32_t cmd, uint64_t arg)
     case BLKBSZGET: v = 4096; break;
     case BLKROGET: { int ro = bd->readonly; return vfs_copy_out((void *)arg, &ro, sizeof ro, true) ? -EFAULT : 0; }
     case BLKFLSBUF: bcache_sync_dev(bd); return blk_flush(bd);
+    case BLKRRPART:
+        if (bd->disk != bd) return -EINVAL;
+        if (!capable_cap(CAP_SYS_ADMIN)) return -EACCES;
+        return blk_rescan(bd);
     default: return -ENOTTY;
     }
     return vfs_copy_out((void *)arg, &v, sizeof v, true) ? -EFAULT : 0;

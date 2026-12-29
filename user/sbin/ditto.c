@@ -802,6 +802,8 @@ static int update(struct disk *d, const struct source *s)
     return 0;
 }
 
+#include "install.h"
+
 static void usage(void)
 {
     fprintf(stderr, "%s", TR("쓰는 법: ditto update [--disk 장치] [파일|폴더]\n"
@@ -816,9 +818,10 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc >= 2 && !strcmp(argv[1], "install")) return install_main(argc, argv);
     if (argc < 2 || strcmp(argv[1], "update")) {
         if (argc >= 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) usage();
-        fprintf(stderr, "%s", TR("ditto: 명령: update (ditto update --help)\n", "ditto: commands: update (ditto update --help)\n"));
+        fprintf(stderr, "%s", TR("ditto: 명령: update, install (ditto update --help)\n", "ditto: commands: update, install (ditto update --help)\n"));
         return 2;
     }
     const char *dev = NULL, *src = NULL;

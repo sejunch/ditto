@@ -384,10 +384,44 @@ static void *read_file(const char16 *name, uint64_t *size)
 static char cmdline[CMDLINE_MAX];
 static int timeout = 3;
 
+static bool hexval(char c, uint8_t *v)
+{
+    if (c >= '0' && c <= '9') *v = (uint8_t)(c - '0');
+    else if (c >= 'a' && c <= 'f') *v = (uint8_t)(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') *v = (uint8_t)(c - 'A' + 10);
+    else return false;
+    return true;
+}
+
+/* A GUID's text (8-4-4-4-12) as its 16 bytes on the disk: the first three
+ * groups are little-endian. */
+static bool parse_guid(const char *s, uint8_t out[16])
+{
+    static const uint8_t order[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    int n = 0;
+    for (int i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return false;
+            continue;
+        }
+        uint8_t h, l;
+        if (!hexval(s[i], &h) || !hexval(s[i + 1], &l)) return false;
+        out[order[n++]] = (uint8_t)(h << 4 | l);
+        i++;
+    }
+    return n == 16;
+}
+
+static uint8_t bootpart[16];        /* DITTO.CFG's bootpart=: the GPT partition with the menu */
+static bool have_bootpart;
+
+/* \EFI\Ditto\DITTO.CFG on a disk Ditto was installed on (ditto install),
+ * \DITTO\DITTO.CFG on Ditto's own disk image. */
 static void read_config(void)
 {
     uint64_t n;
-    char *cfg = read_file(u"\\DITTO\\DITTO.CFG", &n);
+    char *cfg = read_file(u"\\EFI\\Ditto\\DITTO.CFG", &n);
+    if (!cfg) cfg = read_file(u"\\DITTO\\DITTO.CFG", &n);
     if (!cfg) return;
     cfg[n] = 0;
     for (char *line = cfg; *line;) {
@@ -403,6 +437,8 @@ static void read_config(void)
         } else if (starts(line, "timeout=")) {
             timeout = 0;
             for (char *p = line + 8; *p >= '0' && *p <= '9'; p++) timeout = timeout * 10 + (*p - '0');
+        } else if (starts(line, "bootpart=")) {
+            have_bootpart = parse_guid(line + 9, bootpart);
         }
         line = save ? end + 1 : end;
     }
@@ -507,14 +543,55 @@ static bool disk_read(uint64_t lba, uint64_t bytes, void *buf)
     return true;
 }
 
+/* On a GPT disk (Ditto installed beside other systems by ditto install)
+ * the same sector 0, loader copies and kernels sit at the start of Ditto's
+ * boot partition: the one DITTO.CFG names, else the first of Ditto's boot
+ * type.  That partition's first sector goes into b, its LBA into *base. */
+static bool find_gpt_menu(uint8_t *b, uint64_t *base)
+{
+    /* D1770B00-7DA0-4C0F-9E5A-0B0071D0DA01 (user/sbin/gpt.h) */
+    static const uint8_t ditto_boot[16] = { 0x00, 0x0B, 0x77, 0xD1, 0xA0, 0x7D, 0x0F, 0x4C,
+                                            0x9E, 0x5A, 0x0B, 0x00, 0x71, 0xD0, 0xDA, 0x01 };
+    bool protective = false;
+    for (int i = 0; i < 4; i++)
+        if (b[DITTO_PART_TABLE + 16 * i + 4] == 0xEE) protective = true;
+    if (!protective || !disk_read(1, DITTO_SECTOR, b) || !starts((const char *)b, "EFI PART")) return false;
+    uint32_t hsize = rd32(b + 12), want = rd32(b + 16);
+    if (hsize < 92 || hsize > DITTO_SECTOR) return false;
+    b[16] = b[17] = b[18] = b[19] = 0;
+    if (crc32(b, hsize) != want) return false;
+    uint64_t table = rd64(b + 72);
+    uint32_t count = rd32(b + 80), esize = rd32(b + 84);
+    if (esize < 128 || esize > DITTO_SECTOR || DITTO_SECTOR % esize || count > 1024) return false;
+    uint32_t per = DITTO_SECTOR / esize;
+    for (uint32_t i = 0; i < count; i += per) {
+        if (!disk_read(table + i / per, DITTO_SECTOR, b)) return false;
+        for (uint32_t k = 0; k < per && i + k < count; k++) {
+            const uint8_t *e = b + k * esize;
+            bool type = true, uuid = true;
+            for (int j = 0; j < 16; j++) {
+                type = type && e[j] == ditto_boot[j];
+                uuid = uuid && e[16 + j] == bootpart[j];
+            }
+            if (have_bootpart ? !uuid : !type) continue;
+            *base = rd64(e + 32);
+            return disk_read(*base, DITTO_SECTOR, b);
+        }
+    }
+    return false;
+}
+
 static bool read_menu(efi_handle part)
 {
     if (!(disk = parent_disk(part))) return false;
     uint8_t *b = low_pages(DITTO_LOADER_SECTORS * DITTO_SECTOR);
     if (!b || !disk_read(0, DITTO_SECTOR, b)) return false;
+    uint64_t base = 0;
+    if (b[510] != 0x55 || b[511] != 0xAA) return false;
+    if (!starts((const char *)b + DITTO_MBR_MAGIC, "DTMB") && !find_gpt_menu(b, &base)) return false;
     if (b[510] != 0x55 || b[511] != 0xAA || !starts((const char *)b + DITTO_MBR_MAGIC, "DTMB")) return false;
     uint64_t lba = rd64(b + DITTO_MBR_LOADER_LBA);
-    if (lba != DITTO_LOADER_A && lba != DITTO_LOADER_B) return false;
+    if (lba != base + DITTO_LOADER_A && lba != base + DITTO_LOADER_B) return false;
     if (!disk_read(lba, DITTO_LOADER_SECTORS * DITTO_SECTOR, b)) return false;
     if (!starts((const char *)b + DITTO_HDR_MAGIC, "DTOLDR02")) return false;
     uint32_t n = rd32(b + DITTO_HDR_COUNT), def = rd32(b + DITTO_HDR_DEFAULT);

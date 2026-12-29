@@ -1,0 +1,528 @@
+/*
+ * installtest: `ditto install` on an emulated NVMe disk that looks like a
+ * laptop's with Windows and Linux on it (make check-install).
+ *
+ *   installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK
+ *
+ * The NVMe disk (12 GiB, sparse) is built here: a GPT with
+ *
+ *   p1  EFI system partition, FAT32, 100 MiB: \EFI\BOOT\BOOTX64.EFI (a
+ *       stand-in for Windows' copy) and, put there by Ditto's own FAT
+ *       driver in a first boot since they need long names,
+ *       \EFI\Microsoft\Boot\bootmgfw.efi and BCD, \EFI\arch-grub\grubx64.efi
+ *       and grub.cfg
+ *   p2  Microsoft reserved, 16 MiB
+ *   p3  "Basic data partition", NTFS (a boot sector and random bytes), 3 GiB
+ *   p4  Linux file system, ext4 (a superblock and random bytes), 2 GiB
+ *   p5  Linux swap, 512 MiB
+ *       then about 6.4 GiB of free space
+ *
+ * and a USB stick image like make disk's (mkdisk, with an EFI partition),
+ * whose partition 2 is a Ditto root (DittoFS) with a few files to see
+ * copied: one of the desktop user's, a symbolic link, a hard link.
+ * Ditto runs from the stick (QEMU's xHCI and usb-storage: /dev/sda), the
+ * NVMe disk is /dev/nvme0n1.
+ *
+ *   1. the listing: models, transports, types, file systems, the
+ *      "윈도우로 보임" and EFI marks, the stick marked and not offered
+ *   2. --dry-run in each mode, and the refusals (the ESP, ext4, swap, the
+ *      stick, a wrong name typed, a wrong second confirmation): afterwards
+ *      the disk image is byte for byte what it was
+ *   3. mode (a) into the free space, (b) in place of the NTFS partition,
+ *      (c) the whole disk, each on its own copy of the disk.  After each,
+ *      on the host: both GPT headers and arrays valid with their CRCs,
+ *      every entry the plan did not name unchanged, every untouched
+ *      partition's bytes unchanged, the ESP checked (fatcheck) with every
+ *      file of the other systems identical and \EFI\Ditto\ added; then the
+ *      NVMe disk alone boots through OVMF: its firmware has no entry for
+ *      Ditto here (the install ran without UEFI), so the ESP path is
+ *      started from the UEFI shell, and Ditto comes up with the root on
+ *      the NVMe disk and the stick's files in it.
+ *
+ * OVMF_CODE and OVMF_VARS name the firmware; without them step 3's boots
+ * are skipped.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "vm.h"
+#include "fat32.h"
+#include "../user/sbin/gpt.h"
+
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+static struct vm vm;
+static const char *kernel, *initrd, *mbr_bin, *loader_bin, *efi_bin, *mkdisk, *mkfs, *fatcheck;
+static const char *ovmf_code, *ovmf_vars;
+static char *tmp;
+static const char *const APPEND = "console=ttyS0 ditto.shell=/usr/lib/ditto/bin/dsh ditto.root=/dev/sda2";
+
+#define MIB 2048ull         /* sectors */
+#define DISK_SECTORS (12ull << 21)
+
+struct slot { uint64_t first, last; const char *type, *name; };
+static const struct slot layout[5] = {
+    { 1 * MIB, 101 * MIB - 1, GPT_TYPE_ESP, "EFI system partition" },
+    { 101 * MIB, 117 * MIB - 1, "E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "Microsoft reserved partition" },
+    { 117 * MIB, 3189 * MIB - 1, GPT_TYPE_MSDATA, "Basic data partition" },
+    { 3189 * MIB, 5237 * MIB - 1, GPT_TYPE_LINUX, "" },
+    { 5237 * MIB, 5749 * MIB - 1, "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "" },
+};
+
+static void rnd(uint8_t *p, size_t n, uint32_t seed)
+{
+    uint64_t x = 0x9E3779B97F4A7C15ull ^ seed;
+    for (size_t i = 0; i < n; i++) {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        p[i] = (uint8_t)x;
+    }
+}
+
+static void pwrite_at(int fd, const void *p, size_t n, uint64_t lba)
+{
+    if (!gpt_pwrite(fd, p, n, lba)) die_errno("write");
+}
+
+/* ---- the NVMe disk ---- */
+
+static void make_nvme(const char *path)
+{
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || ftruncate(fd, (off_t)(DISK_SECTORS * 512)) < 0) die_errno("%s", path);
+    struct gpt g = {0};
+    if (!gpt_fresh(&g, DISK_SECTORS)) die("gpt_fresh");
+    for (int i = 0; i < 5; i++)
+        if (!gpt_add(&g, i + 1, layout[i].type, layout[i].first, layout[i].last, layout[i].name, NULL)) die("gpt_add");
+    uint8_t pm[512];
+    gpt_protective_mbr(pm, DISK_SECTORS);
+    if (!gpt_write(fd, &g, pm)) die_errno("gpt_write");
+    /* p1: the ESP */
+    uint8_t bootx[65536];
+    rnd(bootx, sizeof bootx, 3);
+    memcpy(bootx, "MZ", 2);
+    struct fat32_file files[] = {
+        { "EFI/BOOT/BOOTX64.EFI", bootx, sizeof bootx },
+    };
+    size_t esp_bytes = (layout[0].last - layout[0].first + 1) * 512;
+    uint8_t *esp = make_fat32(esp_bytes, files, 1, "SYSTEM", (uint32_t)layout[0].first, 0x1234ABCD);
+    pwrite_at(fd, esp, esp_bytes, layout[0].first);
+    free(esp);
+    /* p2: Microsoft reserved, a little noise */
+    uint8_t b[1 << 20];
+    rnd(b, sizeof b, 4);
+    pwrite_at(fd, b, sizeof b, layout[1].first);
+    /* p3: NTFS's boot sector, data at both ends */
+    rnd(b, sizeof b, 5);
+    memcpy(b, "\xEB\x52\x90NTFS    ", 11);
+    b[510] = 0x55, b[511] = 0xAA;
+    pwrite_at(fd, b, sizeof b, layout[2].first);
+    rnd(b, sizeof b, 6);
+    pwrite_at(fd, b, sizeof b, layout[2].last + 1 - MIB);
+    /* p4: an ext4 superblock (magic, the extents feature, a label) */
+    rnd(b, sizeof b, 7);
+    memset(b + 1024, 0, 1024);
+    b[1080] = 0x53, b[1081] = 0xEF;
+    gpt_put32(b + 1024 + 96, 0x2C2);
+    memcpy(b + 1024 + 120, "arch", 4);
+    pwrite_at(fd, b, sizeof b, layout[3].first);
+    rnd(b, sizeof b, 8);
+    pwrite_at(fd, b, sizeof b, layout[3].first + 1000 * MIB);
+    /* p5: swap */
+    memset(b, 0, 4096);
+    memcpy(b + 4086, "SWAPSPACE2", 10);
+    pwrite_at(fd, b, 4096, layout[4].first);
+    free(g.raw);
+    close(fd);
+}
+
+/* A hash of the bytes in [first, last] sectors (holes read as zeros, so a
+ * written-out run of zeros hashes the same). */
+static uint64_t hash_range(int fd, uint64_t first, uint64_t last)
+{
+    uint64_t h = 1469598103934665603ull;
+    static uint8_t b[1 << 20];
+    off_t pos = (off_t)(first * 512), end = (off_t)((last + 1) * 512);
+    while (pos < end) {
+        off_t data = lseek(fd, pos, SEEK_DATA);
+        if (data < 0 || data >= end) break;
+        off_t hole = lseek(fd, data, SEEK_HOLE);
+        if (hole > end) hole = end;
+        for (off_t p = data; p < hole;) {
+            size_t n = (size_t)(hole - p < (off_t)sizeof b ? hole - p : (off_t)sizeof b);
+            if (pread(fd, b, n, p) != (ssize_t)n) die_errno("read");
+            bool zero = true;
+            for (size_t i = 0; i < n && zero; i++) zero = !b[i];
+            if (!zero) {
+                uint64_t at = (uint64_t)p;
+                for (int i = 0; i < 8; i++) h = (h ^ (uint8_t)(at >> (8 * i))) * 1099511628211ull;
+                for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+            }
+            p += (off_t)n;
+        }
+        pos = hole;
+    }
+    return h;
+}
+
+struct snap {
+    struct gpt g;
+    uint64_t part_hash[GPT_MAX_ENTRIES];    /* by entry number - 1 */
+    uint64_t whole;
+};
+
+static void snapshot(const char *path, struct snap *s)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die_errno("%s", path);
+    char why[200];
+    if (gpt_read(fd, DISK_SECTORS, &s->g, why, sizeof why)) die("%s: %s", path, why);
+    for (int i = 0; i < s->g.n; i++)
+        s->part_hash[s->g.part[i].no - 1] = hash_range(fd, s->g.part[i].first, s->g.part[i].last);
+    s->whole = hash_range(fd, 0, DISK_SECTORS - 1);
+    close(fd);
+}
+
+/* The ESP's files, extracted by fatcheck into dir. */
+static bool esp_extract(const char *disk, uint64_t first, uint64_t last, const char *dir, struct buf *check)
+{
+    char *vol = xasprintf("%s/esp.vol", tmp);
+    int in = open(disk, O_RDONLY), out = open(vol, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (in < 0 || out < 0) die_errno("esp");
+    static uint8_t b[1 << 20];
+    for (uint64_t s = first; s <= last; s += MIB) {
+        size_t n = (size_t)((last + 1 - s < MIB ? last + 1 - s : MIB) * 512);
+        if (pread(in, b, n, (off_t)(s * 512)) != (ssize_t)n || write(out, b, n) != (ssize_t)n) die_errno("esp copy");
+    }
+    close(in), close(out);
+    remove_tree(dir);
+    char *ck[] = { (char *)fatcheck, "check", vol, NULL };
+    int st = run_prog(ck, check, ERR_MERGE);
+    char *ex[] = { (char *)fatcheck, "extract", vol, (char *)dir, NULL };
+    int st2 = run_prog(ex, NULL, ERR_KEEP);
+    unlink(vol);
+    free(vol);
+    return st == 0 && st2 == 0;
+}
+
+static bool same_file(const char *a, const char *b)
+{
+    size_t na, nb;
+    struct stat s1, s2;
+    if (stat(a, &s1) || stat(b, &s2)) return false;
+    uint8_t *x = read_file(a, &na), *y = read_file(b, &nb);
+    bool same = na == nb && !memcmp(x, y, na);
+    free(x), free(y);
+    return same;
+}
+
+/* Every file under before (relative paths) is in after with the same bytes. */
+static bool tree_kept(const char *before, const char *after, const char *rel, char *bad, size_t blen)
+{
+    char *d = xasprintf("%s/%s", before, rel);
+    char **names;
+    int n = dir_list(d, &names);
+    bool ok = true;
+    for (int i = 0; i < n && ok; i++) {
+        char *r = rel[0] ? xasprintf("%s/%s", rel, names[i]) : xstrdup(names[i]);
+        char *pb = xasprintf("%s/%s", before, r), *pa = xasprintf("%s/%s", after, r);
+        struct stat st;
+        if (stat(pb, &st) == 0 && S_ISDIR(st.st_mode)) ok = tree_kept(before, after, r, bad, blen);
+        else if (!same_file(pb, pa)) ok = false, snprintf(bad, blen, "%s", r);
+        free(r), free(pb), free(pa);
+    }
+    dir_list_free(names, n);
+    free(d);
+    return ok;
+}
+
+/* ---- the stick ---- */
+
+static char *make_usb(void)
+{
+    char *root = xasprintf("%s/usbroot.dfs", tmp);
+    int fd = open(root, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || ftruncate(fd, 256 << 20) < 0) die_errno("%s", root);
+    close(fd);
+    char *mk[] = { (char *)mkfs, "-q", root, NULL };
+    if (run_prog(mk, NULL, ERR_KEEP)) die("mkfs.dittofs failed");
+    char *usb = xasprintf("%s/usb.img", tmp);
+    char *md[] = { (char *)mkdisk, "--mbr", (char *)mbr_bin, "--loader", (char *)loader_bin, "--kernel", (char *)kernel,
+                   "--initrd", (char *)initrd, "--efi", (char *)efi_bin, "--cmdline",
+                   "console=ttyS0 ditto.shell=/usr/lib/ditto/bin/dsh", "--timeout", "1", "--data", root, "-o", usb, NULL };
+    if (run_prog(md, NULL, ERR_NULL)) die("mkdisk failed");
+    unlink(root);
+    return usb;
+}
+
+/* ---- Ditto ---- */
+
+static bool boot_usb(const char *usb, const char *nvme)
+{
+    char *u = xasprintf("file=%s,if=none,id=stick,format=raw", usb);
+    char *n = xasprintf("file=%s,if=none,id=nv,format=raw", nvme);
+    const char *drives[] = { u, n, NULL };
+    const char *extra[] = { "-device", "qemu-xhci,id=xhci", "-device", "usb-storage,bus=xhci.0,drive=stick",
+                            "-device", "nvme,drive=nv,serial=DITTO0001", "-net", "none", NULL };
+    struct ditto_opts o = { .kernel = kernel, .initrd = initrd, .append = APPEND, .drives = drives, .extra = extra,
+                            .mem = "1536M" };
+    bool ok = ditto_boot(&vm, &o);
+    if (ok && getenv("INSTALLTEST_DUMP")) vm.log = stdout;
+    free(u), free(n);
+    return ok;
+}
+
+static char *run(const char *cmd, int *st)
+{
+    int s;
+    char *o = ditto_run(&vm, cmd, 900, &s);
+    if (st) *st = s;
+    return o;
+}
+
+static void off(void)
+{
+    if (!ditto_poweroff(&vm, 120)) vm_close(&vm);
+}
+
+/* The NVMe disk alone through OVMF; Ditto's loader started from the shell. */
+static bool boot_nvme_uefi(const char *nvme)
+{
+    char *vars = xasprintf("%s/vars.fd", tmp);
+    copy_file(ovmf_vars, vars);
+    struct argv a = {0};
+    argv_add(&a, env_or("QEMU", "qemu-system-x86_64"));
+    const char *args[] = { "-machine", "q35", "-m", "1536M", "-display", "none", "-serial", "stdio", "-monitor", "none",
+                           "-no-reboot", "-net", "none", "-device", "nvme,drive=nv,serial=DITTO0001", NULL };
+    argv_add(&a, "-drive");
+    argv_addf(&a, "if=pflash,format=raw,readonly=on,file=%s", ovmf_code);
+    argv_add(&a, "-drive");
+    argv_addf(&a, "if=pflash,format=raw,file=%s", vars);
+    argv_add(&a, "-drive");
+    argv_addf(&a, "file=%s,if=none,id=nv,format=raw", nvme);
+    for (int i = 0; args[i]; i++) argv_add(&a, args[i]);
+    vm_spawn(&vm, argv_get(&a));
+    if (getenv("INSTALLTEST_DUMP")) vm.log = stdout;
+    if (!vm_wait_str(&vm, "Shell>", 120)) return false;
+    sleep_s(0.5);
+    vm_type(&vm, "fs0:\\EFI\\Ditto\\dittox64.efi");
+    char *out = ditto_wait(&vm, "# ", 180);
+    if (!out) return false;
+    free(out);
+    return true;
+}
+
+/* ---- the checks after an install ---- */
+
+static void check_after(const char *name, const char *nvme, const struct snap *before, const int *changed, int nchanged,
+                        bool whole, const char *esp_before)
+{
+    struct snap s;
+    int fd = open(nvme, O_RDONLY);
+    char why[200];
+    int st = gpt_read(fd, DISK_SECTORS, &s.g, why, sizeof why);
+    vm_check(xasprintf("%s.gpt-valid", name), st == 0, why);
+    if (st) {
+        close(fd);
+        return;
+    }
+    /* every entry not named is the same bytes; its data too */
+    bool entries = true, data = true;
+    char bad[64] = "";
+    for (uint32_t i = 0; !whole && i < before->g.count; i++) {
+        bool named = false;
+        for (int k = 0; k < nchanged; k++) named |= changed[k] == (int)i + 1;
+        if (named) continue;
+        if (memcmp(s.g.raw + i * s.g.esize, before->g.raw + i * before->g.esize, s.g.esize)) {
+            entries = false;
+            snprintf(bad, sizeof bad, "entry %u", i + 1);
+        }
+    }
+    vm_check(xasprintf("%s.other-entries-same", name), entries, bad);
+    for (int i = 0; !whole && i < before->g.n; i++) {
+        const struct gpt_part *p = &before->g.part[i];
+        bool named = false;
+        for (int k = 0; k < nchanged; k++) named |= changed[k] == p->no;
+        if (named || p->no == 1) continue;          /* the ESP is checked by its files */
+        if (hash_range(fd, p->first, p->last) != before->part_hash[p->no - 1]) {
+            data = false;
+            snprintf(bad, sizeof bad, "partition %d", p->no);
+        }
+    }
+    vm_check(xasprintf("%s.other-partitions-same", name), data, bad);
+    /* Ditto's two, and the ESP */
+    const struct gpt_part *bootp = NULL, *rootp = NULL, *esp = NULL;
+    for (int i = 0; i < s.g.n; i++) {
+        const struct gpt_type_name *t = gpt_type_of(s.g.part[i].type);
+        if (t && t->kind == GK_DITTO_BOOT) bootp = &s.g.part[i];
+        if (t && t->kind == GK_DITTO_ROOT) rootp = &s.g.part[i];
+        if (t && t->kind == GK_ESP) esp = &s.g.part[i];
+    }
+    bool parts = bootp && rootp && esp && bootp->first % MIB == 0 && rootp->first % MIB == 0 && rootp->first == bootp->last + 1;
+    vm_check(xasprintf("%s.ditto-partitions", name), parts, "");
+    if (bootp) {
+        uint8_t s0[512];
+        bool rd = pread(fd, s0, 512, (off_t)(bootp->first * 512)) == 512;
+        vm_check(xasprintf("%s.boot-menu", name), rd && !memcmp(s0 + 432, "DTMB", 4), "");
+    }
+    uint8_t s0[512];
+    bool pmbr = pread(fd, s0, 512, 0) == 512 && s0[446 + 4] == 0xEE && s0[510] == 0x55 && s0[511] == 0xAA;
+    if (!whole) pmbr = pmbr && !memcmp(s0, before->g.mbr, 512);
+    vm_check(xasprintf("%s.protective-mbr", name), pmbr, "");
+    close(fd);
+    if (esp) {
+        char *dir = xasprintf("%s/esp-%s", tmp, name);
+        struct buf ck = {0};
+        bool ok = esp_extract(nvme, esp->first, esp->last, dir, &ck);
+        if (!ok && ck.data) print_last_lines("      ", (const char *)ck.data, 20);
+        vm_check(xasprintf("%s.esp-fatcheck", name), ok, "");
+        if (esp_before) {
+            bool kept = tree_kept(esp_before, dir, "", bad, sizeof bad);
+            vm_check(xasprintf("%s.esp-files-same", name), kept, bad);
+        }
+        char *ours = xasprintf("%s/EFI/Ditto/dittox64.efi", dir);
+        vm_check(xasprintf("%s.esp-ditto-loader", name), same_file(ours, efi_bin), "");
+        free(ours);
+        free(dir);
+    }
+}
+
+/* Boot the installed disk; the root must be the NVMe one, with the files. */
+static void check_boot(const char *name, const char *nvme)
+{
+    if (!ovmf_code || !ovmf_vars) {
+        printf("    skip %s.boot (no OVMF)\n", name);
+        return;
+    }
+    bool up = boot_nvme_uefi(nvme);
+    vm_check(xasprintf("%s.boots-from-nvme", name), up, "");
+    if (!up) {
+        print_last_lines("      ", (const char *)vm.seen.data, 30);
+        vm_close(&vm);
+        return;
+    }
+    char *r = run("cat /run/ditto/root", NULL);
+    vm_check(xasprintf("%s.root-on-nvme", name), has(r, "/dev/nvme0n1p"), r);
+    char *m = run("cat /root/marker.txt; stat -c '%U %a' /home/user/mine.txt; cat /root/link.txt; stat -c %h /root/marker.txt", NULL);
+    vm_check(xasprintf("%s.root-copied", name), has(m, "Ditto 설치 시험") && has(m, "user 640") && has(m, "\n2"), m);
+    off();
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 9) {
+        fprintf(stderr, "usage: installtest KERNEL INITRD MBR LOADER EFI MKDISK MKFS_DITTOFS FATCHECK\n");
+        return 2;
+    }
+    kernel = argv[1], initrd = argv[2], mbr_bin = argv[3], loader_bin = argv[4], efi_bin = argv[5];
+    mkdisk = argv[6], mkfs = argv[7], fatcheck = argv[8];
+    ovmf_code = getenv("OVMF_CODE"), ovmf_vars = getenv("OVMF_VARS");
+    if (ovmf_code && !*ovmf_code) ovmf_code = NULL;
+    if (ovmf_vars && !*ovmf_vars) ovmf_vars = NULL;
+    check_prefix = "install";
+    tmp = make_temp_dir("installtest");
+    char *nvme = xasprintf("%s/nvme.img", tmp);
+    make_nvme(nvme);
+    char *usb = make_usb();
+
+    /* the first boot: the long-named folder on the ESP, the stick's root */
+    if (!boot_usb(usb, nvme)) die("Ditto did not boot from the stick");
+    run("mkdir -p /mnt/esp && mount -t vfat /dev/nvme0n1p1 /mnt/esp && mkdir /mnt/esp/EFI/arch-grub && "
+        "dd if=/dev/urandom of=/mnt/esp/EFI/arch-grub/grubx64.efi bs=4096 count=40 2>/dev/null && "
+        "echo 'set timeout=5' > /mnt/esp/EFI/arch-grub/grub.cfg && mkdir -p /mnt/esp/EFI/Microsoft/Boot && "
+        "dd if=/dev/urandom of=/mnt/esp/EFI/Microsoft/Boot/bootmgfw.efi bs=4096 count=64 2>/dev/null && "
+        "dd if=/dev/urandom of=/mnt/esp/EFI/Microsoft/Boot/BCD bs=4096 count=4 2>/dev/null && umount /mnt/esp", NULL);
+    run("echo 'Ditto 설치 시험' > /root/marker.txt && ln /root/marker.txt /root/hard.txt && "
+        "ln -s /root/marker.txt /root/link.txt && echo mine > /home/user/mine.txt && "
+        "chown user:user /home/user/mine.txt && chmod 640 /home/user/mine.txt && sync", NULL);
+    off();
+    struct snap s0;
+    snapshot(nvme, &s0);
+    char *esp0 = xasprintf("%s/esp-before", tmp);
+    struct buf ck = {0};
+    if (!esp_extract(nvme, layout[0].first, layout[0].last, esp0, &ck)) die("the test ESP does not check: %s", ck.data);
+
+    /* 1, 2: listing, dry runs, refusals */
+    if (!boot_usb(usb, nvme)) die("Ditto did not boot from the stick");
+    int st;
+    char *l = run("ditto install --list", &st);
+    vm_check("list.runs", st == 0, l);
+    vm_check("list.nvme", has(l, "/dev/nvme0n1") && has(l, "nvme") && has(l, "QEMU NVMe Ctrl"), l);
+    vm_check("list.usb-stick-marked", has(l, "/dev/sda") && has(l, "usb") && has(l, "Ditto가 켜진 디스크"), l);
+    vm_check("list.esp", re_find("nvme0n1p1 [^\n]*EFI 시스템[^\n]*FAT32[^\n]*← EFI 시스템 파티션", l, NULL, 0), l);
+    vm_check("list.msr-windows", re_find("nvme0n1p2 [^\n]*마이크로소프트 예약[^\n]*윈도우로 보임", l, NULL, 0), l);
+    vm_check("list.ntfs-windows", re_find("nvme0n1p3 [^\n]*NTFS[^\n]*윈도우로 보임", l, NULL, 0), l);
+    vm_check("list.ext4", re_find("nvme0n1p4 [^\n]*리눅스 파일 시스템[^\n]*ext4[^\n]*arch[^\n]*← 리눅스", l, NULL, 0), l);
+    vm_check("list.swap", re_find("nvme0n1p5 [^\n]*swap", l, NULL, 0), l);
+    vm_check("list.free", has(l, "(빈 공간)"), l);
+
+    char *d = run("ditto install --disk nvme0n1 --free --dry-run", &st);
+    vm_check("dry-free", st == 0 && has(d, "설치한 뒤") && has(d, "nvme0n1p6") && has(d, "nvme0n1p7") && has(d, "아무것도 쓰지 않았습니다"), d);
+    d = run("ditto install --disk nvme0n1 --replace nvme0n1p3 --dry-run", &st);
+    vm_check("dry-replace", st == 0 && re_find("nvme0n1p3 [^\n]*Ditto 부트", d, NULL, 0) && has(d, "nvme0n1p3 (3.2 GB, NTFS, 윈도우로 보임)를 지웁니다"), d);
+    d = run("ditto install --disk nvme0n1 --whole --dry-run", &st);
+    vm_check("dry-whole", st == 0 && has(d, "디스크 전체를 새 GPT로") && re_find("nvme0n1p1 [^\n]*EFI 시스템", d, NULL, 0), d);
+    d = run("ditto install --disk nvme0n1 --replace nvme0n1p1 --dry-run", &st);
+    vm_check("refuse-esp", st != 0 && has(d, "EFI 시스템 파티션은 지우지 않습니다"), d);
+    d = run("ditto install --disk nvme0n1 --replace nvme0n1p4", &st);
+    vm_check("refuse-ext4", st != 0 && has(d, "리눅스 파티션은 지우지 않습니다"), d);
+    d = run("ditto install --disk nvme0n1 --replace nvme0n1p5", &st);
+    vm_check("refuse-swap", st != 0 && has(d, "리눅스 파티션은 지우지 않습니다"), d);
+    d = run("ditto install --disk sda --free", &st);
+    vm_check("refuse-stick", st != 0 && has(d, "Ditto가 켜진 디스크"), d);
+    d = run("echo nvme0n1p2 | ditto install --disk nvme0n1 --replace nvme0n1p3", &st);
+    vm_check("refuse-wrong-name", st != 0 && has(d, "적은 것이 'nvme0n1p3'와 다릅니다"), d);
+    d = run("printf 'nvme0n1\\nno\\n' | ditto install --disk nvme0n1 --whole", &st);
+    vm_check("refuse-whole-second", st != 0 && has(d, "적은 것이 '지웁니다'와 다릅니다"), d);
+    d = run("printf 'nvme0n2\\n' | ditto install --disk nvme0n1 --whole", &st);
+    vm_check("refuse-whole-name", st != 0 && has(d, "적은 것이 'nvme0n1'와 다릅니다"), d);
+    d = run("echo sda | ditto install --disk nvme0n1 --free", &st);
+    vm_check("refuse-free-name", st != 0 && has(d, "아무것도 쓰지 않았습니다"), d);
+    off();
+    struct snap s1;
+    snapshot(nvme, &s1);
+    vm_check("refusals-wrote-nothing", s1.whole == s0.whole, "");
+
+    /* 3a: into the free space */
+    char *img_a = xasprintf("%s/nvme-a.img", tmp);
+    char *cp = xasprintf("cp --sparse=always %s %s", nvme, img_a);
+    run_sh(cp, NULL);
+    if (!boot_usb(usb, img_a)) die("Ditto did not boot from the stick");
+    d = run("echo nvme0n1 | ditto install --disk nvme0n1 --free", &st);
+    vm_check("free.runs", st == 0 && has(d, "끝났습니다"), d);
+    off();
+    int ch_a[] = { 6, 7 };
+    check_after("free", img_a, &s0, ch_a, 2, false, esp0);
+    check_boot("free", img_a);
+    unlink(img_a);
+
+    /* 3b: in place of the NTFS partition */
+    char *img_b = xasprintf("%s/nvme-b.img", tmp);
+    cp = xasprintf("cp --sparse=always %s %s", nvme, img_b);
+    run_sh(cp, NULL);
+    if (!boot_usb(usb, img_b)) die("Ditto did not boot from the stick");
+    d = run("echo nvme0n1p3 | ditto install --disk nvme0n1 --replace nvme0n1p3", &st);
+    vm_check("replace.runs", st == 0 && has(d, "끝났습니다"), d);
+    off();
+    int ch_b[] = { 3, 6 };
+    check_after("replace", img_b, &s0, ch_b, 2, false, esp0);
+    check_boot("replace", img_b);
+    unlink(img_b);
+
+    /* 3c: the whole disk */
+    char *img_c = xasprintf("%s/nvme-c.img", tmp);
+    cp = xasprintf("cp --sparse=always %s %s", nvme, img_c);
+    run_sh(cp, NULL);
+    if (!boot_usb(usb, img_c)) die("Ditto did not boot from the stick");
+    d = run("printf 'nvme0n1\\n지웁니다\\n' | ditto install --disk nvme0n1 --whole", &st);
+    vm_check("whole.runs", st == 0 && has(d, "끝났습니다"), d);
+    off();
+    check_after("whole", img_c, &s0, NULL, 0, true, NULL);
+    check_boot("whole", img_c);
+    unlink(img_c);
+
+    unlink(nvme);
+    unlink(usb);
+    remove_tree(tmp);
+    printf("install: %d passed, %d failed\n", checks_passed, checks_failed);
+    return checks_failed ? 1 : 0;
+}

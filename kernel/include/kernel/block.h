@@ -37,6 +37,12 @@ struct blkdev {
     void *priv;
     bool readonly;
     int partno;                     /* 0 for the disk */
+    /* disks only, for /proc/ditto/disks: what the drive calls itself, how it
+       is attached ("nvme", "sata", "usb", "virtio"), its logical block size */
+    char model[48];
+    const char *transport;
+    uint32_t block_size;            /* 0: 512 */
+    bool gone;                      /* a partition the table no longer has (BLKRRPART) */
     uint64_t reads, writes;         /* sectors, for /proc/diskstats */
     struct deck_node node;
 };
@@ -58,6 +64,10 @@ const struct file_ops *blkdev_fops(uint64_t rdev);
 
 struct sbuf;
 void blk_describe_partitions(struct sbuf *s);       /* /proc/partitions */
+void blk_describe_disks(struct sbuf *s);            /* /proc/ditto/disks */
+/* Read the disk's partition table again (BLKRRPART); -EBUSY when a
+   partition whose place changes is mounted or open. */
+int blk_rescan(struct blkdev *disk);
 
 /* drivers */
 void virtio_blk_init(void);

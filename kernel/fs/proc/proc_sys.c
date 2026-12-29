@@ -399,6 +399,13 @@ static int show_partitions(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+static int show_disks(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    blk_describe_disks(s);
+    return 0;
+}
+
 extern void dfs_describe(struct sbuf *s);
 static int show_dittofs(struct pctx *c, struct sbuf *s)
 {
@@ -510,7 +517,7 @@ enum {
     E_STAT, E_VMSTAT, E_FILESYSTEMS, E_CMDLINE, E_DEVICES, E_MOUNTS,
     D_SYS, D_SYS_KERNEL, E_HOSTNAME, E_DOMAINNAME, E_OSTYPE, E_OSRELEASE, E_KVERSION,
     E_PID_MAX, D_RANDOM, E_BOOT_ID, E_UUID, E_ENTROPY,
-    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_SMP, E_DITTO_SOUND,
+    E_PARTITIONS, D_DITTO, E_DITTO_VERSION, E_DITTO_PCI, E_DITTO_DFS, E_DITTO_DISKS, E_DITTO_SMP, E_DITTO_SOUND,
     D_NET, E_NET_DEV, E_NET_ROUTE, E_NET_ARP, E_NET_TCP, E_NET_UDP, E_NET_UNIX,
     D_SYS_FS, D_INOTIFY, E_IN_EVENTS, E_IN_WATCHES, E_IN_INSTANCES,
     E_DITTO_POWER_BUTTON, E_DITTO_STRACE, E_DITTO_FB_MODES,
@@ -550,6 +557,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_PARTITIONS] = { "partitions", D_ROOT, FK_FILE, 0444, show_partitions, NULL, NULL },
     [E_DITTO_PCI] = { "pci", D_DITTO, FK_FILE, 0444, show_pci, NULL, NULL },
     [E_DITTO_DFS] = { "dittofs", D_DITTO, FK_FILE, 0444, show_dittofs, NULL, NULL },
+    [E_DITTO_DISKS] = { "disks", D_DITTO, FK_FILE, 0444, show_disks, NULL, NULL },
     [E_DITTO_SMP] = { "smp", D_DITTO, FK_FILE, 0444, show_smp, NULL, NULL },
     [E_DITTO_SOUND] = { "sound", D_DITTO, FK_FILE, 0444, show_sound, NULL, NULL },
     [D_NET] = { "net", D_ROOT, FK_DIR, 0555, NULL, NULL, NULL },

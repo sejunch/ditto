@@ -382,6 +382,9 @@ static void add_namespace(struct ctrl *c, uint32_t nsid)
     n->bd.ops = &ns_ops;
     n->bd.priv = n;
     snprintf(n->bd.name, sizeof n->bd.name, "nvme%dn%u", c->no, nsid);
+    snprintf(n->bd.model, sizeof n->bd.model, "%s", c->model);
+    n->bd.transport = "nvme";
+    n->bd.block_size = n->lba_size;
     uint64_t mib = (n->bd.nsectors * SECTOR_SIZE) >> 20;
     printk("nvme%d: %s: %lu MiB, %u바이트 블록\n", c->no, n->bd.name, (unsigned long)mib, n->lba_size);
     if (blk_register_disk(&n->bd)) {

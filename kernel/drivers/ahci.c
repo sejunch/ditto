@@ -566,6 +566,8 @@ static void port_init(struct hba *h, int no)
     }
     p->bd.nsectors = sectors;
     p->bd.priv = p;
+    snprintf(p->bd.model, sizeof p->bd.model, "%s", model);
+    p->bd.transport = "sata";
     uint32_t spd = (prd(p, PxSSTS) >> 4) & 0xF;
     printk("ahci: port %d: %s: %s%s%s, SATA %s\n", no, p->bd.name, model, serial[0] ? " #" : "", serial,
            spd == 1 ? "1.5 Gb/s" : spd == 2 ? "3 Gb/s" : spd == 3 ? "6 Gb/s" : "?");

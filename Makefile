@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -76,7 +76,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := vktest screentest wintest fishtest settingstest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
-TEST_NAMES := gameiotest fusetest boottest pamtest updatetest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
+TEST_NAMES := gameiotest fusetest boottest pamtest updatetest installtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -86,6 +86,7 @@ $(addprefix $(TOOLS_DIR)/,nvmetest isotest ahcitest ext4test fattest usbtest): t
 $(addprefix $(TOOLS_DIR)/,$(SCREEN_NAMES)): tools/screen.c tools/screen.h
 $(TOOLS_DIR)/exfattest: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/ntfstest: tools/ntfs.c tools/ntfs.h
+$(TOOLS_DIR)/installtest: tools/fat32.c tools/fat32.h user/sbin/gpt.h
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -548,8 +549,9 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
-# ditto (ditto update): SHA-256 from the TLS code, the disk layout from boot/.
-$(BUILD)/user/sbin/ditto: user/sbin/ditto.c boot/bootfmt.h $(BUILD)/user/tls/sha2.o $(USER_LIB_H)
+# ditto (ditto update, ditto install): SHA-256 from the TLS code, the disk layout
+# from boot/, the GPT from user/sbin/gpt.h.
+$(BUILD)/user/sbin/ditto: user/sbin/ditto.c user/sbin/install.h user/sbin/gpt.h boot/bootfmt.h $(BUILD)/user/tls/sha2.o $(USER_LIB_H)
 	@mkdir -p $(dir $@)
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< $(BUILD)/user/tls/sha2.o -o $@
@@ -1687,6 +1689,15 @@ check-update: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/updatetest
 	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI) $(BUILD)/boot/efitramp.obj) $(V1_DIR)/.built > /dev/null
 	@OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/updatetest $(BUILD)/ditto.bin \
 	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(V1_DIR)
+
+# ditto install (tools/installtest.c): an emulated NVMe disk with an ESP, Windows
+# and Linux partitions and free space; listing, dry runs, refusals, the three
+# modes, each checked on the host and booted from the NVMe disk through OVMF.
+check-install: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkdisk $(DFS_HOST) $(TOOLS_DIR)/fatcheck \
+               $(TOOLS_DIR)/installtest $(if $(HAVE_EFI),$(BOOT_EFI))
+	@if [ -z "$(HAVE_EFI)" ]; then echo "check-install: skipped (needs clang and lld-link for BOOTX64.EFI)"; exit 0; fi; \
+	OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/installtest $(BUILD)/ditto.bin \
+	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(BOOT_EFI) $(TOOLS_DIR)/mkdisk $(BUILD)/host/mkfs.dittofs $(TOOLS_DIR)/fatcheck
 
 # The same disk through UEFI firmware (OVMF) and BOOTX64.EFI, on QEMU's two
 # machines: q35 with the kernel put in place by the loader, and the older

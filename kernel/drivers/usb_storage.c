@@ -337,6 +337,9 @@ static void add_lun(struct msd *m, uint8_t lun)
     l->bd.ops = &lun_ops;
     l->bd.priv = l;
     l->bd.readonly = ro;
+    snprintf(l->bd.model, sizeof l->bd.model, "%s%s%s", vendor, vendor[0] && product[0] ? " " : "", product);
+    l->bd.transport = "usb";
+    l->bd.block_size = block;
     blk_sd_name(l->bd.name, sizeof l->bd.name);
     uint64_t mib = (l->bd.nsectors * SECTOR_SIZE) >> 20;
     printk("usb %s: %s: %s %s, %lu MiB, %u바이트 블록%s%s\n", usb_name(m->d), l->bd.name, vendor, product,

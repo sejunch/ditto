@@ -343,6 +343,59 @@ undo:
     return false;
 }
 
+/* The partition whose GPT entry has this unique GUID (PARTUUID=, as Linux
+ * names it; any case), into dev: ditto install's command line names the
+ * root so, since a disk's name can change when a USB stick is plugged in. */
+static bool find_partuuid(const char *guid, char *dev, size_t len)
+{
+    static const int order[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    unsigned char want[16];
+    int n = 0;
+    for (const char *p = guid; *p && n < 16; p++) {
+        if (*p == '-') continue;
+        unsigned v;
+        if (sscanf(p, "%2x", &v) != 1 || !p[1]) return false;
+        want[order[n++]] = (unsigned char)v;
+        p++;
+    }
+    if (n != 16) return false;
+    FILE *f = fopen("/proc/partitions", "r");
+    if (!f) return false;
+    char line[128];
+    bool found = false;
+    while (!found && fgets(line, sizeof line, f)) {
+        unsigned maj, min;
+        unsigned long long blocks;
+        char name[32];
+        if (sscanf(line, "%u %u %llu %31s", &maj, &min, &blocks, name) != 4 || min % 16) continue;   /* disks only */
+        char d[48];
+        snprintf(d, sizeof d, "/dev/%s", name);
+        int fd = open(d, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned char h[512], e[512];
+        if (pread(fd, h, 512, 512) == 512 && memcmp(h, "EFI PART", 8) == 0) {
+            unsigned long long table = 0;
+            unsigned count = 0, esize = 0;
+            for (int i = 7; i >= 0; i--) table = table << 8 | h[72 + i];
+            for (int i = 3; i >= 0; i--) count = count << 8 | h[80 + i], esize = esize << 8 | h[84 + i];
+            if (esize >= 128 && esize <= 512 && 512 % esize == 0 && count <= 128) {
+                unsigned per = 512 / esize;
+                for (unsigned i = 0; i < count && !found; i++) {
+                    if (i % per == 0 && pread(fd, e, 512, (off_t)((table + i / per) * 512)) != 512) break;
+                    if (memcmp(e + (i % per) * esize + 16, want, 16) == 0 && i < 15) {
+                        snprintf(dev, len, "%s%s%u", d, name[strlen(name) - 1] >= '0' && name[strlen(name) - 1] <= '9' ? "p" : "",
+                                 i + 1);
+                        found = true;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+    fclose(f);
+    return found;
+}
+
 static void find_root(void)
 {
     char want[64];
@@ -350,7 +403,12 @@ static void find_root(void)
     if (strcmp(want, "ram") == 0) return;
     bool ok = false;
     char dev[64] = "";
-    if (strncmp(want, "/dev/", 5) == 0) {
+    if (strncmp(want, "PARTUUID=", 9) == 0) {
+        /* the disk may still be on its way (USB, a slow NVMe): up to 10 s */
+        for (int i = 0; i < 100 && !find_partuuid(want + 9, dev, sizeof dev); i++) usleep(100000);
+        if (dev[0]) ok = try_root(dev, true);
+        else set_fallback(want, TR("이 PARTUUID의 파티션이 없습니다", "no partition has this PARTUUID"));
+    } else if (strncmp(want, "/dev/", 5) == 0) {
         snprintf(dev, sizeof dev, "%s", want);
         for (int i = 0; i < 50 && access(dev, F_OK) < 0; i++) usleep(100000);
         ok = try_root(dev, true);

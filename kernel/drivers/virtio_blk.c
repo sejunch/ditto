@@ -236,6 +236,8 @@ static int vblk_probe(struct pci_dev *pci)
     v->bd.nsectors = cap;
     v->bd.readonly = feat & (1u << BLK_F_RO);
     v->bd.ops = &vblk_ops;
+    v->bd.transport = "virtio";
+    snprintf(v->bd.model, sizeof v->bd.model, "Virtio Block Device");
     v->bd.priv = v;
     pci->priv = v;
 
