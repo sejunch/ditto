@@ -953,7 +953,22 @@ HTTPS는 빌드 머신에서 시험 루트로 서명한 OpenSSL `s_server`에 �
   `IAudioStreamVolume`, avrt.dll의 스레드 특성. 독점 모드는 거절해서(게임은 공유
   모드로 물러남) 쓰지 않습니다.
 
-쓰고 나서 들릴 때까지 약 21~25 ms입니다(`check-sound`가 잼).
+쓰고 나서 들릴 때까지 약 21~25 ms입니다(`check-sound`가 잼). 믹서 스레드는
+허락되면 `SCHED_FIFO` 20, 아니면 nice -11로 돌아서 게임이 모든 CPU를 바쁘게
+해도 소리가 끊기지 않습니다([sound.md](sound.md#윈도우-프로그램)).
+
+### 스레드 우선순위
+
+`SetThreadPriority`·`GetThreadPriority`·`SetPriorityClass`·`GetPriorityClass`는
+윈도우의 단계(프로세스 등급의 기준에 스레드의 상대값을 더한 1~31)를 스레드의
+리눅스 nice로 바꿉니다: 보통 프로세스의 보통 스레드(8단계)가 nice 0이고 한 단계에
+2~3씩(`THREAD_PRIORITY_LOWEST`는 nice 5, `HIGHEST`는 -4). `THREAD_PRIORITY_TIME_CRITICAL`,
+`REALTIME_PRIORITY_CLASS`, avrt.dll의 `AvSetMmThreadCharacteristics`(MMCSS)는
+허락되면 `SCHED_RR` 1~17(믹서의 20 아래), 아니면 `RLIMIT_NICE`가 허락하는 가장
+좋은 nice입니다. 모두 `SCHED_RESET_ON_FORK`를 달아서 게임이 띄우는 프로그램은
+보통으로 시작하고, 새 스레드는 만든 스레드가 아니라 프로세스 등급의 보통 단계로
+시작합니다(윈도우처럼). 커널의 실시간 조절이 멈추지 않는 시간 임계 스레드에게도
+각 초의 5%를 남깁니다.
 
 ### 입력
 

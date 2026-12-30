@@ -18,7 +18,9 @@
  *   8. 784 Hz and 9. 392 Hz, by the Windows program wavecheck.exe through
  *      winmm (when the image has it: the build machine had clang)
  *   then a tone through each game sound API, by gamesnd.exe and
- *   gamesnd32.exe (x64 and 32-bit), each saying what it played
+ *   gamesnd32.exe (x64 and 32-bit), each saying what it played, and one
+ *   more from each while eight of its threads spin ("gamesnd busy"),
+ *   with the mixer thread at a real-time priority and then at nice -11
  *
  * Each is 0.4 s long with silence after it.
  *
@@ -344,11 +346,11 @@ static bool make_wav_as(const char *path, int rate, int bits, bool is_float, int
 /* A Windows program of game sounds (user/w64/test/gamesnd.c): run it and
  * pass on its indented lines (the tones it played, its latency); all of
  * its output when it fails.  True when it is not in the image. */
-static bool game_sounds(const char *exe)
+static bool game_sounds(const char *env, const char *exe, const char *args)
 {
     if (access(exe, F_OK) != 0) return true;
-    char cmd[160];
-    snprintf(cmd, sizeof cmd, "winrun %s >/tmp/gamesnd.log 2>&1", exe);
+    char cmd[200];
+    snprintf(cmd, sizeof cmd, "%swinrun %s%s >/tmp/gamesnd.log 2>&1", env, exe, args);
     int st = system(cmd);
     FILE *f = fopen("/tmp/gamesnd.log", "r");
     char line[256];
@@ -434,8 +436,14 @@ T(tones_for_the_host_to_measure)
     /* then a tone through each game sound API, from x64 and 32-bit
      * programs; each says what it played in a "소리 L/R: what" line, which
      * the host reads (with the latency lines) to know what to expect */
-    CHECK(game_sounds("/bin/gamesnd.exe"));
-    CHECK(game_sounds("/bin/gamesnd32.exe"));
+    CHECK(game_sounds("", "/bin/gamesnd.exe", ""));
+    CHECK(game_sounds("", "/bin/gamesnd32.exe", ""));
+
+    /* a game that keeps every CPU busy: its sound must still come out
+     * whole, from a mixer thread that runs at real-time priority (as root
+     * may) and from one that only has a better nice value */
+    CHECK(game_sounds("DITTO_AUDIO_LOG=1 ", "/bin/gamesnd32.exe", " busy"));
+    CHECK(game_sounds("DITTO_AUDIO_LOG=1 DITTO_AUDIO_RT=0 ", "/bin/gamesnd.exe", " busy"));
 }
 
 T(the_commands_say_when_there_is_no_card)

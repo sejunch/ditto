@@ -27,9 +27,13 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -121,10 +125,49 @@ static void sweep(void)
     }
 }
 
+/* The mixer must get the CPU whenever the card wants more, even while a
+ * game keeps every CPU busy: it keeps only a few fragments (about 21 ms)
+ * ahead of the card.  Windows runs its audio engine above the programs'
+ * threads, and Linux sound servers ask for a real-time priority or a
+ * better nice value; so does this thread: SCHED_FIFO at 20 (above the
+ * 1..17 that time-critical game threads get, sync.c) when the user may
+ * have it (root, or RLIMIT_RTPRIO: Ditto gives the audio group 95 in
+ * /etc/security/limits.d/audio.conf), else nice -11 as PipeWire's
+ * fallback, else the best nice value RLIMIT_NICE allows.  The kernel
+ * throttles real-time tasks at 95% of each second, so even a mixer gone
+ * wrong cannot hang the system.  DITTO_AUDIO_RT=0 skips the real-time
+ * try; DITTO_AUDIO_LOG=1 says which it got. */
+#define MIXER_RT_PRIO 20
+#define MIXER_NICE (-11)
+
+static void mixer_priority(void)
+{
+    long tid = syscall(SYS_gettid);
+    char got[64];
+    const char *rt = getenv("DITTO_AUDIO_RT");
+    int p = MIXER_RT_PRIO;
+    if ((!rt || strcmp(rt, "0")) && syscall(SYS_sched_setscheduler, tid, SCHED_FIFO | SCHED_RESET_ON_FORK, &p) == 0) {
+        snprintf(got, sizeof got, "SCHED_FIFO %d", MIXER_RT_PRIO);
+    } else {
+        int nice = MIXER_NICE;
+        if (setpriority(PRIO_PROCESS, (id_t)tid, nice) < 0) {
+            struct rlimit rl;
+            nice = 0;
+            if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur > 20) nice = 20 - (int)(rl.rlim_cur > 40 ? 40 : rl.rlim_cur);
+            if (nice < MIXER_NICE) nice = MIXER_NICE;
+            if (nice < 0 && setpriority(PRIO_PROCESS, (id_t)tid, nice) < 0) nice = 0;
+        }
+        snprintf(got, sizeof got, "nice %d", nice);
+    }
+    const char *log = getenv("DITTO_AUDIO_LOG");
+    if (log && !strcmp(log, "1")) fprintf(stderr, "    winrun: 소리 믹서 스레드 우선순위: %s\n", got);
+}
+
 static WINAPI DWORD mixer_thread(void *arg)
 {
     (void)arg;
     in_mixer = 1;
+    mixer_priority();
     uint64_t last_live = 0;
     static float buf[MIX_MAX_PERIOD * 2];
     static int16_t out[MIX_MAX_PERIOD * 2];

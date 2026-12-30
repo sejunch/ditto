@@ -124,13 +124,24 @@ DirectSound, XAudio2 2.7~2.9, WASAPI의 소리를 모두 섞어(48000 Hz 16비�
 소리와 입력"에 있습니다. GLQuake는 `waveOut`으로, Quake III는 Win32
 위에 쓴 작은 SDL 층의 소리 스레드가 `waveOut`으로 소리를 냅니다.
 
+믹서는 카드보다 21 ms만 앞서 있으므로 게임이 모든 CPU를 바쁘게 해도 제때 돌아야
+합니다. 그래서 윈도우의 오디오 엔진처럼 프로그램의 스레드보다 높은 우선순위로
+돕니다: 허락되면 `SCHED_FIFO` 20(root, 또는 `audio` 모둠: `/etc/security/limits.d/audio.conf`),
+아니면 PipeWire처럼 nice -11, 그것도 안 되면 `RLIMIT_NICE`가 허락하는 가장 좋은
+nice입니다([smp.md](smp.md#우선순위)). `DITTO_AUDIO_RT=0`이면 실시간을 시도하지
+않고, `DITTO_AUDIO_LOG=1`이면 무엇을 얻었는지 알립니다.
+
 ## 시험
 
 `make check-sound`는 QEMU에 출력을 WAV 파일로 녹음하는 AC'97 카드를 붙여
 Ditto를 부팅하고, `/test/sound`가 OSS 호출을 하나씩 확인한 뒤 음을 일곱 개
 냅니다(`tone`, `play`, 크기를 50으로 줄인 음, 윈도우 `wavecheck.exe`가 `waveOut`으로
 낸 두 음), 이어서 `gamesnd.exe`와 `gamesnd32.exe`가 `waveOut`, DirectSound 두 가지, XAudio2 2.9와
-2.7, WASAPI로 낸 음을 하나씩(각 프로그램이 낸 음의 높이를 `소리 왼쪽/오른쪽:` 줄로 알림). 그다음 `tools/soundtest.c`가 녹음을 조용한 곳에서 잘라 음마다
+2.7, WASAPI로 낸 음을 하나씩(각 프로그램이 낸 음의 높이를 `소리 왼쪽/오른쪽:` 줄로 알림),
+그리고 `gamesnd32.exe busy`와 `gamesnd.exe busy`가 스레드 여덟 개로 CPU를 꽉 채운 채
+XAudio2로 낸 음(믹서가 `SCHED_FIFO` 20일 때와 nice -11일 때; 넷은
+`THREAD_PRIORITY_LOWEST`라서 덜 돌아야 함: 무게로는 3배, 잰 것은 약 2배). 이 음은 우선순위가 없던 때 0.33초로
+줄고 일그러졌습니다(카드가 굶음). 그다음 `tools/soundtest.c`가 녹음을 조용한 곳에서 잘라 음마다
 높이(채널별로 0을 지나는 횟수), 길이, 중간에 끊긴 곳이 없는지, 크기를 잽니다.
 네 번 돌립니다: AC'97이 빠르기를 바꾸는 경우(VRA), `ac97=novra`로 드라이버가
 빠르기를 바꾸는 경우, HD Audio(명령 고리, 코덱의 증폭기로 크기), 그리고 증폭기

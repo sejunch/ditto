@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -260,6 +261,8 @@ struct thread {
     size_t stack;
     struct teb *teb;
     struct thread *live_next;   /* the threads OpenThread can find */
+    int prio_rel, prio_boost;   /* SetThreadPriority's value; MMCSS (see "priorities") */
+    int prio_fix;               /* it must not keep its creator's Linux priority */
 };
 
 static struct thread *live_threads;     /* under g_lock */
@@ -1637,6 +1640,204 @@ WINAPI BOOL k32_InitOnceComplete(uint64_t *once, DWORD flags, void *ctx)
 
 /* ---- threads ---- */
 
+/* ---- priorities ----
+ *
+ * A Windows thread's priority is its process's class (a base level) and
+ * its own place relative to it; together a level from 1 to 31, where
+ * 16..31 is the realtime class.  Here a level becomes a Linux nice value
+ * for the thread (setpriority on its tid): level 8, a normal thread of a
+ * normal process, is nice 0, and each level up or down is two or three
+ * nice steps.  THREAD_PRIORITY_TIME_CRITICAL and the realtime class (and
+ * a thread that asks MMCSS for "Pro Audio" and the like, mmdev.c) become
+ * SCHED_RR at a low real-time priority (1..17, below winrun's own sound
+ * mixer at 20, audio.c) when the user may have one: root, or a user whose
+ * RLIMIT_RTPRIO allows it (Ditto's /etc/security/limits.d/audio.conf
+ * gives the audio group 95).  Otherwise they get the best nice value
+ * RLIMIT_NICE allows.  The kernel's RT throttle keeps a runaway
+ * time-critical loop from taking more than 95% of a CPU.  The priorities
+ * are SCHED_RESET_ON_FORK: programs the game starts begin normal. */
+
+#define T_PRIO_IDLE (-15)
+#define T_PRIO_TIME_CRITICAL 15
+#define T_MODE_BACKGROUND_BEGIN 0x10000
+#define T_MODE_BACKGROUND_END 0x20000
+#define P_IDLE 0x40
+#define P_BELOW_NORMAL 0x4000
+#define P_NORMAL 0x20
+#define P_ABOVE_NORMAL 0x8000
+#define P_HIGH 0x80
+#define P_REALTIME 0x100
+#define P_MODE_BACKGROUND_BEGIN 0x100000
+#define P_MODE_BACKGROUND_END 0x200000
+
+static DWORD prio_class = P_NORMAL;
+static int prio_background;             /* PROCESS_MODE_BACKGROUND_BEGIN */
+static int main_rel, main_boost;        /* the first thread's (it has no struct thread) */
+
+static int class_base(DWORD c)
+{
+    switch (c) {
+    case P_IDLE: return 4;
+    case P_BELOW_NORMAL: return 6;
+    case P_ABOVE_NORMAL: return 10;
+    case P_HIGH: return 13;
+    case P_REALTIME: return 24;
+    default: return 8;
+    }
+}
+
+/* nice for levels 1..15 */
+static const signed char level_nice[16] = { 19, 19, 15, 12, 10, 7, 5, 2, 0, -2, -4, -6, -8, -10, -12, -15 };
+
+static void set_nice_best(long tid, int nice)
+{
+    if (setpriority(PRIO_PROCESS, (id_t)tid, nice) == 0 || errno != EACCES) return;
+    /* not allowed that good: the best RLIMIT_NICE allows (20 - limit),
+     * if that is better than what it has now */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        int best = 20 - (int)(rl.rlim_cur > 40 ? 40 : rl.rlim_cur);
+        errno = 0;
+        int now = getpriority(PRIO_PROCESS, (id_t)tid);
+        if (best > nice && best < 20 && !(now == -1 && errno) && best < now)
+            setpriority(PRIO_PROCESS, (id_t)tid, best);
+    }
+}
+
+/* Give thread tid the Linux priority of (class, relative), boost: MMCSS. */
+static void prio_apply(long tid, int rel, int boost)
+{
+    int level;
+    int rt = prio_class == P_REALTIME;
+    if (rel == T_PRIO_IDLE) level = rt ? 16 : 1;
+    else if (rel == T_PRIO_TIME_CRITICAL) level = rt ? 31 : 15;
+    else {
+        level = class_base(prio_class) + rel;
+        int lo = rt ? 16 : 1, hi = rt ? 31 : 15;
+        level = level < lo ? lo : level > hi ? hi : level;
+    }
+    if (boost && level < 15) level = 15;
+    int sched_prio = level >= 15 && (rel == T_PRIO_TIME_CRITICAL || rt || boost) ? level - 14 : 0;
+    if (sched_prio && !prio_background) {
+        int p = sched_prio;
+        if (syscall(SYS_sched_setscheduler, tid, SCHED_RR | SCHED_RESET_ON_FORK, &p) == 0) return;
+        level = 15;                     /* not allowed: the best nice instead */
+    }
+    int p0 = 0;
+    syscall(SYS_sched_setscheduler, tid, SCHED_OTHER | SCHED_RESET_ON_FORK, &p0);
+    set_nice_best(tid, prio_background ? 19 : level_nice[level > 15 ? 15 : level]);
+}
+
+static struct thread *thread_of(HANDLE h, int *is_main)
+{
+    *is_main = 0;
+    if (h == PSEUDO_THREAD) {
+        struct thread *th = TP(w64_teb())->thread;
+        if (!th) *is_main = 1;
+        return th;
+    }
+    return h_obj(h, H_THREAD);
+}
+
+/* Whether the calling thread has the normal priority of its class.  By
+ * its tid, not its TEB: winrun's own threads have none. */
+static int creator_prio_normal(void)
+{
+    long tid = syscall(SYS_gettid);
+    if (tid == getpid()) return !main_rel && !main_boost;
+    int normal = 1;
+    pthread_mutex_lock(&g_lock);
+    for (struct thread *th = live_threads; th; th = th->live_next)
+        if (th->tid == tid) normal = !th->prio_rel && !th->prio_boost;
+    pthread_mutex_unlock(&g_lock);
+    return normal;
+}
+
+static void prio_reapply_all(void)
+{
+    prio_apply(getpid(), main_rel, main_boost);
+    pthread_mutex_lock(&g_lock);
+    for (struct thread *th = live_threads; th; th = th->live_next)
+        if (!th->done && th->tid) prio_apply(th->tid, th->prio_rel, th->prio_boost);
+    pthread_mutex_unlock(&g_lock);
+}
+
+WINAPI BOOL k32_SetThreadPriority(HANDLE h, int p)
+{
+    int is_main;
+    struct thread *th = thread_of(h, &is_main);
+    if (!th && !is_main) {
+        set_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    int *rel = is_main ? &main_rel : &th->prio_rel, boost = is_main ? main_boost : th->prio_boost;
+    long tid = is_main ? getpid() : th->tid;
+    if (p == T_MODE_BACKGROUND_BEGIN || p == T_MODE_BACKGROUND_END) {
+        if (h != PSEUDO_THREAD) {
+            set_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (p == T_MODE_BACKGROUND_BEGIN) set_nice_best(tid, 19);
+        else prio_apply(tid, *rel, boost);
+        return TRUE;
+    }
+    if (p != T_PRIO_IDLE && p != T_PRIO_TIME_CRITICAL && (p < -2 || p > 2)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *rel = p;
+    prio_apply(tid, p, boost);
+    return TRUE;
+}
+
+WINAPI int k32_GetThreadPriority(HANDLE h)
+{
+    int is_main;
+    struct thread *th = thread_of(h, &is_main);
+    if (!th && !is_main) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0x7fffffff;              /* THREAD_PRIORITY_ERROR_RETURN */
+    }
+    return is_main ? main_rel : th->prio_rel;
+}
+
+WINAPI BOOL k32_SetThreadPriorityBoost(HANDLE h, BOOL off) { return TRUE; }
+
+WINAPI BOOL k32_GetThreadPriorityBoost(HANDLE h, BOOL *off)
+{
+    if (off) *off = FALSE;
+    return TRUE;
+}
+
+/* MMCSS (avrt.dll): the calling thread as a time-critical one, and back. */
+void w64_thread_boost(int on)
+{
+    struct thread *th = TP(w64_teb())->thread;
+    int *b = th ? &th->prio_boost : &main_boost;
+    *b = on;
+    prio_apply(syscall(SYS_gettid), th ? th->prio_rel : main_rel, on);
+}
+
+WINAPI DWORD k32_GetPriorityClass(HANDLE h)
+{
+    return prio_class;
+}
+
+WINAPI BOOL k32_SetPriorityClass(HANDLE h, DWORD c)
+{
+    if (c == P_MODE_BACKGROUND_BEGIN || c == P_MODE_BACKGROUND_END) {
+        prio_background = c == P_MODE_BACKGROUND_BEGIN;
+    } else if (c == P_IDLE || c == P_BELOW_NORMAL || c == P_NORMAL || c == P_ABOVE_NORMAL || c == P_HIGH ||
+               c == P_REALTIME) {
+        if (h != PSEUDO_PROCESS) return TRUE;      /* another process keeps its own */
+        prio_class = c;
+    } else {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    prio_reapply_all();
+    return TRUE;
+}
 static void thread_destroy(struct wobj *o)
 {
     free(o);
@@ -1652,6 +1853,7 @@ static void *thread_main(void *p)
         pthread_attr_getstack(&a, &lo, &sz);
         pthread_attr_destroy(&a);
     }
+    if (th->prio_fix) prio_apply(syscall(SYS_gettid), 0, 0);   /* a normal thread of its class */
     struct teb *t = w64_new_teb(lo, (uint8_t *)lo + sz);
     if (!t) w64_die("스레드 환경 블록(TEB)에 쓸 메모리가 없습니다", "no memory for a thread's environment block");
     th->teb = t;
@@ -1685,6 +1887,7 @@ WINAPI HANDLE k32_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *fn)(void *
     th->fn = fn;
     th->arg = arg;
     th->suspended = flags & 4;      /* CREATE_SUSPENDED */
+    th->prio_fix = prio_class != P_NORMAL || prio_background || !creator_prio_normal();
     size_t ss = stack ? stack : w64_image.stack_reserve ? w64_image.stack_reserve : (1u << 20);
     if (ss < (256u << 10)) ss = 256u << 10;
     ss = (ss + 0xffff) & ~0xffffull;
@@ -1801,16 +2004,6 @@ WINAPI BOOL k32_SetThreadStackGuarantee(ULONG *size)
 {
     if (size) *size = 0;
     return TRUE;
-}
-
-WINAPI BOOL k32_SetThreadPriority(HANDLE h, int p)
-{
-    return TRUE;
-}
-
-WINAPI int k32_GetThreadPriority(HANDLE h)
-{
-    return 0;
 }
 
 WINAPI NTSTATUS k32_SetThreadDescription(HANDLE h, const WCHAR *d)

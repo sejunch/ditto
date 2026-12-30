@@ -155,3 +155,7 @@ SetHandleInformation
 GetHandleInformation
 WaitNamedPipeW
 DisconnectNamedPipe
+SetThreadPriority
+GetThreadPriority
+SetPriorityClass
+GetPriorityClass

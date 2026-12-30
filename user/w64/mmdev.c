@@ -828,13 +828,17 @@ HRESULT mmdev_class(const void *clsid, const void *iid, void **out)
     return r;
 }
 
-/* ---- avrt.dll: a thread's multimedia class (the scheduler has no such
- * classes; the handle only has to be good) ---- */
+/* ---- avrt.dll: a thread's multimedia class.  Linux has none: the thread
+ * becomes a time-critical one (sync.c's priorities: a low real-time
+ * priority when the user may have one) until it reverts. ---- */
+
+void w64_thread_boost(int on);
 
 WINAPI HANDLE avrt_AvSetMmThreadCharacteristicsW(const WCHAR *task, DWORD *index)
 {
     if (!task || !index) return NULL;
     *index = 1;
+    w64_thread_boost(1);
     return (HANDLE)(uintptr_t)0x4156;
 }
 
@@ -842,6 +846,7 @@ WINAPI HANDLE avrt_AvSetMmThreadCharacteristicsA(const char *task, DWORD *index)
 {
     if (!task || !index) return NULL;
     *index = 1;
+    w64_thread_boost(1);
     return (HANDLE)(uintptr_t)0x4156;
 }
 
@@ -855,5 +860,10 @@ WINAPI HANDLE avrt_AvSetMmMaxThreadCharacteristicsA(const char *a, const char *b
     return avrt_AvSetMmThreadCharacteristicsA(a, index);
 }
 
-WINAPI BOOL avrt_AvRevertMmThreadCharacteristics(HANDLE h) { return h != NULL; }
+WINAPI BOOL avrt_AvRevertMmThreadCharacteristics(HANDLE h)
+{
+    if (!h) return FALSE;
+    w64_thread_boost(0);
+    return TRUE;
+}
 WINAPI BOOL avrt_AvSetMmThreadPriority(HANDLE h, int prio) { return h != NULL; }

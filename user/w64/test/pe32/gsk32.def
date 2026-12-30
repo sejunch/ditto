@@ -9,3 +9,11 @@ CloseHandle@4
 WaitForSingleObject@8
 WaitForMultipleObjects@16
 GetModuleHandleW@4
+CreateThread@24
+SetThreadPriority@8
+GetThreadPriority@4
+SetPriorityClass@8
+GetPriorityClass@4
+GetCurrentThread@0
+GetCurrentProcess@0
+GetLastError@0

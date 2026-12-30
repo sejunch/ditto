@@ -1564,6 +1564,8 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "SetPriorityClass", "hu", NULL },
     { "GetThreadPriority", "h", NULL },
     { "SetThreadPriority", "hi", NULL },
+    { "SetThreadPriorityBoost", "hi", NULL },
+    { "GetThreadPriorityBoost", "hp", NULL },
     { "GetProcessId", "h", NULL },
     { "GetThreadId", "h", NULL },
     { "GetProcessIdOfThread", "h", NULL },

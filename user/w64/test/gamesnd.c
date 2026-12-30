@@ -17,6 +17,9 @@
  *   6. 698 Hz, WASAPI: a shared-mode stream in the mix format, fed when
  *      its event says, through IAudioRenderClient
  *
+ * "gamesnd busy" plays one tone instead: 740 Hz through XAudio2 while
+ * eight threads spin, a game that keeps every CPU busy (section 7).
+ *
  * It checks what each API says along the way (positions, states,
  * callbacks, padding) and how long a short buffer takes to come back
  * (the latency), prints a line per check ("통과" or "실패") and exits
@@ -680,17 +683,120 @@ static void wasapi(void)
     RELEASE(en);
 }
 
+/* ---- 7. a busy game: a tone while every CPU spins ----
+ *
+ * A game's threads often keep every CPU busy (a render loop that never
+ * sleeps), and its sound must still come out whole: the mixer behind
+ * every API has to get the CPU whenever the card wants more.  "gamesnd
+ * busy" plays only this: 740 Hz through XAudio2 2.9, 48000 Hz float mono
+ * in eight buffers of 50 ms queued at once, while eight threads at the
+ * normal priority spin in a tight loop until it has played out.  Half
+ * of them are at THREAD_PRIORITY_LOWEST and must get less of the CPU. */
+
+static volatile LONG spin_stop, spinning;
+static volatile double spin_sink;
+static volatile ULONGLONG spin_n[8];
+
+static DWORD WINAPI spinner(void *arg)
+{
+    double x = 1.0 + (double)(ULONG_PTR)arg;
+    __atomic_add_fetch(&spinning, 1, __ATOMIC_SEQ_CST);
+    int me = (int)(ULONG_PTR)arg;
+    while (!spin_stop) {
+        for (int i = 0; i < 1000; i++) x = x * 1.0000001 + 0.5;
+        spin_n[me]++;
+    }
+    spin_sink = x;
+    __atomic_sub_fetch(&spinning, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+static float busy_mono[48000 * 4 / 10];
+
+static void busy_tone(void)
+{
+    void *xa = NULL;
+    check(XAudio2Create(&xa, 0, 1) == 0 && xa, "XAudio2Create (busy)");
+    if (!xa) return;
+    void *master = NULL, *src = NULL;
+    check(M(xa, XA_CreateMasteringVoice, m_cmaster)(xa, &master, 0, 0, 0, NULL, NULL, 0) == 0 && master,
+          "CreateMasteringVoice (busy)");
+    if (!master) return;
+    WAVEFORMATEX f = { 3, 1, 48000, 48000 * 4, 4, 32, 0 };
+    struct vcb cb = { vcb_vt, 0, 0, 0, 0, 0, 0, 1, 0, CreateEventW(NULL, FALSE, FALSE, NULL) };
+    check(M(xa, XA_CreateSourceVoice, m_csrc)(xa, &src, &f, 0, 2.0f, &cb, NULL, NULL) == 0 && src,
+          "CreateSourceVoice 48000 Hz float mono (busy)");
+    if (!src) return;
+    int len = (int)(sizeof busy_mono / sizeof *busy_mono), part = len / 8;
+    for (int i = 0; i < len; i++) busy_mono[i] = tone_at(740, 48000, i, len);
+    int ok = 1;
+    for (int k = 0; k < 8; k++) {
+        XAUDIO2_BUFFER b = { k == 7 ? XAUDIO2_END_OF_STREAM : 0, (DWORD)(part * 4),
+                             (const BYTE *)(busy_mono + k * part), 0, 0, 0, 0, 0, (void *)(ULONG_PTR)k };
+        ok &= M(src, S_SubmitSourceBuffer, m_submit)(src, &b, NULL) == 0;
+    }
+    check(ok, "SubmitSourceBuffer, eight buffers of 50 ms");
+    HANDLE th[8];
+    spin_stop = 0;
+    for (int i = 0; i < 8; i++) th[i] = CreateThread(NULL, 0, spinner, (void *)(ULONG_PTR)i, 0, NULL);
+    while (__atomic_load_n(&spinning, __ATOMIC_SEQ_CST) < 8) Sleep(1);
+    int prio_ok = 1;
+    for (int i = 0; i < 4; i++) prio_ok &= th[i] && SetThreadPriority(th[i], -2) && GetThreadPriority(th[i]) == -2;
+    check(prio_ok, "SetThreadPriority LOWEST on four of them, GetThreadPriority reads it");
+    for (int i = 0; i < 8; i++) spin_n[i] = 0;
+    Sleep(100);                     /* every spinner well under way */
+    double t0 = now_ms();
+    check(M(src, S_Start, m_uu)(src, 0, 0) == 0, "Start, with eight threads spinning");
+    played(740, 740, "XAudio2 2.9 while eight threads spin");
+    check(WaitForSingleObject(cb.done, 5000) == 0, "OnStreamEnd, with eight threads spinning");
+    double took = now_ms() - t0;
+    spin_stop = 1;
+    for (int i = 0; i < 8; i++)
+        if (th[i]) {
+            WaitForSingleObject(th[i], 5000);
+            CloseHandle(th[i]);
+        }
+    char m[128];
+    snprintf(m, sizeof m, "0.4 s played out in %.0f ms with every CPU busy", took);
+    check(took >= 340 && took < 1000, m);
+    double lo = 0, hi = 0;
+    for (int i = 0; i < 8; i++) *(i < 4 ? &lo : &hi) += (double)spin_n[i];
+    snprintf(m, sizeof m, "the normal threads got %.1f times what the lowest ones did", lo > 0 ? hi / lo : 0.0);
+    check(lo > 0 && hi > 1.4 * lo, m);    /* 3 by the weights; about 2 measured over this short time */
+    printf("    %s: 바쁜 스레드 중 보통 우선순위가 LOWEST의 %.1f배를 돌았음\n", NAME, lo > 0 ? hi / lo : 0.0);
+
+    /* the values, and that they come back */
+    HANDLE me = GetCurrentThread();
+    check(GetThreadPriority(me) == 0 && !SetThreadPriority(me, 7) && GetLastError() == 87,
+          "GetThreadPriority 0, SetThreadPriority 7 is ERROR_INVALID_PARAMETER");
+    check(SetThreadPriority(me, 15) && GetThreadPriority(me) == 15 && SetThreadPriority(me, 0) &&
+              GetThreadPriority(me) == 0,
+          "THREAD_PRIORITY_TIME_CRITICAL and back");
+    check(GetPriorityClass(GetCurrentProcess()) == 0x20 && SetPriorityClass(GetCurrentProcess(), 0x80) &&
+              GetPriorityClass(GetCurrentProcess()) == 0x80 && SetPriorityClass(GetCurrentProcess(), 0x20),
+          "SetPriorityClass HIGH_PRIORITY_CLASS and back");
+    Sleep(30);
+    M(src, S_Stop, m_uu)(src, 0, 0);
+    M(src, V_DestroyVoice, m_vv)(src);
+    M(master, V_DestroyVoice, m_vv)(master);
+    RELEASE(xa);
+    Sleep(200);
+}
+
 void start(void)
 {
     int argc;
     char **argv, **envp;
     int si = 0;
     __getmainargs(&argc, &argv, &envp, 0, &si);
-    wave_out();
-    direct_sound();
-    xaudio2_9();
-    xaudio2_7();
-    wasapi();
+    if (argc > 1 && !strcmp(argv[1], "busy")) busy_tone();
+    else {
+        wave_out();
+        direct_sound();
+        xaudio2_9();
+        xaudio2_7();
+        wasapi();
+    }
     printf("%s: %d개 통과, %d개 실패\n", NAME, checks - failures, failures);
     exit(failures);
 }

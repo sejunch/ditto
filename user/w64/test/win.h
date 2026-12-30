@@ -225,6 +225,10 @@ IMP BOOL WINAPI CreateTimerQueueTimer(HANDLE *, HANDLE, void (WINAPI *)(void *, 
 IMP BOOL WINAPI DeleteTimerQueueTimer(HANDLE, HANDLE, HANDLE);
 IMP BOOL WINAPI DeleteTimerQueueEx(HANDLE, HANDLE);
 IMP HANDLE WINAPI GetCurrentThread(void);
+IMP BOOL WINAPI SetThreadPriority(HANDLE, int);
+IMP int WINAPI GetThreadPriority(HANDLE);
+IMP BOOL WINAPI SetPriorityClass(HANDLE, DWORD);
+IMP DWORD WINAPI GetPriorityClass(HANDLE);
 IMP BOOL WINAPI DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
 IMP HANDLE WINAPI GetCurrentProcess(void);
 IMP void *WINAPI VirtualAlloc(void *, SIZE_T, DWORD, DWORD);

@@ -2769,16 +2769,6 @@ WINAPI UINT k32_GetErrorMode(void)
     return 0;
 }
 
-WINAPI DWORD k32_GetPriorityClass(HANDLE h)
-{
-    return 0x20;    /* NORMAL_PRIORITY_CLASS */
-}
-
-WINAPI BOOL k32_SetPriorityClass(HANDLE h, DWORD c)
-{
-    return TRUE;
-}
-
 WINAPI BOOL k32_Beep(DWORD freq, DWORD ms)
 {
     return TRUE;
