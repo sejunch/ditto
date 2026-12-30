@@ -80,6 +80,7 @@ struct task {
 
     /* -- stacks and CPU state -- */
     void *kstack;                   /* base of the kernel stack (vmalloc) */
+    void *lkpi;                     /* the linuxkpi's struct task_struct (kernel/linux/bridge.c), or NULL */
     uint64_t kstack_top;
     void *fpu;                      /* XSAVE/FXSAVE area, user tasks only */
     uint64_t fs_base;

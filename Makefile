@@ -1,3 +1,20 @@
+
+# NVIDIA's Linux glue (kernel-open/nvidia/*.c) against the linuxkpi: which
+# files compile, and link against the kernel (tools/nvglue.sh).
+nvidia-glue: kernel
+	@test -n "$(NVSRC)" || { echo "make nvidia-glue NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	sh tools/nvglue.sh $(NVSRC) $(BUILD)/nvidia/glue $(CC) $(BUILD)/ditto.elf
+
+# The linuxkpi defines no symbol outside lkpi_* (so none can clash with,
+# or override a weak one of, Ditto's), and its headers stand alone.
+check-linuxkpi: kernel
+	@bad=$$($(NM) -g --defined-only $(LKPI_OBJ) | awk 'NF == 3 && $$3 !~ /^lkpi_/ { print $$3 }'); \
+	    if [ -n "$$bad" ]; then echo "check-linuxkpi: symbols outside lkpi_*: $$bad"; exit 1; fi
+	@for h in kernel/linux/include/linux/*.h kernel/linux/include/linux/sched/*.h kernel/linux/include/asm/*.h; do \
+	    printf '#include <%s>\n' "$${h#kernel/linux/include/}" | \
+	    $(CC) $(LKPI_CFLAGS) -fsyntax-only -x c - || { echo "check-linuxkpi: $$h does not stand alone"; exit 1; }; \
+	done
+	@echo "check-linuxkpi: $(words $(LKPI_OBJ)) objects, symbols all lkpi_*, headers stand alone"
 # Ditto build.
 #
 #   make            kernel (build/ditto.bin) and user programs
@@ -44,7 +61,18 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: nvidia-core check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+# The Linux kernel API layer, linuxkpi (kernel/linux, docs/nvidia.md).
+# bridge.c is Ditto code; the rest, and its tests, see only the
+# Linux-shaped headers in kernel/linux/include (GNU C, as Linux).
+LKPI_C := $(sort $(filter-out kernel/linux/bridge.c,$(wildcard kernel/linux/*.c kernel/linux/test/*.c)))
+LKPI_OBJ := $(LKPI_C:%.c=$(BUILD)/%.o)
+# -nostdinc: only the compiler's own headers, never the build machine's
+# Linux headers in /usr/include (they would pass for linuxkpi ones).
+LKPI_CFLAGS := $(filter-out -Ikernel/include -std=c11,$(KERNEL_CFLAGS)) -std=gnu11 -Ikernel/linux/include \
+	-nostdinc -isystem $(shell $(CC) -print-resource-dir)/include
+KERNEL_OBJ += $(BUILD)/kernel/linux/bridge.o $(LKPI_OBJ)
+
+.PHONY: nvidia-core nvidia-glue check-linuxkpi check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -92,6 +120,11 @@ $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(call msg,CC,$<)
 	$(Q)$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+$(LKPI_OBJ): $(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(call msg,CC,$<)
+	$(Q)$(CC) $(LKPI_CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.S
 	@mkdir -p $(dir $@)

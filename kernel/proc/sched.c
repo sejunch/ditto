@@ -166,6 +166,7 @@ struct task *get_task(struct task *t)
 void put_task(struct task *t)
 {
     if (!t || __atomic_sub_fetch(&t->usage, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (t->lkpi) kfree(t->lkpi);           /* the linuxkpi's view of it */
     if (t->kstack) vfree(t->kstack);
     if (t->fpu) kfree(t->fpu);
     seccomp_release(t);

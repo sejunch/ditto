@@ -52,6 +52,11 @@ SECTIONS
         __ksymtab_start = .;
         KEEP(*(.ksymtab))
         __ksymtab_end = .;
+        /* linuxkpi module parameters (kernel/linux/include/linux/moduleparam.h) */
+        . = ALIGN(8);
+        __start_lkpi_param = .;
+        KEEP(*(lkpi_param))
+        __stop_lkpi_param = .;
     }
     .eh_frame : AT(ADDR(.eh_frame) - KERNEL_VMA) { *(.eh_frame) }
     . = ALIGN(4096);
