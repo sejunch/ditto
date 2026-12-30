@@ -334,8 +334,9 @@ USB로 켠 Ditto를 PC의 내장 디스크(NVMe SSD 등)에 설치합니다. 윈
     들어가고, EFI 파티션의 `\EFI\Ditto\dittox64.efi`가 새 로더로 바뀝니다(전 것은 같은
     폴더의 `dittox64.old.efi`). 다른 파티션과 EFI 파티션의 다른 폴더는 건드리지 않습니다.
     새것이 잘 안 되면 켤 때 Ditto 메뉴에서 **2**를 누릅니다. 새 로더 자체가 켜지지 않으면
-    펌웨어의 부팅 메뉴에서 "파일로 부팅(Boot from file)"을 골라
-    `\EFI\Ditto\dittox64.old.efi`를 켜거나 USB로 켭니다.
+    펌웨어의 부팅 메뉴(F12 등)에서 "Ditto (이전)"을 고릅니다(업데이트가 넣어 두는 전 로더의
+    항목). 없으면 "파일로 부팅(Boot from file)"으로 `\EFI\Ditto\dittox64.old.efi`를 켜거나
+    USB로 켭니다.
 
 ## 5. 알려진 문제
 

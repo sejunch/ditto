@@ -66,7 +66,12 @@
  *      same, dittox64.efi the new loader, dittox64.old.efi the one before,
  *      DITTO.CFG unchanged.  The firmware's entry then boots the new kernel
  *      (entry 1, running), and 2 in the UEFI loader's menu the kernel
- *      before.
+ *      before.  The firmware entry "Ditto (이전)" for dittox64.old.efi is
+ *      there once the new loader is (the cut after it), right after
+ *      "Ditto" in BootOrder, and left alone by the update run again;
+ *      booted once by BootNext, OVMF starts dittox64.old.efi; with that
+ *      file removed by hand, ditto update removes the entry and only its
+ *      number from BootOrder.
  *
  * OVMF_CODE and OVMF_VARS name the firmware; without them the boots of
  * steps 3 and 4 are skipped.
@@ -114,6 +119,28 @@ static void pwrite_at(int fd, const void *p, size_t n, uint64_t lba)
 }
 
 /* ---- the NVMe disk ---- */
+
+/* For check-dinstall: a 4 GiB disk with 20 small partitions (8 MiB, Linux
+   data, no file system) and free space after them: the app's disk list
+   has to scroll, and mode (c) is tried on it (a dry run). */
+static void make_many(const char *path)
+{
+    const uint64_t sectors = 4ull << 21;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || ftruncate(fd, (off_t)(sectors * 512)) < 0) die_errno("%s", path);
+    struct gpt g = {0};
+    if (!gpt_fresh(&g, sectors)) die("gpt_fresh");
+    for (int i = 0; i < 20; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "part %d", i + 1);
+        uint64_t first = MIB + (uint64_t)i * 8 * MIB;
+        if (!gpt_add(&g, i + 1, GPT_TYPE_LINUX, first, first + 8 * MIB - 1, name, NULL)) die("gpt_add");
+    }
+    uint8_t pm[512];
+    gpt_protective_mbr(pm, sectors);
+    if (!gpt_write(fd, &g, pm)) die_errno("gpt_write");
+    close(fd);
+}
 
 static void make_nvme(const char *path)
 {
@@ -535,6 +562,8 @@ static char *kernel_variant(const char *ver)
 /* The installed NVMe disk through OVMF and the firmware's entry (vars);
    upd, when not NULL, is attached as a virtio disk for ditto update to
    find; key, when not 0, is pressed in the UEFI loader's menu. */
+static const char *bds_want = "BdsDxe: starting Boot[0-9A-F]{4} \"Ditto\"";   /* the entry boot_installed waits for */
+
 static bool boot_installed(const char *nvme, const char *vars, const char *upd, char key)
 {
     char *n = xasprintf("file=%s,if=none,id=nv,format=raw", nvme);
@@ -543,7 +572,7 @@ static bool boot_installed(const char *nvme, const char *vars, const char *upd, 
                            "-device", "virtio-blk-pci,drive=up", NULL };
     spawn_uefi(vars, devs);
     free(n), free(u);
-    if (!vm_wait_re(&vm, "BdsDxe: starting Boot[0-9A-F]{4} \"Ditto\"", 120, NULL)) return false;
+    if (!vm_wait_re(&vm, bds_want, 120, NULL)) return false;
     if (key) {
         if (!vm_wait_str(&vm, "to choose, E to edit the command line", 60)) return false;
         char k[2] = { key, 0 };
@@ -568,6 +597,41 @@ static void boot_failed(const char *what)
     vm_check(what, false, "");
     print_last_lines("      ", (const char *)vm.seen.data, 30);
     vm_close(&vm);
+}
+
+/* A firmware variable's value as Ditto's efivarfs gives it (od in the
+   VM), the attributes left out; its length, -1 when it cannot be read. */
+static int efivar_in_vm(const char *name, uint8_t *out, int max)
+{
+    int st;
+    char *cmd = xasprintf("od -An -tx1 -v /sys/firmware/efi/efivars/%s-8be4df61-93ca-11d2-aa0d-00e098032b8c", name);
+    char *r = run(cmd, &st);
+    free(cmd);
+    if (st) return -1;
+    int n = 0;
+    unsigned v;
+    int used;
+    for (const char *p = r; n < max + 4 && sscanf(p, " %2x%n", &v, &used) == 1; p += used) {
+        if (n >= 4) out[n - 4] = (uint8_t)v;
+        n++;
+    }
+    return n >= 4 ? n - 4 : -1;
+}
+
+/* s (ASCII or UTF-8 of the BMP) as UCS-2 in b[0..n). */
+static bool has_ucs2(const uint8_t *b, int n, const char *s)
+{
+    uint8_t u[256];
+    int k = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p && k < 250;) {
+        unsigned c = *p++;
+        if (c >= 0xE0) c = (c & 0x0F) << 12 | (unsigned)(p[0] & 0x3F) << 6 | (p[1] & 0x3F), p += 2;
+        else if (c >= 0xC0) c = (c & 0x1F) << 6 | (p[0] & 0x3F), p += 1;
+        u[k++] = (uint8_t)c, u[k++] = (uint8_t)(c >> 8);
+    }
+    for (int i = 0; i + k <= n; i++)
+        if (!memcmp(b + i, u, (size_t)k)) return true;
+    return false;
 }
 
 /* After the install (b): ditto update from the installed system with a
@@ -613,6 +677,7 @@ static void check_update(const char *nvme, const char *vars)
     /* 1. cut off after the kernel is written (the ESP not yet touched), and
           after the new menu is written, before the switch */
     static const char *const steps[] = { "data", "loader" };
+    int old_no = -1;
     for (int i = 0; i < 2; i++) {
         const char *sp = steps[i];
         if (!boot_installed(nvme, vars, upd, 0)) { boot_failed(xasprintf("update.%s.boots-installed", sp)); return; }
@@ -627,6 +692,15 @@ static void check_update(const char *nvme, const char *vars)
         struct vm_match m;
         bool stopped = vm_wait_re(&vm, pat, 300, &m) && has(vm_group(&vm, &m, 0), "stopped after");
         vm_check(xasprintf("update.%s.cut", sp), stopped, (char *)vm.seen.data + (vm.seen.len > 3000 ? vm.seen.len - 3000 : 0));
+        if (i == 1) {
+            /* the new loader is in place by now, the one before kept: its firmware entry, right after "Ditto" */
+            regmatch_t om[2];
+            const char *seen = (const char *)vm.seen.data;
+            if (re_find("펌웨어 부팅 항목 Boot([0-9A-F]{4}) \"Ditto \\(이전\\)\"\\(\\\\EFI\\\\Ditto\\\\dittox64\\.old\\.efi\\)를 넣고 부팅 순서에서 \"Ditto\" 다음에",
+                        seen, om, 2))
+                old_no = (int)strtol(seen + om[1].rm_so, NULL, 16);
+            vm_check("update.loader.cut-old-entry-written", old_no >= 0, seen + (vm.seen.len > 3000 ? vm.seen.len - 3000 : 0));
+        }
         kill(vm.pid, SIGKILL);
         vm_wait_exit(&vm, 30);
         if (!i) {
@@ -650,8 +724,27 @@ static void check_update(const char *nvme, const char *vars)
     r = run("ditto update", &st);
     vm_check("update.runs", st == 0 && has(r, "Ditto v3") && has(r, "부트 파티션의 첫 섹터") &&
                                 has(r, "dittox64.efi") && has(r, "끝났습니다"), r);
+    /* the firmware entry for the loader before (written at the cut above): still there, right after "Ditto" */
+    vm_check("update.runs-old-entry-unchanged", !has(r, "이전"), r);
+    uint8_t ev[600], bo[256];
+    char nm[16];
+    snprintf(nm, sizeof nm, "Boot%04X", old_no & 0xFFFF);
+    int evn = old_no >= 0 ? efivar_in_vm(nm, ev, sizeof ev) : -1;
+    vm_check("update.old-entry-points-at-old-loader",
+             evn > 6 && (ev[0] & 1) && has_ucs2(ev, evn, "Ditto (이전)") && has_ucs2(ev, evn, "\\EFI\\Ditto\\dittox64.old.efi"), nm);
+    int bon = efivar_in_vm("BootOrder", bo, sizeof bo);
+    bool after_main = false;
+    if (bon >= 4 && (bo[2] | bo[3] << 8) == old_no) {
+        snprintf(nm, sizeof nm, "Boot%04X", bo[0] | bo[1] << 8);
+        int mn = efivar_in_vm(nm, ev, sizeof ev);
+        after_main = mn > 6 && has_ucs2(ev, mn, "Ditto") && !has_ucs2(ev, mn, "Ditto (") && has_ucs2(ev, mn, "\\EFI\\Ditto\\dittox64.efi");
+    }
+    vm_check("update.old-entry-second-in-boot-order", after_main, "");
     r = run("ditto update", &st);
-    vm_check("update.second-time-nothing-to-do", st == 0 && has(r, "바꿀 것이 없습니다") && has(r, "이미 새 것"), r);
+    vm_check("update.second-time-nothing-to-do", st == 0 && has(r, "바꿀 것이 없습니다") && has(r, "이미 새 것") && !has(r, "이전"), r);
+    uint8_t bo2[256];
+    int bon2 = efivar_in_vm("BootOrder", bo2, sizeof bo2);
+    vm_check("update.second-time-boot-order-same", bon2 == bon && bon > 0 && !memcmp(bo, bo2, (size_t)bon), "");
     off();
 
     /* 3. on the host: the GPT, every other partition, the ESP's other files */
@@ -706,6 +799,44 @@ static void check_update(const char *nvme, const char *vars)
     vm_check("update.entry-2-is-the-kernel-before", !strcmp(r, "6.6.0-ditto"), r);
     r = run("cat /proc/cmdline", NULL);
     vm_check("update.entry-2-serial", has(r, "ditto.boot=1"), r);
+    /* 5. the firmware entry "Ditto (이전)" boots the loader before (BootNext
+          for one boot), and goes when dittox64.old.efi does */
+    if (old_no >= 0) {
+        char *bn = xasprintf("printf '\\x07\\x00\\x00\\x00\\x%02x\\x%02x' > "
+                             "/sys/firmware/efi/efivars/BootNext-8be4df61-93ca-11d2-aa0d-00e098032b8c", old_no & 0xFF, old_no >> 8);
+        run(bn, &st);
+        free(bn);
+        vm_check("update.boot-next-set", st == 0, "");
+        off();
+        bds_want = xasprintf("BdsDxe: starting Boot%04X [^\r\n]*dittox64\\.old\\.efi", old_no);
+        bool up = boot_installed(nvme, vars, upd, 0);
+        bds_want = "BdsDxe: starting Boot[0-9A-F]{4} \"Ditto\"";
+        if (!up) { boot_failed("update.old-entry-boots-the-old-loader"); return; }
+        vm_check("update.old-entry-boots-the-old-loader", true, "");
+        r = uname_r();
+        vm_check("update.old-loader-runs-the-menu-default", !strcmp(r, "6.6.0-dv3x0"), r);
+        run("mkdir -p /mnt/esp && mount -t vfat /dev/nvme0n1p1 /mnt/esp && rm /mnt/esp/EFI/Ditto/dittox64.old.efi && umount /mnt/esp", &st);
+        vm_check("update.old-loader-removed-by-hand", st == 0, "");
+        r = run("ditto update", &st);
+        regmatch_t gm[2];
+        bool gone_msg = re_find("dittox64.old.efi가 없어 펌웨어 항목 (Boot[0-9A-F]{4}) \"Ditto \\(이전\\)\"를 지웠습니다", r, gm, 2) &&
+                        (int)strtol(r + gm[1].rm_so + 4, NULL, 16) == old_no;
+        vm_check("update.old-entry-removed-with-the-file", st == 0 && gone_msg, r);
+        snprintf(nm, sizeof nm, "Boot%04X", old_no);
+        r = run(xasprintf("ls /sys/firmware/efi/efivars | grep -c ^%s; true", nm), NULL);
+        vm_check("update.old-entry-gone", atoi(r) == 0, r);
+        uint8_t bo3[256];
+        int bon3 = efivar_in_vm("BootOrder", bo3, sizeof bo3);
+        /* the order as before, without ours: the others untouched */
+        uint8_t want[256];
+        int wn = 0;
+        for (int i = 0; i + 1 < bon; i += 2)
+            if ((bo[i] | bo[i + 1] << 8) != old_no) want[wn++] = bo[i], want[wn++] = bo[i + 1];
+        vm_check("update.boot-order-without-old-entry", bon3 == wn && !memcmp(bo3, want, (size_t)wn), "");
+        off();
+        if (!boot_installed(nvme, vars, NULL, 0)) { boot_failed("update.boots-after-old-entry-removed"); return; }
+        vm_check("update.boots-after-old-entry-removed", true, "");
+    }
     off();
     unlink(upd);
     unlink(k3);
@@ -755,6 +886,7 @@ int main(int argc, char **argv)
         dirs_make(tmp);
         char *nv = xasprintf("%s/nvme.img", tmp);
         make_nvme(nv);
+        make_many(xasprintf("%s/many.img", tmp));
         first_boot(make_usb(), nv);
         char *stage = xasprintf("%s/usbstage", tmp);
         remove_tree(stage);
@@ -770,7 +902,13 @@ int main(int argc, char **argv)
         struct buf ck = {0};
         if (!esp_extract(nv, layout[0].first, layout[0].last, esp0, &ck)) die("the test ESP does not check: %s", ck.data);
         int ch[] = { 3, 6 };
+        /* the app ran --windows-boot-only after the install: \EFI\Microsoft gone, the rest kept */
+        tree_skip = "EFI/Microsoft";
         check_after("app", app, &s0, ch, 2, false, esp0);
+        tree_skip = NULL;
+        char *ms = xasprintf("%s/esp-app/EFI/Microsoft", tmp);
+        struct stat mst;
+        vm_check("app.esp-microsoft-gone", stat(ms, &mst) < 0, ms);
         check_boot("app", app, NULL);
         remove_tree(tmp);
         printf("install: %d passed, %d failed\n", checks_passed, checks_failed);

@@ -209,6 +209,7 @@ static enum screen scr = SC_DISKS;
 enum mode { M_FREE, M_REPLACE, M_WHOLE };
 static enum mode mode = M_FREE;
 static int sel_disk = -1;
+static int list_scroll, list_max; /* the disk list: pixels scrolled off the top, and the most */
 static int sel_free;            /* M_FREE: the free range's number, 0 the largest */
 static bool sel_part[MAX_ROWS]; /* M_REPLACE */
 static bool winboot;            /* the plan and run are --windows-boot-only */
@@ -626,11 +627,23 @@ static void draw_disks(surface *s, rect clip)
         button(s, mkrect(PAD, y, 160, 32), "설치로 돌아가기", false, true, H_BACK, 0);
         y += 46;
     }
+    /* the disks and their rows scroll between here and the Next button (a
+       disk with many partitions); only whole rows are drawn and hit */
+    int top = y, bottom = s->h - STATUS - 56, total = 0;
+    for (int i = 0; i < ndisks; i++) total += 32 + disks[i].n * ROW + 10;
+    list_max = total > bottom - top ? total - (bottom - top) : 0;
+    if (list_scroll > list_max) list_scroll = list_max;
+    if (list_scroll < 0) list_scroll = 0;
+    y = top - list_scroll;
     for (int i = 0; i < ndisks; i++) {
         const struct pdisk *d = &disks[i];
         bool usable = winboot ? !strcmp(d->state, "ok") : disk_usable(d) && disk_mode_ok(d, mode);
         bool chosen = i == sel_disk;
         rect hr = mkrect(PAD - 6, y - 4, s->w - 2 * PAD + 12, 28);
+        if (hr.y < top - 4 || hr.y + hr.h > bottom) {
+            y += 32;
+            goto rows;
+        }
         fill_round(s, hr, 6, 0xFF000000 | (chosen ? UI_SELECT : UI_PANEL), CORNERS_ALL);
         char t[300];
         snprintf(t, sizeof t, "%s   %s   %s   %s", d->name, d->size, d->transport, d->model);
@@ -640,7 +653,9 @@ static void draw_disks(surface *s, rect clip)
         else if (!usable && !strcmp(d->state, "nogpt")) text_in(s, PAD + 440, y + 2, s->w - 2 * PAD - 450, "GPT가 없어 디스크 전체만 됩니다", UI_MUTED, clip);
         hit(hr, H_DISK, i, usable, chosen);
         y += 32;
-        for (int k = 0; k < d->n; k++) {
+    rows:
+        for (int k = 0; k < d->n; k++, y += ROW) {
+            if (y - 3 < top - 4 || y - 3 + ROW > bottom) continue;
             int ri = d->first + k;
             const struct prow *r = &rows[ri];
             bool pick = usable && !winboot && row_pickable(r, mode);
@@ -648,10 +663,10 @@ static void draw_disks(surface *s, rect clip)
             if (winboot) picked = false;
             draw_prow(s, PAD + 20, y, s->w - 2 * PAD - 26, r, pick, picked && !winboot, !winboot && mode == M_REPLACE, false, clip);
             hit(mkrect(PAD + 14, y - 3, s->w - 2 * PAD - 14, ROW - 2), H_ROW, ri, pick, picked);
-            y += ROW;
         }
         y += 10;
     }
+    ui_scrollbar(s, mkrect(PAD, top, s->w - PAD + 6, bottom - top), total, bottom - top, list_scroll);
     if (!ndisks) {
         draw_text(s, PAD, y, "디스크 목록이 없습니다", UI_MUTED, clip);
         button(s, mkrect(PAD, y + 30, 140, 32), "다시 읽기", false, true, H_RELOAD, 0);
@@ -661,11 +676,19 @@ static void draw_disks(surface *s, rect clip)
     button(s, nx, winboot ? "다음: 확인" : "다음: 계획 보기", ready, ready, winboot ? H_WB_NEXT : H_NEXT, 0);
 }
 
-static void draw_table(surface *s, int x, int y, int w, const char *title, const struct prow *r, int n, rect clip)
+/* At most max rows: past that the last line says how many more (a disk
+   with many partitions; the confirmation fields below stay in the window). */
+static void draw_table(surface *s, int x, int y, int w, const char *title, const struct prow *r, int n, int max, rect clip)
 {
     draw_text(s, x, y, title, UI_MUTED, clip);
     y += 24;
-    for (int i = 0; i < n; i++, y += ROW - 2) draw_prow(s, x + 6, y, w - 6, &r[i], true, false, false, true, clip);
+    int shown = n > max ? max - 1 : n;
+    for (int i = 0; i < shown; i++, y += ROW - 2) draw_prow(s, x + 6, y, w - 6, &r[i], true, false, false, true, clip);
+    if (shown < n) {
+        char t[80];
+        snprintf(t, sizeof t, "… 그 밖에 %d개", n - shown);
+        draw_text(s, x + 6, y, t, UI_MUTED, clip);
+    }
 }
 
 static void draw_plan(surface *s, rect clip)
@@ -674,9 +697,13 @@ static void draw_plan(surface *s, rect clip)
     int y = 84;
     int half = (s->w - 2 * PAD - 20) / 2;
     if (!winboot) {
-        draw_table(s, PAD, y, half, "지금", before, nbefore, clip);
-        draw_table(s, PAD + half + 20, y, half, "설치한 뒤", after, nafter, clip);
+        int room = s->h - STATUS - 60 - y - 24 - 10 - 22 - ndo * 20 - 10 - 10 - nconfirm * 56;
+        int max = room / (ROW - 2);
+        if (max < 3) max = 3;
+        draw_table(s, PAD, y, half, "지금", before, nbefore, max, clip);
+        draw_table(s, PAD + half + 20, y, half, "설치한 뒤", after, nafter, max, clip);
         int nr = nbefore > nafter ? nbefore : nafter;
+        if (nr > max) nr = max;
         y += 24 + nr * (ROW - 2) + 10;
         draw_text(s, PAD, y, "하는 일", UI_MUTED, clip);
         y += 22;
@@ -836,9 +863,9 @@ static void debug_hits(void)
                       h->sel ? "sel" : h->on ? "on" : "off");
     }
     static const char *const mnames[] = { "free", "replace", "whole" };
-    n += snprintf(buf + n, sizeof buf - (size_t)n, "dinstall: state live=%d mode=%s disk=%s step=%d result=%s manual=%d confirms=%d\n", live,
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "dinstall: state live=%d mode=%s disk=%s step=%d result=%s manual=%d confirms=%d scroll=%d/%d pwerr=%d\n", live,
                   winboot ? "winboot" : mnames[mode], sel_disk >= 0 ? disks[sel_disk].name : "-", run_step,
-                  scr == SC_DONE ? (run_ok() ? "ok" : "fail") : "-", strstr(run_out, "직접 넣어 주세요") != NULL, nconfirm);
+                  scr == SC_DONE ? (run_ok() ? "ok" : "fail") : "-", strstr(run_out, "직접 넣어 주세요") != NULL, nconfirm, list_scroll, list_max, pwdlg.err[0] != 0);
     n += snprintf(buf + n, sizeof buf - (size_t)n, "dinstall: drawn %s\n", status);
     if (write(debug_fd, buf, (size_t)n) < 0) debug_fd = -1;
 }
@@ -992,6 +1019,11 @@ static void key(const struct dw_ev_key *k)
         else ui_field_key(&pwdlg.f, k);
         return;
     }
+    if (scr == SC_DISKS) {
+        int step = k->code == KEY_PAGEDOWN ? 8 * ROW : k->code == KEY_PAGEUP ? -8 * ROW : k->code == KEY_DOWN ? ROW : k->code == KEY_UP ? -ROW : 0;
+        list_scroll += step;    /* kept in range when drawn */
+        return;
+    }
     if (scr == SC_PLAN && nconfirm) {
         if (k->code == KEY_TAB) { focus_cf = (focus_cf + 1) % nconfirm; return; }
         if (k->code == KEY_ENTER || k->code == KEY_KPENTER) {
@@ -1049,6 +1081,7 @@ int main(int argc, char **argv)
         }
         case DW_EV_MOUSE:
             if (ev.u.mouse.kind == DW_MOUSE_DOWN && ev.u.mouse.button == DW_BUTTON_LEFT && scr != SC_RUN) click(ev.u.mouse.x, ev.u.mouse.y);
+            else if (ev.u.mouse.kind == DW_MOUSE_WHEEL && scr == SC_DISKS && !pwdlg.open) list_scroll -= ev.u.mouse.wheel * 3 * ROW;
             else draw = false;
             break;
         case DW_EV_CLOSE:

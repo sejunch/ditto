@@ -1158,16 +1158,45 @@ static bool efivar_delete(const char *name)
     return unlink(p) == 0;
 }
 
-/* A load option's description (UCS-2 after the attributes and path length). */
+/* A load option's description (UCS-2 after the attributes and path
+ * length), as UTF-8; a character outside the BMP's plain range reads '?'. */
 static void load_option_desc(const uint8_t *o, size_t n, char *out, size_t len)
 {
     size_t k = 0;
-    for (size_t i = 6; i + 1 < n && k + 1 < len; i += 2) {
+    for (size_t i = 6; i + 1 < n; i += 2) {
         uint16_t c = (uint16_t)(o[i] | o[i + 1] << 8);
         if (!c) break;
-        out[k++] = c < 0x80 ? (char)c : '?';
+        if (c >= 0xD800 && c < 0xE000) c = '?';
+        size_t need = c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+        if (k + need + 1 > len) break;
+        if (need == 1) out[k++] = (char)c;
+        else if (need == 2) out[k++] = (char)(0xC0 | c >> 6), out[k++] = (char)(0x80 | (c & 0x3F));
+        else out[k++] = (char)(0xE0 | c >> 12), out[k++] = (char)(0x80 | ((c >> 6) & 0x3F)), out[k++] = (char)(0x80 | (c & 0x3F));
     }
     out[k] = 0;
+}
+
+/* UTF-8 to UCS-2 little-endian at o (no terminator); the bytes written.
+   Only the BMP: a longer sequence becomes '?'. */
+static size_t put_ucs2(uint8_t *o, const char *s)
+{
+    size_t k = 0;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        uint32_t c = *p++;
+        if (c >= 0xE0 && c < 0xF0 && (p[0] & 0xC0) == 0x80 && (p[1] & 0xC0) == 0x80) {
+            c = (c & 0x0F) << 12 | (uint32_t)(p[0] & 0x3F) << 6 | (p[1] & 0x3F);
+            p += 2;
+        } else if (c >= 0xC0 && c < 0xE0 && (p[0] & 0xC0) == 0x80) {
+            c = (c & 0x1F) << 6 | (p[0] & 0x3F);
+            p += 1;
+        } else if (c >= 0x80) {
+            while ((*p & 0xC0) == 0x80) p++;
+            c = '?';
+        }
+        o[k++] = (uint8_t)c, o[k++] = (uint8_t)(c >> 8);
+    }
+    return k;
 }
 
 /* EFI_LOAD_OPTION for \EFI\Ditto\dittox64.efi on the ESP: a hard drive
@@ -1175,7 +1204,7 @@ static void load_option_desc(const uint8_t *o, size_t n, char *out, size_t len)
 static size_t make_load_option(uint8_t *o, const struct gpt_part *esp, const char *desc, const char *file)
 {
     size_t k = 6;
-    for (const char *c = desc; *c; c++) o[k++] = (uint8_t)*c, o[k++] = 0;
+    k += put_ucs2(o + k, desc);
     o[k++] = 0, o[k++] = 0;
     size_t path = k;
     uint8_t *hd = o + k;
@@ -1383,6 +1412,120 @@ static void remove_windows_boot(const struct plan *p)
     }
     if (order) efivar_set("BootOrder", order, order_len);
     free(order);
+}
+
+/* ditto update (ditto.c), once \EFI\Ditto\ on esp is as it will stay: a
+ * firmware entry "Ditto (이전)" for \EFI\Ditto\dittox64.old.efi while
+ * that file is there (have_old), right after the "Ditto" entry in
+ * BootOrder, and none when it is not.  Only that entry and its place in
+ * BootOrder change.  A variable that cannot be read (BootOrder, or a
+ * Boot#### other than "not there") stops the step with nothing written:
+ * an unread BootOrder is never taken for an empty one. */
+static void old_loader_entry(const struct gpt_part *esp, bool have_old)
+{
+    struct stat st;
+    if (stat(EFIVARS, &st) < 0) {
+        if (have_old)
+            say("%s", TR("  펌웨어 변수를 쓸 수 없어 전 로더(dittox64.old.efi)의 부팅 항목은 넣지 않습니다 (펌웨어의 \"Boot from file\"로 켤 수 있습니다)\n",
+                         "  no firmware variables here, so no boot entry for the loader before (dittox64.old.efi); the firmware's \"Boot from file\" starts it\n"));
+        return;
+    }
+    size_t order_len = 0;
+    uint8_t *order = efivar_get("BootOrder", &order_len, NULL);
+    bool have_order = order != NULL;
+    if (!order && errno != ENOENT) {
+        say(TR("  BootOrder를 읽지 못해 \"" OLD_ENTRY_DESC "\" 항목은 그대로 둡니다: %s\n",
+               "  cannot read BootOrder, so the \"" OLD_ENTRY_DESC "\" entry is left as it is: %s\n"), ko_strerror(errno));
+        return;
+    }
+    if (!boot_numbers()) {
+        say(TR("  펌웨어 변수 목록을 읽지 못해 \"" OLD_ENTRY_DESC "\" 항목은 그대로 둡니다: %s\n",
+               "  cannot list the firmware variables, so the \"" OLD_ENTRY_DESC "\" entry is left as it is: %s\n"), ko_strerror(errno));
+        free(order);
+        return;
+    }
+    uint8_t opt[512];
+    size_t olen = make_load_option(opt, esp, OLD_ENTRY_DESC, "\\EFI\\Ditto\\dittox64.old.efi");
+    int mine = -1, main_no = -1;
+    bool same = false;
+    for (int n = 0; n < 0x10000; n++) {
+        if (!boot_have[n]) continue;
+        char name[16];
+        snprintf(name, sizeof name, "Boot%04X", n);
+        size_t len;
+        uint8_t *v = efivar_get(name, &len, NULL);
+        if (!v && errno != ENOENT) {
+            say(TR("  %s를 읽지 못해 \"" OLD_ENTRY_DESC "\" 항목은 그대로 둡니다: %s\n",
+                   "  cannot read %s, so the \"" OLD_ENTRY_DESC "\" entry is left as it is: %s\n"), name, ko_strerror(errno));
+            free(order);
+            return;
+        }
+        if (!v) continue;
+        char desc[160];
+        load_option_desc(v, len, desc, sizeof desc);
+        if (!strcmp(desc, OLD_ENTRY_DESC) && mine < 0) {
+            mine = n;
+            same = len == olen && !memcmp(v, opt, olen);
+        }
+        if (!strcmp(desc, "Ditto") && main_no < 0) main_no = n;
+        free(v);
+    }
+    char name[16];
+    if (!have_old) {
+        if (mine < 0) { free(order); return; }
+        snprintf(name, sizeof name, "Boot%04X", mine);
+        if (!efivar_delete(name)) {
+            say(TR("  %s \"" OLD_ENTRY_DESC "\"를 지우지 못했습니다: %s\n", "  cannot remove %s \"" OLD_ENTRY_DESC "\": %s\n"),
+                name, ko_strerror(errno));
+            free(order);
+            return;
+        }
+        size_t k = 0;
+        for (size_t i = 0; i + 1 < order_len; i += 2)
+            if ((order[i] | order[i + 1] << 8) != mine) order[k++] = order[i], order[k++] = order[i + 1];
+        if (have_order && k != order_len && !efivar_set("BootOrder", order, k))
+            say(TR("  BootOrder를 쓰지 못했습니다: %s\n", "  cannot write BootOrder: %s\n"), ko_strerror(errno));
+        say(TR("  dittox64.old.efi가 없어 펌웨어 항목 %s \"" OLD_ENTRY_DESC "\"를 지웠습니다\n",
+               "  no dittox64.old.efi, so the firmware entry %s \"" OLD_ENTRY_DESC "\" is removed\n"), name);
+        free(order);
+        return;
+    }
+    int slot = mine;
+    for (int n = 0; n < 0x10000 && slot < 0; n++)
+        if (!boot_have[n]) slot = n;
+    snprintf(name, sizeof name, "Boot%04X", slot);
+    if (!same && !efivar_set(name, opt, olen)) {
+        say(TR("  %s \"" OLD_ENTRY_DESC "\"를 쓰지 못했습니다: %s\n", "  cannot write %s \"" OLD_ENTRY_DESC "\": %s\n"),
+            name, ko_strerror(errno));
+        free(order);
+        return;
+    }
+    /* BootOrder: ours right after "Ditto" (at the end when "Ditto" is not
+       in it), every other number as it was; none made when there is none */
+    bool changed = false;
+    if (have_order) {
+        uint8_t *no = xmalloc(order_len + 2);
+        size_t k = 0;
+        bool placed = false;
+        for (size_t i = 0; i + 1 < order_len; i += 2) {
+            int v = order[i] | order[i + 1] << 8;
+            if (v == slot) continue;
+            no[k++] = order[i], no[k++] = order[i + 1];
+            if (v == main_no && !placed) no[k++] = (uint8_t)slot, no[k++] = (uint8_t)(slot >> 8), placed = true;
+        }
+        if (!placed) no[k++] = (uint8_t)slot, no[k++] = (uint8_t)(slot >> 8);
+        changed = k != order_len || memcmp(no, order, k);
+        if (changed && !efivar_set("BootOrder", no, k)) {
+            say(TR("  BootOrder를 쓰지 못했습니다: %s\n", "  cannot write BootOrder: %s\n"), ko_strerror(errno));
+            changed = false;
+        }
+        free(no);
+    }
+    free(order);
+    if (!same || changed)
+        say(TR("  펌웨어 부팅 항목 %s \"" OLD_ENTRY_DESC "\"(\\EFI\\Ditto\\dittox64.old.efi)를 넣고 부팅 순서에서 %s 두었습니다\n",
+               "  firmware boot entry %s \"" OLD_ENTRY_DESC "\" (\\EFI\\Ditto\\dittox64.old.efi) is in place, %s in the boot order\n"),
+            name, main_no >= 0 ? TR("\"Ditto\" 다음에", "after \"Ditto\"") : TR("맨 끝에", "last"));
 }
 
 /* ---- the command ---- */

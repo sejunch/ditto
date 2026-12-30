@@ -420,6 +420,7 @@ struct disk {
     uint64_t base, base_len;    /* the boot partition: first sector, length */
     int boot_no;                /* its GPT entry number */
     int esp_no[4], n_esp;       /* the EFI system partitions */
+    struct gpt_part esp[4];     /* and their GPT entries */
 };
 
 static void entry_from(struct entry *e, const uint8_t *p)
@@ -575,7 +576,7 @@ static void open_gpt(struct disk *d)
     for (int i = 0; i < g.n; i++) {
         const struct gpt_type_name *t = gpt_type_of(g.part[i].type);
         if (t && t->kind == GK_DITTO_BOOT) boots[nb++] = i;
-        if (t && t->kind == GK_ESP && d->n_esp < 4) d->esp_no[d->n_esp++] = g.part[i].no;
+        if (t && t->kind == GK_ESP && d->n_esp < 4) d->esp[d->n_esp] = g.part[i], d->esp_no[d->n_esp++] = g.part[i].no;
     }
     if (!nb)
         fail(TR("%s: GPT 디스크에 Ditto 부트 파티션이 없습니다 (ditto install로 설치한 디스크가 아님)",
@@ -782,6 +783,17 @@ static off_t file_size(const char *path)
     return stat(path, &st) == 0 && S_ISREG(st.st_mode) ? st.st_size : 0;
 }
 
+#define OLD_ENTRY_DESC "Ditto (이전)"
+static void old_loader_entry(const struct gpt_part *esp, bool have_old);     /* install.h */
+
+/* The firmware entry for dittox64.old.efi follows the file: there while
+   it is, gone when it is not (install.h). */
+static void sync_old_entry(const struct disk *d, int ei, const char *old)
+{
+    struct stat st;
+    old_loader_entry(&d->esp[ei], stat(old, &st) == 0 && S_ISREG(st.st_mode));
+}
+
 /* A GPT disk: \EFI\Ditto\dittox64.efi on the EFI partition that has
  * \EFI\Ditto\, and nothing else there or anywhere on the ESP. */
 static void update_efi_gpt(struct disk *d, const struct item *efi)
@@ -794,8 +806,10 @@ static void update_efi_gpt(struct disk *d, const struct item *efi)
     char dir[512] = "";
     bool ours = false, found = false;
     const char *dev = "";
+    int ei = -1;
     for (int i = 0; i < d->n_esp && !found; i++) {
         dev = part_dev(d, d->esp_no[i]);
+        ei = i;
         if (!esp_open(dev, true, dir, sizeof dir, &ours)) continue;
         char p[640];
         struct stat st;
@@ -816,6 +830,7 @@ static void update_efi_gpt(struct disk *d, const struct item *efi)
         unlink(tmp);            /* only ever ours: left by an update cut short */
         say("%s", TR("  UEFI 로더(\\EFI\\Ditto\\dittox64.efi)는 이미 새 것입니다\n",
                      "  the UEFI loader (\\EFI\\Ditto\\dittox64.efi) is already the new one\n"));
+        sync_old_entry(d, ei, old);
         esp_close(dir, ours);
         return;
     }
@@ -840,6 +855,7 @@ static void update_efi_gpt(struct disk *d, const struct item *efi)
     say(TR("  %s: \\EFI\\Ditto\\dittox64.efi를 바꿨습니다 (전 것은 dittox64.old.efi)\n",
            "  %s: replaced \\EFI\\Ditto\\dittox64.efi (the one before is dittox64.old.efi)\n"),
         dev);
+    sync_old_entry(d, ei, old);
     esp_close(dir, ours);
 }
 

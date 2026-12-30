@@ -236,14 +236,22 @@ make update-disk DISK=~/ditto/ditto.qcow2   # QEMU가 창 없이 켜져서 업�
 - UEFI 로더는 ESP의 `\EFI\Ditto\`에서만 바꿉니다: 새 로더를 `dittox64.new`로 쓰고 다시
   읽어 본 뒤, 쓰던 로더를 `dittox64.old.efi`로 복사해 두고, `dittox64.new`를 `dittox64.efi`
   위로 이름을 바꿔 덮습니다. 어느 순간에도 `dittox64.efi`는 있습니다. `\EFI\BOOT`,
-  `\EFI\Microsoft`, 리눅스의 폴더, `DITTO.CFG`, 펌웨어의 부팅 항목은 건드리지 않습니다.
+  `\EFI\Microsoft`, 리눅스의 폴더, `DITTO.CFG`는 건드리지 않습니다.
+- 펌웨어 부팅 항목: `dittox64.old.efi`가 있으면 그것을 가리키는 `Boot####` "Ditto (이전)"을
+  쓰고(있으면 그 번호를 다시 씀) `BootOrder`에서 "Ditto" 항목 바로 뒤에 둡니다("Ditto"가 순서에
+  없으면 맨 끝, `BootOrder`가 아예 없으면 만들지 않음). `dittox64.old.efi`가 없으면(손으로 지웠으면)
+  다음 `ditto update`가 그 항목을 지우고 순서에서 뺍니다. 다른 항목과 그 순서는 건드리지 않습니다.
+  `BootOrder`나 `Boot####`를 읽지 못하면(EIO 등) 이 단계만 멈추고 아무것도 쓰지 않습니다. 읽지
+  못한 `BootOrder`를 빈 것으로 여겨 다시 쓰는 일은 없습니다. 펌웨어 변수가 없으면(BIOS, `-kernel`)
+  건너뜁니다.
 - 로더의 다른 벌은 부트 파티션의 1..64 또는 65..128 섹터, 넘어가는 한 번의 쓰기는 부트
   파티션의 첫 섹터입니다.
 
 쓰기마다 부트 파티션 안인지 먼저 확인하므로 GPT, 디스크의 0번 섹터, 다른 파티션은 읽기만
 합니다. 전원이 나가도 USB와 똑같이 그 앞이면 전 메뉴로, 뒤면 새 메뉴로 켜지고, 새 커널이
 안 되면 UEFI 로더의 메뉴에서 **2**를 누릅니다. 새 UEFI 로더가 아예 켜지지 않으면 펌웨어의
-"Boot from file"로 `\EFI\Ditto\dittox64.old.efi`를 켭니다. `/etc`는 USB와 같이 새 이미지로
+부팅 메뉴(F12 등)에서 "Ditto (이전)"을 고르거나, 항목이 없으면 "Boot from file"로
+`\EFI\Ditto\dittox64.old.efi`를 켭니다. `/etc`는 USB와 같이 새 이미지로
 켤 때 init이 맞춰 넣습니다(바꾼 파일은 그대로, 새 판은 `이름.ditto-new`).
 `ditto update --list`는 어느 파티션의 메뉴인지도 보입니다.
 
@@ -366,9 +374,10 @@ init이 루트 디스크(루트가 메모리면 아무 디스크)의 0번 섹터
 1. 디스크 화면: `--list --porcelain`의 디스크와 행. 상태가 `ok`가 아닌 디스크(USB, 붙어 있거나
    쓰기 금지인 것)는 흐리게 그 이유와 함께, `nogpt`는 디스크 전체로만. 세 방법 단추, (a)에서는
    빈 공간 하나(안 고르면 가장 큰 곳: `--free N`), (b)에서는 막는이유가 빈 파티션만 고를 수 있고
-   나머지는 흐리게 막는이유를 보이며 눌러도 고르지 않습니다.
-2. 계획 화면: `--dry-run --porcelain`의 지금·설치한 뒤 표, 하는 일, 그리고 `confirm` 줄마다 확인
-   칸 하나. 모든 칸이 그 줄의 적을것과 바이트까지 같을 때만 "설치"가 켜집니다. 거절이면 명령의
+   나머지는 흐리게 막는이유를 보이며 눌러도 고르지 않습니다. 디스크와 행이 창에 다 들어가지 않으면
+   (파티션이 많은 디스크) 목록이 스크롤됩니다: 휠, PageUp/PageDown, 위/아래 화살표.
+2. 계획 화면: `--dry-run --porcelain`의 지금·설치한 뒤 표(확인 칸이 창 안에 남도록 줄 수를 줄이고
+   나머지는 "그 밖에 N개"로), 하는 일, 그리고 `confirm` 줄마다 확인 칸 하나. 모든 칸이 그 줄의 적을것과 바이트까지 같을 때만 "설치"가 켜집니다. 거절이면 명령의
    `ditto install: …`를 상태 줄에 보이고 디스크 화면에 남습니다.
 3. 비밀번호: 앱을 열 때 `settings --password-stdin install --list --porcelain`이 비밀번호를
    요구하면(root가 아닌 관리자) 묻고, 앱이 열려 있는 동안 기억합니다. 틀리면 다시 묻습니다.
@@ -424,8 +433,7 @@ efi: the firmware faulted in a runtime service call (page fault, vector 14, erro
 단계에서 부팅 항목 넣는 법을 보이고 끝납니다. 이런 PC에서 다음부터는 로더에서 `E`를 눌러
 명령줄에 `efi=noruntime`을 넣으면 처음부터 펌웨어를 부르지 않습니다.
 
-**아직 없는 것.** 4K 섹터 디스크, 보안 부팅, 전 UEFI 로더
-(`dittox64.old.efi`)의 펌웨어 부팅 항목(지금은 펌웨어의 "Boot from file"로 켬).
+**아직 없는 것.** 4K 섹터 디스크, 보안 부팅.
 
 ## 시험
 
@@ -440,11 +448,14 @@ make check-update      # 옛 디스크를 run.sh update로 옮기고, 두 로더
 make check-install     # ditto install: 윈도우와 리눅스가 든 NVMe 디스크(QEMU)에 세 방법으로
                        # 설치, 거절하는 경우, 호스트에서 GPT·파티션·ESP 확인, OVMF로
                        # 펌웨어 항목과 ESP 경로로 켜기, 설치한 디스크에서 ditto update와 전원 끊기,
-                       # 2번으로 되돌아가기, 펌웨어가 호출 중에 죽는 설치, 설치 앱이 읽는
-                       # --porcelain 기록과 settings install 길, USB로 켰을 때만의 live-usb 표시 (128가지)
-make check-dinstall    # 설치 앱: USB로 켰을 때만 타일, 막힌 행은 고를 수 없음, 틀린 이름이면
-                       # "설치"가 꺼져 있음, 윈도우 부팅 화면의 확인, 앱으로 (b) 설치, 호스트에서
-                       # GPT·파티션·ESP 확인과 OVMF로 켜기 (installtest --make-images/--check-app, 41가지)
+                       # 2번으로 되돌아가기, 업데이트가 넣는 "Ditto (이전)" 항목(BootNext로 켜 보기, 파일을
+                       # 지우면 항목도), 펌웨어가 호출 중에 죽는 설치, 설치 앱이 읽는
+                       # --porcelain 기록과 settings install 길, USB로 켰을 때만의 live-usb 표시 (141가지)
+make check-dinstall    # 설치 앱: USB로 켰을 때만 타일, 관리자 비밀번호(틀리면 다시 물음), 파티션 20개인
+                       # 디스크에서 스크롤, 막힌 행은 고를 수 없음, (a) 빈 공간 고르기, (c)의 두 칸, 틀린
+                       # 이름이면 "설치"가 꺼져 있음, 윈도우 부팅 화면의 확인, 앱으로 (b) 설치와
+                       # --windows-boot-only, 호스트에서 GPT·파티션·ESP 확인과 OVMF로 켜기
+                       # (installtest --make-images/--check-app, 63가지)
 ```
 
 `check-install`의 NVMe 디스크는 시험 프로그램(`tools/installtest.c`)이 만듭니다: EFI
@@ -471,7 +482,11 @@ NTFS, ext4, 스왑, 빈 공간. 드라이 런과 거절(ESP, ext4, 스왑, USB, 
 두 파티션과 ESP 밖의 모든 파티션이 바이트 그대로인지, ESP의 `\EFI\Ditto\` 밖 파일이 그대로이고
 `dittox64.efi`가 새 로더, `dittox64.old.efi`가 전 로더, `DITTO.CFG`가 그대로인지 봅니다.
 그리고 새 커널이 1번(기본, 지금 켠 것)으로 켜지고, UEFI 로더의 메뉴에서 2를 누르면 전
-커널로 켜지는지 봅니다.
+커널로 켜지는지 봅니다. 펌웨어 항목 "Ditto (이전)"은 로더를 쓴 뒤 끊은 업데이트에서 이미
+들어가 있어야 하고(`dittox64.old.efi`를 가리키고 `BootOrder`에서 "Ditto" 바로 뒤), 다시 돌린
+업데이트는 그것도 `BootOrder`도 바꾸지 않습니다. 그 항목을 `BootNext`로 한 번 켜면 OVMF가 전
+로더(`dittox64.old.efi`)를 켜고 Ditto가 뜨는지, 그리고 `dittox64.old.efi`를 지운 뒤의 `ditto
+update`가 그 항목을 지우고 `BootOrder`에서 그 번호만 빼는지 봅니다.
 
 `check-boot-uefi`는 먼저 `tools/fat32test.c`의 자체 시험과 `tools/fatcheck.c`
 검사를 돌리고, OVMF로 두 번 부팅합니다. q35 기계에서는 로더가 커널을

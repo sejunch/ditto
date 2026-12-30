@@ -14,6 +14,11 @@
  * Ditto runs from the stick (QEMU's xHCI and usb-storage, root /dev/sda2),
  * the NVMe disk beside it; the window system on the screen:
  *
+ *   - a third disk, DIR/many.img (nvme1n1): 20 small partitions, so the
+ *     disk list scrolls (Page Down, Page Up, the wheel)
+ *   - the app runs as the desktop's user (an administrator with a
+ *     password): settings asks for it, a wrong one is refused and asked
+ *     again, the right one lets it read the disks
  *   - init marked it as live (/run/ditto/live-usb); the launcher shows the
  *     "Ditto 설치" tile, and does not when told it is not live
  *     (DWIN_LIVE_USB=0); the tile starts the app
@@ -24,9 +29,13 @@
  *     Install button disabled, the right one enables it
  *   - the Windows Boot Manager screen: its own confirmation, disabled until
  *     typed (nothing run)
+ *   - mode (a): a free range picked, its plan; mode (c) on nvme1n1: two
+ *     fields, Install only when both match (the dry run's plan, not run)
  *   - the install, mode (b) in place of nvme0n1p3: the steps show, the
  *     result says it finished and, without UEFI variables (-kernel), how
  *     to add the boot entry by hand
+ *   - then --windows-boot-only run from the app on the installed disk
+ *     (installtest --check-app sees \EFI\Microsoft gone)
  *
  * The app tells where each control is and its state (DINSTALL_DEBUG), so
  * the clicks do not depend on its layout.
@@ -145,6 +154,44 @@ static bool click(const char *name)
 }
 
 /* Type into a confirmation field (all it held replaced). */
+/* The same in Korean: keys is what the 2-beolsik layout types (alt_r
+   switches the input method on and off, which ends the syllable). */
+static bool type_field_ko(const char *name, const char *keys)
+{
+    if (!click(name)) return false;
+    machine_press(&m, "ctrl-a");
+    int n = frames_seen();
+    machine_press(&m, "alt_r");
+    machine_type(&m, keys);
+    machine_press(&m, "alt_r");
+    bool ok = wait_frame(n, 10);
+    sleep_s(1);
+    return ok;
+}
+
+/* Page down the disk list until the control is on the screen; back to the top. */
+static void reveal(const char *name)
+{
+    for (int i = 0; i < 12; i++) {
+        char *st = state_of(name);
+        bool there = strcmp(st, "(none)") != 0;
+        free(st);
+        if (there) return;
+        int n = frames_seen();
+        machine_press(&m, "pgdn");
+        wait_frame(n, 5);
+    }
+}
+
+static void to_top(void)
+{
+    for (int i = 0; i < 12 && !frame_has("scroll=0/"); i++) {
+        int n = frames_seen();
+        machine_press(&m, "pgup");
+        wait_frame(n, 5);
+    }
+}
+
 static bool type_field(const char *name, const char *text)
 {
     if (!click(name)) return false;
@@ -245,9 +292,11 @@ int main(int argc, char **argv)
     if (run_prog(cp, NULL, ERR_KEEP) != 0) die("cp %s %s failed", nv, app);
     char *u = xasprintf("file=%s,if=none,id=stick,format=raw", usb);
     char *n = xasprintf("file=%s,if=none,id=nv,format=raw", app);
+    char *many = xasprintf("file=%s/many.img,if=none,id=many,format=raw", dir);
     const char *extra[] = { "-append", "ditto.root=/dev/sda2", "-drive", u, "-drive", n,
                             "-device", "qemu-xhci,id=xhci", "-device", "usb-storage,bus=xhci.0,drive=stick",
-                            "-device", "nvme,drive=nv,serial=DITTO0001", "-net", "none", NULL };
+                            "-device", "nvme,drive=nv,serial=DITTO0001", "-drive", many,
+                            "-device", "nvme,drive=many,serial=DITTO0002", "-net", "none", NULL };
     struct machine_opts o = { .mem = "1536M", .extra = extra };
     machine_start(&m, kernel, initrd, tmp, &o);
 
@@ -267,8 +316,13 @@ int main(int argc, char **argv)
     machine_press(&m, "ctrl-alt-backspace");
     check("back_at_the_console", wait_prompt(20), "");
 
-    /* live (init's mark): the tile, and it starts the app */
-    machine_type(&m, "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 DINSTALL_DEBUG=/dev/ttyS0 dwin\n");
+    /* live (init's mark): the tile, and it starts the app, as the desktop's
+       user (uid 1000, an administrator in wheel) with a password: the app
+       goes through settings, which asks for it */
+    c = console("echo pw4321 | settings user passwd user --stdin; echo rc=$?; chmod 666 /dev/ttyS0");
+    check("user_password_set", strstr(c, "rc=0") != NULL, c);
+    free(c);
+    machine_type(&m, "DWIN_DEBUG=/dev/ttyS0 DINSTALL_DEBUG=/dev/ttyS0 dwin\n");
     sleep_s(5);
     t = launcher_tiles();
     int k = tile_index(t, "Ditto 설치");
@@ -285,18 +339,126 @@ int main(int argc, char **argv)
     }
     sleep_s(1);
 
-    /* the disks: the stick refused */
-    char *st = state_of("disk:sda");
-    check("stick_greyed_out", !strcmp(st, "off"), st);
-    free(st);
-    st = state_of("disk:nvme0n1");
+    /* the password: a wrong one refused and asked again, the right one lets it read the disks */
+    bool asked = frame_has("dinstall: draw password");
+    for (int i = 0; i < 40 && !asked; i++) {
+        sleep_s(0.5);
+        asked = frame_has("dinstall: draw password");
+    }
+    check("password_asked", asked, status_text());
+    int fr = frames_seen();
+    machine_type(&m, "wrong99\n");
+    bool again = false;
+    for (int i = 0; i < 60 && !again; i++) {
+        sleep_s(0.5);
+        again = frames_seen() > fr && frame_has("dinstall: draw password") && frame_has("pwerr=1");
+    }
+    check("wrong_password_asked_again", again && !frame_has("at disk:"), status_text());
+    fr = frames_seen();
+    machine_type(&m, "pw4321\n");
+    bool through = false;
+    for (int i = 0; i < 60 && !through; i++) {
+        sleep_s(0.5);
+        through = frame_has("dinstall: draw disks") && frame_has("at disk:nvme0n1 ");
+    }
+    check("right_password_proceeds", through, status_text());
+    sleep_s(0.5);
+
+    /* the disk list scrolls: the 20-partition disk's last rows are below at first */
+    check("many_partitions_listed", frame_has("at disk:nvme1n1 ") || !frame_has("scroll=0/0 "), status_text());
+    check("list_scrollable", !frame_has("scroll=0/0 ") && frame_has("scroll=0/") && !frame_has("at row:nvme1n1p20 "), "");
+    for (int i = 0; i < 10; i++) {
+        fr = frames_seen();
+        machine_press(&m, "pgdn");
+        wait_frame(fr, 5);
+    }
+    check("page_down_shows_the_last_rows", frame_has("at row:nvme1n1p20 ") && !frame_has("scroll=0/"), "");
+    char *ap = state_of("row:nvme1n1p20");
+    check("scrolled_row_has_a_place", strcmp(ap, "(none)") != 0, ap);
+    free(ap);
+    for (int i = 0; i < 10; i++) {
+        fr = frames_seen();
+        machine_press(&m, "pgup");
+        wait_frame(fr, 5);
+    }
+    check("page_up_back_to_the_top", frame_has("scroll=0/") && frame_has("at disk:nvme0n1 "), "");
+    /* the wheel over the window (one direction scrolls down from the top) */
+    pointer_to(&m, WX + 450, WY + 300);
+    fr = frames_seen();
+    machine_cmdf(&m, "mouse_move 0 0 1");
+    wait_frame(fr, 5);
+    if (frame_has("scroll=0/")) {
+        fr = frames_seen();
+        machine_cmdf(&m, "mouse_move 0 0 -1");
+        wait_frame(fr, 5);
+    }
+    check("wheel_scrolls", !frame_has("scroll=0/"), "");
+    for (int i = 0; i < 10; i++) {
+        fr = frames_seen();
+        machine_press(&m, "pgup");
+        wait_frame(fr, 5);
+    }
+
+    /* the disks: the stick refused (it is listed last, below the NVMe disks) */
+    char *st = state_of("disk:nvme0n1");
     check("nvme_selectable", !strcmp(st, "on"), st);
     free(st);
     check("app_says_live", frame_has("state live=1 "), "");
+    reveal("disk:sda");
+    st = state_of("disk:sda");
+    check("stick_greyed_out", !strcmp(st, "off"), st);
+    free(st);
     click("disk:sda");
     char *s = status_text();
     check("stick_click_says_why", frame_has("disk=- ") && strstr(s, "Ditto가 켜진 디스크"), s);
     free(s);
+    to_top();
+
+    /* mode (a): a free range picked, and the plan for it */
+    click("mode:free");
+    click("row:free:nvme0n1:1");
+    st = state_of("row:free:nvme0n1:1");
+    char *nxa = state_of("next");
+    check("free_range_picked", !strcmp(st, "sel") && strcmp(nxa, "off") && frame_has("mode=free disk=nvme0n1 "), st);
+    free(st), free(nxa);
+    click("next");
+    check("free_plan_shown", frame_has("dinstall: draw plan") && frame_has("mode=free") && frame_has("confirms=1"), status_text());
+    st = state_of("install");
+    check("free_install_disabled_at_first", !strcmp(st, "off"), st);
+    free(st);
+    click("back");
+
+    /* mode (c) on the 20-partition disk: two fields, Install only when both match (a dry run) */
+    click("mode:whole");
+    for (int i = 0; i < 10 && strcmp(st = state_of("disk:nvme1n1"), "on") && strcmp(st, "sel"); i++) {
+        free(st);
+        int f1 = frames_seen();
+        machine_press(&m, "pgdn");
+        wait_frame(f1, 5);
+    }
+    free(st);
+    click("disk:nvme1n1");
+    check("whole_disk_picked", frame_has("mode=whole disk=nvme1n1 "), status_text());
+    click("next");
+    check("whole_plan_two_fields", frame_has("dinstall: draw plan") && frame_has("mode=whole") && frame_has("confirms=2"), status_text());
+    type_field("confirm:0", "nvme1n1");
+    st = state_of("install");
+    check("whole_one_field_keeps_install_disabled", !strcmp(st, "off"), st);
+    free(st);
+    type_field_ko("confirm:1", "wldnqslek");            /* 지웁니다 */
+    st = state_of("install");
+    check("whole_both_fields_enable_install", !strcmp(st, "on"), st);
+    free(st);
+    type_field("confirm:0", "nvme0n1");
+    st = state_of("install");
+    check("whole_wrong_disk_name_disables_it_again", !strcmp(st, "off"), st);
+    free(st);
+    click("back");
+    for (int i = 0; i < 10; i++) {
+        fr = frames_seen();
+        machine_press(&m, "pgup");
+        wait_frame(fr, 5);
+    }
 
     /* mode (b): the refused partitions */
     click("mode:replace");
@@ -376,6 +538,30 @@ int main(int argc, char **argv)
     char *ser = machine_serial(&m);
     check("progress_shown", strstr(ser, "draw run") && strstr(ser, "step=3"), "");
     free(ser);
+
+    /* then --windows-boot-only, run from the app on the installed disk
+       (installtest --check-app sees \EFI\Microsoft gone) */
+    click("again");
+    for (int i = 0; i < 10; i++) {
+        fr = frames_seen();
+        machine_press(&m, "pgup");
+        wait_frame(fr, 5);
+    }
+    click("winboot");
+    click("disk:nvme0n1");
+    click("winboot-next");
+    check("winboot_plan_again", frame_has("dinstall: draw plan") && frame_has("mode=winboot") && frame_has("confirms=1"), status_text());
+    type_field_ko("confirm:0", "dnlsehdnqnxmwldna");    /* 윈도우부트지움 */
+    st = state_of("install");
+    check("winboot_word_enables_it", !strcmp(st, "on"), st);
+    free(st);
+    before = count_of("result=ok");
+    int fails = count_of("result=fail");
+    click("install");
+    done = wait_serial("result=ok", before, 300) || wait_serial("result=fail", fails, 1);
+    f = last_frame();
+    check("winboot_runs", done && strstr(f, "result=ok") && strstr(f, "mode=winboot"), last_lines(f, 6));
+    free(f);
     click("close");
     sleep_s(1);
     machine_press(&m, "ctrl-alt-backspace");
