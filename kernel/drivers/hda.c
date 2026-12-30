@@ -25,10 +25,11 @@
  * The stream loops over its BDL: 32 entries, one per sound.c buffer,
  * each the buffer size long, an interrupt at the end of each.  It does
  * not stop by itself when it runs out of queued buffers, so sound.c
- * calls hda_halt() when the position passes the last one; the buffer
- * after each queued one is zeroed, so getting there costs silence, not
- * old sound.  Rates the codec lists (8000-48000) are played as they are;
- * others are played at 48000 Hz and sound.c converts.
+ * calls hda_halt() when the position passes the last one; every buffer
+ * that is not queued is kept silent (the one after each queued one here,
+ * the rest by sound.c), so getting there costs silence, not old sound.
+ * Rates the codec lists (8000-48000) are played as they are; others are
+ * played at 48000 Hz and sound.c converts.
  *
  * SPDX-License-Identifier: MIT
  */

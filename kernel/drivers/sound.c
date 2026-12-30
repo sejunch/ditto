@@ -19,15 +19,22 @@
  *
  * When the card ran dry and stopped, the next buffer starts the ring
  * again at buffer 0 (the one being filled is moved there), so a card
- * only ever has to start from the beginning of its ring.
+ * only ever has to start from the beginning of its ring.  A card that
+ * loops over its ring (HD Audio) is followed by a byte count since the
+ * ring started, and every buffer of its ring that is not queued or
+ * being filled is kept silent: when it runs past the end it plays
+ * silence until sound.c stops it, and a buffer sent after it ran past
+ * starts the ring again instead of being counted as played unheard.
  *
  * SPDX-License-Identifier: MIT
  */
 #include <kernel/errno.h>
+#include <kernel/ktest.h>
 #include <kernel/mm.h>
 #include <kernel/printk.h>
 #include "../fs/proc/procfs.h"
 #include <kernel/sched.h>
+#include <kernel/slab.h>
 #include <kernel/sound.h>
 #include <kernel/spinlock.h>
 #include <kernel/timer.h>
@@ -50,6 +57,10 @@ static struct {
     bool started, halted;
     uint64_t played_bytes;      /* card bytes the card finished */
     uint64_t irqs, underruns;
+    /* a card that loops over its ring (ops->halt): where it is, in card
+     * bytes since the ring started, and how many buffers were queued
+     * since then, so that a late look is not fooled by the ring */
+    uint64_t hw_pos, nsub;
 
     /* the open /dev/dsp */
     bool open;
@@ -89,19 +100,44 @@ static void set_rate(int rate)
     apply_volumes();
 }
 
+/* Where a looping card is, as card bytes since the ring started, from
+ * its place on the ring.  Every buffer is sd.period bytes long to the
+ * card (a short one is padded with silence), so buffer n since the ring
+ * started is bytes [n * period, (n + 1) * period).  A place behind the
+ * last one seen means the card went on round the ring; a step back of
+ * less than a buffer is a position register that jitters.  Right as
+ * long as somebody looks at least once a lap (an interrupt comes every
+ * buffer).  Lock held. */
+static uint64_t loop_pos(int cur, int left)
+{
+    uint64_t p = (uint64_t)sd.period, ring = p * SND_NBUF;
+    uint64_t at = (uint64_t)cur * p + (p - (uint64_t)left);
+    uint64_t pos = sd.hw_pos - sd.hw_pos % ring + at;
+    if (pos + p <= sd.hw_pos) pos += ring;
+    else if (pos < sd.hw_pos) pos = sd.hw_pos;
+    sd.hw_pos = pos;
+    return pos;
+}
+
 /* Take back the buffers the card has finished.  Lock held. */
 static void reap(void)
 {
     if (!sd.queued) return;
-    int cur = 0, left = 0, done;
+    int cur = 0, left = 0, done = 0;
+    bool looping = C()->ops->halt != NULL;
     bool playing = C()->ops->position(C(), &cur, &left);
-    if (playing) {
-        done = (cur - sd.tail) & MASK;
-        if (done >= sd.queued) {
-            /* past the last queued buffer: a looping card plays silence */
-            if (C()->ops->halt) C()->ops->halt(C());
+    if (playing && looping) {
+        uint64_t p = (uint64_t)sd.period, pos = loop_pos(cur, left);
+        uint64_t first = sd.nsub - (uint64_t)sd.queued;     /* the number of the buffer at tail */
+        if (pos >= sd.nsub * p) {
+            /* past the last queued buffer: it plays silence until stopped */
+            C()->ops->halt(C());
             playing = false;
+        } else if (pos / p > first) {
+            done = (int)(pos / p - first);
         }
+    } else if (playing) {
+        done = (cur - sd.tail) & MASK;      /* it stops at the last one by itself */
     }
     if (!playing) {
         done = sd.queued;           /* stopped: everything queued was played */
@@ -109,6 +145,9 @@ static void reap(void)
     }
     for (int i = 0; i < done; i++) {
         sd.played_bytes += (uint64_t)sd.bytes[sd.tail];
+        /* a looping card that runs past the end plays this again
+         * unless it is silent */
+        if (looping) memset(C()->page[sd.tail], 0, SND_PAGE);
         sd.tail = (sd.tail + 1) & MASK;
     }
     sd.queued -= done;
@@ -118,12 +157,21 @@ static void reap(void)
 static void submit(void)
 {
     if (!sd.fill) return;
+    /* Look first: a card that ran past the last queued buffer while this
+     * one was being filled may already have played the place it is
+     * going to (as silence, or the start of it), and must start again
+     * from it rather than be told to play it after the place it passed. */
+    reap();
     if (sd.halted && !sd.queued) {
         /* It ran dry: start the ring again from buffer 0. */
         if (sd.started) sd.underruns++;
-        if (sd.head != 0) memcpy(C()->page[0], C()->page[sd.head], (size_t)sd.fill);
+        if (sd.head != 0) {
+            memcpy(C()->page[0], C()->page[sd.head], (size_t)sd.fill);
+            if (C()->ops->halt) memset(C()->page[sd.head], 0, SND_PAGE);
+        }
         C()->ops->reset(C());
         sd.head = sd.tail = 0;
+        sd.hw_pos = sd.nsub = 0;
         sd.started = sd.halted = false;
     }
     int i = sd.head;
@@ -131,6 +179,7 @@ static void submit(void)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     sd.head = (i + 1) & MASK;
     sd.queued++;
+    sd.nsub++;
     sd.fill = 0;
     sd.started = true;
     C()->ops->queue(C(), i, sd.bytes[i]);
@@ -152,6 +201,11 @@ static void ring_reset(void)
     C()->ops->reset(C());
     uint64_t fl = spin_lock_irqsave(&sd.lock);
     sd.head = sd.tail = sd.queued = sd.fill = 0;
+    sd.hw_pos = sd.nsub = 0;
+    /* what was queued and never played must not come back when a
+     * looping card runs past the end */
+    if (C()->ops->halt)
+        for (int i = 0; i < SND_NBUF; i++) memset(C()->page[i], 0, SND_PAGE);
     sd.started = sd.halted = false;
     spin_unlock_irqrestore(&sd.lock, fl);
     wake_up(&sd.wq);
@@ -268,6 +322,11 @@ static void update_period(void)
     int n = sd.frag_count ? sd.frag_count : SND_NBUF - 1;
     if (n < 2) n = 2;
     if (n > SND_NBUF - 1) n = SND_NBUF - 1;
+    /* A looping card keeps half the ring silent behind the last queued
+     * buffer, so a look that comes late (an interrupt held up, or a
+     * virtual machine that plays in bursts) costs silence, not old
+     * sound played again. */
+    if (C()->ops->halt && n > SND_NBUF / 2) n = SND_NBUF / 2;
     sd.maxq = n;
 }
 
@@ -686,4 +745,153 @@ void sound_init(void)
     chrdev_register(SOUND_MAJOR, "sound", &snd_fops);
     devfs_add("dsp", S_IFCHR | 0666, MKDEV(SOUND_MAJOR, SND_MINOR_DSP));
     devfs_add("mixer", S_IFCHR | 0666, MKDEV(SOUND_MAJOR, SND_MINOR_MIXER));
+}
+
+/* ---- tests: a looping card played by hand ---- */
+
+/* Like HD Audio: it loops over its ring until halted, and remembers the
+ * left sample of every frame it reads (1000 * k for buffer value k,
+ * 0 for silence), so a test can tell what was heard. */
+static struct {
+    bool running;
+    uint32_t at;                /* bytes into the ring */
+    int resets;
+    uint32_t heard[8], other;   /* frames heard of value 1000 * k, and of anything else */
+} fk;
+
+static int fk_set_rate(struct snd_card *c, int rate) { (void)c; (void)rate; return 48000; }
+static void fk_reset(struct snd_card *c) { (void)c; fk.running = false; fk.at = 0; fk.resets++; }
+static void fk_halt(struct snd_card *c) { (void)c; fk.running = false; }
+static bool fk_set_volume(struct snd_card *c, int m, int p) { (void)c; (void)m; (void)p; return true; }
+static void fk_describe(struct snd_card *c, struct sbuf *s) { (void)c; (void)s; }
+
+static void fk_queue(struct snd_card *c, int i, int bytes)
+{
+    /* what hda_queue does: pad the buffer, silence the next */
+    if (bytes < sd.period) memset(c->page[i] + bytes, 0, (size_t)(sd.period - bytes));
+    memset(c->page[(i + 1) & MASK], 0, (size_t)sd.period);
+    fk.running = true;
+}
+
+static bool fk_position(struct snd_card *c, int *cur, int *left)
+{
+    (void)c;
+    if (!fk.running) return false;
+    *cur = (int)(fk.at / (uint32_t)sd.period);
+    *left = sd.period - (int)(fk.at % (uint32_t)sd.period);
+    return true;
+}
+
+static const struct snd_ops fk_ops = {
+    .set_rate = fk_set_rate, .reset = fk_reset, .queue = fk_queue, .position = fk_position,
+    .halt = fk_halt, .set_volume = fk_set_volume, .describe = fk_describe,
+};
+
+/* The card plays n frames, nobody looking. */
+static void fk_play(struct snd_card *c, int frames)
+{
+    uint32_t ring = (uint32_t)sd.period * SND_NBUF;
+    for (int k = 0; k < frames && fk.running; k++) {
+        int16_t v;
+        memcpy(&v, c->page[fk.at / (uint32_t)sd.period] + fk.at % (uint32_t)sd.period, sizeof v);
+        if (v >= 0 && v % 1000 == 0 && v / 1000 < 8) fk.heard[v / 1000]++;
+        else fk.other++;
+        fk.at = (fk.at + 4) % ring;
+    }
+}
+
+/* The program writes one buffer of value 1000 * k; it is sent. */
+static void fk_buffer(int k)
+{
+    int16_t f[2 * 64];
+    for (int i = 0; i < 2 * 64; i++) f[i] = (int16_t)(1000 * k);
+    int n = sd.period / 4;
+    for (int used = 0; used < n;) used += convert((const uint8_t *)f, n - used < 64 ? n - used : 64);
+    submit();
+}
+
+/* An interrupt: the card looks back. */
+static void fk_look(void) { reap(); }
+
+static bool fk_begin(struct snd_card *c)
+{
+    if (sd.card) return false;          /* a real card: leave it alone */
+    memset(&fk, 0, sizeof fk);
+    memset(c, 0, sizeof *c);
+    c->name = "test";
+    c->id = "TEST";
+    c->ops = &fk_ops;
+    for (int i = 0; i < SND_NBUF; i++) c->page[i] = kmalloc(SND_PAGE);
+    for (int i = 0; i < SND_NBUF; i++) memset(c->page[i], 0x55, SND_PAGE);   /* old sound */
+    sd.card = c;
+    sd.rate = sd.hw_rate = 48000;
+    sd.channels = 2;
+    sd.fmt = AFMT_S16_LE;
+    sd.soft_volume = false;
+    sd.period = 256;                    /* 64 frames */
+    sd.played_bytes = sd.underruns = 0;
+    ring_reset();
+    return true;
+}
+
+static void fk_end(struct snd_card *c)
+{
+    ring_reset();
+    sd.card = NULL;
+    for (int i = 0; i < SND_NBUF; i++) kfree(c->page[i]);
+}
+
+KTEST(sound_buffer_after_run_out)
+{
+    static struct snd_card c;
+    if (!fk_begin(&c)) return;
+    fk_buffer(1);
+    /* It plays the buffer and 20 frames of the silence after it before
+     * anybody looks; then the program's next buffer comes. */
+    fk_play(&c, 64 + 20);
+    fk_buffer(2);
+    fk_play(&c, 100);
+    fk_look();
+    fk_play(&c, 64 * 40);
+    fk_look();
+    KEXPECT_EQ(fk.heard[1], 64);
+    KEXPECT_EQ(fk.heard[2], 64);        /* all of it, not the 44 frames after the place it was */
+    KEXPECT_EQ(fk.other, 0);
+    KEXPECT_EQ(sd.played_bytes, 2 * 256);
+    KEXPECT_EQ(sd.queued, 0);
+    KEXPECT(sd.halted);
+    KEXPECT_EQ(sd.underruns, 1);
+    fk_end(&c);
+}
+
+KTEST(sound_late_look_plays_silence)
+{
+    static struct snd_card c;
+    if (!fk_begin(&c)) return;
+    /* 20 buffers, looked at as each is done, so the ring has gone on to
+     * the last of them */
+    for (int i = 0; i < 20; i++) {
+        fk_buffer(1);
+        if (i) { fk_play(&c, 64); fk_look(); }
+    }
+    /* 15 more, over the end of the ring; the card plays them and runs
+     * 12 buffers past the last before anybody looks */
+    for (int i = 0; i < 15; i++) fk_buffer(3);
+    KEXPECT_EQ(sd.queued, 16);
+    fk_play(&c, 64 * (16 + 12));
+    fk_look();
+    fk_play(&c, 64 * 40);
+    KEXPECT_EQ(fk.heard[1], 20 * 64);   /* no old sound played again */
+    KEXPECT_EQ(fk.heard[3], 15 * 64);
+    KEXPECT_EQ(fk.other, 0);
+    KEXPECT_EQ(sd.played_bytes, 35 * 256);
+    KEXPECT_EQ(sd.queued, 0);
+    KEXPECT(sd.halted);
+    /* and the next buffer starts the ring again */
+    fk_buffer(4);
+    fk_play(&c, 64 * 3);
+    fk_look();
+    KEXPECT_EQ(fk.heard[4], 64);
+    KEXPECT_EQ(fk.resets, 2);           /* the one at the start, and the restart */
+    fk_end(&c);
 }
