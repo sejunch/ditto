@@ -395,7 +395,9 @@ TCG의 몫입니다.
    다시 나눠 줄 수 없어서 Ditto 이미지에 넣지 않습니다. 사용자가 NVIDIA에서 커널
    모듈과 **같은 버전**을 받아 설치합니다. ICD가 생기면 로더가 찾아 lavapipe 옆에
    NVIDIA GPU가 나타나고, 레이 트레이싱 확장(VK_KHR_ray_tracing_pipeline 등)과
-   DLSS가 그 드라이버에서 옵니다.
+   DLSS가 그 드라이버에서 옵니다. 첫 조사(글루가 쓰는 리눅스 함수 1205개를 묶음별로
+   센 표, Ditto에 있는 것, 코어 `nv-kernel.o`를 Ditto 컴파일러로 빌드한 결과, 할 일의
+   순서)는 [nvidia.md](nvidia.md)에 있습니다.
 3. **AMD(Radeon 780M, RDNA 3):** 리눅스 amdgpu를 같은 층에 올리면
    `/dev/dri/renderD*`에 Mesa RADV(`libvulkan_radeon.so`, 이미 같은 꾸러미에 있음)가
    붙습니다. amdgpu의 화면 엔진(DC, DCN 3.1.4)은 노트북 화면에 내보내는 일도 하므로,

@@ -44,7 +44,7 @@ KERNEL_C := $(sort $(wildcard kernel/core/*.c kernel/mm/*.c kernel/drivers/*.c \
 KERNEL_S := $(sort $(wildcard kernel/arch/x86_64/*.S))
 KERNEL_OBJ := $(KERNEL_S:%.S=$(BUILD)/%.o) $(KERNEL_C:%.c=$(BUILD)/%.o)
 
-.PHONY: check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: nvidia-core check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -671,6 +671,14 @@ $(BUILD)/host/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(DFS_TOOL_SRCS) -o $@
 
 host-tools: $(DFS_HOST) $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
+
+# The OS-agnostic core of NVIDIA's open kernel modules (nv-kernel.o) from a
+# checkout of open-gpu-kernel-modules, with Ditto's compiler and without
+# NVIDIA's own build scripts (tools/nvcore.sh, docs/nvidia.md):
+#     make nvidia-core NVSRC=../open-gpu-kernel-modules
+nvidia-core:
+	@test -n "$(NVSRC)" || { echo "make nvidia-core NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	sh tools/nvcore.sh $(NVSRC) $(BUILD)/nvidia
 
 # the TLS code on the build machine, for tools/tlstest.c
 $(BUILD)/host/cryptocheck: user/tls/test/cryptocheck.c user/tls/sha2.c user/tls/aead.c user/tls/x25519.c user/tls/pk.c $(TLS_H)

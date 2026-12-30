@@ -81,6 +81,8 @@ Ditto를 가상 머신이 아닌 실제 PC에 설치해, 실제 NVIDIA RTX 그�
    복사 없이 띄우게 했습니다(초당 44번 → 1182번). 다음은 virgl·Venus(3D).
 2. **리눅스 커널 함수 흉내 층:** NVIDIA open-gpu-kernel-modules를 올려 실제 카드를
    찾고 GSP 펌웨어를 켭니다. 이 단계부터는 마왕님 PC에서만 시험할 수 있습니다.
+   첫 조사와 순서는 [nvidia.md](nvidia.md)에 있습니다(12월 30일: 코어 `nv-kernel.o`가
+   Ditto 컴파일러로 빌드됨).
 3. **화면 출력:** RTX가 그린 Ditto의 창 시스템 화면을 처음엔 펌웨어 화면 버퍼로
    복사해 내보내고, 나중에 AMD 화면 드라이버와 GPU 간 전송으로 바꿉니다.
 4. **Vulkan:** NVIDIA 사용자 쪽 드라이버로 vkcube 같은 시험 프로그램을 돌립니다.
