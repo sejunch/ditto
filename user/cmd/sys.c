@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "cmd.h"
+#include "../lib/ulimits.h"
 
 extern char **environ;
 
@@ -880,6 +881,7 @@ static void become(const char *who)
     if (isatty(0) && fstat(0, &st) == 0 && st.st_uid == 0 && uid != 0) {
         if (fchown(0, uid, (gid_t)-1) < 0) { /* the user goes on without it */ }
     }
+    if (getuid() == 0) apply_user_limits_for(pw->pw_name, gid);       /* as pam_limits would */
     if (initgroups(pw->pw_name, gid) < 0 || setgid(gid) < 0 || setuid(uid) < 0)
         diee(125, TR("%s가 될 수 없습니다", "cannot become %s"), who);
 }

@@ -18,6 +18,31 @@
  * starves.  An idle CPU will take work from the back of a busy CPU's deck
  * (the work that is least urgent and coldest in that CPU's cache).
  *
+ * Weights.  A normal task (SCHED_NORMAL, _BATCH, _IDLE) gets a slice in
+ * proportion to its weight, which comes from its nice value with Linux's
+ * table: nice 0 is 1024 and four ticks, nice -11 about 9.3 times that,
+ * nice 10 about a ninth.  Slices are counted in 1/1024ths of a tick and
+ * what does not make a whole tick is carried to the next one, so a task
+ * whose slice comes to less than a tick waits its turn at the back again
+ * (with the carry grown) until it has a tick: over time every task gets
+ * the CPU in the ratio of the weights, as under CFS.  A woken task with a
+ * bigger weight than the running one takes the CPU at once (so does any
+ * woken normal task once the running one has had a default slice), which
+ * keeps a long slice from holding up interactive tasks; between equal
+ * weights the deck decides as before.  SCHED_BATCH and SCHED_IDLE never
+ * take the CPU on waking; SCHED_IDLE has the smallest weight (3).
+ *
+ * Real time.  SCHED_FIFO and SCHED_RR tasks wait on a second deck kept in
+ * order of rt_priority (99 first) and always run before normal tasks: a
+ * woken one takes the CPU from a normal task or a lower real-time one at
+ * once.  A FIFO task runs until it blocks or yields; an RR task goes
+ * behind the others of its priority after 100 ms.  A preempted real-time
+ * task waits at the head of its priority, a woken one at the tail, as on
+ * Linux.  The safety net is Linux's RT throttling: on each CPU real-time
+ * tasks get at most sched_rt_runtime_us of every sched_rt_period_us
+ * (950 ms of each second) while normal tasks are waiting, so a runaway
+ * real-time loop leaves the rest of the system 5% of the CPU.
+ *
  * The kernel is not preemptible: a task switches only when it blocks or
  * when it returns to user mode with need_resched set.  Long kernel loops
  * call cond_resched().
@@ -55,8 +80,14 @@ extern char task_trampoline[];
 
 struct runq {
     spinlock_t lock;
-    struct deck queue;
-    int nr;                         /* tasks on the deck */
+    struct deck queue;              /* the normal tasks */
+    struct deck rt_queue;           /* real-time tasks, highest rt_priority first */
+    int nr;                         /* tasks on the two decks */
+    /* RT throttling: real-time ticks in the period that started at
+     * rt_period_start; throttled once they reach the runtime */
+    uint64_t rt_period_start;
+    int64_t rt_used;
+    bool rt_throttled;
     struct task *idle;
     struct task *switch_from;       /* the task being switched away from */
     uint64_t switches;
@@ -219,6 +250,8 @@ struct task *task_alloc(const char *name)
     t->usage = 1;
     t->alloc_lock = (spinlock_t)SPINLOCK_INIT("task");
     t->slice = SLICE_TICKS;
+    t->policy = SCHED_NORMAL;
+    t->weight = NICE_0_WEIGHT;
     t->cpu = (int)this_cpu()->id;   /* start near the parent */
     if (this_cpu()->curr) t->affinity = this_cpu()->curr->affinity;     /* and where it may run */
     deck_node_init(&t->rq_node);
@@ -262,26 +295,108 @@ void task_prepare_stack(struct task *t, void (*entry)(void *), void *arg)
 
 /* ---- run queue policy ---- */
 
-/* Put a runnable task on its deck.  `woken`: it is coming back from sleep. */
-static void enqueue(struct runq *rq, struct task *t, bool woken)
+/* Linux's sched_prio_to_weight: nice -20 .. 19. */
+static const uint32_t nice_weights[40] = {
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+    1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+    110,   87,    70,    56,    45,    36,    29,    23,    18,    15,
+};
+#define IDLE_WEIGHT 3
+
+uint32_t nice_to_weight(int nice)
 {
-    if (t->flags & TF_IDLE) return;
+    if (nice < -20) nice = -20;
+    if (nice > 19) nice = 19;
+    return nice_weights[nice + 20];
+}
+
+int64_t sched_rt_runtime_us = 950000, sched_rt_period_us = 1000000;
+uint64_t rt_throttle_count;         /* times a CPU's real-time tasks were held back */
+
+/* A fresh slice: SLICE_TICKS for weight 1024, in proportion otherwise,
+ * with the part of a tick left over carried to the next one. */
+static void refill(struct task *t)
+{
+    uint64_t units = (uint64_t)t->slice_carry + (uint64_t)SLICE_TICKS * (t->weight ? t->weight : NICE_0_WEIGHT);
+    t->slice = (int)(units >> 10);
+    t->slice_carry = (uint32_t)(units & 1023);
+    t->turn_ticks = 0;
+}
+
+static bool rq_waiting(const struct runq *rq)
+{
+    return !deck_empty(&rq->queue) || !deck_empty(&rq->rt_queue);
+}
+
+/* A real-time task among the waiting ones: behind those of its priority,
+ * or (head) in front of them. */
+static void rt_insert(struct runq *rq, struct task *t, bool head)
+{
+    struct deck_node *n;
+    for (n = rq->rt_queue.head.next; n != &rq->rt_queue.head; n = n->next) {
+        struct task *o = deck_entry(n, struct task, rq_node);
+        if (head ? o->rt_priority <= t->rt_priority : o->rt_priority < t->rt_priority) break;
+    }
+    deck_insert_before(&rq->rt_queue, n, &t->rq_node);
+}
+
+/* Put a runnable task on its deck.  `woken`: it is coming back from sleep.
+ * True when it went where it runs next (the front, or its place among the
+ * real-time tasks). */
+static bool enqueue(struct runq *rq, struct task *t, bool woken)
+{
+    if (t->flags & TF_IDLE) return false;
+    rq->nr++;
+    if (task_is_rt(t)) {
+        bool yielded = t->flags & TF_YIELD;
+        t->flags &= ~TF_YIELD;
+        bool expired = t->policy == SCHED_RR && t->slice <= 0;
+        if (expired || t->policy != SCHED_RR) t->slice = RR_TICKS;
+        /* preempted: first of its priority again; woken, yielding or at
+         * the end of an RR slice: last */
+        rt_insert(rq, t, !woken && !yielded && !expired);
+        return true;
+    }
     if (t->flags & TF_YIELD) {
         t->flags &= ~TF_YIELD;
-        t->slice = SLICE_TICKS;
+        refill(t);
         deck_push_back(&rq->queue, &t->rq_node);
-        rq->nr++;
-    } else if (t->slice > 0 && woken) {
-        deck_push_front(&rq->queue, &t->rq_node);   /* unused time: run soon */
-        rq->nr++;
+        return false;
     } else if (t->slice > 0) {
-        deck_push_front(&rq->queue, &t->rq_node);   /* cancelled sleep */
-        rq->nr++;
+        /* woken with unused time: run soon; or a cancelled sleep, or
+         * preempted before its slice was over */
+        deck_push_front(&rq->queue, &t->rq_node);
+        return true;
     } else {
-        t->slice = SLICE_TICKS;
+        refill(t);
         deck_push_back(&rq->queue, &t->rq_node);    /* used it all: wait a turn */
-        rq->nr++;
+        return false;
     }
+}
+
+/* Whether the RT throttle holds real-time tasks back on this CPU now. */
+static bool rt_held(struct runq *rq)
+{
+    if (jiffies - rq->rt_period_start >= (uint64_t)sched_rt_period_us * HZ / 1000000 || jiffies < rq->rt_period_start) {
+        rq->rt_period_start = jiffies;
+        rq->rt_used = 0;
+        rq->rt_throttled = false;
+    }
+    return rq->rt_throttled && !deck_empty(&rq->queue);
+}
+
+/* Should woken task t take the CPU from cur at once? */
+static bool preempts(struct runq *rq, const struct task *cur, const struct task *t, bool front)
+{
+    if (!cur || (cur->flags & TF_IDLE)) return true;
+    if (task_is_rt(t)) {
+        if (rq->rt_throttled) return false;
+        return !task_is_rt(cur) || t->rt_priority > cur->rt_priority;
+    }
+    if (task_is_rt(cur) || !front || t->policy != SCHED_NORMAL) return false;
+    if (cur->policy == SCHED_IDLE) return true;
+    return t->weight > cur->weight || cur->turn_ticks >= SLICE_TICKS;
 }
 
 static void kick_cpu(int cpu)
@@ -312,7 +427,23 @@ static bool allowed(const struct task *t, int cpu)
 
 static bool cpu_is_idle(int cpu)
 {
-    return cpus[cpu].curr == runqs[cpu].idle && deck_empty(&runqs[cpu].queue);
+    return cpus[cpu].curr == runqs[cpu].idle && !rq_waiting(&runqs[cpu]);
+}
+
+/* Ask a CPU to switch at its next chance (a remote one by IPI). */
+static void resched_cpu(int cpu)
+{
+    struct cpu *c = &cpus[cpu];
+    c->need_resched = true;
+    if (cpu != (int)this_cpu()->id && c->online && c->curr) smp_send_resched(cpu);
+}
+
+/* A CPU a woken real-time task can take at once: one that runs no
+ * real-time task and has none waiting. */
+static bool cpu_takes_rt(int cpu)
+{
+    struct task *cur = cpus[cpu].curr;
+    return deck_empty(&runqs[cpu].rt_queue) && !runqs[cpu].rt_throttled && (!cur || !task_is_rt(cur));
 }
 
 /* How many tasks a CPU has: the one it runs and the ones that wait.  Read
@@ -338,6 +469,12 @@ static int select_cpu(struct task *t)
         int i = (home + k) % cpu_count;
         if (allowed(t, i) && cpu_is_idle(i)) return i;
     }
+    /* real time: a CPU it can have at once, rather than wait behind one */
+    if (task_is_rt(t))
+        for (int k = 0; k < cpu_count; k++) {
+            int i = (home + k) % cpu_count;
+            if (allowed(t, i) && cpu_takes_rt(i)) return i;
+        }
     int best = home, least = cpu_load(home);
     for (int k = 1; k < cpu_count; k++) {
         int i = (home + k) % cpu_count;
@@ -364,6 +501,63 @@ uint64_t sched_get_affinity(const struct task *t)
     return t->affinity ? t->affinity & all : all;
 }
 
+static uint32_t policy_weight(int policy, int nice)
+{
+    return policy == SCHED_IDLE ? IDLE_WEIGHT : nice_to_weight(nice);
+}
+
+void sched_set_policy(struct task *t, int policy, int rt_priority, int nice, bool reset_on_fork)
+{
+    if (nice < -20) nice = -20;
+    if (nice > 19) nice = 19;
+    int cpu = t->cpu < cpu_count ? t->cpu : 0;
+    struct runq *rq = &runqs[cpu];
+    uint64_t f = spin_lock_irqsave(&rq->lock);
+    /* waiting on a deck: off it while it changes, back on after */
+    bool queued = t->state == TASK_RUNNING && !t->on_cpu && deck_node_linked(&t->rq_node) && t->cpu == cpu;
+    if (queued) {
+        deck_remove(task_is_rt(t) ? &rq->rt_queue : &rq->queue, &t->rq_node);
+        rq->nr--;
+    }
+    bool was_rt = task_is_rt(t);
+    int old_prio = t->rt_priority;
+    t->policy = policy;
+    t->rt_priority = policy_is_rt(policy) ? rt_priority : 0;
+    t->nice = nice;
+    t->reset_on_fork = reset_on_fork;
+    t->weight = policy_weight(policy, nice);
+    if (task_is_rt(t) && !was_rt) t->slice = RR_TICKS;
+    else if (!task_is_rt(t) && (was_rt || t->slice > SLICE_TICKS * 32)) t->slice = 0;    /* a fresh slice next turn */
+    if (queued) {
+        bool front = enqueue(rq, t, false);
+        if (preempts(rq, cpus[cpu].curr, t, front) && cpus[cpu].curr != t) resched_cpu(cpu);
+    } else if (t->on_cpu && (was_rt != task_is_rt(t) || t->rt_priority < old_prio || rq_waiting(rq))) {
+        resched_cpu(cpu);           /* running: let the deck have its say */
+    }
+    spin_unlock_irqrestore(&rq->lock, f);
+}
+
+void sched_set_nice(struct task *t, int nice)
+{
+    sched_set_policy(t, t->policy, t->rt_priority, nice, t->reset_on_fork);
+}
+
+void sched_fork(struct task *child, const struct task *parent)
+{
+    child->policy = parent->policy;
+    child->rt_priority = parent->rt_priority;
+    child->nice = parent->nice;
+    child->reset_on_fork = false;   /* Linux: the child never keeps the flag */
+    if (parent->reset_on_fork) {
+        if (policy_is_rt(child->policy)) {
+            child->policy = SCHED_NORMAL;
+            child->rt_priority = 0;
+        }
+        if (child->nice < 0) child->nice = 0;
+    }
+    child->weight = policy_weight(child->policy, child->nice);
+}
+
 bool wake_up_task(struct task *t)
 {
     return wake_up_state(t, WAKE_SLEEPING | WAKE_UNINTERRUPTIBLE);
@@ -384,8 +578,9 @@ bool wake_up_state(struct task *t, unsigned states)
             struct runq *rq = &runqs[cpu];
             spin_lock(&rq->lock);
             t->cpu = cpu;
-            enqueue(rq, t, true);
+            bool front = enqueue(rq, t, true);
             kick_cpu(cpu);
+            if (preempts(rq, cpus[cpu].curr, t, front)) resched_cpu(cpu);
             spin_unlock(&rq->lock);
         }
         woke = true;
@@ -400,9 +595,15 @@ void wake_up_new(struct task *t)
     struct runq *rq = &runqs[t->cpu];
     uint64_t f = spin_lock_irqsave(&rq->lock);
     t->state = TASK_RUNNING;
-    t->slice = SLICE_TICKS;
-    deck_push_back(&rq->queue, &t->rq_node);
-    rq->nr++;
+    if (task_is_rt(t)) {
+        t->slice = RR_TICKS;
+        rq->nr++;
+        rt_insert(rq, t, false);
+        if (preempts(rq, cpus[t->cpu].curr, t, true)) resched_cpu(t->cpu);
+    } else {
+        t->slice = 0;
+        enqueue(rq, t, false);      /* a fresh slice, at the back */
+    }
     kick_cpu(t->cpu);
     spin_unlock_irqrestore(&rq->lock, f);
 }
@@ -438,6 +639,51 @@ void sched_finish_switch_from_new(void)
     sti();
 }
 
+/* The running task goes back on its deck.  One preempted by a woken task
+ * with time left waits right behind that task, not in front of it. */
+static void requeue(struct runq *rq, struct task *prev)
+{
+    if (!task_is_rt(prev) && prev->slice > 0 && !(prev->flags & (TF_YIELD | TF_IDLE)) && !deck_empty(&rq->queue)) {
+        struct deck_node *f = deck_front(&rq->queue);
+        struct task *w = deck_entry(f, struct task, rq_node);
+        if (w->slice > 0 && preempts(rq, prev, w, true)) {
+            deck_insert_before(&rq->queue, f->next, &prev->rq_node);
+            rq->nr++;
+            return;
+        }
+    }
+    enqueue(rq, prev, false);
+}
+
+/* The task to run next, taken off its deck: the first real-time task
+ * unless the throttle holds them back, else the front of the normal deck.
+ * A normal task whose slice came to less than a tick waits another turn
+ * at the back with its carry grown; the passes are bounded, and a task
+ * alone (or one that comes round too often) runs with one tick. */
+static struct task *pick_next(struct runq *rq)
+{
+    if (!deck_empty(&rq->rt_queue) && !rt_held(rq)) {
+        rq->nr--;
+        return deck_entry(deck_pop_front(&rq->rt_queue), struct task, rq_node);
+    }
+    int passes = 2 * rq->nr + 2;
+    for (;;) {
+        struct deck_node *n = deck_pop_front(&rq->queue);
+        if (!n) return rq->idle;
+        rq->nr--;
+        struct task *t = deck_entry(n, struct task, rq_node);
+        if (t->slice > 0) return t;
+        if (deck_empty(&rq->queue) || --passes <= 0) {
+            t->slice = 1;
+            t->turn_ticks = 0;
+            return t;
+        }
+        refill(t);
+        deck_push_back(&rq->queue, n);
+        rq->nr++;
+    }
+}
+
 void schedule(void)
 {
     struct cpu *c = this_cpu();
@@ -463,13 +709,11 @@ void schedule(void)
             kick_cpu(to);
             spin_unlock(&runqs[to].lock);
         } else {
-            enqueue(rq, prev, false);
+            requeue(rq, prev);
         }
     }
 
-    struct deck_node *n = deck_pop_front(&rq->queue);
-    if (n) rq->nr--;
-    struct task *next = n ? deck_entry(n, struct task, rq_node) : rq->idle;
+    struct task *next = pick_next(rq);
 
     if (next == prev) {
         spin_unlock(&rq->lock);
@@ -571,7 +815,7 @@ int nr_running(void)
 {
     int n = 0;
     for (int c = 0; c < cpu_count; c++) {
-        n += (int)deck_count(&runqs[c].queue);
+        n += (int)deck_count(&runqs[c].queue) + (int)deck_count(&runqs[c].rt_queue);
         struct task *cur = cpus[c].curr;
         if (cur && !(cur->flags & TF_IDLE)) n++;
     }
@@ -626,12 +870,31 @@ void scheduler_tick(bool user)
     t->runtime_ticks++;
     if (user) { t->utime_ticks++; c->user_ticks++; }
     else if (!(t->flags & TF_IDLE)) { t->stime_ticks++; c->system_ticks++; }
+    struct runq *rq = &runqs[c->id];
+    spin_lock(&rq->lock);
+    bool was_throttled = rq->rt_throttled;
+    rt_held(rq);                    /* a new period lifts the throttle */
     if (t->flags & TF_IDLE) {
         c->idle_ticks++;
-        if (!deck_empty(&runqs[c->id].queue)) c->need_resched = true;
-    } else if (--t->slice <= 0) {
-        c->need_resched = true;
+        if (rq_waiting(rq)) c->need_resched = true;
+    } else if (task_is_rt(t)) {
+        int64_t limit = sched_rt_runtime_us < 0 ? -1 : sched_rt_runtime_us * HZ / 1000000;
+        if (limit >= 0 && ++rq->rt_used >= limit && !rq->rt_throttled) {
+            rq->rt_throttled = true;
+            __atomic_add_fetch(&rt_throttle_count, 1, __ATOMIC_RELAXED);
+        }
+        if (t->policy == SCHED_RR && --t->slice <= 0) c->need_resched = true;
+        if (rq->rt_throttled && !deck_empty(&rq->queue)) c->need_resched = true;
+        if (!deck_empty(&rq->rt_queue) &&
+            deck_entry(deck_front(&rq->rt_queue), struct task, rq_node)->rt_priority > t->rt_priority)
+            c->need_resched = true;
+    } else {
+        t->turn_ticks++;
+        if (--t->slice <= 0) c->need_resched = true;
+        /* real-time tasks the throttle held back may go again */
+        if (was_throttled && !rq->rt_throttled && !deck_empty(&rq->rt_queue)) c->need_resched = true;
     }
+    spin_unlock(&rq->lock);
     if (cpu_count > 1 && (jiffies + c->id) % BALANCE_TICKS == 0 && !(t->flags & TF_IDLE))
         balance((int)c->id);
 }
@@ -743,7 +1006,7 @@ __noreturn void task_exit(int code)
 static bool others_waiting(int me)
 {
     for (int i = 0; i < cpu_count; i++)
-        if (i != me && !deck_empty(&runqs[i].queue)) return true;
+        if (i != me && rq_waiting(&runqs[i])) return true;
     return false;
 }
 
@@ -752,10 +1015,21 @@ static bool others_waiting(int me)
 static bool steal_from(int me, int from)
 {
     struct runq *rq = &runqs[from];
-    if (deck_empty(&rq->queue)) return false;
+    if (!rq_waiting(rq)) return false;
     struct task *got = NULL;
     spin_lock(&rq->lock);
-    for (struct deck_node *n = deck_back(&rq->queue); n && n != &rq->queue.head; n = n->prev) {
+    /* a real-time task waiting there that can run here at once first */
+    if (cpu_takes_rt(me))
+        for (struct deck_node *n = rq->rt_queue.head.next; n != &rq->rt_queue.head; n = n->next) {
+            struct task *t = deck_entry(n, struct task, rq_node);
+            if (allowed(t, me) && !t->on_cpu) {
+                deck_remove(&rq->rt_queue, n);
+                rq->nr--;
+                got = t;
+                break;
+            }
+        }
+    for (struct deck_node *n = got ? NULL : deck_back(&rq->queue); n && n != &rq->queue.head; n = n->prev) {
         struct task *t = deck_entry(n, struct task, rq_node);
         if (allowed(t, me) && !t->on_cpu) {
             deck_remove(&rq->queue, n);
@@ -769,7 +1043,12 @@ static bool steal_from(int me, int from)
     struct runq *mine = &runqs[me];
     spin_lock(&mine->lock);
     got->cpu = me;
-    deck_push_front(&mine->queue, &got->rq_node);
+    if (task_is_rt(got)) {
+        rt_insert(mine, got, true);
+        this_cpu()->need_resched = true;
+    } else {
+        deck_push_front(&mine->queue, &got->rq_node);
+    }
     mine->nr++;
     spin_unlock(&mine->lock);
     __atomic_add_fetch(&smp_stats.steals, 1, __ATOMIC_RELAXED);
@@ -806,7 +1085,7 @@ __noreturn void cpu_idle(void)
     bkl_leave_user();               /* the boot context held it */
     for (;;) {
         cli();
-        bool work = !deck_empty(&runqs[c->id].queue) || c->need_resched;
+        bool work = rq_waiting(&runqs[c->id]) || c->need_resched;
         if (work) {
             bkl_enter();
         } else if (cpu_count > 1 && others_waiting((int)c->id)) {
@@ -861,6 +1140,7 @@ void sched_init(void)
     for (int i = 0; i < MAX_CPUS; i++) {
         runqs[i].lock = (spinlock_t)SPINLOCK_INIT("run queue");
         deck_init(&runqs[i].queue);
+        deck_init(&runqs[i].rt_queue);
         cpus[i].runq = &runqs[i];
     }
 

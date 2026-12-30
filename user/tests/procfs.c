@@ -532,7 +532,9 @@ T(limits_file)
     static const char head[] = "Limit                     Soft Limit           Hard Limit           Units     \n";
     CHECK(strncmp(buf, head, sizeof head - 1) == 0);
     CHECK(strstr(buf, "\nMax core file size        77                   99                   bytes     \n") != NULL);
-    CHECK(strstr(buf, "\nMax nice priority         unlimited            unlimited            \n") != NULL);
+    /* none by default, as Linux: CAP_SYS_NICE or a login's limits.conf */
+    CHECK(strstr(buf, "\nMax nice priority         0                    0                    \n") != NULL);
+    CHECK(strstr(buf, "\nMax realtime priority     0                    0                    \n") != NULL);
     rl.rlim_cur = rl.rlim_max = RLIM_INFINITY;
     setrlimit(RLIMIT_CORE, &rl);
 }

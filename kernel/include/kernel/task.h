@@ -54,6 +54,16 @@ struct task {
     int cpu;                        /* run queue it belongs to */
     uint64_t affinity;              /* CPUs it may run on (sched_setaffinity); 0: any */
     int slice;                      /* ticks left in the current slice */
+    /* The policy and its priorities (sched.c): SCHED_NORMAL, _BATCH and
+     * _IDLE share the CPU by weight (from the nice value); SCHED_FIFO and
+     * _RR run before them, by rt_priority. */
+    int policy;
+    int rt_priority;                /* 1..99 for FIFO and RR, 0 for the others */
+    int nice;                       /* -20..19, kept while it is real-time too */
+    bool reset_on_fork;             /* SCHED_RESET_ON_FORK: children start normal */
+    uint32_t weight;                /* CPU share of the normal policies; nice 0 is 1024 */
+    uint32_t slice_carry;           /* part of a tick owed from earlier slices, 1/1024ths */
+    int turn_ticks;                 /* ticks run since its slice was last given */
     uint32_t flags;
     uint64_t runtime_ticks;
     uint64_t switches;

@@ -1029,26 +1029,302 @@ int64_t sys_sched_setaffinity(int pid, uint64_t len, const uint64_t *umask)
     put_task(t);
     return 0;
 }
-int64_t sys_sched_getscheduler(int pid) { return 0; }                /* SCHED_OTHER */
-int64_t sys_sched_getparam(int pid, int *p) { return put_user(0, p) ? -EFAULT : 0; }
-int64_t sys_sched_setscheduler(int pid, int pol, const int *p) { return pol == 0 ? 0 : -EPERM; }
-int64_t sys_sched_get_priority_max(int pol) { return pol == 1 || pol == 2 ? 99 : 0; }
-int64_t sys_sched_get_priority_min(int pol) { return pol == 1 || pol == 2 ? 1 : 0; }
-int64_t sys_getpriority(int which, int who) { return 20; }   /* nice 0, as Linux encodes it */
-int64_t sys_setpriority(int which, int who, int prio) { return 0; }
+
+/* ---- priorities (kernel/proc/sched.c) ----
+ *
+ * As Linux: nice values and policies belong to threads (a pid here is a
+ * thread id; setpriority's PRIO_PROCESS changes the one thread).  Anyone
+ * may make a task of theirs nicer; a better nice value needs CAP_SYS_NICE
+ * or RLIMIT_NICE (whose limit is 20 - nice), and a real-time policy needs
+ * CAP_SYS_NICE or RLIMIT_RTPRIO.  Another user's task needs CAP_SYS_NICE
+ * in its user namespace. */
+
+#define PRIO_PROCESS 0
+#define PRIO_PGRP 1
+#define PRIO_USER 2
+
+static const struct cred *task_cred(const struct task *t)
+{
+    static const struct cred kernel_cred;      /* kernel threads: root's */
+    return t->group ? &t->group->cred : &kernel_cred;
+}
+
+static uint64_t task_rlimit(const struct task *t, int which)
+{
+    return t->group ? t->group->rlim[which].cur : RLIM_INFINITY;
+}
+
+/* Linux's set_one_prio_perm and check_same_owner. */
+static bool same_owner_or_nice_cap(const struct task *t)
+{
+    const struct cred *me = &current->group->cred, *it = task_cred(t);
+    if (me->euid == it->euid || me->euid == it->uid) return true;
+    return ns_capable(it->user_ns ? it->user_ns : &init_user_ns, CAP_SYS_NICE);
+}
+
+/* Whether t may have nice value `nice`: RLIMIT_NICE or CAP_SYS_NICE. */
+static bool can_nice(const struct task *t, int nice)
+{
+    uint64_t want = (uint64_t)(20 - nice);
+    return want <= task_rlimit(t, RLIMIT_NICE) || capable_cap(CAP_SYS_NICE);
+}
+
+static int clamp_nice(int n) { return n < -20 ? -20 : n > 19 ? 19 : n; }
+
+static int set_one_nice(struct task *t, int nice)
+{
+    if (!same_owner_or_nice_cap(t)) return -EPERM;
+    if (nice < t->nice && !can_nice(t, nice)) return -EACCES;
+    sched_set_nice(t, nice);
+    return 0;
+}
+
+struct prio_walk {
+    int which;
+    uint32_t who;           /* the pgid (global) or the kernel uid */
+    int nice;               /* set: the value; get: unused */
+    bool set;
+    int found, err, best;   /* best: the highest 20 - nice */
+};
+
+static void prio_one(struct task *t, void *arg)
+{
+    struct prio_walk *w = arg;
+    if (!t->group || (t->flags & TF_KTHREAD) || t->state == TASK_ZOMBIE || t->state == TASK_DEAD) return;
+    if (w->which == PRIO_PGRP ? t->group->pgid != (int)w->who : t->group->cred.uid != w->who) return;
+    w->found++;
+    if (w->set) {
+        int e = set_one_nice(t, w->nice);
+        if (e && !w->err) w->err = e;
+    } else if (20 - t->nice > w->best) {
+        w->best = 20 - t->nice;
+    }
+}
+
+static int64_t prio_walk(int which, int who, struct prio_walk *w)
+{
+    w->which = which;
+    if (which == PRIO_PGRP) {
+        int pg = who ? pid_global_of_vnr(who) : current->group->pgid;
+        if (pg <= 0) return -ESRCH;
+        w->who = (uint32_t)pg;
+    } else {
+        uint32_t k = who ? make_kuid(current_user_ns(), (uint32_t)who) : current->group->cred.uid;
+        if (k == INVALID_ID) return -ESRCH;
+        w->who = k;
+    }
+    for_each_task(prio_one, w);
+    return w->found ? 0 : -ESRCH;
+}
+
+/* Returns 20 - nice, as Linux's system call does (the C library turns it
+ * back into the nice value). */
+int64_t sys_getpriority(int which, int who)
+{
+    if (which == PRIO_PROCESS) {
+        if (who < 0) return -ESRCH;
+        struct task *t = who ? get_task_by_vpid(who) : get_task(current);
+        if (!t) return -ESRCH;
+        int r = 20 - t->nice;
+        put_task(t);
+        return r;
+    }
+    if (which != PRIO_PGRP && which != PRIO_USER) return -EINVAL;
+    struct prio_walk w = { .best = -1 };
+    int64_t r = prio_walk(which, who, &w);
+    return r ? r : w.best;
+}
+
+int64_t sys_setpriority(int which, int who, int prio)
+{
+    int nice = clamp_nice(prio);
+    if (which == PRIO_PROCESS) {
+        if (who < 0) return -ESRCH;
+        struct task *t = who ? get_task_by_vpid(who) : get_task(current);
+        if (!t) return -ESRCH;
+        int r = set_one_nice(t, nice);
+        put_task(t);
+        return r;
+    }
+    if (which != PRIO_PGRP && which != PRIO_USER) return -EINVAL;
+    struct prio_walk w = { .nice = nice, .set = true };
+    int64_t r = prio_walk(which, who, &w);
+    return r ? r : w.err;
+}
+
+/* i386's nice(inc): the caller's thread, by inc (clamped). */
+int64_t sys_nice(int inc)
+{
+    if (inc < -40) inc = -40;
+    if (inc > 40) inc = 40;
+    return set_one_nice(current, clamp_nice(current->nice + inc));
+}
+
+/* sched_setattr's struct (the first 48 bytes; util clamps after them are
+ * accepted as long as they ask for nothing). */
+struct sched_attr_k {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+    uint32_t util_min, util_max;
+};
+#define SCHED_ATTR_SIZE_VER0 48
+#define SCHED_ATTR_SIZE_VER1 56
+#define SCHED_FLAG_RESET_ON_FORK 0x01
+#define SCHED_FLAG_KEEP_POLICY 0x08
+#define SCHED_FLAG_KEEP_PARAMS 0x10
+#define SCHED_FLAG_UTIL_CLAMP_MIN 0x20
+#define SCHED_FLAG_UTIL_CLAMP_MAX 0x40
+
+/* Linux's __sched_setscheduler for a user's call: check, then set. */
+static int set_sched(struct task *t, int policy, int prio, int nice, bool reset)
+{
+    if (policy != SCHED_NORMAL && policy != SCHED_FIFO && policy != SCHED_RR && policy != SCHED_BATCH &&
+        policy != SCHED_IDLE)
+        return -EINVAL;
+    if (policy_is_rt(policy) ? prio < 1 || prio > MAX_RT_PRIO : prio != 0) return -EINVAL;
+    nice = clamp_nice(nice);
+    if (!capable_cap(CAP_SYS_NICE)) {
+        if (!policy_is_rt(policy) && nice < t->nice && !can_nice(t, nice)) return -EPERM;
+        if (policy_is_rt(policy)) {
+            uint64_t lim = task_rlimit(t, RLIMIT_RTPRIO);
+            if (policy != t->policy && !lim) return -EPERM;
+            if (prio > t->rt_priority && (uint64_t)prio > lim) return -EPERM;
+        }
+        /* out of SCHED_IDLE only with a nice value the task may have */
+        if (t->policy == SCHED_IDLE && policy != SCHED_IDLE && !can_nice(t, t->nice)) return -EPERM;
+        if (!same_owner_or_nice_cap(t)) return -EPERM;
+        if (t->reset_on_fork && !reset) return -EPERM;
+    }
+    sched_set_policy(t, policy, prio, nice, reset);
+    return 0;
+}
+
+static struct task *sched_target(int pid)
+{
+    return pid ? get_task_by_vpid(pid) : get_task(current);
+}
+
+int64_t sys_sched_setscheduler(int pid, int pol, const int *p)
+{
+    int prio;
+    if (!p || pid < 0) return -EINVAL;
+    if (get_user(prio, p)) return -EFAULT;
+    bool reset = pol & SCHED_RESET_ON_FORK;
+    pol &= ~SCHED_RESET_ON_FORK;
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    int r = set_sched(t, pol, prio, t->nice, reset);
+    put_task(t);
+    return r;
+}
 
 int64_t sys_sched_setparam(int pid, const int *p)
 {
     int prio;
     if (!p || pid < 0) return -EINVAL;
     if (get_user(prio, p)) return -EFAULT;
-    return prio == 0 ? 0 : -EINVAL;     /* SCHED_OTHER takes priority 0 only */
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    int r = set_sched(t, t->policy, prio, t->nice, t->reset_on_fork);
+    put_task(t);
+    return r;
 }
 
+int64_t sys_sched_getscheduler(int pid)
+{
+    if (pid < 0) return -EINVAL;
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    int r = t->policy | (t->reset_on_fork ? SCHED_RESET_ON_FORK : 0);
+    put_task(t);
+    return r;
+}
+
+int64_t sys_sched_getparam(int pid, int *p)
+{
+    if (!p || pid < 0) return -EINVAL;
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    int prio = t->rt_priority;
+    put_task(t);
+    return put_user(prio, p) ? -EFAULT : 0;
+}
+
+int64_t sys_sched_setattr(int pid, struct sched_attr_k *ua, unsigned flags)
+{
+    uint32_t size;
+    if (!ua || pid < 0 || flags) return -EINVAL;
+    if (get_user(size, &ua->size)) return -EFAULT;
+    if (!size) size = SCHED_ATTR_SIZE_VER0;
+    if (size < SCHED_ATTR_SIZE_VER0 || size > 4096) return -E2BIG;
+    struct sched_attr_k a = { 0 };
+    if (copy_from_user(&a, ua, size < sizeof a ? size : sizeof a)) return -EFAULT;
+    /* a bigger struct than ours: the rest must be zero (Linux) */
+    for (uint32_t i = sizeof a; i < size; i++) {
+        uint8_t b;
+        if (get_user(b, (const uint8_t *)ua + i)) return -EFAULT;
+        if (b) {
+            put_user((uint32_t)sizeof a, &ua->size);
+            return -E2BIG;
+        }
+    }
+    uint64_t known = SCHED_FLAG_RESET_ON_FORK | SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS |
+                     SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_UTIL_CLAMP_MAX;
+    if (a.flags & ~known) return -EINVAL;
+    if (a.policy == SCHED_DEADLINE) return -EINVAL;         /* no deadline scheduling here */
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    int policy = (a.flags & SCHED_FLAG_KEEP_POLICY) ? t->policy : (int)a.policy;
+    int prio = (a.flags & SCHED_FLAG_KEEP_PARAMS) ? t->rt_priority : (int)a.priority;
+    if (policy_is_rt(policy) && (a.flags & SCHED_FLAG_KEEP_PARAMS) && !policy_is_rt(t->policy)) prio = 1;
+    int nice = (a.flags & SCHED_FLAG_KEEP_PARAMS) || policy_is_rt(policy) ? t->nice : a.nice;
+    int r = set_sched(t, policy, policy_is_rt(policy) ? prio : 0, nice, a.flags & SCHED_FLAG_RESET_ON_FORK);
+    put_task(t);
+    return r;
+}
+
+int64_t sys_sched_getattr(int pid, struct sched_attr_k *ua, unsigned size, unsigned flags)
+{
+    if (!ua || pid < 0 || flags || size < SCHED_ATTR_SIZE_VER0 || size > 4096) return -EINVAL;
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    struct sched_attr_k a = { 0 };
+    a.size = size < sizeof a ? size : (uint32_t)sizeof a;
+    a.policy = (uint32_t)t->policy;
+    a.flags = t->reset_on_fork ? SCHED_FLAG_RESET_ON_FORK : 0;
+    a.nice = t->nice;
+    a.priority = (uint32_t)t->rt_priority;
+    a.util_max = 1024;
+    put_task(t);
+    return copy_to_user(ua, &a, a.size) ? -EFAULT : 0;
+}
+
+int64_t sys_sched_get_priority_max(int pol)
+{
+    if (policy_is_rt(pol)) return MAX_RT_PRIO;
+    return pol == SCHED_NORMAL || pol == SCHED_BATCH || pol == SCHED_IDLE ? 0 : -EINVAL;
+}
+
+int64_t sys_sched_get_priority_min(int pol)
+{
+    if (policy_is_rt(pol)) return 1;
+    return pol == SCHED_NORMAL || pol == SCHED_BATCH || pol == SCHED_IDLE ? 0 : -EINVAL;
+}
+
+/* RR: its 100 ms; FIFO: 0 (no slice); the others: their slice now. */
 int64_t sys_sched_rr_get_interval(int pid, struct timespec_k *uts)
 {
     if (pid < 0) return -EINVAL;
-    struct timespec_k ts = { 0, 10000000 };    /* one 10 ms time slice */
+    struct task *t = sched_target(pid);
+    if (!t) return -ESRCH;
+    uint64_t ns = t->policy == SCHED_RR ? (uint64_t)RR_TICKS * (NSEC_PER_SEC / HZ)
+                : t->policy == SCHED_FIFO ? 0
+                : (uint64_t)SLICE_TICKS * (NSEC_PER_SEC / HZ) * (t->weight ? t->weight : NICE_0_WEIGHT) / NICE_0_WEIGHT;
+    put_task(t);
+    struct timespec_k ts = { (int64_t)(ns / NSEC_PER_SEC), (int64_t)(ns % NSEC_PER_SEC) };
     return copy_to_user(uts, &ts, sizeof ts) ? -EFAULT : 0;
 }
 

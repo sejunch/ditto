@@ -55,6 +55,10 @@ struct tgroup *tgroup_new(void)
     g->rlim[RLIMIT_NPROC] = (struct rlimit64){ 4096, 4096 };
     g->rlim[RLIMIT_SIGPENDING] = (struct rlimit64){ 4096, 4096 };
     g->rlim[RLIMIT_MEMLOCK] = (struct rlimit64){ 8 << 20, 8 << 20 };
+    /* as Linux: no better nice value and no real-time policy without
+     * CAP_SYS_NICE, until a login gives a user some (pam_limits) */
+    g->rlim[RLIMIT_NICE] = (struct rlimit64){ 0, 0 };
+    g->rlim[RLIMIT_RTPRIO] = (struct rlimit64){ 0, 0 };
     g->loginuid = g->sessionid = ~0u;
     return g;
 }
@@ -286,6 +290,7 @@ int64_t do_clone(uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
     }
 
     /* An i386 program's CLONE_SETTLS names a TLS descriptor, not a base. */
+    sched_fork(t, cur);
     seccomp_fork(t, cur);
     landlock_fork(t, cur);
     memcpy(t->tls, cur->tls, sizeof t->tls);

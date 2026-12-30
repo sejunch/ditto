@@ -46,6 +46,7 @@
 #include "dwin.h"
 #include "xwm.h"
 #include "stats.h"
+#include "../lib/ulimits.h"
 
 #include <emmintrin.h>
 #include <errno.h>
@@ -1992,6 +1993,7 @@ static void x_start(void)
         struct passwd *pw = getpwuid(1000);
         const char *home = "/", *rt = "/tmp";
         if (pw) {
+            apply_user_limits_for(pw->pw_name, pw->pw_gid);
             if (initgroups(pw->pw_name, pw->pw_gid) < 0 || setgid(pw->pw_gid) < 0 || setuid(pw->pw_uid) < 0) _exit(126);
             home = pw->pw_dir;
             if (access("/run/user/1000", W_OK) == 0) rt = "/run/user/1000";

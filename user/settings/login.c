@@ -14,6 +14,7 @@
  */
 #include "settings.h"
 #include "users.h"
+#include "../lib/ulimits.h"
 
 #include <errno.h>
 #include <grp.h>
@@ -46,6 +47,7 @@ static bool ask(const char *prompt, char *out, size_t len, bool echo)
 
 static void session(const struct account *a)
 {
+    if (getuid() == 0) apply_user_limits_for(a->name, (gid_t)a->gid);  /* as pam_limits would */
     if (initgroups(a->name, (gid_t)a->gid) < 0 && errno != EPERM) { }
     if (setgid((gid_t)a->gid) < 0 || setuid((uid_t)a->uid) < 0) {
         if (getuid() != (uid_t)a->uid) {

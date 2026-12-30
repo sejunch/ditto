@@ -3,10 +3,39 @@
 #define KERNEL_SCHED_H
 
 #include <kernel/task.h>
+#include <kernel/time.h>
 
 #define SLICE_TICKS 4               /* 16 ms at 250 Hz */
 #define KSTACK_SIZE (16 * 1024)
 #define PID_MAX 32768               /* ids run 1 .. PID_MAX-1 */
+
+/* Policies (Linux's numbers) */
+#define SCHED_NORMAL 0
+#define SCHED_FIFO 1
+#define SCHED_RR 2
+#define SCHED_BATCH 3
+#define SCHED_IDLE 5
+#define SCHED_DEADLINE 6
+#define SCHED_RESET_ON_FORK 0x40000000
+#define MAX_RT_PRIO 99
+#define RR_TICKS (100 * HZ / 1000)  /* SCHED_RR's slice: 100 ms, as Linux */
+#define NICE_0_WEIGHT 1024
+
+static inline bool policy_is_rt(int p) { return p == SCHED_FIFO || p == SCHED_RR; }
+static inline bool task_is_rt(const struct task *t) { return policy_is_rt(t->policy); }
+
+/* The weight of a nice value (Linux's table: each step is about 1.25x). */
+uint32_t nice_to_weight(int nice);
+/* Give t a policy, its real-time priority (0 for the normal ones) and a
+ * nice value, moving it between the decks if it waits on one.  The
+ * caller has checked the values and the permissions (sys_proc.c). */
+void sched_set_policy(struct task *t, int policy, int rt_priority, int nice, bool reset_on_fork);
+void sched_set_nice(struct task *t, int nice);
+/* A new task takes its parent's policy, unless SCHED_RESET_ON_FORK says no. */
+void sched_fork(struct task *child, const struct task *parent);
+/* RT throttling: real-time tasks get at most sched_rt_runtime_us of each
+ * sched_rt_period_us on a CPU while normal tasks wait (-1: no limit). */
+extern int64_t sched_rt_runtime_us, sched_rt_period_us;
 
 void sched_init(void);              /* turn the boot context into CPU 0's idle task */
 __noreturn void cpu_idle(void);

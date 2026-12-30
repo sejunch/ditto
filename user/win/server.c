@@ -28,6 +28,7 @@
 #include "gfx.h"
 #include "proto.h"
 #include "../lib/deck.h"
+#include "../lib/ulimits.h"
 #include "appsearch.h"
 #include "desktop.h"
 #include "image.h"
@@ -1900,6 +1901,7 @@ static void become_user(void)
     if (geteuid() != 0 || (want && !strcmp(want, "root"))) return;
     struct passwd *pw = getpwuid(1000);
     if (!pw) return;
+    apply_user_limits_for(pw->pw_name, pw->pw_gid);     /* /etc/security/limits.d: the audio group's real-time priority */
     if (initgroups(pw->pw_name, pw->pw_gid) < 0 || setgid(pw->pw_gid) < 0 || setuid(pw->pw_uid) < 0) _exit(126);
     setenv("HOME", pw->pw_dir, 1);
     setenv("USER", pw->pw_name, 1);

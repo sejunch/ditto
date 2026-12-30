@@ -18,6 +18,7 @@
 #include <kernel/multiboot.h>
 #include <kernel/pmm.h>
 #include <kernel/random.h>
+#include <kernel/sched.h>
 #include <kernel/slab.h>
 #include <kernel/spinlock.h>
 #include <kernel/time.h>
@@ -477,6 +478,45 @@ static int64_t write_power_button(struct pctx *c, const char *buf, size_t len)
     return -EINVAL;
 }
 
+/* /proc/sys/kernel/sched_rt_runtime_us and sched_rt_period_us: the RT
+ * throttle (kernel/proc/sched.c).  The runtime may be -1 (no limit) or up
+ * to the period; the period from 1 ms to 1000 s, at least the runtime. */
+static int show_rt_runtime(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "%ld\n", (long)sched_rt_runtime_us);
+    return 0;
+}
+
+static int show_rt_period(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    sb_printf(s, "%ld\n", (long)sched_rt_period_us);
+    return 0;
+}
+
+static bool proc_word(const char *buf, size_t len, char *out, size_t cap);
+
+static int64_t write_rt_time(bool runtime, const char *buf, size_t len)
+{
+    char w[24], *end;
+    if (!capable()) return -EPERM;
+    if (!proc_word(buf, len, w, sizeof w) || !w[0]) return -EINVAL;
+    long v = strtol(w, &end, 10);
+    if (*end) return -EINVAL;
+    if (runtime) {
+        if (v < -1 || v > sched_rt_period_us) return -EINVAL;
+        sched_rt_runtime_us = v;
+    } else {
+        if (v < 1000 || v > 1000000000L || (sched_rt_runtime_us >= 0 && v < sched_rt_runtime_us)) return -EINVAL;
+        sched_rt_period_us = v;
+    }
+    return (int64_t)len;
+}
+
+static int64_t write_rt_runtime(struct pctx *c, const char *buf, size_t len) { (void)c; return write_rt_time(true, buf, len); }
+static int64_t write_rt_period(struct pctx *c, const char *buf, size_t len) { (void)c; return write_rt_time(false, buf, len); }
+
 /* /proc/ditto/strace: tracing system calls as the strace= boot option does. */
 static int show_strace(struct pctx *c, struct sbuf *s)
 {
@@ -522,6 +562,7 @@ enum {
     D_SYS_FS, D_INOTIFY, E_IN_EVENTS, E_IN_WATCHES, E_IN_INSTANCES,
     E_DITTO_POWER_BUTTON, E_DITTO_STRACE, E_DITTO_FB_MODES,
     E_OVERFLOWUID, E_OVERFLOWGID, D_SYS_USER, E_MAX_USERNS, E_MAX_MNTNS, E_MAX_PIDNS, E_MAX_NETNS,
+    E_RT_RUNTIME, E_RT_PERIOD,
     N_FIXED
 };
 
@@ -582,5 +623,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_MAX_MNTNS] = { "max_mnt_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
     [E_MAX_PIDNS] = { "max_pid_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
     [E_MAX_NETNS] = { "max_net_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
+    [E_RT_RUNTIME] = { "sched_rt_runtime_us", D_SYS_KERNEL, FK_FILE, 0644, show_rt_runtime, write_rt_runtime, NULL },
+    [E_RT_PERIOD] = { "sched_rt_period_us", D_SYS_KERNEL, FK_FILE, 0644, show_rt_period, write_rt_period, NULL },
 };
 const int proc_fixed_count = N_FIXED;

@@ -43,6 +43,7 @@ struct pinfo {
     sigset_t pending, shared_pending, blocked, ignored, caught;
     int queued;                                /* signals waiting in queues */
     int exit_signal, cpu, exit_code;
+    int nice, rt_priority, policy;
     bool has_group;
     struct cred cred;
     uint64_t rsslim, sigpending_lim;
@@ -91,6 +92,9 @@ static void collect(struct task *t, bool whole, struct pinfo *pi, struct pid_ns 
     if (t->state == TASK_ZOMBIE) pi->flags |= PF_EXITING;
     pi->start_ns = t->start_ns;
     pi->cpu = t->cpu;
+    pi->nice = t->nice;
+    pi->rt_priority = t->rt_priority;
+    pi->policy = t->policy;
     pi->utime = t->utime_ticks;
     pi->stime = t->stime_ticks;
     pi->threads = 1;
@@ -223,11 +227,12 @@ static int show_stat(struct pctx *c, struct sbuf *s)
     sb_printf(s, "0 0 0 0 %lu %lu %lu %lu ", proc_ticks_to_clock(pi.utime),
               proc_ticks_to_clock(pi.stime), proc_ticks_to_clock(pi.cutime),
               proc_ticks_to_clock(pi.cstime));
-    sb_printf(s, "20 0 %d 0 %lu %lu %lu %lu ", pi.threads, proc_ns_to_clock(pi.start_ns),
+    /* priority as Linux shows it: 20 + nice, or -1 - rt_priority */
+    sb_printf(s, "%d %d %d 0 %lu %lu %lu %lu ", pi.rt_priority ? -1 - pi.rt_priority : 20 + pi.nice, pi.nice, pi.threads, proc_ns_to_clock(pi.start_ns),
               v.total * PG, v.rss, pi.rsslim);
     sb_printf(s, "%lu %lu %lu 0 0 ", v.start_code, v.end_code, v.start_stack);
-    sb_printf(s, "%lu %lu %lu %lu 0 0 0 %d %d 0 0 0 0 0 ", sig, pi.blocked, pi.ignored,
-              pi.caught, pi.exit_signal, pi.cpu);
+    sb_printf(s, "%lu %lu %lu %lu 0 0 0 %d %d %d %d 0 0 0 ", sig, pi.blocked, pi.ignored,
+              pi.caught, pi.exit_signal, pi.cpu, pi.rt_priority, pi.policy);
     sb_printf(s, "%lu %lu %lu %lu %lu %lu %lu %d\n", v.start_data, v.end_data, v.start_brk,
               v.arg_start, v.arg_end, v.env_start, v.env_end, pi.exit_code);
     return 0;

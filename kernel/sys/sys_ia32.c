@@ -31,6 +31,7 @@
 #include <lib/string.h>
 
 int64_t syscall_native(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);
+int64_t sys_nice(int inc);     /* sys_proc.c: i386 alone has it */
 #define N(name, ...) N_(SYS_##name, __VA_ARGS__, 0, 0, 0, 0, 0, 0)
 #define N_(nr, a, b, c, d, e, f, ...) syscall_native(nr, (uint64_t)(a), (uint64_t)(b), (uint64_t)(c), \
                                                      (uint64_t)(d), (uint64_t)(e), (uint64_t)(f))
@@ -1348,6 +1349,7 @@ static const uint16_t same[NR_IA32] = {
     [414] = P(ppoll), [422] = P(futex), [423] = P(sched_rr_get_interval),
     /* from 424 on the numbers are the same as x86-64's */
     [217] = P(pivot_root), [310] = P(unshare), [346] = P(setns), [354] = P(seccomp),
+    [351] = P(sched_setattr), [352] = P(sched_getattr),
     [435] = P(clone3), [436] = P(close_range), [439] = P(faccessat2), [441] = P(epoll_pwait2),
     [452] = P(fchmodat2),
 };
@@ -1400,6 +1402,7 @@ static int64_t call32(struct trap_frame *f, uint64_t nr, uint64_t *a)
         if (!ret) ret = ts_out(a[0], k, 1);
         return ret;
     }
+    case 34: return sys_nice((int)a[0]);
     case 79: return timed(SYS_settimeofday, a, 0, -1, 1);
     case 80: return ia32_getgroups16(a[0], a[1]);
     case 81: return ia32_setgroups16(a[0], a[1]);

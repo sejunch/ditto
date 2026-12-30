@@ -73,6 +73,56 @@ CPU마다 주소 변환을 캐시(TLB)에 들고 있습니다. 한 스레드가 
   옮겨 갑니다. 마스크는 `fork`·`clone`으로 자식에게 이어집니다. 녹화되는
   프로그램은 마스크를 기억만 하고 CPU 0에 남습니다.
 
+## 우선순위
+
+작업마다 정책(policy)과 nice 값이 있고, 리눅스와 같은 호출로 바꿉니다:
+`setpriority`·`getpriority`·`nice`(i386의 34번 호출도), `sched_setscheduler`·
+`sched_getscheduler`·`sched_setparam`·`sched_getparam`, `sched_setattr`·
+`sched_getattr`, `sched_get_priority_min`·`max`, `sched_rr_get_interval`. 리눅스처럼
+**스레드 단위**입니다(pid 자리는 스레드 id, `PRIO_PROCESS`는 그 스레드 하나).
+
+- **보통 정책**(`SCHED_OTHER`, `SCHED_BATCH`, `SCHED_IDLE`)은 무게로 CPU를
+  나눕니다. 무게는 nice 값에서 리눅스 CFS의 표 그대로 옵니다(nice 0은 1024,
+  한 단계마다 약 1.25배, nice -11은 9548, nice 10은 110, `SCHED_IDLE`은 3). 덱의
+  차례에서 받는 조각이 무게에 비례하고(nice 0은 4틱 = 16 ms), 한 틱이 안 되는
+  나머지는 1/1024틱 단위로 다음 조각에 넘겨서, 조각이 한 틱도 안 되는 작업은
+  모자란 만큼 뒤에서 한 번 더 기다립니다. 그래서 오래 보면 CPU가 정확히 무게의
+  비로 나뉩니다(`make check`: nice 0과 10이 9.2 : 1, 무게로는 9.3 : 1).
+- 깬 작업이 지금 도는 작업보다 **무게가 크면** 바로 CPU를 가져갑니다(깬 작업이
+  남은 시간을 갖고 있을 때). 도는 작업이 기본 조각(16 ms)보다 오래 돌았으면 무게가
+  같은 깬 작업도 가져가므로, nice가 좋은 작업의 긴 조각이 대화형 작업을 붙잡지
+  않습니다. 무게가 같은 작업 사이는 전처럼 덱이 정합니다. `SCHED_BATCH`와
+  `SCHED_IDLE`은 깨어나도 끼어들지 않습니다.
+- **실시간 정책**(`SCHED_FIFO`, `SCHED_RR`, 우선순위 1~99)은 두 번째 덱에
+  우선순위 순으로 서고, 언제나 보통 작업보다 먼저 돕니다. 깬 실시간 작업은 보통
+  작업이나 더 낮은 실시간 작업에게서 CPU를 바로 가져갑니다(깨운 인터럽트에서
+  돌아가는 길에: `make check`에서 바쁜 작업 둘 뒤에서 깨는 데 최악 0.3 ms,
+  같은 무게의 보통 작업은 9 ms). FIFO는 잠들거나 양보할 때까지, RR은 100 ms마다
+  같은 우선순위의 뒤로 갑니다. 빼앗긴 실시간 작업은 자기 우선순위의 맨 앞에서,
+  깬 작업은 맨 뒤에서 기다립니다(리눅스와 같음). 실시간 작업을 바로 돌릴 수 있는
+  CPU(실시간 작업이 안 도는 CPU)가 있으면 그리로 보내고, 노는 CPU는 다른 CPU에서
+  기다리는 실시간 작업부터 훔쳐 옵니다.
+- **안전망: 실시간 조절**(RT throttling). CPU마다 실시간 작업은
+  `/proc/sys/kernel/sched_rt_runtime_us`(950000)만큼을 `sched_rt_period_us`
+  (1000000)마다 쓰고, 다 쓰면 보통 작업이 기다리는 동안은 그 주기가 끝날 때까지
+  쉽니다. 그래서 멈추지 않는 실시간 고리가 있어도 나머지가 각 초의 5%를 받아서
+  시스템이 멎지 않습니다(`-1`이면 제한 없음, root만 바꿈).
+- **권한**은 리눅스와 같습니다. 자기 작업을 더 착하게(nice를 크게) 하는 것은
+  누구나, nice를 좋게 하려면 `CAP_SYS_NICE`나 `RLIMIT_NICE`(한도 20 - nice),
+  실시간 정책은 `CAP_SYS_NICE`나 `RLIMIT_RTPRIO`(그 우선순위까지)가 있어야
+  합니다. 다른 사용자의 작업은 그 사용자 이름공간의 `CAP_SYS_NICE`가 있어야
+  바꿉니다(읽기는 누구나). 기본 한도는 리눅스처럼 둘 다 0이고, 데스크톱의
+  사용자는 `/etc/security/limits.d/audio.conf`가 `audio` 모둠에 실시간 95와
+  nice -19를 줍니다. pam_limits처럼 이 파일을 읽는 것은 Ditto의 로그인들(dwin과
+  dwl이 앱을 사용자로 띄울 때, `login`, `chroot --user`)입니다
+  (`user/lib/ulimits.h`).
+- `fork`·`clone`은 정책과 nice를 물려줍니다. `SCHED_RESET_ON_FORK`를 단 작업의
+  자식은 보통 정책으로, 음수 nice는 0으로 시작하고 표시도 물려받지 않습니다.
+  표시를 떼는 것은 `CAP_SYS_NICE`가 있어야 합니다.
+- `/proc/PID/stat`의 priority(보통은 20 + nice, 실시간은 -1 - 우선순위), nice,
+  rt_priority, policy 칸이 실제 값을 보입니다. `SCHED_DEADLINE`은 없습니다
+  (`EINVAL`).
+
 ## AP 깨우기
 
 AP는 리얼 모드에서 깨어납니다. 부트 CPU가 물리 주소 0x7000에 작은 코드
