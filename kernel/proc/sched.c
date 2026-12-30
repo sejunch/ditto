@@ -29,7 +29,11 @@
  * bigger weight than the running one takes the CPU at once (so does any
  * woken normal task once the running one has had a default slice), which
  * keeps a long slice from holding up interactive tasks; between equal
- * weights the deck decides as before.  SCHED_BATCH and SCHED_IDLE never
+ * weights the deck decides as before.  A woken task that has used up its
+ * slice may still start the next one at the front when it took longer to
+ * use it than every waiting task would need for a slice as long (it ran
+ * at less than its share: a sound mixer that mostly sleeps), so a task
+ * like that never waits behind CPU hogs.  SCHED_BATCH and SCHED_IDLE never
  * take the CPU on waking; SCHED_IDLE has the smallest weight (3).
  *
  * Real time.  SCHED_FIFO and SCHED_RR tasks wait on a second deck kept in
@@ -322,6 +326,7 @@ static void refill(struct task *t)
     t->slice = (int)(units >> 10);
     t->slice_carry = (uint32_t)(units & 1023);
     t->turn_ticks = 0;
+    t->slice_start = jiffies;
 }
 
 static bool rq_waiting(const struct runq *rq)
@@ -369,8 +374,18 @@ static bool enqueue(struct runq *rq, struct task *t, bool woken)
         deck_push_front(&rq->queue, &t->rq_node);
         return true;
     } else {
+        /* used it all: wait a turn.  But a woken task that used its last
+         * slice over a time long enough for every task here to have had
+         * as much (less than its share: a mostly sleeping task, like a
+         * sound mixer) starts the new one at the front. */
+        uint64_t since = jiffies - t->slice_start;
         refill(t);
-        deck_push_back(&rq->queue, &t->rq_node);    /* used it all: wait a turn */
+        if (woken && t->policy == SCHED_NORMAL && t->slice > 0 &&
+            since >= (uint64_t)t->slice * (uint64_t)(rq->nr + 1)) {
+            deck_push_front(&rq->queue, &t->rq_node);
+            return true;
+        }
+        deck_push_back(&rq->queue, &t->rq_node);
         return false;
     }
 }
@@ -521,6 +536,7 @@ void sched_set_policy(struct task *t, int policy, int rt_priority, int nice, boo
     }
     bool was_rt = task_is_rt(t);
     int old_prio = t->rt_priority;
+    uint32_t old_weight = t->weight;
     t->policy = policy;
     t->rt_priority = policy_is_rt(policy) ? rt_priority : 0;
     t->nice = nice;
@@ -528,6 +544,7 @@ void sched_set_policy(struct task *t, int policy, int rt_priority, int nice, boo
     t->weight = policy_weight(policy, nice);
     if (task_is_rt(t) && !was_rt) t->slice = RR_TICKS;
     else if (!task_is_rt(t) && (was_rt || t->slice > SLICE_TICKS * 32)) t->slice = 0;    /* a fresh slice next turn */
+    else if (!task_is_rt(t) && t->weight > old_weight) refill(t);  /* the bigger slice now */
     if (queued) {
         bool front = enqueue(rq, t, false);
         if (preempts(rq, cpus[cpu].curr, t, front) && cpus[cpu].curr != t) resched_cpu(cpu);

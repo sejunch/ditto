@@ -64,6 +64,7 @@ struct task {
     uint32_t weight;                /* CPU share of the normal policies; nice 0 is 1024 */
     uint32_t slice_carry;           /* part of a tick owed from earlier slices, 1/1024ths */
     int turn_ticks;                 /* ticks run since its slice was last given */
+    uint64_t slice_start;           /* jiffies when it was given */
     uint32_t flags;
     uint64_t runtime_ticks;
     uint64_t switches;
