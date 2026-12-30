@@ -77,6 +77,45 @@ static double now_ms(void)
     return (double)c * 1000.0 / (double)f;
 }
 
+IMP HMODULE WINAPI LoadLibraryA(const char *);
+
+/* The calling thread's Linux scheduling policy (0 normal, 2 SCHED_RR)
+ * and its nice, from Ditto's /proc (C:\proc\TID\stat; a Windows thread
+ * id is its Linux one under winrun); -1 if it can't be read. */
+static int linux_sched(int *nice)
+{
+    char path[48], buf[600];
+    WCHAR wpath[48];
+    snprintf(path, sizeof path, "C:\\proc\\%lu\\stat", (unsigned long)GetCurrentThreadId());
+    for (int i = 0; i < 48; i++) wpath[i] = (WCHAR)path[i];
+    HANDLE f = CreateFileW(wpath, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    DWORD n = 0;
+    BOOL ok = ReadFile(f, buf, sizeof buf - 1, &n, NULL);
+    CloseHandle(f);
+    if (!ok) return -1;
+    buf[n] = 0;
+    char *p = NULL;
+    for (char *q = buf; *q; q++)
+        if (*q == ')') p = q;
+    if (!p) return -1;
+    /* fields after the name, from the third: nice is the 19th, policy the 41st */
+    long field[42] = { 0 };
+    int k = 3;
+    for (p++; *p && k < 42; k++) {
+        while (*p == ' ') p++;
+        int neg = *p == '-';
+        if (neg) p++;
+        long v = 0;
+        for (; *p >= '0' && *p <= '9'; p++) v = v * 10 + (*p - '0');
+        field[k] = neg ? -v : v;
+        while (*p && *p != ' ') p++;
+    }
+    if (k < 42) return -1;
+    *nice = (int)field[19];
+    return (int)field[41];
+}
+
 #pragma pack(push, 1)
 typedef struct {
     WORD wFormatTag, nChannels;
@@ -775,6 +814,45 @@ static void busy_tone(void)
     check(GetPriorityClass(GetCurrentProcess()) == 0x20 && SetPriorityClass(GetCurrentProcess(), 0x80) &&
               GetPriorityClass(GetCurrentProcess()) == 0x80 && SetPriorityClass(GetCurrentProcess(), 0x20),
           "SetPriorityClass HIGH_PRIORITY_CLASS and back");
+
+    /* What they are on Linux (this runs as root, which may have real
+     * time).  TIME_CRITICAL in a normal or high class is level 15, still
+     * a dynamic level on Windows: a nice value here, never real time, so a
+     * spinning one cannot take 95% of a CPU from the desktop.  The realtime
+     * class and MMCSS's audio tasks are real time; its other tasks are not. */
+    int nice = 99, pol;
+    SetThreadPriority(me, 15);
+    pol = linux_sched(&nice);
+    check(pol == 0 && nice == -15, "TIME_CRITICAL in NORMAL_PRIORITY_CLASS is nice -15, not SCHED_RR");
+    SetPriorityClass(GetCurrentProcess(), 0x80);
+    pol = linux_sched(&nice);
+    check(pol == 0 && nice == -15, "TIME_CRITICAL in HIGH_PRIORITY_CLASS is nice -15, not SCHED_RR");
+    SetPriorityClass(GetCurrentProcess(), 0x100);
+    pol = linux_sched(&nice);
+    check(pol == 2, "TIME_CRITICAL in REALTIME_PRIORITY_CLASS is SCHED_RR");
+    SetPriorityClass(GetCurrentProcess(), 0x20);
+    SetThreadPriority(me, 0);
+    pol = linux_sched(&nice);
+    check(pol == 0 && nice == 0, "back to a normal thread: SCHED_OTHER, nice 0");
+    HMODULE avrt = LoadLibraryA("avrt.dll");
+    HANDLE(WINAPI *av_set)(const char *, DWORD *) =
+        avrt ? (HANDLE(WINAPI *)(const char *, DWORD *))GetProcAddress(avrt, "AvSetMmThreadCharacteristicsA") : NULL;
+    BOOL(WINAPI *av_revert)(HANDLE) =
+        avrt ? (BOOL(WINAPI *)(HANDLE))GetProcAddress(avrt, "AvRevertMmThreadCharacteristics") : NULL;
+    check(av_set && av_revert, "avrt.dll AvSetMmThreadCharacteristicsA, AvRevertMmThreadCharacteristics");
+    if (av_set && av_revert) {
+        DWORD idx = 0;
+        HANDLE mm = av_set("Games", &idx);
+        pol = linux_sched(&nice);
+        check(mm && pol == 0 && nice == -15, "MMCSS \"Games\" is nice -15, not SCHED_RR");
+        av_revert(mm);
+        mm = av_set("Pro Audio", &idx);
+        pol = linux_sched(&nice);
+        check(mm && pol == 2, "MMCSS \"Pro Audio\" is SCHED_RR");
+        av_revert(mm);
+        pol = linux_sched(&nice);
+        check(pol == 0 && nice == 0, "AvRevertMmThreadCharacteristics: SCHED_OTHER, nice 0 again");
+    }
     Sleep(30);
     M(src, S_Stop, m_uu)(src, 0, 0);
     M(src, V_DestroyVoice, m_vv)(src);

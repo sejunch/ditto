@@ -1647,15 +1647,20 @@ WINAPI BOOL k32_InitOnceComplete(uint64_t *once, DWORD flags, void *ctx)
  * 16..31 is the realtime class.  Here a level becomes a Linux nice value
  * for the thread (setpriority on its tid): level 8, a normal thread of a
  * normal process, is nice 0, and each level up or down is two or three
- * nice steps.  THREAD_PRIORITY_TIME_CRITICAL and the realtime class (and
- * a thread that asks MMCSS for "Pro Audio" and the like, mmdev.c) become
- * SCHED_RR at a low real-time priority (1..17, below winrun's own sound
- * mixer at 20, audio.c) when the user may have one: root, or a user whose
+ * nice steps.  THREAD_PRIORITY_TIME_CRITICAL in any class but realtime is
+ * level 15, as on Windows still a dynamic level and not a realtime one:
+ * it is the best nice RLIMIT_NICE allows (-15 at most), so a game's
+ * spinning time-critical thread shares a CPU with the desktop by weight
+ * instead of taking 95% of it.  The realtime class, and a thread that asks
+ * MMCSS for "Pro Audio" or "Audio" (mmdev.c), become SCHED_RR at a low
+ * real-time priority (1..17, below winrun's own sound mixer at 20,
+ * audio.c) when the user may have one: root, or a user whose
  * RLIMIT_RTPRIO allows it (Ditto's /etc/security/limits.d/audio.conf
- * gives the audio group 95).  Otherwise they get the best nice value
- * RLIMIT_NICE allows.  The kernel's RT throttle keeps a runaway
- * time-critical loop from taking more than 95% of a CPU.  The priorities
- * are SCHED_RESET_ON_FORK: programs the game starts begin normal. */
+ * gives the audio group 95); otherwise the best nice.  Other MMCSS tasks
+ * ("Games", "Playback" ...) are level 15 too.  The kernel's RT throttle
+ * keeps a runaway real-time loop from taking more than 95% of a CPU.  The
+ * priorities are SCHED_RESET_ON_FORK: programs the game starts begin
+ * normal. */
 
 #define T_PRIO_IDLE (-15)
 #define T_PRIO_TIME_CRITICAL 15
@@ -1704,7 +1709,8 @@ static void set_nice_best(long tid, int nice)
     }
 }
 
-/* Give thread tid the Linux priority of (class, relative), boost: MMCSS. */
+/* Give thread tid the Linux priority of (class, relative); boost is
+ * MMCSS: 1 a task at level 15, 2 an audio task, real time. */
 static void prio_apply(long tid, int rel, int boost)
 {
     int level;
@@ -1717,7 +1723,7 @@ static void prio_apply(long tid, int rel, int boost)
         level = level < lo ? lo : level > hi ? hi : level;
     }
     if (boost && level < 15) level = 15;
-    int sched_prio = level >= 15 && (rel == T_PRIO_TIME_CRITICAL || rt || boost) ? level - 14 : 0;
+    int sched_prio = level >= 15 && (rt || boost == 2) ? level - 14 : 0;
     if (sched_prio && !prio_background) {
         int p = sched_prio;
         if (syscall(SYS_sched_setscheduler, tid, SCHED_RR | SCHED_RESET_ON_FORK, &p) == 0) return;
@@ -1809,7 +1815,8 @@ WINAPI BOOL k32_GetThreadPriorityBoost(HANDLE h, BOOL *off)
     return TRUE;
 }
 
-/* MMCSS (avrt.dll): the calling thread as a time-critical one, and back. */
+/* MMCSS (avrt.dll): the calling thread as a time-critical one (on 1),
+ * real time for an audio task (on 2), and back (0). */
 void w64_thread_boost(int on)
 {
     struct thread *th = TP(w64_teb())->thread;

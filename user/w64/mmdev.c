@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "audio.h"
@@ -829,16 +830,34 @@ HRESULT mmdev_class(const void *clsid, const void *iid, void **out)
 }
 
 /* ---- avrt.dll: a thread's multimedia class.  Linux has none: the thread
- * becomes a time-critical one (sync.c's priorities: a low real-time
- * priority when the user may have one) until it reverts. ---- */
+ * becomes a time-critical one until it reverts (sync.c's priorities):
+ * for the audio tasks, "Pro Audio" and "Audio", a low real-time priority
+ * when the user may have one; for the others ("Games", "Playback" ...)
+ * the best nice, so a game's busy render thread cannot shut out the
+ * desktop. ---- */
 
 void w64_thread_boost(int on);
+
+/* sync.c's boost for an MMCSS task name (ASCII; case does not matter) */
+static int mm_task_boost(const char *task)
+{
+    return !strcasecmp(task, "Pro Audio") || !strcasecmp(task, "Audio") ? 2 : 1;
+}
+
+static int mm_task_boostw(const WCHAR *task)
+{
+    char a[16];
+    size_t n = 0;
+    for (; task[n] && n < sizeof a - 1; n++) a[n] = task[n] < 128 ? (char)task[n] : '?';
+    a[n] = 0;
+    return task[n] ? 1 : mm_task_boost(a);
+}
 
 WINAPI HANDLE avrt_AvSetMmThreadCharacteristicsW(const WCHAR *task, DWORD *index)
 {
     if (!task || !index) return NULL;
     *index = 1;
-    w64_thread_boost(1);
+    w64_thread_boost(mm_task_boostw(task));
     return (HANDLE)(uintptr_t)0x4156;
 }
 
@@ -846,18 +865,22 @@ WINAPI HANDLE avrt_AvSetMmThreadCharacteristicsA(const char *task, DWORD *index)
 {
     if (!task || !index) return NULL;
     *index = 1;
-    w64_thread_boost(1);
+    w64_thread_boost(mm_task_boost(task));
     return (HANDLE)(uintptr_t)0x4156;
 }
 
 WINAPI HANDLE avrt_AvSetMmMaxThreadCharacteristicsW(const WCHAR *a, const WCHAR *b, DWORD *index)
 {
-    return avrt_AvSetMmThreadCharacteristicsW(a, index);
+    HANDLE h = avrt_AvSetMmThreadCharacteristicsW(a, index);
+    if (h && b && mm_task_boostw(b) == 2) w64_thread_boost(2);
+    return h;
 }
 
 WINAPI HANDLE avrt_AvSetMmMaxThreadCharacteristicsA(const char *a, const char *b, DWORD *index)
 {
-    return avrt_AvSetMmThreadCharacteristicsA(a, index);
+    HANDLE h = avrt_AvSetMmThreadCharacteristicsA(a, index);
+    if (h && b && mm_task_boost(b) == 2) w64_thread_boost(2);
+    return h;
 }
 
 WINAPI BOOL avrt_AvRevertMmThreadCharacteristics(HANDLE h)

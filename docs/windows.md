@@ -962,10 +962,13 @@ HTTPS는 빌드 머신에서 시험 루트로 서명한 OpenSSL `s_server`에 �
 `SetThreadPriority`·`GetThreadPriority`·`SetPriorityClass`·`GetPriorityClass`는
 윈도우의 단계(프로세스 등급의 기준에 스레드의 상대값을 더한 1~31)를 스레드의
 리눅스 nice로 바꿉니다: 보통 프로세스의 보통 스레드(8단계)가 nice 0이고 한 단계에
-2~3씩(`THREAD_PRIORITY_LOWEST`는 nice 5, `HIGHEST`는 -4). `THREAD_PRIORITY_TIME_CRITICAL`,
-`REALTIME_PRIORITY_CLASS`, avrt.dll의 `AvSetMmThreadCharacteristics`(MMCSS)는
-허락되면 `SCHED_RR` 1~17(믹서의 20 아래), 아니면 `RLIMIT_NICE`가 허락하는 가장
-좋은 nice입니다. 모두 `SCHED_RESET_ON_FORK`를 달아서 게임이 띄우는 프로그램은
+2~3씩(`THREAD_PRIORITY_LOWEST`는 nice 5, `HIGHEST`는 -4). 보통·높음 등급의
+`THREAD_PRIORITY_TIME_CRITICAL`은 윈도우에서도 실시간이 아닌 15단계라서
+`RLIMIT_NICE`가 허락하는 가장 좋은 nice(-15까지)이고, 게임의 바쁜 시간 임계
+스레드도 데스크톱과 무게로 CPU를 나눕니다(실시간이었다면 CPU의 95%를 가져감).
+`REALTIME_PRIORITY_CLASS`와 avrt.dll `AvSetMmThreadCharacteristics`(MMCSS)의 소리
+작업("Pro Audio", "Audio")은 허락되면 `SCHED_RR` 1~17(믹서의 20 아래), 아니면 가장
+좋은 nice이고, MMCSS의 다른 작업("Games", "Playback" 등)은 15단계(nice)입니다. 모두 `SCHED_RESET_ON_FORK`를 달아서 게임이 띄우는 프로그램은
 보통으로 시작하고, 새 스레드는 만든 스레드가 아니라 프로세스 등급의 보통 단계로
 시작합니다(윈도우처럼). 커널의 실시간 조절이 멈추지 않는 시간 임계 스레드에게도
 각 초의 5%를 남깁니다.

@@ -17,3 +17,8 @@ GetPriorityClass@4
 GetCurrentThread@0
 GetCurrentProcess@0
 GetLastError@0
+GetCurrentThreadId@0
+CreateFileW@28
+ReadFile@20
+LoadLibraryA@4
+GetProcAddress@8
