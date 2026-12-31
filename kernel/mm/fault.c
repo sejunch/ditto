@@ -77,6 +77,10 @@ bool page_fault_handle(struct trap_frame *f, uint64_t addr)
         force_sig_fault(9 /* SIGKILL */, 0, addr);
         return true;
     }
+    if (r == -EIO) {                    /* a device mapping's driver said no */
+        force_sig_fault(7 /* SIGBUS */, BUS_ADRERR, addr);
+        return true;
+    }
     force_sig_fault(11 /* SIGSEGV */, err & PF_PRESENT ? SEGV_ACCERR : SEGV_MAPERR, addr);
     return true;
 }

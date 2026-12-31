@@ -183,6 +183,7 @@ struct inode_ops {
     int (*permission)(struct inode *ino, int mask, const struct cred *c);
 };
 
+struct vma;
 struct page;
 struct map_frame {
     struct page *page;      /* referenced page, or NULL for device memory */
@@ -209,6 +210,13 @@ struct file_ops {
      * struct page and is never freed through a mapping.  Files without
      * this hook only allow private or read-only shared mappings. */
     int (*map_page)(struct file *f, uint64_t off, bool write, struct map_frame *out);
+    /* Device mappings (the linuxkpi's character devices): every mmap of
+     * the file, shared or private, makes a VM_DEVICE VMA (vm.h), always
+     * shared, and calls this to set it up: its vma_ops, flags and
+     * protection, or frames put in at once (vma_insert_frame).  mm->lock
+     * is held.  0 or -errno (the mapping is then undone).  map_page is
+     * not used for such a file. */
+    int (*mmap)(struct file *f, struct vma *v);
     /* writev hands the whole vector to one write (/dev/fuse: one message). */
     bool message_writes;
 };
@@ -503,6 +511,7 @@ void files_put(struct files *f);
 int fd_install(struct files *fs, struct file *f, int min_fd, bool cloexec);
 struct file *fd_get(int fd);                /* new reference, or NULL */
 int fd_close(struct files *fs, int fd);
+int fd_replace(struct files *fs, int fd, const struct file_ops *expect, struct file *f);
 int fd_dup(int oldfd, int newfd, int min, bool cloexec, bool exact);
 void fd_set_cloexec(int fd, bool on);
 bool fd_get_cloexec(int fd);
@@ -521,6 +530,7 @@ void fs_ctx_set_dir(struct fs_ctx *c, bool root, struct dentry *d);
 #define MAJOR(d) ((uint32_t)((d) >> 8))
 #define MINOR(d) ((uint32_t)((d) & 0xFF))
 int chrdev_register(uint32_t major, const char *name, const struct file_ops *fops);
+int chrdev_unregister(uint32_t major, const struct file_ops *fops);
 const struct file_ops *chrdev_fops(uint64_t rdev);
 const char *chrdev_name(uint32_t major);    /* NULL if none */
 /* Create /dev/<name> */

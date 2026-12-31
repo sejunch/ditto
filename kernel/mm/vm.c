@@ -152,6 +152,7 @@ void mm_get(struct mm *mm) { __atomic_add_fetch(&mm->users, 1, __ATOMIC_RELAXED)
 
 static void vma_free(struct vma *v)
 {
+    if (v->ops && v->ops->close) v->ops->close(v);
     if (v->file) file_put(v->file);
     kfree(v);
 }
@@ -173,6 +174,9 @@ void mm_clear(struct mm *mm)
 void mm_put(struct mm *mm)
 {
     if (__atomic_sub_fetch(&mm->users, 1, __ATOMIC_ACQ_REL) > 0) return;
+    /* Before anything that may sleep: nobody may take a new reference
+     * through the linuxkpi's view of it (mmget_not_zero) from now on. */
+    if (mm->lkpi) lkpi_os_mm_gone(mm);
     if (mm_is_live(mm)) { write_cr3(kernel_root); smp_set_root(kernel_root); }
     mm_clear(mm);
     if (mm->exe_file) file_put(mm->exe_file);
@@ -235,6 +239,14 @@ static struct vma *vma_split(struct mm *mm, struct vma *v, uint64_t at)
     }
     v->end = at;
     vma_insert(mm, hi);
+    /* A device mapping's driver gets the new part (Linux's __split_vma). */
+    if (hi->ops && hi->ops->open && hi->ops->open(hi, v) < 0) {
+        deck_remove(&mm->vmas, &hi->node);
+        v->end = hi->end;
+        hi->ops = NULL;
+        vma_free(hi);
+        return NULL;
+    }
     return hi;
 }
 
@@ -308,8 +320,11 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
     if ((mflags & MAP_ANONYMOUS)) file = NULL;
     /* Without a page cache a shared writable file mapping cannot be kept
      * coherent with the file; refuse it rather than lose writes. */
-    bool fileshared = file && type == MAP_SHARED && file->fops && file->fops->map_page;
-    if (file && type == MAP_SHARED && (prot & PROT_WRITE) && !fileshared) return -ENODEV;
+    /* A device file with its own mmap (the linuxkpi's) sets the mapping up
+     * itself: always shared, its frames from the driver (VM_DEVICE). */
+    bool devmap = file && file->fops && file->fops->mmap;
+    bool fileshared = !devmap && file && type == MAP_SHARED && file->fops && file->fops->map_page;
+    if (file && type == MAP_SHARED && (prot & PROT_WRITE) && !fileshared && !devmap) return -ENODEV;
     if (fileshared && (prot & PROT_WRITE) && !(file->flags & O_ACCMODE)) return -EACCES;
 
     if (mflags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
@@ -340,12 +355,24 @@ int64_t mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot,
     if (mflags & (MAP_GROWSDOWN | MAP_STACK)) v->flags |= VM_STACK;
     if (type == MAP_SHARED) v->flags |= VM_MAYSHARE;
     if (fileshared) v->flags |= VM_SHARED | VM_FILESHARED;
+    if (devmap) v->flags |= VM_SHARED | VM_DEVICE;
+    v->mm = mm;
     if (file) {
         v->file = file_get(file);
         v->pgoff = off;
     }
     vma_insert(mm, v);
     note_size(mm);
+    if (devmap) {
+        int r = file->fops->mmap(file, v);
+        if (r < 0) {
+            zap_range(mm, v->start, v->end);    /* what it put there before failing */
+            deck_remove(&mm->vmas, &v->node);
+            v->ops = NULL;                      /* never opened: not closed */
+            vma_free(v);
+            return r;
+        }
+    }
 
     if (mflags & MAP_POPULATE)
         mm_populate(mm, addr, len, prot & PROT_WRITE);
@@ -366,6 +393,7 @@ int64_t mm_move(struct mm *mm, uint64_t old, uint64_t oldlen, uint64_t newlen,
     newlen = ALIGN_UP(newlen, PG);
     struct vma *v = vma_find(mm, old);
     if (!v || old + oldlen > v->end) return -EFAULT;
+    if (v->flags & VM_DEVICE) return -EINVAL;   /* its driver keeps its addresses */
     uint64_t na;
     if (fixed) {
         if (!IS_ALIGNED(newaddr, PG)) return -EINVAL;
@@ -457,6 +485,7 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
         for (uint64_t a = addr; a < end;) {
             struct vma *v = vma_find(mm, a);
             if ((v->flags & VM_FILESHARED) && !(v->file->flags & O_ACCMODE)) return -EACCES;
+            if (v->flags & VM_NOMAYWRITE) return -EACCES;   /* a driver's read-only mapping */
             if ((v->flags & VM_FILESHARED) && !(v->prot & PROT_WRITE) &&
                 (ramfs_seals(v->file->inode) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
                 return -EPERM;
@@ -481,7 +510,7 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot)
             pte_t *e = pte_of(mm, va, false);
             if (!e || !pte_has_page(*e)) continue;
             pte_t keep = *e & (PTE_ADDR_MASK | PTE_COW | PTE_A | PTE_D | PTE_NOREF);
-            if (*e & PTE_NOREF) keep |= *e & (PTE_PWT | PTE_PCD | PTE_PAT);
+            if ((*e & PTE_NOREF) || (v->flags & VM_DEVICE)) keep |= *e & (PTE_PWT | PTE_PCD | PTE_PAT);
             if (!want) {
                 *e = keep | PTE_PROTNONE;
             } else {
@@ -585,12 +614,20 @@ struct mm *mm_dup(struct mm *src)
     struct deck_node *pos, *tmp;
     deck_for_each(pos, tmp, &src->vmas) {
         struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->flags & VM_DONTCOPY) continue;  /* the child has a hole there */
         struct vma *nv = kmalloc(sizeof *nv);
         if (!nv) goto fail;
         *nv = *v;
         deck_node_init(&nv->node);
+        nv->mm = dst;
         if (nv->file) file_get(nv->file);
         deck_push_back(&dst->vmas, &nv->node);  /* same order */
+        /* A device mapping's driver learns of the copy before it is used
+         * (Linux's dup_mmap); its frames are shared like MAP_SHARED ones. */
+        if (nv->ops && nv->ops->open && nv->ops->open(nv, v) < 0) {
+            nv->ops = NULL;
+            goto fail;
+        }
         if (copy_tables(dst, src, v) < 0) goto fail;
     }
     return dst;
@@ -650,6 +687,17 @@ int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec)
     }
 
     /* Not present: first touch. */
+    if (v->flags & VM_DEVICE) {
+        /* The driver puts in what it likes (vma_insert_frame).  Nothing
+         * there afterwards means try again (the device is not ready): let
+         * others run first, the driver's helpers among them. */
+        if (!v->ops || !v->ops->fault) return -EIO;
+        int r = v->ops->fault(v, va, write);
+        if (r < 0) return r;
+        e = pte_of(mm, va, false);
+        if (!e || !(*e & PTE_P)) cond_resched();
+        return 0;
+    }
     if (v->flags & VM_FILESHARED) {
         struct map_frame mf = { 0 };
         int r = v->file->fops->map_page(v->file, v->pgoff + (va - v->start), write, &mf);
@@ -683,12 +731,56 @@ int mm_populate(struct mm *mm, uint64_t addr, uint64_t len, bool write)
     return 0;
 }
 
+/* ---- device mappings ----
+ *
+ * The driver of a VM_DEVICE mapping fills it from its fault callback or
+ * at mmap time, and takes frames away again when the device goes (the
+ * linuxkpi's unmap_mapping_range).  That can happen while the driver
+ * holds its own locks, which its fault callback takes under mm->lock, so
+ * these two must not take mm->lock: they never sleep, and the kernel lock
+ * keeps the rest of vm.c out (it never sleeps between looking at a page
+ * table entry and changing it).  The VMA and its page tables stay until
+ * its close callback has run, so the driver may call them until then. */
+
+int vma_insert_frame(struct vma *v, uint64_t addr, struct page *page, uint64_t phys, uint64_t cache,
+                     bool readonly)
+{
+    struct mm *mm = v->mm;
+    if (!IS_ALIGNED(addr, PG) || addr < v->start || addr >= v->end) return -EFAULT;
+    pte_t *e = pte_of(mm, addr, true);
+    if (!e) return -ENOMEM;
+    if (pte_has_page(*e)) return -EBUSY;
+    pte_t want = prot_to_pte(v->prot, v->flags);
+    if (readonly) want &= ~PTE_W;
+    if (!want) want = PTE_PROTNONE;     /* mprotect brings it in */
+    want |= cache & (PTE_PWT | PTE_PCD);
+    if (page) {
+        page_get(page);
+        *e = page_to_phys(page) | want;
+    } else {
+        *e = (phys & PTE_ADDR_MASK) | want | PTE_NOREF;
+    }
+    if (++mm->rss_pages > mm->hiwater_rss) mm->hiwater_rss = mm->rss_pages;
+    flush_page_local(mm, addr);
+    return 0;
+}
+
+void vma_zap(struct vma *v, uint64_t start, uint64_t end)
+{
+    if (start < v->start) start = v->start;
+    if (end > v->end) end = v->end;
+    start = ALIGN_DOWN(start, PG);
+    end = ALIGN_UP(end, PG);
+    if (start < end) zap_range(v->mm, start, end);
+}
+
 struct page *mm_get_user_page(struct mm *mm, uint64_t addr, bool write, bool *shared)
 {
     uint64_t va = ALIGN_DOWN(addr, PG);
     mutex_lock(&mm->lock);
     struct vma *v = vma_find(mm, addr);
-    if (!v) { mutex_unlock(&mm->lock); return ERR_PTR(-EFAULT); }
+    /* Device memory (VM_IO) has no pages to hand out, as in Linux. */
+    if (!v || (v->flags & VM_IO)) { mutex_unlock(&mm->lock); return ERR_PTR(-EFAULT); }
     if (shared) *shared = v->flags & VM_SHARED;
     pte_t *e = pte_of(mm, va, false);
     if (!e || !(*e & PTE_P) || (write && !(*e & PTE_W))) {

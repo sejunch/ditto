@@ -6,8 +6,8 @@
  * world asks about gets one of these, made on first use by the bridge
  * (kernel/linux/bridge.c) and freed with the task; Ditto's struct task
  * points at it (task->lkpi).  The bridge fills it; Linux code only reads.
- * The address-space side (mm, files, cred) is filled in by later steps of
- * docs/nvidia.md; until then mm is NULL, as for a kernel thread.
+ * mm (the Linux view of the task's address space, NULL for a kernel
+ * thread) and files follow the task, refreshed whenever it is current.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -26,6 +26,7 @@ struct task_struct {
     struct mm_struct *mm;               /* NULL: no user address space yet */
     struct mm_struct *active_mm;
     struct task_struct *group_leader;   /* itself for now */
+    void *files;                        /* the Ditto descriptor table, NULL for none (checked, not used) */
 };
 
 #endif

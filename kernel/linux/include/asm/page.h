@@ -37,6 +37,10 @@ static inline struct page *virt_to_page(const void *va) { return lkpi_os_phys_to
 #define pfn_valid(pfn) (pfn_to_page(pfn) != NULL)
 #define virt_addr_valid(va) ((unsigned long)(va) >= PAGE_OFFSET && (unsigned long)(va) < PAGE_OFFSET + 0x0000400000000000UL)
 
+/* One page of the direct map or vmalloc space. */
+static inline void clear_page(void *page) { __builtin_memset(page, 0, PAGE_SIZE); }
+static inline void copy_page(void *to, void *from) { __builtin_memcpy(to, from, PAGE_SIZE); }
+
 /* The order of the smallest power-of-two run of pages holding size bytes. */
 static inline __attribute_const__ int get_order(unsigned long size)
 {

@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/device.h>
 #include <linux/moduleparam.h>
+#include <linux/notifier.h>
 
 /* ---- printing ---- */
 
@@ -623,4 +624,49 @@ int lkpi_param_set(const char *module, const char *name, const char *value)
         return 0;
     }
     return -EINVAL;
+}
+
+/* ---- notifier chains (linux/notifier.h): the caller locks ---- */
+
+int lkpi_notifier_register(struct notifier_block **head, struct notifier_block *n, bool unique)
+{
+    struct notifier_block **p = head;
+    while (*p) {
+        if (*p == n) {
+            WARN(1, "notifier %p registered twice\n", n);
+            return -EEXIST;
+        }
+        if (unique && (*p)->priority == n->priority) return -EBUSY;
+        if (n->priority > (*p)->priority) break;
+        p = &(*p)->next;
+    }
+    n->next = *p;
+    WRITE_ONCE(*p, n);
+    return 0;
+}
+
+int lkpi_notifier_unregister(struct notifier_block **head, struct notifier_block *n)
+{
+    for (struct notifier_block **p = head; *p; p = &(*p)->next) {
+        if (*p == n) {
+            WRITE_ONCE(*p, n->next);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+int lkpi_notifier_call(struct notifier_block **head, unsigned long val, void *v, int nr_to_call, int *nr_calls)
+{
+    int ret = NOTIFY_DONE;
+    struct notifier_block *nb = READ_ONCE(*head);
+    while (nb && nr_to_call) {
+        struct notifier_block *next = READ_ONCE(nb->next);    /* it may unregister itself */
+        ret = nb->notifier_call(nb, val, v);
+        if (nr_calls) (*nr_calls)++;
+        if (ret & NOTIFY_STOP_MASK) break;
+        nb = next;
+        nr_to_call--;
+    }
+    return ret;
 }

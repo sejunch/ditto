@@ -174,6 +174,8 @@ int64_t sys_mremap(uint64_t old, uint64_t oldlen, uint64_t newlen, uint32_t flag
     int64_t r;
     struct vma *v = vma_find(mm, old);
     if (!v || old + oldlen > v->end) { r = -EFAULT; goto out; }
+    /* A device mapping does not grow (Linux's VM_DONTEXPAND) or move. */
+    if ((v->flags & VM_DEVICE) && newlen > oldlen) { r = -EFAULT; goto out; }
     if (flags & MREMAP_FIXED) {
         r = mm_move(mm, old, oldlen, newlen, newaddr, true);
         goto out;

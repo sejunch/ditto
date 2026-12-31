@@ -431,3 +431,30 @@ const struct file_ops *chrdev_fops(uint64_t rdev)
     uint32_t ma = MAJOR(rdev);
     return ma < 256 ? chrdevs[ma].fops : NULL;
 }
+
+int chrdev_unregister(uint32_t major, const struct file_ops *fops)
+{
+    if (major >= 256 || chrdevs[major].fops != fops) return -EINVAL;
+    chrdevs[major].fops = NULL;
+    chrdevs[major].name = NULL;
+    return 0;
+}
+
+/* Put f into slot fd if the file there now is one of expect's (a
+ * placeholder that reserved it: the linuxkpi's get_unused_fd_flags), and
+ * let go of the placeholder.  Otherwise (the program closed the slot or
+ * put something else there) f is dropped.  0 or -EBADF. */
+int fd_replace(struct files *fs, int fd, const struct file_ops *expect, struct file *f)
+{
+    uint64_t fl = spin_lock_irqsave(&fs->lock);
+    if (fd < 0 || fd >= fs->count || !fs->fd[fd] || fs->fd[fd]->fops != expect) {
+        spin_unlock_irqrestore(&fs->lock, fl);
+        file_put(f);
+        return -EBADF;
+    }
+    struct file *old = fs->fd[fd];
+    fs->fd[fd] = f;
+    spin_unlock_irqrestore(&fs->lock, fl);
+    file_put(old);
+    return 0;
+}

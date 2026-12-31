@@ -5,7 +5,10 @@
  * pci_register_driver(), BAR 0 by pci_iomap(), its identification and
  * liveness registers, the factorial it computes, and its interrupt by
  * INTx and by MSI (threaded, and while disabled), and its DMA engine
- * on coherent memory and a streaming mapping.
+ * on coherent memory and a streaming mapping; and /dev/lkpi-edu*: BAR 0
+ * mapped into a test address space uncached and write-combining by
+ * remap_pfn_range(), and coherent DMA memory by a fault method, with the
+ * DMA engine writing into it.
  *
  * `make check-pci` gives QEMU the devices; without them the tests say so
  * and pass.
@@ -22,6 +25,13 @@
 #include <linux/jiffies.h>
 #include <linux/atomic.h>
 #include <linux/dma-mapping.h>
+#include <linux/module.h>
+#include <linux/fs.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/mm.h>
+#include <linux/uaccess.h>
+#include <asm/pgtable.h>
 
 #define SKIP_UNLESS(cond, what) do { \
     if (!(cond)) { printk("    skipped: %s\n", what); return; } \
@@ -382,5 +392,146 @@ KTEST(lkpi_pci_edu)
     struct resource *r = request_mem_region(pci_resource_start(pdev, 0), 4096, "after");
     KEXPECT(r != NULL);
     if (r) release_mem_region(pci_resource_start(pdev, 0), 4096);
+    pci_dev_put(pdev);
+}
+
+/* ---- /dev/lkpi-edu: mappings of BAR 0 and of DMA memory ---- */
+
+enum { EM_BAR_UC, EM_BAR_WC, EM_DMA };
+
+static struct {
+    struct edu *e;
+    void *dma;                      /* 2 pages of coherent memory */
+    dma_addr_t dma_handle;
+    int faults;
+} em;
+
+static vm_fault_t edu_vm_fault(struct vm_fault *vmf)
+{
+    em.faults++;
+    unsigned long pfn = virt_to_phys(em.dma) >> PAGE_SHIFT;
+    return vmf_insert_pfn(vmf->vma, vmf->address, pfn + vmf->pgoff);
+}
+
+static const struct vm_operations_struct edu_vm_ops = { .fault = edu_vm_fault };
+
+static int edu_dev_mmap(struct file *f, struct vm_area_struct *vma)
+{
+    struct pci_dev *pdev = em.e->pdev;
+    unsigned long len = vma->vm_end - vma->vm_start;
+    switch (iminor(file_inode(f))) {
+    case EM_BAR_UC:
+    case EM_BAR_WC:
+        if ((vma->vm_pgoff << PAGE_SHIFT) + len > pci_resource_len(pdev, 0)) return -EINVAL;
+        vma->vm_page_prot = iminor(file_inode(f)) == EM_BAR_WC ? pgprot_writecombine(vma->vm_page_prot)
+                                                                : pgprot_noncached(vma->vm_page_prot);
+        return io_remap_pfn_range(vma, vma->vm_start, (pci_resource_start(pdev, 0) >> PAGE_SHIFT) + vma->vm_pgoff,
+                                  len, vma->vm_page_prot);
+    case EM_DMA:
+        if (vma->vm_pgoff + vma_pages(vma) > 2) return -EINVAL;
+        vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTCOPY);
+        vma->vm_ops = &edu_vm_ops;
+        return 0;
+    }
+    return -ENODEV;
+}
+
+static const struct file_operations edu_dev_fops = { .owner = THIS_MODULE, .mmap = edu_dev_mmap };
+
+KTEST(lkpi_pci_edu_mmap)
+{
+    struct pci_dev *pdev = pci_get_device(PCI_VENDOR_ID_QEMU, 0x11e8, NULL);
+    SKIP_UNLESS(pdev, "no edu device");
+    KEXPECT_EQ(pci_register_driver(&edu_driver), 0);
+    em.e = edu_probed;
+    KEXPECT(em.e != NULL);
+    if (!em.e) { pci_dev_put(pdev); return; }
+    int major = register_chrdev(0, "lkpi-edu", &edu_dev_fops);
+    KEXPECT(major > 0);
+    struct class *cls = class_create("lkpi-edu");
+    const char *names[] = { "lkpi-edu-uc", "lkpi-edu-wc", "lkpi-edu-dma" };
+    for (int m = 0; m < 3; m++) device_create(cls, NULL, MKDEV(major, m), NULL, "%s", names[m]);
+    KEXPECT_EQ(dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(28)), 0);
+    em.dma = dma_alloc_coherent(&pdev->dev, 2 * PAGE_SIZE, &em.dma_handle, GFP_KERNEL);
+    KEXPECT(em.dma != NULL);
+    void *mm = lkpi_os_ktest_mm_new();
+    KEXPECT(mm != NULL);
+    int err;
+    u64 bar = pci_resource_start(pdev, 0);
+
+    /* BAR 0, uncached (UC-: PCD) and write-combining (PWT), at the BAR */
+    void *fu = lkpi_os_ktest_open("/dev/lkpi-edu-uc", O_RDWR, &err);
+    void *fw = lkpi_os_ktest_open("/dev/lkpi-edu-wc", O_RDWR, &err);
+    KEXPECT(fu && fw);
+    long u = fu ? lkpi_os_ktest_mm_map_file(mm, fu, 4 * PAGE_SIZE, true, true, 0) : -1;
+    long w = fw ? lkpi_os_ktest_mm_map_file(mm, fw, PAGE_SIZE, true, true, PAGE_SIZE) : -1;
+    KEXPECT(u > 0 && w > 0);
+    if (u > 0) {
+        u64 e = lkpi_os_ktest_pte(mm, u);
+        KEXPECT((e & 1) && (e & 0x10) && !(e & 0x8));            /* present, PCD, not PWT */
+        KEXPECT_EQ(e & 0x000ffffffffff000ULL, bar);
+        KEXPECT_EQ(lkpi_os_ktest_pte(mm, u + 3 * PAGE_SIZE) & 0x000ffffffffff000ULL, bar + 3 * PAGE_SIZE);
+        /* (the registers take only 4- and 8-byte accesses, which the
+         * kernel's byte-wise user copies are not: a user program's are) */
+        /* device memory has no pages to pin */
+        struct page *pg;
+        KEXPECT_EQ(get_user_pages(u, 1, 0, &pg), -EFAULT);
+        KEXPECT_EQ(lkpi_os_ktest_mm_unmap(mm, u, 4 * PAGE_SIZE), 0);
+        KEXPECT_EQ(lkpi_os_ktest_pte(mm, u), 0);
+    }
+    if (w > 0) {
+        u64 e = lkpi_os_ktest_pte(mm, w);
+        KEXPECT((e & 1) && (e & 0x8) && !(e & 0x10));            /* present, PWT, not PCD */
+        KEXPECT_EQ(e & 0x000ffffffffff000ULL, bar + PAGE_SIZE);
+        KEXPECT_EQ(lkpi_os_ktest_mm_unmap(mm, w, PAGE_SIZE), 0);
+    }
+    /* past the BAR: refused */
+    KEXPECT_EQ(fu ? lkpi_os_ktest_mm_map_file(mm, fu, 2 * PAGE_SIZE, false, true, (1 << 20) - PAGE_SIZE) : -1,
+               -EINVAL);
+
+    /* coherent memory, faulted in; edu's DMA engine writes, the process reads */
+    void *fd = lkpi_os_ktest_open("/dev/lkpi-edu-dma", O_RDWR, &err);
+    long d = fd && em.dma ? lkpi_os_ktest_mm_map_file(mm, fd, 2 * PAGE_SIZE, true, true, 0) : -1;
+    KEXPECT(d > 0);
+    int irq = -1;
+    if (d > 0 && pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI) == 1) {
+        irq = pci_irq_vector(pdev, 0);
+        KEXPECT_EQ(request_irq(irq, edu_irq, 0, "lkpi-edu", em.e), 0);
+        KEXPECT_EQ(lkpi_os_ktest_pte(mm, d), 0);
+        /* the process writes a pattern; edu copies it to its buffer and back to page 2 */
+        u8 pat[64];
+        for (int i = 0; i < 64; i++) pat[i] = (u8)(i * 7 + 3);
+        KEXPECT_EQ(copy_to_user((void __user *)d, pat, sizeof pat), 0);
+        KEXPECT_EQ(em.faults, 1);
+        KEXPECT(memcmp(em.dma, pat, sizeof pat) == 0);
+        atomic_set(&em.e->hard, 0);
+        KEXPECT(edu_dma(em.e, em.dma_handle, EDU_DMA_BUF, 64, 0, 1));
+        KEXPECT(edu_dma(em.e, EDU_DMA_BUF, em.dma_handle + PAGE_SIZE + 128, 64, EDU_DMA_TO_RAM, 2));
+        u8 back[64] = { 0 };
+        KEXPECT_EQ(copy_from_user(back, (void __user *)(d + PAGE_SIZE + 128), sizeof back), 0);
+        KEXPECT(memcmp(back, pat, sizeof pat) == 0);
+        KEXPECT_EQ(em.faults, 2);
+        KEXPECT(lkpi_os_ktest_pte(mm, d + PAGE_SIZE) & 1);
+        free_irq(irq, em.e);
+        pci_free_irq_vectors(pdev);
+        /* VM_DONTCOPY: not in a fork's child */
+        void *child = lkpi_os_ktest_mm_fork(mm);
+        KEXPECT(child && lkpi_os_ktest_fault(child, d, false) == -EFAULT);
+        if (child) lkpi_os_ktest_mm_put(child);
+    }
+    if (d > 0) KEXPECT_EQ(lkpi_os_ktest_mm_unmap(mm, d, 2 * PAGE_SIZE), 0);
+    if (fd) lkpi_os_ktest_close(fd);
+    if (fu) lkpi_os_ktest_close(fu);
+    if (fw) lkpi_os_ktest_close(fw);
+    if (mm) {
+        lkpi_os_ktest_mm_use(NULL);
+        lkpi_os_ktest_mm_put(mm);
+    }
+    if (em.dma) dma_free_coherent(&pdev->dev, 2 * PAGE_SIZE, em.dma, em.dma_handle);
+    dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+    for (int m = 0; m < 3; m++) device_destroy(cls, MKDEV(major, m));
+    class_destroy(cls);
+    if (major > 0) unregister_chrdev(major, "lkpi-edu");
+    pci_unregister_driver(&edu_driver);
     pci_dev_put(pdev);
 }

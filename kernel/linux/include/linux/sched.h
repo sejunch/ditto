@@ -86,6 +86,10 @@ static inline pid_t task_tgid_nr(struct task_struct *t) { return lkpi_os_task_pi
 static inline const char *lkpi_task_comm(struct task_struct *t) { return lkpi_os_task_comm(t); }
 #define get_task_comm(buf, t) ({ strscpy(buf, lkpi_task_comm(t), sizeof(buf)); buf; })
 static inline struct task_struct *get_task_struct(struct task_struct *t) { lkpi_os_task_get(t); return t; }
+/* The fields the linuxkpi shows of a task (mm, files) are refreshed by
+ * the task itself, under the kernel lock: there is nothing to lock. */
+static inline void task_lock(struct task_struct *t) { (void)t; }
+static inline void task_unlock(struct task_struct *t) { (void)t; }
 static inline void put_task_struct(struct task_struct *t) { lkpi_os_task_put(t); }
 static inline void set_user_nice(struct task_struct *t, long nice) { (void)t; (void)nice; }
 static inline void sched_set_fifo(struct task_struct *t) { (void)t; }

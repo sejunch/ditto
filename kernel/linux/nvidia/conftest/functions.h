@@ -50,12 +50,12 @@
 /* ---- step 4, device files and mmap ---- */
 #undef NV_FOLLOW_PFN_PRESENT
 #undef NV_GET_TASK_IOPRIO_PRESENT
-#undef NV_PTEP_GET_PRESENT
-#undef NV_VMA_FLAGS_SET_WORD_PRESENT
-#undef NV_VMF_INSERT_MIXED_PRESENT
-#undef NV_VMF_INSERT_PFN_PRESENT
-#undef NV_VMF_INSERT_PFN_PROT_PRESENT
-#undef NV_VM_FLAGS_SET_PRESENT
+#undef NV_PTEP_GET_PRESENT    /* only with follow_pte(), which 6.12 replaced (follow_pfnmap_start: not given) */
+#undef NV_VMA_FLAGS_SET_WORD_PRESENT    /* later than 6.12 */
+#undef NV_VMF_INSERT_MIXED_PRESENT    /* takes a pfn_t (linux/pfn_t.h, step 7); vm_insert_page() instead */
+#define NV_VMF_INSERT_PFN_PRESENT    /* linux/mm.h (kernel/linux/vma.c) */
+#define NV_VMF_INSERT_PFN_PROT_PRESENT    /* linux/mm.h: the cache bits of prot count */
+#define NV_VM_FLAGS_SET_PRESENT    /* vm_flags_set() and the const vm_flags of 6.3 (linux/mm_types.h) */
 
 /* ---- step 5, firmware, procfs, ACPI ---- */
 #undef NV_PDE_DATA_LOWER_CASE_PRESENT

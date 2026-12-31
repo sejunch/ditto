@@ -38,7 +38,7 @@
 
 /* ---- step 4, device files and mmap ---- */
 #define NV_IS_EXPORT_SYMBOL_PRESENT___close_fd 0
-#define NV_IS_EXPORT_SYMBOL_PRESENT_close_fd 0
+#define NV_IS_EXPORT_SYMBOL_PRESENT_close_fd 1    /* linux/fdtable.h */
 #define NV_IS_EXPORT_SYMBOL_PRESENT_follow_pfnmap_start 0
 #define NV_IS_EXPORT_SYMBOL_PRESENT_follow_pte 0
 #define NV_IS_EXPORT_SYMBOL_PRESENT_shmem_kernel_file_setup 0

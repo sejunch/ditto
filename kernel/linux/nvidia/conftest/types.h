@@ -32,12 +32,12 @@
 #undef NV_VMALLOC_HAS_PGPROT_T_ARG    /* gone in 5.8 */
 
 /* ---- step 4, device files and mmap ---- */
-#undef NV_CLASS_CREATE_HAS_NO_OWNER_ARG
-#undef NV_CLASS_DEVNODE_HAS_CONST_ARG
-#undef NV_EVENTFD_SIGNAL_HAS_COUNTER_ARG
-#undef NV_FOLLOW_PTE_ARG1_VMA
-#undef NV_HAS_ENUM_PIDTYPE_TGID
-#undef NV_VM_FAULT_T_IS_PRESENT
+#define NV_CLASS_CREATE_HAS_NO_OWNER_ARG    /* class_create(name), 6.4 (linux/device.h) */
+#define NV_CLASS_DEVNODE_HAS_CONST_ARG    /* devnode(const struct device *, ...), 6.2 */
+#undef NV_EVENTFD_SIGNAL_HAS_COUNTER_ARG    /* dropped in 6.8 (and no eventfd yet) */
+#undef NV_FOLLOW_PTE_ARG1_VMA    /* follow_pte() is gone in 6.12 */
+#undef NV_HAS_ENUM_PIDTYPE_TGID    /* no struct pid yet: step 5 decides */
+#define NV_VM_FAULT_T_IS_PRESENT    /* linux/mm_types.h */
 
 /* ---- step 5, firmware, procfs, ACPI ---- */
 #undef NV_PROC_OPS_PRESENT

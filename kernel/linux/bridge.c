@@ -11,6 +11,7 @@
 #include <arch/percpu.h>
 #include <arch/cpu.h>
 #include <arch/smp.h>
+#include <kernel/anon.h>
 #include <kernel/errno.h>
 #include <kernel/mm.h>
 #include <kernel/pci.h>
@@ -23,6 +24,7 @@
 #include <kernel/time.h>
 #include <kernel/timer.h>
 #include <kernel/uaccess.h>
+#include <kernel/vfs.h>
 #include <kernel/vm.h>
 #include <kernel/vmm.h>
 #include <kernel/wait.h>
@@ -138,7 +140,16 @@ static struct task_struct *shadow(struct task *t)
     return s;
 }
 
-struct task_struct *lkpi_os_current(void) { return shadow(current); }
+/* current->mm follows the task's address space (execve changes it). */
+struct task_struct *lkpi_os_current(void)
+{
+    struct task_struct *s = shadow(current);
+    if (s) {
+        s->mm = s->active_mm = lkpi_os_mm_of(current->mm);
+        s->files = current->files;
+    }
+    return s;
+}
 
 void lkpi_os_set_state(int linux_state)
 {
@@ -525,7 +536,14 @@ int64_t lkpi_os_ktest_mm_map(void *os_mm, uint64_t len, bool writable)
                   MAP_PRIVATE | MAP_ANONYMOUS, NULL, 0);
 }
 
-int lkpi_os_ktest_mm_unmap(void *os_mm, uint64_t addr, uint64_t len) { return mm_unmap(os_mm, addr, len); }
+int lkpi_os_ktest_mm_unmap(void *os_mm, uint64_t addr, uint64_t len)
+{
+    struct mm *mm = os_mm;
+    mutex_lock(&mm->lock);
+    int r = mm_unmap(mm, addr, len);
+    mutex_unlock(&mm->lock);
+    return r;
+}
 
 int lkpi_os_ktest_mm_map_io(void *os_mm, uint64_t addr, uint64_t phys)
 {
@@ -538,3 +556,345 @@ int lkpi_os_ktest_mm_map_io(void *os_mm, uint64_t addr, uint64_t phys)
     mm->rss_pages++;
     return 0;
 }
+
+/* ---- address spaces ---- */
+
+/* The Linux view of mm, made the first time it is asked for (in any
+ * context, as shadow() above) and let go of when mm goes.  An address
+ * space on its way out (no users left) has none. */
+struct mm_struct *lkpi_os_mm_of(void *os_mm)
+{
+    struct mm *mm = os_mm;
+    if (!mm || __atomic_load_n(&mm->users, __ATOMIC_ACQUIRE) <= 0) return NULL;
+    struct mm_struct *l = __atomic_load_n((struct mm_struct **)&mm->lkpi, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    l = lkpi_mm_new(mm);
+    if (!l) panic("linuxkpi: no memory for an mm_struct");
+    void *expect = NULL;
+    if (!__atomic_compare_exchange_n(&mm->lkpi, &expect, l, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        lkpi_mm_gone(l);    /* an interrupt made one first */
+        l = expect;
+    }
+    return l;
+}
+
+void lkpi_os_mm_gone(struct mm *mm)
+{
+    struct mm_struct *l = __atomic_exchange_n((struct mm_struct **)&mm->lkpi, NULL, __ATOMIC_ACQ_REL);
+    if (l) lkpi_mm_gone(l);
+}
+
+bool lkpi_os_mm_get(void *os_mm)
+{
+    if (!os_mm) return false;
+    mm_get(os_mm);
+    return true;
+}
+
+void lkpi_os_mm_put(void *os_mm) { if (os_mm) mm_put(os_mm); }
+
+/* ---- character devices ---- */
+
+/* f->priv of an open file of one of the linuxkpi's devices. */
+struct chr_open {
+    void *lfile;                        /* its Linux struct file */
+    struct wait_queue pollwq;           /* woken by the Linux wait queues it polls */
+};
+
+static int chr_open(struct inode *ino, struct file *f)
+{
+    struct chr_open *co = kzalloc(sizeof *co);
+    if (!co) return -ENOMEM;
+    wait_queue_init(&co->pollwq);
+    int r = lkpi_chr_open(f, ino, MAJOR(ino->rdev), MINOR(ino->rdev), f->flags, &co->pollwq, &co->lfile);
+    if (r) {
+        kfree(co);
+        return r;
+    }
+    f->priv = co;
+    return 0;
+}
+
+static int chr_release(struct inode *ino, struct file *f)
+{
+    (void)ino;
+    struct chr_open *co = f->priv;
+    lkpi_chr_release(co->lfile);
+    kfree(co);
+    f->priv = NULL;
+    return 0;
+}
+
+/* Linux drivers take user pointers: the kernel's own reads (user false)
+ * do not reach them. */
+static int64_t chr_read(struct file *f, void *buf, uint64_t len, uint64_t *pos, bool user)
+{
+    if (!user) return -EINVAL;
+    struct chr_open *co = f->priv;
+    int64_t p = (int64_t)*pos;
+    long r = lkpi_chr_read(co->lfile, buf, len, &p);
+    *pos = (uint64_t)p;
+    return r;
+}
+
+static int64_t chr_write(struct file *f, const void *buf, uint64_t len, uint64_t *pos, bool user)
+{
+    if (!user) return -EINVAL;
+    struct chr_open *co = f->priv;
+    int64_t p = (int64_t)*pos;
+    long r = lkpi_chr_write(co->lfile, buf, len, &p);
+    *pos = (uint64_t)p;
+    return r;
+}
+
+static int64_t chr_lseek(struct file *f, int64_t off, int whence)
+{
+    struct chr_open *co = f->priv;
+    mutex_lock(&f->pos_lock);
+    int64_t p = (int64_t)f->pos;
+    int64_t r = lkpi_chr_llseek(co->lfile, &p, off, whence);
+    if (r >= 0) f->pos = (uint64_t)p;
+    mutex_unlock(&f->pos_lock);
+    return r;
+}
+
+static int64_t chr_ioctl(struct file *f, uint32_t cmd, uint64_t arg)
+{
+    struct chr_open *co = f->priv;
+    bool compat = current->mm && current->mm->ia32;     /* an i386 program: compat_ioctl */
+    return lkpi_chr_ioctl(co->lfile, cmd, arg, compat);
+}
+
+static uint32_t chr_poll(struct file *f, struct poll_table *pt)
+{
+    struct chr_open *co = f->priv;
+    poll_wait(pt, &co->pollwq);         /* first: a wake-up after the check is not lost */
+    return lkpi_chr_poll(co->lfile, pt != NULL);
+}
+
+static int chr_mmap(struct file *f, struct vma *v)
+{
+    struct chr_open *co = f->priv;
+    return lkpi_chr_mmap(co->lfile, v);
+}
+
+static const struct file_ops chr_fops = {
+    .open = chr_open, .release = chr_release, .read = chr_read, .write = chr_write,
+    .lseek = chr_lseek, .ioctl = chr_ioctl, .poll = chr_poll, .mmap = chr_mmap,
+};
+
+int lkpi_os_chrdev_register(unsigned major, const char *name)
+{
+    return chrdev_register(major, name, &chr_fops);
+}
+
+void lkpi_os_chrdev_unregister(unsigned major) { chrdev_unregister(major, &chr_fops); }
+
+int lkpi_os_chrdev_free_major(void)
+{
+    for (unsigned m = 254; m >= 234; m--)
+        if (!chrdev_name(m)) return (int)m;
+    return -EBUSY;
+}
+
+int lkpi_os_devnode_add(const char *name, unsigned mode, unsigned major, unsigned minor)
+{
+    if (major > 255 || minor > 255) return -EINVAL;
+    return devfs_add(name, S_IFCHR | (mode & 07777), MKDEV(major, minor));
+}
+
+void lkpi_os_devnode_remove(const char *name)
+{
+    char path[NAME_MAX + 8];
+    snprintf(path, sizeof path, "/dev/%s", name);
+    vfs_unlink_at(vfs_root(), path, false);
+}
+
+void lkpi_os_file_get(void *os_file) { file_get(os_file); }
+void lkpi_os_file_put(void *os_file) { file_put(os_file); }
+
+void *lkpi_os_fget(int fd)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return NULL;
+    if (f->fops != &chr_fops || !f->priv) {
+        file_put(f);
+        return NULL;
+    }
+    return ((struct chr_open *)f->priv)->lfile;     /* the reference stays */
+}
+
+/* What sits in a reserved descriptor until it is filled. */
+static const struct file_ops fd_placeholder_fops = { 0 };
+
+int lkpi_os_fd_reserve(bool cloexec)
+{
+    if (!current->files) return -EMFILE;
+    struct file *f = anon_file_new("[lkpi-fd]", &fd_placeholder_fops, NULL, O_RDONLY);
+    if (IS_ERR(f)) return (int)PTR_ERR(f);
+    int fd = fd_install(current->files, f, 0, cloexec);
+    if (fd < 0) file_put(f);
+    return fd;
+}
+
+void lkpi_os_fd_fill(int fd, void *os_file)
+{
+    if (!current->files) { file_put(os_file); return; }
+    fd_replace(current->files, fd, &fd_placeholder_fops, os_file);
+}
+
+void lkpi_os_fd_unreserve(int fd)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return;
+    bool ours = f->fops == &fd_placeholder_fops;
+    file_put(f);
+    if (ours) fd_close(current->files, fd);
+}
+
+void lkpi_os_poll_wake(void *os_pollwq) { wake_up(os_pollwq); }
+
+/* ---- mappings ---- */
+
+static int br_vma_fault(struct vma *v, uint64_t addr, bool write)
+{
+    return lkpi_vma_fault(v->ops_priv, addr, write);
+}
+
+static int br_vma_open(struct vma *nv, struct vma *from)
+{
+    void *l = NULL;
+    int r = lkpi_vma_open(from->ops_priv, nv, &l);
+    if (r) return r;
+    nv->ops_priv = l;
+    return 0;
+}
+
+static void br_vma_close(struct vma *v) { lkpi_vma_close(v->ops_priv); }
+
+static const struct vma_ops br_vma_ops = { .fault = br_vma_fault, .open = br_vma_open, .close = br_vma_close };
+
+void lkpi_os_vma_info(void *os_vma, struct lkpi_os_vma_info *i)
+{
+    struct vma *v = os_vma;
+    i->start = v->start;
+    i->end = v->end;
+    i->pgoff = v->pgoff >> PAGE_SHIFT;
+    i->read = v->prot & PROT_READ;
+    i->write = v->prot & PROT_WRITE;
+    i->exec = v->prot & PROT_EXEC;
+    i->shared = v->flags & VM_MAYSHARE;
+    i->os_mm = v->mm;
+}
+
+void lkpi_os_vma_attach(void *os_vma, void *lvma, unsigned flags)
+{
+    struct vma *v = os_vma;
+    v->ops = &br_vma_ops;
+    v->ops_priv = lvma;
+    if ((flags & LKPI_OS_VMA_NOWRITE) && (v->prot & PROT_WRITE))
+        mm_protect(v->mm, v->start, v->end - v->start, v->prot & ~PROT_WRITE);  /* the frames it put in too */
+    if (flags & LKPI_OS_VMA_NOMAYWRITE) v->flags |= VM_NOMAYWRITE;
+    if (flags & LKPI_OS_VMA_IO) v->flags |= VM_IO;
+    if (flags & LKPI_OS_VMA_DONTCOPY) v->flags |= VM_DONTCOPY;
+}
+
+int lkpi_os_vma_insert(void *os_vma, uint64_t addr, struct page *page, uint64_t phys, uint64_t prot)
+{
+    /* Linux's x86 PAT layout is Ditto's (0 WB, 1 WC, 2 UC-, 3 UC); the
+     * upper four entries (the PAT bit) are not, and become UC. */
+    uint64_t cache = prot & (PTE_PWT | PTE_PCD);
+    if (prot & PTE_PAT) cache = PTE_CACHE_UC;
+    return vma_insert_frame(os_vma, addr, page, phys, cache, !(prot & PTE_W));
+}
+
+void lkpi_os_vma_zap(void *os_vma, uint64_t start, uint64_t end) { vma_zap(os_vma, start, end); }
+
+void *lkpi_os_vma_find(void *os_mm, uint64_t addr, struct lkpi_os_vma_info *i, void **lvma)
+{
+    struct mm *mm = os_mm;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &mm->vmas) {
+        struct vma *v = deck_entry(pos, struct vma, node);
+        if (v->end <= addr) continue;
+        lkpi_os_vma_info(v, i);
+        *lvma = v->ops == &br_vma_ops ? v->ops_priv : NULL;
+        return v;
+    }
+    return NULL;
+}
+
+/* ---- files and mappings for the tests ---- */
+
+void *lkpi_os_ktest_open(const char *path, unsigned flags, int *err)
+{
+    struct file *f = NULL;
+    *err = vfs_open(path, flags, 0, &f);
+    return *err ? NULL : f;
+}
+
+void lkpi_os_ktest_close(void *os_file) { file_put(os_file); }
+long lkpi_os_ktest_read(void *os_file, void *ubuf, size_t len) { return vfs_read(os_file, ubuf, len, true); }
+long lkpi_os_ktest_write(void *os_file, const void *ubuf, size_t len) { return vfs_write(os_file, ubuf, len, true); }
+int64_t lkpi_os_ktest_lseek(void *os_file, int64_t off, int whence) { return vfs_lseek(os_file, off, whence); }
+
+long lkpi_os_ktest_ioctl(void *os_file, unsigned cmd, unsigned long arg)
+{
+    struct file *f = os_file;
+    return f->fops && f->fops->ioctl ? f->fops->ioctl(f, cmd, arg) : -ENOTTY;
+}
+
+struct ktest_poll { struct wait_queue *wq; };
+
+static void ktest_poll_add(struct poll_table *pt, struct wait_queue *wq)
+{
+    ((struct ktest_poll *)pt->priv)->wq = wq;
+}
+
+unsigned lkpi_os_ktest_poll(void *os_file, unsigned want, unsigned ms)
+{
+    struct file *f = os_file;
+    struct ktest_poll kp = { NULL };
+    struct poll_table pt = { ktest_poll_add, &kp };
+    uint32_t m = f->fops->poll(f, &pt);
+    uint64_t end = clock_monotonic_ns() + (uint64_t)ms * 1000000;
+    while (!(m & want) && kp.wq && clock_monotonic_ns() < end) {
+        prepare_to_wait(kp.wq, TASK_SLEEPING);
+        m = f->fops->poll(f, NULL);
+        if (!(m & want)) schedule_until_ns(end);
+        finish_wait(kp.wq);
+        m = f->fops->poll(f, NULL);
+    }
+    return m;
+}
+
+int64_t lkpi_os_ktest_mm_map_file(void *os_mm, void *os_file, uint64_t len, bool write, bool shared, uint64_t off)
+{
+    struct mm *mm = os_mm;
+    mutex_lock(&mm->lock);
+    int64_t r = mm_map(mm, 0, len, PROT_READ | (write ? PROT_WRITE : 0), shared ? MAP_SHARED : MAP_PRIVATE,
+                       os_file, off);
+    mutex_unlock(&mm->lock);
+    return r;
+}
+
+int lkpi_os_ktest_fault(void *os_mm, uint64_t addr, bool write)
+{
+    struct mm *mm = os_mm;
+    mutex_lock(&mm->lock);
+    int r = mm_fault(mm, addr, write, false);
+    mutex_unlock(&mm->lock);
+    return r;
+}
+
+uint64_t lkpi_os_ktest_pte(void *os_mm, uint64_t addr)
+{
+    struct mm *mm = os_mm;
+    uint64_t ps;
+    pte_t *e = pt_walk(mm->root, ALIGN_DOWN(addr, PAGE_SIZE), &ps, NULL);
+    return e && ps == PAGE_SIZE ? *e : 0;
+}
+
+int lkpi_os_fd_close(int fd) { return current->files ? fd_close(current->files, fd) : -EBADF; }
+
+bool lkpi_os_capable(int cap) { (void)cap; return capable(); }

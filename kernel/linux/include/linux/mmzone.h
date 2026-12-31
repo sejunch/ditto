@@ -8,6 +8,7 @@
 #ifndef _LKPI_LINUX_MMZONE_H
 #define _LKPI_LINUX_MMZONE_H
 #include <linux/types.h>
+#include <linux/notifier.h>
 #define MAX_PAGE_ORDER 10           /* Ditto's MAX_ORDER: 4 MiB blocks */
 #define MAX_ORDER MAX_PAGE_ORDER
 #define NR_PAGE_ORDERS (MAX_PAGE_ORDER + 1)

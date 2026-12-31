@@ -40,8 +40,29 @@
 #define VM_MAYSHARE (1u << 3)    /* mapped MAP_SHARED (shown as 's' in maps) */
 #define VM_FILESHARED (1u << 4)  /* shared file mapping through file_ops.map_page */
 #define VM_NOEXEC  (1u << 5)     /* a file from a noexec mount: PROT_EXEC never */
+#define VM_DEVICE  (1u << 6)     /* set up by file_ops.mmap: frames come from the driver */
+#define VM_IO      (1u << 7)     /* device memory: no get_user_pages, no core dumps */
+#define VM_DONTCOPY (1u << 8)    /* not inherited by fork */
+#define VM_NOMAYWRITE (1u << 9)  /* may never become writable (mprotect) */
 
 struct file;
+struct vma;
+struct mm;
+
+/* A device mapping's own callbacks (VM_DEVICE VMAs: file_ops.mmap sets
+ * them).  All run with mm->lock held.
+ *   fault   no page at addr: install some with vma_insert_frame (any of
+ *           the VMA's pages, not only addr's).  0: done, or try again if
+ *           nothing was installed; -EFAULT SIGSEGV; -EIO SIGBUS; -ENOMEM.
+ *   open    nv is a new copy of from: the upper part of a split, or the
+ *           child's copy at fork (nv->mm is the child's), its ops_priv
+ *           still from's.  0, or -ENOMEM to fail the split or fork.
+ *   close   v goes away (munmap, exit, execve), after its pages. */
+struct vma_ops {
+    int (*fault)(struct vma *v, uint64_t addr, bool write);
+    int (*open)(struct vma *nv, struct vma *from);
+    void (*close)(struct vma *v);
+};
 
 struct vma {
     struct deck_node node;
@@ -51,6 +72,9 @@ struct vma {
     struct file *file;              /* NULL: anonymous */
     uint64_t pgoff;                 /* file offset that maps to `start` */
     uint64_t file_limit;            /* addresses at or past this read as zero (0: none) */
+    struct mm *mm;                  /* the address space it is in */
+    const struct vma_ops *ops;      /* VM_DEVICE: the driver's, or NULL */
+    void *ops_priv;                 /* for the driver */
 };
 
 struct mm {
@@ -69,6 +93,7 @@ struct mm {
     uint64_t start_code, end_code, start_data, end_data;
     struct file *exe_file;          /* the program this address space runs */
     bool ia32;                      /* an i386 program: 32-bit system calls, below 4 GiB */
+    void *lkpi;                     /* the linuxkpi's struct mm_struct (kernel/linux/bridge.c), or NULL */
 };
 
 #define USER_STACK_TOP   0x00007FFFFF000000ULL
@@ -94,8 +119,26 @@ int64_t mm_move(struct mm *mm, uint64_t old, uint64_t oldlen, uint64_t newlen,
                 uint64_t newaddr, bool fixed);
 uint64_t mm_brk(struct mm *mm, uint64_t want);
 
-/* Resolve a fault; 0, -EFAULT (bad access: SIGSEGV) or -ENOMEM. */
+/* Resolve a fault; 0, -EFAULT (bad access: SIGSEGV), -EIO (a device
+ * mapping's driver refused: SIGBUS) or -ENOMEM. */
 int mm_fault(struct mm *mm, uint64_t addr, bool write, bool exec);
+
+/* Device mappings (VM_DEVICE).  Put a frame at addr (page aligned, inside
+ * v) if nothing is there yet: a page, which the mapping takes a reference
+ * to, or device memory at phys (page NULL), never freed through the
+ * mapping; cache is PTE_CACHE_* bits, readonly keeps it from being
+ * written even in a writable mapping.  0, -EBUSY (something is there
+ * already), -EFAULT (outside v) or -ENOMEM.  mm->lock need not be held:
+ * the kernel lock keeps it from racing with the rest of vm.c. */
+struct page;
+int vma_insert_frame(struct vma *v, uint64_t addr, struct page *page, uint64_t phys, uint64_t cache,
+                     bool readonly);
+/* Take the frames of [start, end) (clipped to v) out again: later
+ * accesses fault (and reach v->ops->fault).  Needs no mm->lock either. */
+void vma_zap(struct vma *v, uint64_t start, uint64_t end);
+/* The address space is going away (its last mm_put): the linuxkpi lets
+ * go of its view of it (kernel/linux/bridge.c). */
+void lkpi_os_mm_gone(struct mm *mm);
 /* Fault pages in ahead of a kernel access (MAP_POPULATE, ptrace). */
 int mm_populate(struct mm *mm, uint64_t addr, uint64_t len, bool write);
 
