@@ -234,8 +234,10 @@ typedef struct {
 static wclass classes[MAX_CLASSES];
 static ATOM next_atom = 0xC000;
 
+/* names compared without case; a NULL name is only the same as NULL */
 static int wcieq(const WCHAR *a, const WCHAR *b)
 {
+    if (!a || !b) return a == b;
     for (;; a++, b++) {
         if (wupper(*a) != wupper(*b)) return 0;
         if (!*a) return 1;
@@ -1247,6 +1249,10 @@ static UINT next_registered = 0xC000;
 
 WINAPI UINT user32_RegisterWindowMessageW(const WCHAR *name)
 {
+    if (!name || !*name) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     /* the same name gives the same number while the program runs */
     static struct {
         WCHAR *name;

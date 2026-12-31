@@ -136,15 +136,17 @@ WINAPI char *shlwapi_StrRChrA(const char *s, const char *end, WORD c)
     return NULL;
 }
 
+/* The copying and appending functions do nothing with a NULL string, and
+ * StrDup of NULL is an empty string, as shlwapi has them. */
 WINAPI WCHAR *shlwapi_StrCpyW(WCHAR *d, const WCHAR *s)
 {
-    memcpy(d, s, (wlen(s) + 1) * sizeof *s);
+    if (d && s) memcpy(d, s, (wlen(s) + 1) * sizeof *s);
     return d;
 }
 
 WINAPI WCHAR *shlwapi_StrCpyNW(WCHAR *d, const WCHAR *s, int n)
 {
-    if (n <= 0) return d;
+    if (n <= 0 || !d || !s) return d;
     int i = 0;
     for (; i < n - 1 && s[i]; i++) d[i] = s[i];
     d[i] = 0;
@@ -153,12 +155,13 @@ WINAPI WCHAR *shlwapi_StrCpyNW(WCHAR *d, const WCHAR *s, int n)
 
 WINAPI WCHAR *shlwapi_StrCatW(WCHAR *d, const WCHAR *s)
 {
-    shlwapi_StrCpyW(d + wlen(d), s);
+    if (d && s) shlwapi_StrCpyW(d + wlen(d), s);
     return d;
 }
 
 WINAPI WCHAR *shlwapi_StrCatBuffW(WCHAR *d, const WCHAR *s, int cap)
 {
+    if (!d) return NULL;
     int l = wlen(d);
     if (l < cap) shlwapi_StrCpyNW(d + l, s, cap - l);
     return d;
@@ -168,7 +171,8 @@ WINAPI WCHAR *shlwapi_StrDupW(const WCHAR *s)
 {
     size_t n = (wlen(s) + 1) * sizeof *s;
     WCHAR *d = malloc(n);     /* freed with LocalFree, which is free() */
-    if (d) memcpy(d, s, n);
+    if (d && s) memcpy(d, s, n);
+    else if (d) *d = 0;
     return d;
 }
 

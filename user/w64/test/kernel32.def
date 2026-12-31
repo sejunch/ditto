@@ -115,6 +115,11 @@ UnmapViewOfFile
 lstrlenW
 lstrcatW
 CompareStringOrdinal
+lstrcmpW
+lstrcpyW
+CompareStringW
+LCMapStringW
+GetStringTypeW
 LocalFree
 GetACP
 RtlCaptureContext

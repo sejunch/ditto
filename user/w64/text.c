@@ -16,9 +16,13 @@
 
 #include "w64.h"
 
+/* NULL counts as empty, as lstrlenW and RtlInitUnicodeString take it: many
+ * Windows functions take an optional string (a window's title, an
+ * object's name, a value's name) and pass the NULL on to here. */
 size_t wlen(const WCHAR *s)
 {
     size_t n = 0;
+    if (!s) return 0;
     while (s[n]) n++;
     return n;
 }

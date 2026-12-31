@@ -666,6 +666,36 @@ static void check_system(void)
     check(ok && needed >= sizeof(DWORD) && found, "EnumProcesses가 자기 프로세스를 찾음");
 }
 
+/* ---- optional strings ----
+ *
+ * Programs hand NULL for a string that is optional, or to the string
+ * functions that take it: what Windows does, not a crash in winrun. */
+
+static void check_null_strings(void)
+{
+    WCHAR buf[8] = { 'x', 0 }, out[8];
+    WORD types[4];
+    check(lstrlenW(NULL) == 0, "lstrlenW(NULL)은 0");
+    check(lstrcpyW(buf, NULL) == NULL && buf[0] == 'x', "lstrcpyW에 NULL을 주면 NULL, 버퍼는 그대로");
+    check(lstrcatW(buf, NULL) == NULL && buf[0] == 'x', "lstrcatW에 NULL을 주면 NULL");
+    check(lstrcmpW(NULL, NULL) == 0 && lstrcmpW(NULL, L"") < 0 && lstrcmpW(L"", NULL) > 0,
+          "lstrcmpW: NULL은 어떤 문자열보다 작고 NULL과는 같음");
+    SetLastError(0);
+    check(CompareStringW(0, 0, NULL, -1, L"a", -1) == 0 && GetLastError() == 87,
+          "CompareStringW에 NULL은 ERROR_INVALID_PARAMETER");
+    SetLastError(0);
+    check(CompareStringOrdinal(L"a", -1, NULL, -1, 0) == 0 && GetLastError() == 87,
+          "CompareStringOrdinal에 NULL은 ERROR_INVALID_PARAMETER");
+    SetLastError(0);
+    check(LCMapStringW(0, 0x200, NULL, -1, out, 8) == 0 && GetLastError() == 87,
+          "LCMapStringW에 NULL은 ERROR_INVALID_PARAMETER");
+    SetLastError(0);
+    check(!GetStringTypeW(1, NULL, -1, types) && GetLastError() == 87,
+          "GetStringTypeW에 NULL은 ERROR_INVALID_PARAMETER");
+    check(LCMapStringW(0, 0x200, L"ab", -1, out, 8) == 3 && out[0] == 'A' && out[1] == 'B' && !out[2],
+          "LCMapStringW는 여전히 대문자로 바꿈");
+}
+
 /* ---- processes and pipes ---- */
 
 static void check_process(const WCHAR *self)
@@ -934,6 +964,7 @@ void start(void)
     check_threads();
     check_seh();
     check_system();
+    check_null_strings();
     check_process(argv[0]);
     check_newer();
     check_exports();

@@ -2300,6 +2300,10 @@ static WCHAR wup(WCHAR c)
 
 WINAPI int k32_LCMapStringW(DWORD lcid, DWORD flags, const WCHAR *s, int n, WCHAR *out, int cap)
 {
+    if (!s || !n || cap < 0 || (cap && !out)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     size_t len = n < 0 ? wlen(s) + 1 : (size_t)n;
     if (!cap) return len;
     if ((size_t)cap < len) {
@@ -2332,6 +2336,10 @@ static int wcmp(const WCHAR *a, int na, const WCHAR *b, int nb, int fold)
 
 WINAPI int k32_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int na, const WCHAR *b, int nb)
 {
+    if (!a || !b) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     return wcmp(a, na, b, nb, flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE));
 }
 
@@ -2343,16 +2351,23 @@ WINAPI int k32_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR *a, in
 
 WINAPI int k32_CompareStringOrdinal(const WCHAR *a, int na, const WCHAR *b, int nb, BOOL ignore_case)
 {
+    if (!a || !b) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     return wcmp(a, na, b, nb, ignore_case);
 }
 
+/* lstrcmp: a NULL string is less than any other (and equal to NULL). */
 WINAPI int k32_lstrcmpW(const WCHAR *a, const WCHAR *b)
 {
+    if (!a || !b) return a == b ? 0 : a ? 1 : -1;
     return wcmp(a, -1, b, -1, 0) - 2;
 }
 
 WINAPI int k32_lstrcmpiW(const WCHAR *a, const WCHAR *b)
 {
+    if (!a || !b) return a == b ? 0 : a ? 1 : -1;
     return wcmp(a, -1, b, -1, 1) - 2;
 }
 
@@ -2362,6 +2377,10 @@ WINAPI int k32_lstrcmpiW(const WCHAR *a, const WCHAR *b)
 
 WINAPI BOOL k32_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *out)
 {
+    if (!s || !out) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     size_t len = n < 0 ? wlen(s) + 1 : (size_t)n;
     for (size_t i = 0; i < len; i++) {
         WORD f = 0;
