@@ -879,7 +879,7 @@ static void send_selection(struct client *c)
         struct msg m;
         uint32_t offer = 0;
         if (selection.src) {
-            offer = 0xFF000000u + ++c->next_server_id;
+            offer = 0xFF000000u + c->next_server_id++;   /* libwayland: from 0xFF000000, no gaps */
             msg_start(&m, i, 0);            /* data_offer(new id) */
             put_u(&m, offer);
             msg_send(c, &m);

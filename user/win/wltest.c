@@ -188,6 +188,18 @@ static void event(uint32_t obj, uint16_t op, const uint32_t *a, int n)
         }
         return;
     }
+    if (ddev && obj == ddev && op == 0) {   /* data_offer(new id): a server id */
+        /* libwayland-client drops the connection unless server ids start
+         * at 0xFF000000 and each new one is the next unused number. */
+        static uint32_t next_server = 0xFF000000u;
+        if (a[0] == next_server) {
+            next_server++;
+            fprintf(stderr, "wltest: server id 0x%x in order\n", a[0]);
+        } else {
+            fprintf(stderr, "wltest: bad server id 0x%x, wanted 0x%x\n", a[0], next_server);
+        }
+        return;
+    }
     if (ddev && obj == ddev && op == 5 && a[0] && paste) {     /* selection(offer) */
         int p[2];
         if (pipe(p) < 0) return;

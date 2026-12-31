@@ -241,6 +241,8 @@ static void clipboard_phase(void)
     }
     char *d = lines_tail(&w, 8);
     check("clipboard_between_wayland_programs", has(s, "wltest: pasted \"hello-ditto\""), d);
+    /* libwayland-client (GTK, Firefox) drops the connection over a gap. */
+    check("clipboard_offer_ids_as_libwayland_wants", has(s, "wltest: server id 0xff000000 in order") && !has(s, "wltest: bad server id"), d);
     free(d), free(copy), free(s);
     lines_free(&w);
     machine_stop(&m);
