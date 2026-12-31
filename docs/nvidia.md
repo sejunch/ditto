@@ -7,10 +7,10 @@
 설치합니다.
 
 이 문서는 첫 조사의 결과와 그다음 진행입니다. 아직 Ditto 커널에 NVIDIA 코드는
-없고, 1단계(리눅스 커널 API 층, linuxkpi)부터 5단계(펌웨어·procfs·링크)까지 됐습니다
+없고, 1단계(리눅스 커널 API 층, linuxkpi)부터 6단계(nvidia-modeset)까지 됐습니다
 ([1단계](#1단계-linuxkpi-바탕-됨), [2단계](#2단계-pci와-인터럽트-됨),
 [3단계](#3단계-dma와-메모리-됨), [4단계](#4단계-장치-파일과-mmap-됨),
-[5단계](#5단계-펌웨어-procfs-링크-됨)). 기본 커널에는 여전히 NVIDIA 코드가 없고,
+[5단계](#5단계-펌웨어-procfs-링크-됨), [6단계](#6단계-nvidia-modeset-됨)). 기본 커널에는 여전히 NVIDIA 코드가 없고,
 `make kernel NVIDIA=1`이 따로 만드는 `ditto-nvidia.bin`에만 들어갑니다.
 조사한 판은 **621.73.07**(2026년 12월의 최신 태그)입니다.
 
@@ -68,7 +68,7 @@ nvcore: build/nvidia/nv-kernel.o, needs 401 symbols from the glue (build/nvidia/
 - clang에 없는 GCC 플래그(`-mindirect-branch-register`,
   `-mindirect-branch=thunk-extern`)는 NVIDIA makefile도 시험해 보고 빼는 것이라
   넣지 않습니다.
-- `src/nvidia-modeset`도 같은 방식으로 될 것이지만 아직 해 보지 않았습니다.
+- `src/nvidia-modeset`도 같은 방식으로 됩니다(`tools/nvmodeset.sh`, [6단계](#6단계-nvidia-modeset-됨)).
 - Ditto에는 모듈 로더가 없으므로 처음에는 커널에 정적으로 링크합니다. 커널이
   14 MB쯤 커집니다(GPU가 없는 PC에서는 probe가 불리지 않을 뿐).
 
@@ -159,16 +159,17 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
    헤더로 빌드해 `nv-kernel.o`와 커널에 링크. 여기서 노트북에서 첫 시험:
    `NVRM: loading NVIDIA UNIX Open Kernel Module`, BAR0의 칩 번호, GSP 부팅, 사용자가
    받은 `nvidia-smi`.
-6. **nvidia-modeset** (약 400줄 + `src/nvidia-modeset` 빌드): 글루가 작고(3,240줄)
-   1~5의 것으로 거의 됩니다. `/dev/nvidia-modeset`이 생기면 사용자 쪽 Vulkan 드라이버
-   (`nvidia_icd.json`)로 `vulkaninfo`·화면 없는 렌더링을 시험합니다.
+6. **nvidia-modeset** (됨: 아래 "6단계"): 글루가 작고(3,240줄) 1~5의 것으로 다 됐습니다.
+   `/dev/nvidia-modeset`이 생기면 사용자 쪽 Vulkan 드라이버(`nvidia_icd.json`)로
+   `vulkaninfo`·화면 없는 렌더링을 시험합니다.
 7. **화면과 PRIME** (큼): `nvidia-drm`은 리눅스 DRM 코어의 도움 함수 230개쯤을
    씁니다. 둘 중 하나를 고릅니다: (가) 리눅스 DRM 코어를 linuxkpi에 올리기(amdgpu도
    어차피 필요, 수만 줄), (나) Ditto의 `drivers/drm.c`를 넓혀 nvidia-modeset이 내놓는
    NVKMS KAPI(`nvKmsKapiGetFunctionsTable`)에 직접 잇기. Wayland에서 GPU 버퍼를 넘기는
    dma-buf, PRIME(AMD 화면으로 넘기기), `drm_syncobj`는 어느 쪽이든 필요합니다
    ([graphics.md](graphics.md)의 커널 기능 목록). amdgpu를 올릴 때(길 A 다음) (가)가
-   같이 풀리므로 그때 정합니다.
+   같이 풀립니다. 6단계에서 본 것으로는 (가)를 권합니다
+   ([7단계를 고르기](#7단계를-고르기-nvidia-drm)).
 8. **nvidia-uvm** (큼, 글루 15만 줄): MMU 알림, HMM, 페이지 이주. CUDA가 쓰고,
    Vulkan·DXVK 게임에는 보통 필요 없습니다. DLSS(NGX)가 UVM 없이 도는지는 6~7을 마친
    뒤 노트북에서 확인합니다.
@@ -833,8 +834,200 @@ GPU가 없는 QEMU(q35)에서 NVIDIA 커널을 켜면 `nvidia_init_module`이 �
   인터럽트, GSP. 노트북이 첫 시험입니다(위).
 - AML 해석기(ACPI `_DSM`·`_ROM`·`_PR3`), UEFI의 SMBIOS(EFI 구성 표), `/proc` 쓰기,
   `current->fs`(임시 파일), 커널 기록을 디스크에 바로 쓰기.
-- `nvidia-modeset`(6단계)과 `nvidia-uvm`(8단계)은 아직 링크하지 않음. 커널이 14 MB쯤
-  커지므로 NVIDIA 커널은 기본으로 만들지 않습니다.
+- `nvidia-uvm`(8단계)은 아직 링크하지 않음(`nvidia-modeset`은 6단계에서 링크).
+  커널이 14 MB쯤 커지므로 NVIDIA 커널은 기본으로 만들지 않습니다.
+
+## 6단계: nvidia-modeset (됨)
+
+NVKMS(화면 모드, 평면, 뒤집기)의 OS와 상관없는 코어 `src/nvidia-modeset`이 Ditto의
+clang으로 **모두 컴파일되고**(C 184개, DisplayPort 라이브러리의 C++ 40개, 실패 0),
+글루 `kernel-open/nvidia-modeset`은 linuxkpi에 **새 함수 하나 없이** 컴파일되고
+링크됩니다. 둘 다 NVIDIA 커널(`make kernel NVIDIA=1`)에만 들어가고, 부팅 때 `nvidia` 다음에
+`nvidia-modeset`의 init이 돕니다. 기본 커널은 그대로 NVIDIA 코드가 없습니다.
+
+```
+$ make nvidia-modeset-core NVSRC=../nvsrc
+nvmodeset: 621.73.07: 224 files compiled (40 of them C++), 0 failed (errors in build/nvidia/modeset/obj/*.err)
+nvmodeset: build/nvidia/nv-modeset-kernel.o, needs 63 symbols from the glue (build/nvidia/modeset-undef.txt)
+$ make kernel NVIDIA=1 NVSRC=../nvsrc
+nvglue: 621.73.07: 1 of 1 files of kernel-open/nvidia-modeset compile and link against the linuxkpi
+  LD       build/nvidia/modeset.o
+  LD       build/ditto-nvidia.elf
+$ make check-nvidia NVSRC=../nvsrc
+NVRM: No NVIDIA GPU found.
+nvidia: module init returned -19 (no NVIDIA GPU, or it failed)
+nvidia-modeset: not loaded: it needs nvidia (as modprobe on Linux)
+    NVKMS KAPI table: 50 calls
+ktest: lkpi_nvidia_modeset              ok
+ktest: lkpi_nvidia                      ok
+```
+
+### 코어 (`tools/nvmodeset.sh`)
+
+`tools/nvcore.sh`와 같은 방식입니다: `srcs.mk`에서 파일 목록(`SRCS`, `SRCS_CXX`)만 읽고,
+`src/nvidia-modeset/Makefile`·`utils.mk`가 x86-64 clang에 주는 플래그를 그대로 쓰며, 소스
+트리의 스크립트(`nv-compiler.sh`)는 돌리지 않습니다. 4코어에서 7초쯤.
+
+- C++는 `-std=gnu++11 -fno-rtti -fno-exceptions -fno-operator-names -fcheck-new`
+  (NVIDIA makefile의 것). C++ 런타임은 필요 없습니다: 코어가 밖에 바라는 기호에
+  `operator new`나 `__cxa_*`가 없고(DisplayPort 라이브러리는 메모리를 `nvkms_alloc`으로
+  받음), 전역 생성자(`.init_array`, `.ctors`)도 없습니다.
+- 경고는 NVIDIA 코드의 두 파일(`nvt_edidext_861.c`의 쓰지 않는 변수, `xz_dec_lzma2.c`의
+  겹친 `inline`)뿐.
+- 3D 엔진(headsurface)의 셰이더 다섯 벌(turing, ampere, hopper, blackwell, gb20x)은
+  makefile처럼 `xz -C none`으로 압축해 `ld -r --format=binary`로 읽기 전용 객체에
+  넣습니다(`_binary_<칩>_shaders_xz_start`/`_end`).
+- `-mfunction-return=thunk-extern`, `-mindirect-branch=thunk-extern`은 넣지 않습니다:
+  Ditto 커널에는 부를 retpoline 썽크가 없습니다(`nvcore.sh`와 같음).
+- 링크는 `ld.lld -r --gc-sections`와 내보낼 기호 목록(`exports_link_command.txt`).
+  NVIDIA의 `nvkms.ld`(`.text.*`를 `.text` 하나로 합침)는 쓰지 않습니다: lld 18에는
+  NVIDIA makefile이 그 스크립트와 함께 바라는 `--force-group-allocation`(lld 19부터)이 없어서
+  C++ COMDAT 그룹이 남고, 합친 `.text`에 재배치 구역이 여럿 생겨 커널 링크가
+  거절합니다("multiple relocation sections to one section"). 커널의 링커 스크립트가 어차피
+  `.text.*`를 합칩니다.
+- 리눅스에서는 모듈마다 기호가 따로지만 한 커널에서는 겹칩니다: `nv-kernel.o`와 이 코어가
+  둘 다 `common/shared/nvstatus/nvstatus.c`(`nvstatusToString`)를 넣습니다. 그래서 내보낼
+  23개(`nvKms*`)만 전역으로 두고 나머지는 지역 기호로 바꿉니다.
+- 결과: `nv-modeset-kernel.o` 코드 1.17 MB, 데이터 161바이트, bss 4.9 KB. 밖에 바라는 기호
+  63개는 `memcpy`, `memset`과 `nvkms_*` 61개이고, 모두 글루(`nvidia-modeset-linux.c`)가
+  줍니다.
+
+### 글루
+
+- `tools/nvglue.sh`에 다섯째 인자로 모듈 이름을 받게 했습니다(`nvidia`가 기본,
+  `nvidia-modeset`). `nvidia-modeset.Kbuild`의 플래그: `KBUILD_MODNAME`은
+  `"nvidia_modeset"`(Kbuild가 붙이는 이름), `-DNV_BUILD_MODULE_INSTANCES=0`,
+  `-DNVKMS_CONFIG_FILE_SUPPORTED=1`.
+- `nvidia-modeset-linux.c`가 쓰는 리눅스 함수(cdev, 장치 번호, 세마포어·rwsem, 타이머,
+  kthread 큐, `fget`, `filp_open`·`kernel_read`(설정 파일), procfs·seq_file, poll)는 1~5단계에
+  다 있었고, `nvidia-modeset.Kbuild`가 묻는 conftest(`proc_ops`, `pde_data`,
+  `list_is_first`, `ktime_get_raw_ts64`, `acpi_video_*` 둘, `timer_delete_sync`,
+  `platform_device_put`)도 이미 답이 있었습니다. 새 conftest 답은 없습니다.
+- `kernel-open/nvidia-modeset/nv-kthread-q.c`는 `kernel-open/nvidia/`의 것과 같은 파일입니다.
+  리눅스에서는 모듈마다 제 사본을 갖지만 한 커널에서는 기호가 겹치므로 `nvidia`의 것을
+  같이 씁니다.
+- **모듈 사이의 호출**: `EXPORT_SYMBOL`은 빈 매크로이고 모두 한 커널에 링크되므로 그냥
+  함수 호출입니다. `nvidia-modeset` → `nvidia`: `nvidia_get_rm_ops`(`nv-modeset-interface.c`)가
+  판 문자열을 맞춰 보고 `alloc_stack`, `enumerate_gpus`, `open_gpu`(`nvidia_dev_get`),
+  `op`(`nv-kernel.o`의 `rm_kernel_rmapi_op`), `set_callbacks`를 넘깁니다. `nvidia` →
+  `nvidia-modeset`: 그 콜백(`nvidia_modeset_probe`/`suspend`/`resume`/`remove`).
+  `nvidia-drm`(7단계) → `nvidia-modeset`: `nvKmsKapiGetFunctionsTable`과 부동소수 도움 함수.
+  리눅스의 기호 판(modversions) 검사는 없고, NVIDIA 스스로의 판 문자열 확인은 그대로 합니다.
+- 모듈 매개변수는 커널 명령줄의 `nvidia_modeset.이름=값`(또는 `nvidia-modeset.이름=값`)으로
+  넣습니다(`debug`, `malloc_verbose`, `config_file`, `hdmi_deepcolor` 등).
+  `nvidia_modeset.off`는 `nvidia-modeset`만 건너뜁니다(`nvidia.off`는 둘 다).
+
+### 부팅 순서와 GPU가 없을 때
+
+`kernel/linux/nvidia/start.c`가 modprobe의 순서대로 `nvidia_init_module`을 부르고, 그것이 0을
+돌려주면 `nvidia-modeset`의 `nvkms_init`을 부릅니다. GPU가 없으면 `nvidia`가 -ENODEV로
+실패하고, **`nvidia-modeset`의 init은 불리지 않습니다**. 리눅스에서도 같습니다:
+`modprobe nvidia-modeset`은 먼저 `nvidia.ko`를 넣는데 그것이 -ENODEV로 실패하므로
+`nvidia-modeset.ko`의 init은 돌지 않습니다. 그래서 QEMU에서는 장치 번호 195:254,
+`/proc/driver/nvidia-modeset`, `nvidia-modeset/kthread_q` 스레드가 하나도 생기지 않습니다.
+
+손으로 init을 불러 보지 않는 까닭: `nvKmsModuleLoad`의 첫 RM 호출(`NV01_ROOT` 할당,
+`rm_kernel_rmapi_op`)이 `nvidia`의 되돌리기가 이미 내린(`rm_shutdown_rm`) RM으로 갑니다.
+리눅스에서는 생길 수 없는 상태이고, 시험할 가치가 없습니다.
+
+`ktest lkpi_nvidia_modeset`(`kernel/linux/test/test_lkpi_modeset.c`)가 확인하는 것:
+
+- `nvidia`의 init이 -ENODEV, `nvkms_init`은 불리지 않음, 195:254가 비어 있음(새로 잡았다가
+  놓아짐), `/proc/driver/nvidia-modeset`이 없음.
+- `nvidia_get_rm_ops`: 틀린 판 문자열은 `NV_ERR_GENERIC`와 함께 `nvidia`의 판(`621.73.07`)을
+  돌려 씀, 맞는 판이면 표(`allow_write_combining`과 함수 일곱)를 채움.
+- `nvKmsKapiGetFunctionsTable`: 같은 판 확인, 맞으면 KAPI 함수 50개를 채움.
+- NVKMS의 소프트 부동소수(커널은 FPU를 안 씀): f16↔f32, 곱하기, 나누기(1/3), 더하기,
+  정수 변환. 코어의 코드가 실제로 도는 유일한 곳입니다.
+
+### `/dev/nvidia-modeset` (GPU가 있을 때)
+
+`nvkms_init`은 195:254(`NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE`)를 `register_chrdev_region`과
+`cdev_add`로 잡습니다. linuxkpi는 주 번호 하나에 여러 범위를 두므로 `nvidia`의 195:0~
+(GPU)·195:255(`nvidiactl`)와 함께 갑니다. **장치 노드는 커널이 만들지 않습니다**:
+`nvidia`도 `nvidia-modeset`도 `device_create`를 부르지 않고(리눅스에서도 udev가 만들지
+않음), 리눅스에서는 사용자 드라이버의 `nvidia-modprobe`(setuid)나 배포판의 udev 규칙이
+`mknod`합니다. Ditto에서도 같습니다(`mknodat`이 있음):
+
+```
+mknod -m 666 /dev/nvidiactl c 195 255
+mknod -m 666 /dev/nvidia0 c 195 0
+mknod -m 666 /dev/nvidia-modeset c 195 254
+```
+
+이것은 5단계의 `/dev/nvidiactl`·`/dev/nvidia0`에도 해당합니다(그 "기대하는 기록"의 장치
+파일은 이렇게 만든 뒤에 보입니다). 부팅 때 Ditto가 udev 규칙처럼 만들어 줄지는 노트북 시험
+뒤에 정합니다.
+
+### 노트북에서 6단계가 더하는 것
+
+5단계의 첫 시험(GSP 부팅)이 된 뒤:
+
+1. 기록: `nvidia-modeset: module init done`과 NVKMS의
+   `nvidia-modeset: Loading NVIDIA UNIX Open Kernel Mode Setting Driver for x86_64  621.73.07  Release Build  (Ditto)`,
+   `/proc/driver/nvidia-modeset/`가 생김. 문제가 있으면 `nvidia_modeset.off`로 `nvidia`만 켭니다.
+2. 위의 `mknod` 셋(또는 사용자 드라이버의 `nvidia-modprobe`).
+3. **NVKMS가 GPU를 봄**: NVKMS는 init 때 RM 루트 클라이언트만 만들고, GPU는 클라이언트가
+   장치를 할당할 때(`NVKMS_IOCTL_ALLOC_DEVICE`, 사용자 드라이버나 7단계의 `nvidia-drm`) 엽니다.
+   그때 디스플레이 엔진(EVO/NVDisplay)과 RTX에 직접 이어진 출력(MUX 없는 노트북이면 내장
+   화면은 AMD 쪽이고, HDMI·USB-C DP가 RTX에 이어졌는지는 기계마다 다름)이 기록에 나옵니다.
+4. **Vulkan을 화면 없이**: 같은 판(621.73.07)의 NVIDIA 사용자 드라이버를 사용자가 받아
+   풀기만 해서(`-x`) Vulkan ICD(`libGLX_nvidia.so.0`, `libnvidia-glcore.so`,
+   `libnvidia-gpucomp.so` 등과 `nvidia_icd.json`)를 넣고 `vulkaninfo --summary`가
+   `NVIDIA GeForce RTX 4060 Laptop GPU`를 보여 주는지, 그다음 오프스크린 렌더링(화면 표면
+   없이 그려 메모리로 읽기)을 봅니다. 이것은 주로 `/dev/nvidiactl`, `/dev/nvidia0`, RM,
+   GSP를 씁니다. 화면 표면(Wayland·X11 WSI)과 PRIME은 7단계의 `nvidia-drm`이 있어야 합니다.
+   CUDA가 아니므로 `nvidia-uvm`은 필요 없습니다. Vulkan 드라이버가 `/dev/nvidia-modeset`을 언제
+   여는지(`VK_KHR_display` 등)와 없을 때 어떻게 되는지도 기록해 옵니다.
+5. 기록 읽기는 5단계와 같습니다(`dmesg > ~/nvidia-6.log`).
+
+### 6단계에 남은 것
+
+- **GPU가 있는 길은 QEMU에서 하나도 돌지 않음**: `nvkms_init`, 장치 번호 등록, ioctl,
+  NVKMS의 RM 호출, DisplayPort 라이브러리(C++), 셰이더 풀기. 노트북이 첫 시험입니다.
+- 장치 노드를 부팅 때 만들지(udev 규칙처럼), 사용자 드라이버의 `nvidia-modprobe`에 맡길지.
+- 백라이트(`nvkms_register_backlight`; `linux/backlight.h`는 "없음"), suspend·resume
+  (Ditto에 없음), `config_file`로 읽는 NVKMS 설정 파일(경로만 있으면 `filp_open`으로 읽지만
+  시험 안 함).
+
+### 7단계를 고르기: nvidia-drm
+
+본 것:
+
+- `nvidia-drm`(18,803줄)은 서로 다른 `drm_*` 함수 158개쯤(원자적 모드 설정 도움 함수,
+  GEM, PRIME, `drm_syncobj`, 연결자·CRTC·평면 상태)과 `dma_buf`/`dma_fence`/`dma_resv`
+  함수 11개를 부르고, 그 위에 NVIDIA 전용 DRM ioctl 32개(`nv_drm_common_ioctl.h`: 장치 정보,
+  NVKMS 메모리를 GEM으로 들이고 내보내기, 펜스 등)를 얹습니다. NVIDIA의 사용자 쪽(Vulkan의
+  Wayland·X11 WSI, EGL의 GBM 백엔드, Xwayland)은 표준 DRM ioctl과 이 전용 ioctl을 같이 씁니다.
+- 목표 노트북은 MUX가 없으면 내장 화면이 AMD(780M)에 있고, RTX가 그린 것을 AMD 화면으로
+  넘깁니다(PRIME, 사용자가 고른 "복사" 방식). 그래서 첫 화면에 필요한 것은 모드 설정보다
+  렌더 노드, GEM, dma-buf 내보내기, 펜스·`drm_syncobj`입니다. RTX에 이어진 외부 출력이 있으면
+  모드 설정도 필요합니다.
+
+(가) **리눅스 DRM 코어를 linuxkpi에 올리기**: `nvidia-drm`을 고치지 않고 쓰므로 NVIDIA 사용자
+쪽이 시험받은 그대로의 커널 쪽을 봅니다(전용 ioctl 32개도 `nvidia-drm`의 것). 같은 코어를
+amdgpu(노트북의 화면 GPU)가 어차피 써야 하므로 일을 한 번 합니다. 크기가 큽니다(리눅스
+`drivers/gpu/drm`의 코어만 수만 줄). 하지만 처음 필요한 부분(장치·파일·ioctl 나누기, GEM,
+PRIME, dma-buf·dma-fence·dma-resv, `drm_syncobj`)은 그보다 훨씬 작고, 원자적 모드 설정 도움
+함수는 그다음에 붙일 수 있습니다.
+
+(나) **Ditto의 `drm.c`를 넓혀 NVKMS KAPI에 직접 잇기**: 모드 설정만이라면 시작이 작습니다
+(KAPI가 장치 할당, 화면 목록, 모드 설정, 뒤집기, 메모리 들이기·내보내기를 줌). 그러나 NVIDIA
+사용자 쪽이 바라는 것은 `nvidia-drm`의 동작과 전용 ioctl이므로 그것을 Ditto가 다시 써야 하고,
+그 ABI는 NVIDIA 판마다 바뀔 수 있으며, amdgpu에는 아무 도움이 되지 않습니다.
+
+**권하는 것: (가)**, 이 순서로:
+
+1. DRM 코어의 최소 부분: `drm_device`/`drm_file`/ioctl 나누기, 렌더 노드
+   (`/dev/dri/renderD128`), GEM, PRIME과 dma-buf·dma-fence·dma-resv, `drm_syncobj`.
+   `nvidia-drm`을 그 위에서 컴파일하고, 노트북에서 Vulkan이 그린 버퍼를 dma-buf로 내보내
+   Ditto의 화면(`drm.c`의 프레임 버퍼)으로 복사해 보입니다. 지금의 `drm.c`(부팅 프레임 버퍼,
+   virtio-gpu)는 그대로 둡니다.
+2. 원자적 모드 설정 도움 함수: RTX에 이어진 출력(`nvidia-drm`의 KMS).
+3. 같은 코어 위에 amdgpu(TTM, GPU 스케줄러가 더 필요).
+
+(나)는 (가)가 막힐 때의 대안으로, 그것도 모드 설정만(NVIDIA 전용 ioctl은 흉내 내지 않음)
+남겨 둡니다.
 
 ## QEMU에서 시험할 수 있는 것과 노트북이 필요한 것
 
@@ -859,6 +1052,10 @@ QEMU에는 NVIDIA GPU가 없으므로 NVIDIA에 고유한 것은 하나도 시�
 ## 소스
 
 - `tools/nvcore.sh`: 코어 빌드(`make nvidia-core NVSRC=...`). 결과는 `build/nvidia/`.
+- `tools/nvmodeset.sh`: nvidia-modeset 코어 빌드(`make nvidia-modeset-core NVSRC=...`, 6단계).
+  결과는 `build/nvidia/nv-modeset-kernel.o`와 `build/nvidia/modeset/`.
 - `kernel/linux/`: linuxkpi(1단계). `kernel/linux/kfile.c`(5단계: `filp_open`, 펌웨어, `/proc`, seq_file), `kernel/linux/nvidia/start.c`(NVIDIA 커널의 부팅 때 init), `kernel/fs/proc/procfs.c`의 실행 중 항목. `tools/nvglue.sh`: 글루 컴파일 시험
-  (`make nvidia-glue NVSRC=...`, 결과는 `build/nvidia/glue/`).
+  (`make nvidia-glue NVSRC=...`, 결과는 `build/nvidia/glue/`; 다섯째 인자 `nvidia-modeset`이면
+  `kernel-open/nvidia-modeset`, NVIDIA 커널 빌드에서는 `build/nvidia/modeset-glue/`).
+  `kernel/linux/test/test_lkpi_modeset.c`: 6단계의 ktest.
 - NVIDIA 소스는 저장소에 넣지 않습니다(위의 `git clone`으로 받음).

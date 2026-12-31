@@ -75,7 +75,7 @@ LKPI_CFLAGS := $(filter-out -Ikernel/include -std=c11,$(KERNEL_CFLAGS)) -std=gnu
 	-nostdinc -isystem $(shell $(CC) -print-resource-dir)/include
 KERNEL_OBJ += $(BUILD)/kernel/linux/bridge.o $(LKPI_OBJ)
 
-.PHONY: nvidia-core nvidia-glue check-linuxkpi check-pci check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: nvidia-core nvidia-modeset-core nvidia-glue check-linuxkpi check-pci check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -715,6 +715,10 @@ host-tools: $(DFS_HOST) $(BUILD)/host/cryptocheck $(BUILD)/host/tlsclient
 nvidia-core:
 	@test -n "$(NVSRC)" || { echo "make nvidia-core NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
 	sh tools/nvcore.sh $(NVSRC) $(BUILD)/nvidia
+# The same for nvidia-modeset (NVKMS, nv-modeset-kernel.o; tools/nvmodeset.sh).
+nvidia-modeset-core:
+	@test -n "$(NVSRC)" || { echo "make nvidia-modeset-core NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	sh tools/nvmodeset.sh $(NVSRC) $(BUILD)/nvidia
 
 # the TLS code on the build machine, for tools/tlstest.c
 $(BUILD)/host/cryptocheck: user/tls/test/cryptocheck.c user/tls/sha2.c user/tls/aead.c user/tls/x25519.c user/tls/pk.c $(TLS_H)
@@ -1825,12 +1829,14 @@ $(SETTINGS_TEST_CPIO): $(DITTO_CPIO) tools/settings-rc.sh rootfs/etc/rc $(TOOLS_
 check-settings: kernel $(SETTINGS_TEST_CPIO) $(TOOLS_DIR)/settingstest $(TOOLS_DIR)/mkfs.dittofs
 	@timeout 900 $(TOOLS_DIR)/settingstest $(BUILD)/ditto.bin $(SETTINGS_TEST_CPIO) $(FONT_SRC)
 
-# ---- The NVIDIA kernel (docs/nvidia.md step 5) ----
+# ---- The NVIDIA kernel (docs/nvidia.md steps 5 and 6) ----
 # `make kernel NVIDIA=1 NVSRC=<open-gpu-kernel-modules checkout>` also
 # builds build/ditto-nvidia.elf and .bin: the kernel with NVIDIA's glue
-# (kernel-open/nvidia, compiled against the linuxkpi by tools/nvglue.sh)
-# and core (nv-kernel.o, tools/nvcore.sh) linked in, and
-# kernel/linux/nvidia/start.c, which runs nvidia_init_module at boot.
+# (kernel-open/nvidia and kernel-open/nvidia-modeset, compiled against
+# the linuxkpi by tools/nvglue.sh) and cores (nv-kernel.o from
+# tools/nvcore.sh, nv-modeset-kernel.o from tools/nvmodeset.sh) linked
+# in, and kernel/linux/nvidia/start.c, which runs nvidia_init_module and
+# then nvidia-modeset's nvkms_init at boot.
 # The default kernel (build/ditto.elf) never contains NVIDIA code.
 NV_START := $(BUILD)/kernel/linux/nvidia/start.o
 ifeq ($(NVIDIA),1)
@@ -1847,11 +1853,23 @@ $(BUILD)/nvidia/glue.o: $(BUILD)/ditto.elf $(BUILD)/nvidia/nv-kernel.o $(wildcar
 	@! grep -q '^FAILED' $(BUILD)/nvidia/glue/summary.txt || { grep '^FAILED' $(BUILD)/nvidia/glue/summary.txt; exit 1; }
 	$(call msg,LD,$@)
 	$(Q)$(LD) -r -o $@ $$(awk '$$1 == "ok" { print "$(BUILD)/nvidia/glue/" $$2 ".o" }' $(BUILD)/nvidia/glue/summary.txt)
+$(BUILD)/nvidia/nv-modeset-kernel.o: tools/nvmodeset.sh
+	@test -n "$(NVSRC)" || { echo "NVIDIA=1 needs NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	sh tools/nvmodeset.sh $(NVSRC) $(BUILD)/nvidia
+# nvidia-modeset's glue links against nvidia's (nvidia_get_rm_ops and the
+# rest of what nvidia.ko exports are plain calls in one kernel).
+$(BUILD)/nvidia/modeset.o: $(BUILD)/nvidia/glue.o $(BUILD)/nvidia/nv-modeset-kernel.o $(wildcard kernel/linux/include/*/*.h kernel/linux/include/*/*/*.h kernel/linux/nvidia/*.h kernel/linux/nvidia/conftest/*.h) tools/nvglue.sh
+	@test -n "$(NVSRC)" || { echo "NVIDIA=1 needs NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	@sh tools/nvglue.sh $(NVSRC) $(BUILD)/nvidia/modeset-glue $(CC) $(BUILD)/ditto.elf nvidia-modeset > $(BUILD)/nvidia/modeset-glue.log 2>&1 || { cat $(BUILD)/nvidia/modeset-glue.log; exit 1; }
+	@tail -n 1 $(BUILD)/nvidia/modeset-glue.log
+	@! grep -q '^FAILED' $(BUILD)/nvidia/modeset-glue/summary.txt || { grep '^FAILED' $(BUILD)/nvidia/modeset-glue/summary.txt; exit 1; }
+	$(call msg,LD,$@)
+	$(Q)$(LD) -r -o $@ $$(awk '$$1 == "ok" { print "$(BUILD)/nvidia/modeset-glue/" $$2 ".o" }' $(BUILD)/nvidia/modeset-glue/summary.txt)
 $(NV_START): kernel/linux/nvidia/start.c
 	@mkdir -p $(dir $@)
 	$(call msg,CC,$<)
 	$(Q)$(CC) $(LKPI_CFLAGS) -c $< -o $@
-NV_OBJ := $(NV_START) $(BUILD)/nvidia/glue.o $(BUILD)/nvidia/nv-kernel.o
+NV_OBJ := $(NV_START) $(BUILD)/nvidia/glue.o $(BUILD)/nvidia/nv-kernel.o $(BUILD)/nvidia/modeset.o $(BUILD)/nvidia/nv-modeset-kernel.o
 $(BUILD)/ditto-nvidia.elf: $(KERNEL_OBJ) $(NV_OBJ) kernel/arch/x86_64/kernel.ld $(TOOLS_DIR)/gen_kallsyms
 	$(call msg,LD,$@)
 	$(Q)$(TOOLS_DIR)/gen_kallsyms > $(BUILD)/nvidia/kallsyms0.S
@@ -1865,10 +1883,12 @@ $(BUILD)/ditto-nvidia.bin: $(BUILD)/ditto-nvidia.elf
 	$(call msg,OBJCOPY,$@)
 	$(Q)$(OBJCOPY) -O binary $< $@
 
-# Boot the NVIDIA kernel in QEMU, which has no NVIDIA GPU: the module
-# init runs, registers its PCI driver and /dev/nvidiactl, makes
-# /proc/driver/nvidia, finds no device, and the kernel goes on (the
-# lkpi_nvidia ktest checks what it left).  Skips without NVSRC.
+# Boot the NVIDIA kernel in QEMU, which has no NVIDIA GPU: nvidia's
+# module init makes /proc/driver/nvidia, initialises RM, counts no
+# device and unwinds with -ENODEV; nvidia-modeset is then not loaded, as
+# modprobe would not load it on Linux; the kernel goes on.  The
+# lkpi_nvidia and lkpi_nvidia_modeset ktests check what was left and the
+# interfaces that work without a GPU.  Skips without NVSRC.
 check-nvidia:
 	@if [ -z "$(NVSRC)" ]; then echo "check-nvidia: skipped (no NVSRC=<open-gpu-kernel-modules checkout>)"; exit 0; fi; \
 	$(MAKE) --no-print-directory kernel NVIDIA=1 NVSRC=$(NVSRC) || exit 1; \
