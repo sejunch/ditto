@@ -40,6 +40,7 @@ enum pnode_type {
     PN_FD_LINK,         /* .../fd/<fd> */
     PN_FDINFO,          /* .../fdinfo/<fd> */
     PN_NS_LINK,         /* .../ns/<name>, fd = enum ns_type */
+    PN_DYN,             /* an entry added at run time (procdyn.h), idx in the dynamic table */
 };
 
 struct pid_ns;

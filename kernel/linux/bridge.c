@@ -147,6 +147,8 @@ struct task_struct *lkpi_os_current(void)
     if (s) {
         s->mm = s->active_mm = lkpi_os_mm_of(current->mm);
         s->files = current->files;
+        lkpi_os_cred_ids(s->lkpi_ids);
+        s->cred = s->real_cred = (const void *)s->lkpi_ids;
     }
     return s;
 }
@@ -898,3 +900,199 @@ uint64_t lkpi_os_ktest_pte(void *os_mm, uint64_t addr)
 int lkpi_os_fd_close(int fd) { return current->files ? fd_close(current->files, fd) : -EBADF; }
 
 bool lkpi_os_capable(int cap) { (void)cap; return capable(); }
+
+/* ---- step 5: descriptors, kernel files, /proc, firmware tables ---- */
+
+#include <kernel/procdyn.h>
+#include <kernel/efi.h>
+#include <kernel/multiboot.h>
+#include <kernel/proc.h>
+
+int lkpi_os_iterate_fd(void *os_files, unsigned n, int (*fn)(const void *p, void *lfile, unsigned fd), const void *p)
+{
+    struct files *fs = os_files;
+    if (!fs) return 0;
+    int r = 0;
+    spin_lock(&fs->lock);
+    for (int fd = (int)n; fd < fs->count && !r; fd++) {
+        struct file *f = fs->fd[fd];
+        if (f && f->fops == &chr_fops && f->priv)
+            r = fn(p, ((struct chr_open *)f->priv)->lfile, (unsigned)fd);
+    }
+    spin_unlock(&fs->lock);
+    return r;
+}
+
+int lkpi_os_kfile_open(const char *path, int flags, unsigned mode, void **os_file)
+{
+    struct file *f = NULL;
+    int r = vfs_open(path, (uint32_t)flags, mode, &f);
+    if (r) return r;
+    *os_file = f;
+    return 0;
+}
+
+void lkpi_os_kfile_close(void *os_file) { if (os_file) file_put(os_file); }
+
+long lkpi_os_kfile_read(void *os_file, void *buf, size_t len, int64_t pos)
+{
+    if (pos < 0) return -EINVAL;
+    return (long)vfs_pread(os_file, buf, len, (uint64_t)pos, false);
+}
+
+long lkpi_os_kfile_write(void *os_file, const void *buf, size_t len, int64_t pos)
+{
+    if (pos < 0) return -EINVAL;
+    return (long)vfs_pwrite(os_file, buf, len, (uint64_t)pos, false);
+}
+
+int64_t lkpi_os_kfile_size(void *os_file)
+{
+    struct file *f = os_file;
+    return f && f->inode ? (int64_t)f->inode->size : -EBADF;
+}
+
+int lkpi_os_proc_add(int parent, const char *name, bool dir, unsigned perm, lkpi_os_proc_show_fn show, void *ctx)
+{
+    return proc_dyn_add(parent, name, dir, perm, show, ctx);
+}
+
+void lkpi_os_proc_remove(int id) { proc_dyn_remove(id); }
+
+bool lkpi_os_efi_boot(void) { return efi_runtime(); }
+
+void lkpi_os_cred_ids(unsigned ids[8])
+{
+    const struct cred *c = caller_cred();
+    unsigned v[8] = { 0 };
+    if (c) {
+        v[0] = c->uid; v[1] = c->gid; v[2] = c->suid; v[3] = c->sgid;
+        v[4] = c->euid; v[5] = c->egid; v[6] = c->fsuid; v[7] = c->fsgid;
+    }
+    memcpy(ids, v, sizeof v);
+}
+
+uint64_t lkpi_os_free_page_count(void)
+{
+    struct pmm_stats s;
+    pmm_get_stats(&s);
+    return s.free_pages;
+}
+
+/* SMBIOS: the legacy entry point in 0xF0000-0xFFFFF ("_SM3_" for 3.x, else
+ * "_SM_"), its structure table, and from it the strings of types 0 (BIOS),
+ * 1 (system), 2 (board) and the chassis type (3) as a number.  Read once.
+ * A machine that boots only through UEFI publishes the entry point in the
+ * EFI configuration table instead, which Ditto does not keep yet: there
+ * every field is NULL. */
+#define DMI_FIELDS 24
+static char *dmi_str[DMI_FIELDS];
+static bool dmi_done;
+static spinlock_t dmi_lock = SPINLOCK_INIT("lkpi-dmi");
+
+static const char *smbios_string(const uint8_t *s, const uint8_t *end, unsigned n)
+{
+    const uint8_t *p = s + s[1];
+    if (!n) return NULL;
+    for (unsigned i = 1; p < end && *p; i++) {
+        const uint8_t *q = p;
+        while (q < end && *q) q++;
+        if (q >= end) return NULL;
+        if (i == n) return (const char *)p;
+        p = q + 1;
+    }
+    return NULL;
+}
+
+static void dmi_keep(int field, const char *s)
+{
+    if (!s || field <= 0 || field >= DMI_FIELDS || dmi_str[field]) return;
+    size_t n = strlen(s);
+    while (n && s[n - 1] == ' ') n--;
+    char *c = kmalloc(n + 1);
+    if (!c) return;
+    memcpy(c, s, n);
+    c[n] = 0;
+    dmi_str[field] = c;
+}
+
+static void dmi_scan(void)
+{
+    const uint8_t *base = phys_to_virt(0xF0000);
+    uint64_t table = 0, len = 0;
+    for (unsigned off = 0; off + 32 <= 0x10000; off += 16) {
+        const uint8_t *e = base + off;
+        if (!memcmp(e, "_SM3_", 5) && e[6] >= 0x18) {
+            len = *(const uint32_t *)(e + 12);
+            table = *(const uint64_t *)(e + 16);
+            break;
+        }
+        if (!memcmp(e, "_SM_", 4) && !memcmp(e + 16, "_DMI_", 5)) {
+            len = *(const uint16_t *)(e + 22);
+            table = *(const uint32_t *)(e + 24);
+            break;
+        }
+    }
+    if (!table || !len || len > (1u << 20) || table + len > (4ULL << 30)) return;
+    const uint8_t *p = phys_to_virt(table);     /* firmware tables lie in the direct map */
+    const uint8_t *end = p + len;
+    /* The fields as linux/dmi.h numbers them. */
+    while (p + 4 <= end && p[1] >= 4 && p + p[1] <= end) {
+        unsigned type = p[0], slen = p[1];
+        if (type == 127) break;
+        if (type == 0 && slen >= 9) {
+            dmi_keep(1, smbios_string(p, end, p[4]));
+            dmi_keep(2, smbios_string(p, end, p[5]));
+            dmi_keep(3, smbios_string(p, end, p[8]));
+        } else if (type == 1 && slen >= 8) {
+            dmi_keep(6, smbios_string(p, end, p[4]));
+            dmi_keep(7, smbios_string(p, end, p[5]));
+            dmi_keep(8, smbios_string(p, end, p[6]));
+            if (slen >= 0x1b) {
+                dmi_keep(11, smbios_string(p, end, p[0x19]));
+                dmi_keep(12, smbios_string(p, end, p[0x1a]));
+            }
+        } else if (type == 2 && slen >= 8) {
+            dmi_keep(13, smbios_string(p, end, p[4]));
+            dmi_keep(14, smbios_string(p, end, p[5]));
+            dmi_keep(15, smbios_string(p, end, p[6]));
+        } else if (type == 3 && slen >= 6) {
+            char t[8];
+            snprintf(t, sizeof t, "%u", p[5] & 0x7f);
+            dmi_keep(18, smbios_string(p, end, p[4]));
+            dmi_keep(19, t);
+            dmi_keep(20, smbios_string(p, end, p[6]));
+        }
+        /* next structure: past the formatted part and its strings (two NULs) */
+        const uint8_t *q = p + slen;
+        while (q + 1 < end && (q[0] || q[1])) q++;
+        p = q + 2;
+    }
+}
+
+const char *lkpi_os_dmi_string(int field)
+{
+    spin_lock(&dmi_lock);
+    if (!dmi_done) { dmi_done = true; dmi_scan(); }
+    spin_unlock(&dmi_lock);
+    return field > 0 && field < DMI_FIELDS ? dmi_str[field] : NULL;
+}
+
+/* ---- Linux drivers linked into the kernel ----
+ * The NVIDIA kernel (make kernel NVIDIA=1, docs/nvidia.md step 5) links
+ * kernel/linux/nvidia/start.c, whose lkpi_nvidia_boot runs NVIDIA's
+ * module init; the default kernel has no such symbol and does nothing.
+ * nvidia.off on the command line skips it. */
+extern int lkpi_nvidia_boot(void) __attribute__((weak));
+
+void lkpi_drivers_init(void)
+{
+    if (!lkpi_nvidia_boot) return;
+    if (boot_cmdline_has("nvidia.off")) {
+        printk("nvidia: skipped (nvidia.off)\n");
+        return;
+    }
+    lkpi_nvidia_boot();
+}
+
+const char *lkpi_os_cmdline(void) { return boot_info.cmdline; }

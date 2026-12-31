@@ -19,8 +19,12 @@
 
 struct module;
 
+enum probe_type { PROBE_DEFAULT_STRATEGY, PROBE_PREFER_ASYNCHRONOUS, PROBE_FORCE_SYNCHRONOUS };
+
 struct device_driver {
     const char *name;
+    enum probe_type probe_type;         /* probes are synchronous whatever it says */
+    const struct of_device_id *of_match_table;   /* never matched: no device tree */
     struct module *owner;
     const struct dev_pm_ops *pm;
     bool suppress_bind_attrs;
@@ -34,6 +38,8 @@ struct device_dma_parameters {
 
 struct device {
     struct device *parent;
+    struct iommu_group *iommu_group;   /* always NULL: no IOMMU */
+    struct device_node *of_node;        /* always NULL: no device tree */
     const char *init_name;
     void *driver_data;
     void *platform_data;
@@ -48,6 +54,8 @@ struct device {
     struct list_head lkpi_link;
 };
 static inline const char *dev_name(const struct device *dev) { return dev && dev->init_name ? dev->init_name : "(no name)"; }
+static inline const char *dev_driver_string(const struct device *dev)
+{ return dev && dev->driver && dev->driver->name ? dev->driver->name : "";  }
 static inline void *dev_get_drvdata(const struct device *dev) { return dev->driver_data; }
 static inline void dev_set_drvdata(struct device *dev, void *data) { dev->driver_data = data; }
 static inline int dev_to_node_lkpi(const struct device *dev) { (void)dev; return -1; }

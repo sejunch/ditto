@@ -23,9 +23,26 @@ static const char *skip_level(const char *fmt)
     return fmt;
 }
 
+static int os_printk(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = lkpi_os_vprintk(fmt, ap);
+    va_end(ap);
+    return n;
+}
+
 int lkpi_vprintk(const char *fmt, va_list ap)
 {
-    return lkpi_os_vprintk(skip_level(fmt), ap);
+    fmt = skip_level(fmt);
+    /* printk("%s...", KERN_INFO, ...): Linux takes the level from the
+     * formatted text, so a leading %s may bring one. */
+    if (fmt[0] == '%' && fmt[1] == 's') {
+        char buf[512];
+        lkpi_vsnprintf(buf, sizeof buf, fmt, ap);
+        return os_printk("%s", skip_level(buf));
+    }
+    return lkpi_os_vprintk(fmt, ap);
 }
 
 int lkpi_printk(const char *fmt, ...)
@@ -669,4 +686,135 @@ int lkpi_notifier_call(struct notifier_block **head, unsigned long val, void *v,
         nr_to_call--;
     }
     return ret;
+}
+
+/* ---- sscanf ---- */
+
+static int scan_digit(char c, unsigned base)
+{
+    int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'z' ? c - 'a' + 10 :
+            c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99;
+    return d < (int)base ? d : -1;
+}
+
+int lkpi_vsscanf(const char *str, const char *fmt, va_list ap)
+{
+    const char *s = str;
+    int assigned = 0;
+    while (*fmt) {
+        if (isspace(*fmt)) {
+            while (isspace(*fmt)) fmt++;
+            while (isspace(*s)) s++;
+            continue;
+        }
+        if (*fmt != '%' || fmt[1] == '%') {
+            if (*fmt == '%') fmt++;
+            if (*s != *fmt) break;
+            s++, fmt++;
+            continue;
+        }
+        fmt++;
+        bool skip = *fmt == '*';
+        if (skip) fmt++;
+        unsigned width = 0;
+        while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (unsigned)(*fmt++ - '0');
+        int len = 0;                    /* 1 h, 2 hh, 3 l, 4 ll, 5 z */
+        if (*fmt == 'h') { fmt++; len = 1; if (*fmt == 'h') { fmt++; len = 2; } }
+        else if (*fmt == 'l') { fmt++; len = 3; if (*fmt == 'l') { fmt++; len = 4; } }
+        else if (*fmt == 'z') { fmt++; len = 5; }
+        char conv = *fmt++;
+        if (!conv) break;
+        if (conv == 'n') {
+            if (!skip) *va_arg(ap, int *) = (int)(s - str);
+            continue;
+        }
+        if (conv == 'c') {
+            unsigned w = width ? width : 1;
+            char *out = skip ? NULL : va_arg(ap, char *);
+            for (unsigned i = 0; i < w; i++) {
+                if (!*s) return assigned ? assigned : -1;
+                if (out) out[i] = *s;
+                s++;
+            }
+            if (out) assigned++;
+            continue;
+        }
+        while (isspace(*s)) s++;
+        if (!*s) return assigned ? assigned : -1;
+        if (!width) width = ~0u;
+        if (conv == 's') {
+            char *out = skip ? NULL : va_arg(ap, char *);
+            while (*s && !isspace(*s) && width--) { if (out) *out++ = *s; s++; }
+            if (out) { *out = 0; assigned++; }
+            continue;
+        }
+        unsigned base = conv == 'x' || conv == 'X' ? 16 : conv == 'o' ? 8 : 10;
+        bool is_signed = conv == 'd' || conv == 'i';
+        if (conv != 'd' && conv != 'i' && conv != 'u' && conv != 'x' && conv != 'X' && conv != 'o') break;
+        bool neg = false;
+        if ((*s == '-' || *s == '+') && width) { neg = *s == '-'; s++; width--; }
+        if (conv == 'i' || base == 16) {
+            if (width >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && scan_digit(s[2], 16) >= 0) { s += 2; width -= 2; base = 16; }
+            else if (conv == 'i' && s[0] == '0') base = 8;
+        }
+        if (scan_digit(*s, base) < 0) break;
+        unsigned long long v = 0;
+        int d;
+        while (width && (d = scan_digit(*s, base)) >= 0) { v = v * base + (unsigned)d; s++; width--; }
+        if (neg) v = -v;
+        if (skip) continue;
+        void *p = va_arg(ap, void *);
+        switch (len) {
+        case 1: *(short *)p = (short)v; break;
+        case 2: *(char *)p = (char)v; break;
+        case 3: *(long *)p = (long)v; break;
+        case 4: *(long long *)p = (long long)v; break;
+        case 5: *(size_t *)p = (size_t)v; break;
+        default: if (is_signed) *(int *)p = (int)v; else *(unsigned *)p = (unsigned)v;
+        }
+        assigned++;
+    }
+    return assigned;
+}
+
+int lkpi_sscanf(const char *str, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = lkpi_vsscanf(str, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+/* ---- dev_printk_emit: "%s"s, then one "%pV" ---- */
+
+int lkpi_dev_printk_emit(int level, const struct device *dev, const char *fmt, ...)
+{
+    static const char *const lv[] = { KERN_EMERG, KERN_ALERT, KERN_CRIT, KERN_ERR,
+                                      KERN_WARNING, KERN_NOTICE, KERN_INFO, KERN_DEBUG };
+    char buf[512];
+    size_t n = 0;
+    va_list ap;
+    (void)dev;
+    va_start(ap, fmt);
+    for (const char *f = fmt; *f && n < sizeof buf - 1; f++) {
+        if (f[0] == '%' && f[1] == 's') {
+            const char *s = va_arg(ap, const char *);
+            n += (size_t)scnprintf(buf + n, sizeof buf - n, "%s", s ? s : "(null)");
+            f++;
+        } else if (f[0] == '%' && f[1] == 'p' && f[2] == 'V') {
+            struct va_format *vaf = va_arg(ap, struct va_format *);
+            va_list aq;
+            va_copy(aq, *vaf->va);
+            n += (size_t)vscnprintf(buf + n, sizeof buf - n, vaf->fmt, aq);
+            va_end(aq);
+            f += 2;
+        } else {
+            buf[n++] = *f;
+        }
+    }
+    va_end(ap);
+    buf[n < sizeof buf ? n : sizeof buf - 1] = 0;
+    printk("%s%s", lv[level >= 0 && level < 8 ? level : 6], buf);
+    return (int)n;
 }

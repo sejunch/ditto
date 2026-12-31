@@ -25,7 +25,7 @@
 #define NV_PCI_CLASS_MULTIMEDIA_HD_AUDIO_PRESENT    /* PCI_CLASS_MULTIMEDIA_HD_AUDIO (linux/pci_ids.h) */
 
 /* ---- step 5, firmware, procfs, ACPI ---- */
-#undef NV_PM_RUNTIME_AVAILABLE
+#undef NV_PM_RUNTIME_AVAILABLE    /* no runtime PM: linux/pm_runtime.h keeps devices active */
 
 /* ---- steps 6-7, nvidia-modeset and nvidia-drm ---- */
 #undef NV_DRM_ALPHA_BLENDING_AVAILABLE

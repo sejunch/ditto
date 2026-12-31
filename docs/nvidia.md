@@ -7,9 +7,11 @@
 설치합니다.
 
 이 문서는 첫 조사의 결과와 그다음 진행입니다. 아직 Ditto 커널에 NVIDIA 코드는
-없고, 1단계(리눅스 커널 API 층, linuxkpi)부터 4단계(장치 파일과 mmap)까지 됐습니다
+없고, 1단계(리눅스 커널 API 층, linuxkpi)부터 5단계(펌웨어·procfs·링크)까지 됐습니다
 ([1단계](#1단계-linuxkpi-바탕-됨), [2단계](#2단계-pci와-인터럽트-됨),
-[3단계](#3단계-dma와-메모리-됨), [4단계](#4단계-장치-파일과-mmap-됨)).
+[3단계](#3단계-dma와-메모리-됨), [4단계](#4단계-장치-파일과-mmap-됨),
+[5단계](#5단계-펌웨어-procfs-링크-됨)). 기본 커널에는 여전히 NVIDIA 코드가 없고,
+`make kernel NVIDIA=1`이 따로 만드는 `ditto-nvidia.bin`에만 들어갑니다.
 조사한 판은 **621.73.07**(2026년 12월의 최신 태그)입니다.
 
 ## 소스는 두 부분
@@ -152,7 +154,7 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
    `file_ops`로 옮기는 층, `vm_area_struct` 흉내와 `remap_pfn_range`·
    `vmf_insert_pfn_prot`·`vm_insert_page`를 `map_page`에 잇기, 매핑 거두기
    (`unmap_mapping_range`: 파일마다 매핑 목록), `fget`/`fd_install`.
-5. **펌웨어, procfs, ACPI 자리, 링크** (약 500줄): `request_firmware`,
+5. **펌웨어, procfs, ACPI 자리, 링크** (됨: 아래 "5단계"): `request_firmware`,
    `/proc/driver/nvidia`, ACPI 함수는 "없음"으로, `kernel-open/nvidia`를 linuxkpi
    헤더로 빌드해 `nv-kernel.o`와 커널에 링크. 여기서 노트북에서 첫 시험:
    `NVRM: loading NVIDIA UNIX Open Kernel Module`, BAR0의 칩 번호, GSP 부팅, 사용자가
@@ -669,6 +671,171 @@ SoC 도움 함수(GPIO·OF, 파일마다 11개)뿐이고, 남은 것은 5단계 
 - `find_vma`가 장치 매핑이 아닌 VMA에 주는 설명은 `mm_struct`마다 하나라서 둘을 동시에
   쥘 수 없음. `mmap_lock`은 Ditto의 mmap·munmap을 막지 않음.
 
+## 5단계: 펌웨어, procfs, 링크 (됨)
+
+`kernel-open/nvidia`의 62개 파일이 **모두** linuxkpi 헤더로 컴파일되고, 서로와
+`nv-kernel.o`, 커널을 합쳐 빠진 기호 없이 링크됩니다. `make kernel NVIDIA=1`이 그것을
+넣은 커널을 **따로** 만듭니다(`build/ditto-nvidia.elf`, `.bin`, 약 22 MB). 기본 커널
+(`build/ditto.elf`)에는 NVIDIA 코드가 없고, 늘어난 것은 linuxkpi의 새 함수와 "링크된
+리눅스 드라이버가 있으면 부르기" 한 줄(`lkpi_drivers_init`, 약한 기호라 기본 커널에서는
+아무것도 안 함)뿐입니다.
+
+```
+$ make kernel NVIDIA=1 NVSRC=../nvsrc
+nvglue: 621.73.07: 62 of 62 files of kernel-open/nvidia compile and link against the linuxkpi
+  LD       build/nvidia/glue.o
+  LD       build/ditto-nvidia.elf
+$ make check-nvidia NVSRC=../nvsrc
+NVRM: No NVIDIA GPU found.
+nvidia: module init returned -19 (no NVIDIA GPU, or it failed)
+NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  621.73.07  Release Build  (Ditto)
+ktest: lkpi_nvidia                      ok
+```
+
+### 더한 것
+
+- **Ditto 커널**: `/proc`에 실행 중 더하는 항목(`kernel/include/kernel/procdyn.h`,
+  `procfs.c`): 128개까지, 디렉터리와 읽기 전용 파일, 파일의 글은 열 때 만듦(다른
+  `/proc` 파일처럼). 지우면 아래 것도 같이 지우고, 도는 show가 끝날 때까지 기다리므로
+  드라이버가 그 뒤 데이터를 풀어도 됩니다.
+- **다리**(`bridge.c`): 커널이 직접 여는 파일(`lkpi_os_kfile_*`: VFS의 `vfs_open`,
+  `vfs_pread`/`vfs_pwrite`), `iterate_fd`(서술자 표의 linuxkpi 장치 파일을 표의 잠금
+  아래에서), `/proc` 항목, SMBIOS(옛 BIOS의 0xF0000~0xFFFFF 진입점 `_SM3_`/`_SM_`에서
+  형 0·1·2·3의 문자열과 섀시 종류), 태스크의 uid/gid, 남은 쪽 수, 커널 명령줄.
+- **linuxkpi** (`kfile.c`, `lib.c`, 헤더):
+  - `linux/firmware.h`: `request_firmware`, `request_firmware_direct`,
+    `firmware_request_nowarn`, `release_firmware`. `/lib/firmware/<이름>`을 통째로
+    vmalloc 메모리에 읽음(256 MB까지, `..`가 든 이름은 거절). 사용자 모드 도우미나
+    내장 펌웨어 같은 대신 길은 없음.
+  - `linux/proc_fs.h`, `linux/seq_file.h`: `proc_mkdir(_mode)`(`driver/nvidia`처럼
+    경로면 하나씩), `proc_create(_data)`, `proc_remove`, `remove_proc_entry`,
+    `PDE_DATA`; `seq_printf`/`seq_puts`/`seq_write`, `single_open`/`single_release`,
+    `seq_open`, `seq_read`, `seq_lseek`. 읽을 때 드라이버의 `file_operations`(open,
+    read, release)로 커널 버퍼에 끝까지 읽으므로(`FMODE_LKPI_KERNEL`) 글과 잠금은
+    드라이버의 것 그대로입니다. seq_file은 처음 읽을 때 한 번에 만들고 넘치면 버퍼를
+    두 배로(64 MB까지).
+  - `linux/fs.h`: `filp_open`, `filp_close`, `kernel_read`, `kernel_write`.
+    `linux/fdtable.h`: `iterate_fd`.
+  - `sscanf`/`vsscanf`(`%d %i %u %x %o`, `h hh l ll z`, `%s %c %n`, 폭, `*`),
+    `kstrto*`는 1단계에 있음. `dev_printk_emit`(`%s`들 다음 `%pV` 하나: NVIDIA의
+    `os_printf`가 쓰는 꼴), `LOGLEVEL_*`, `printk("%s...", KERN_INFO, ...)`의 수준 떼기.
+  - `linux/dmi.h`: `dmi_get_system_info`, `dmi_match`. `linux/efi.h`: `efi_enabled(EFI_BOOT)`
+    (UEFI 실행 서비스가 있으면 참).
+  - `asm/processor.h`: `native_cpuid`, `cpuid`, `cpuid_count`, `cpuid_e?x`.
+  - `linux/cred.h`, `linux/uidgid.h`: `struct cred`(태스크가 current일 때 Ditto의 id를 베낌),
+    `current_uid/euid/...`, `__kuid_val`. `task_struct`에 `cred`, `real_cred`, `fs`(늘 NULL).
+  - `linux/pid.h`, `linux/pid_namespace.h`: `get_task_pid`, `put_pid`, `pid_vnr`,
+    `PIDTYPE_*`, `init_pid_ns`(이름공간 하나).
+  - `linux/shrinker.h`(6.12의 `shrinker_alloc`), `linux/memory.h`(메모리 핫플러그 알림),
+    `linux/pm_runtime.h`, `pm_vt_switch_*`, `struct device`의 `iommu_group`·`of_node`,
+    `PROBE_FORCE_SYNCHRONOUS`, `pci_dev_present`, `compound_head`/`compound_order`,
+    `page_zonenum`, `zone_page_state_snapshot(NR_FREE_PAGES)`, `on_each_cpu`,
+    `linux/kmod.h`, `linux/umh.h`, `linux/tracepoint.h`(빈 inline), `bitmap_clear`는 이미 있음.
+  - 노트북 길에서 쓰지 않는 것의 형과 "없음" 답: `of*.h`, `platform_device.h`, `gpio*.h`,
+    `clk*.h`, `reset.h`, `sys_soc.h`, `pm_domain.h`, `i2c.h`, `backlight.h`, `dma-buf.h`,
+    `fb.h`, `screen_info.h`, `console.h`, `cpufreq.h`, `cpuset.h`, `mem_encrypt.h`,
+    `memremap.h`, `shmem_fs.h`, `syscalls.h`, `acpi.h`, `acpi/video.h`, `sound/*.h`,
+    `soc/tegra/*.h`, `trace/define_trace.h`.
+- **글루 빌드**: `-DNV_UNIX -DNV_LINUX`(코어처럼; 없으면 `os-interface.h`가 cgroup 함수를
+  매크로로 바꿔 `os-interface.c`가 깨짐), `CONFIG_PROC_FS`, NVIDIA 빌드가 만들던
+  `nv_compiler.h`(`kernel/linux/nvidia/nv_compiler.h`: 컴파일러의 `__VERSION__`).
+- **conftest 답(5단계)**: 있음으로 `NV_SHRINKER_ALLOC_PRESENT`,
+  `NV_HAS_ENUM_PIDTYPE_TGID`, `NV_ASSIGN_STR_ARGUMENT_COUNT 1`. 없음으로
+  `NV_PROC_OPS_PRESENT`(`proc_create_data`는 `file_operations`를 받음),
+  `NV_PDE_DATA_LOWER_CASE_PRESENT`, `NV_SEQ_READ_ITER_PRESENT`, `NV_PM_RUNTIME_AVAILABLE`,
+  cgroup 둘. `CONFIG_ACPI`·`CONFIG_I2C`·`CONFIG_DMA_SHARED_BUFFER`를 켜지 않으므로
+  `nv-acpi.c`, `nv-i2c.c`, `nv-dmabuf.c`는 NVIDIA 스스로의 "지원 안 함" 길로 컴파일됩니다.
+  `__platform_driver_register`가 없다고 답했으므로(2단계) Tegra 플랫폼 장치 길도 꺼집니다.
+- **NVIDIA 커널**: `kernel/linux/nvidia/start.c`의 `lkpi_nvidia_boot`가 부팅 때(PCI
+  장치, `/dev`, `/proc` 뒤, PID 1 앞) 커널 명령줄의 `nvidia.NVreg_이름=값`을 매개변수로
+  넣고 `nvidia_init_module`을 부릅니다. `nvidia.off`면 건너뜁니다. Ditto의 기본값 하나:
+  `NVreg_ImexChannelCount=0`(여러 기계를 NVLink로 잇는 기능; 부 번호 2048개가 Ditto의
+  8비트 부 번호에 들어가지 않아 init이 실패함).
+- 장치 번호 범위가 255를 넘으면 255에서 자름(`nvidia-caps`의 8192개 가운데 PC가 쓰는 것은
+  몇 개; 등록을 풀 때도 같은 자름).
+
+### QEMU에서 본 것 (`make check-nvidia`)
+
+GPU가 없는 QEMU(q35)에서 NVIDIA 커널을 켜면 `nvidia_init_module`이 리눅스에서 GPU 없이
+모듈을 넣을 때와 똑같이 갑니다: `/proc/driver/nvidia` 만들기, 능력 장치
+(`nvidia-caps`, 주 번호 하나와 `/proc/driver/nvidia-caps`), NVLink 코어(`nvidia-nvlink`,
+주 번호 253), 코어(RM) 초기화(`rm_init_rm`)까지 하고, NVIDIA PCI 장치를 세어 0이면
+`NVRM: No NVIDIA GPU found.`와 함께 -ENODEV로 모두 되돌립니다. 커널은 그대로 부팅을
+이어 갑니다. 그래서 GPU가 없으면 PCI 드라이버 등록과 `/dev/nvidiactl`(둘 다 장치를 센
+뒤의 `nv_drivers_init`)까지는 가지 않습니다. `ktest lkpi_nvidia`가 확인하는 것:
+
+- init이 -ENODEV를 돌려줬고, 되돌린 뒤 `/proc/driver/nvidia/version`과 `/dev/nvidiactl`이
+  없음(남은 것 없음).
+- NVIDIA의 `nv_procfs_init`을 다시 불러 `/proc/driver/nvidia/version`(위의 `NVRM version:`
+  줄), `params`(`EnableMSI` 등 매개변수 목록)를 NVIDIA 자신의 seq_file 코드로 읽고,
+  `nv_procfs_exit` 뒤 없어짐.
+- init을 두 번 부르지는 않음: NVIDIA의 정적 변수가 상태를 들고 있어(리눅스는 모듈을 다시
+  올리면 초기화됨) 두 번째는 -EBUSY.
+
+`make check`의 새 시험(기본 커널): `lkpi_proc`(직접 만든 seq_file 드라이버의 파일을
+`/proc`에서 읽기, 2000줄로 버퍼 키우기, 같은 이름 거절, 쓰기 거절, 지운 뒤 -ENOENT,
+디렉터리째 지우기), `lkpi_sscanf`, `lkpi_kfile`(`filp_open`·`kernel_write`·`kernel_read`,
+없는 펌웨어는 -ENOENT, `..` 거절, `/lib/firmware`가 있으면 20 KB 펌웨어 읽기),
+`lkpi_task_ids`(커널 스레드의 euid 0, `fs` NULL, pid, QEMU의 SMBIOS가 `QEMU`).
+
+### "지원 안 함"으로 답하는 것 (자리만 있는 것)
+
+| 무엇 | 답 | 노트북에서 |
+|---|---|---|
+| ACPI (`CONFIG_ACPI` 꺼짐) | NVIDIA의 `nv-acpi.c`가 스스로 `NV_ERR_NOT_SUPPORTED`: `_DSM`(Optimus·전원), `_ROM`(VBIOS), `_DOD`/`_DDC`, `_PR3`(D3cold), 알림 없음 | VBIOS는 BAR의 ROM이나 GSP가 읽음; Optimus 전원 끄기는 안 됨(GPU를 켜 둠). AML 해석기가 생기면 켬 |
+| `request_module`, `call_usermodehelper` | -ENOENT | 모듈 로더 없음 |
+| `request_firmware_into_buf` | -EOPNOTSUPP | NVIDIA는 안 씀 |
+| `vfs_fallocate` | -EOPNOTSUPP | |
+| `shmem_file_setup` | -ENOSYS | |
+| `current->fs` | 늘 NULL: NVIDIA의 `os_open_temporary_file`·`os_open_readonly_file`이 실패 | 파일로 메모리를 내리는 기능(suspend 때 비디오 메모리 저장)이 안 됨 |
+| `/proc` 쓰기 | -EACCES: `/proc/driver/nvidia/suspend`, `suspend_depth`, `gpus/*/unbindLock`, `numa_status`, `offline_pages` 등 | suspend 조절 못 함 |
+| DMI | 옛 BIOS 진입점만; UEFI로만 켜는 기계는 모든 필드 NULL | NVIDIA가 노트북인지(섀시 종류) 모름: 기본값으로 감. EFI 구성 표를 남기면 고침 |
+| `efi_enabled(EFI_BOOT)` | UEFI 실행 서비스가 있으면 참 | |
+| 축소기, 메모리 핫플러그 알림 | 등록만, 부르지 않음 | 회수 없음 |
+| 런타임 PM (`pm_runtime_*`) | 늘 켜짐, `pm_runtime_enabled`는 거짓 | D3cold 없음 |
+| `pm_vt_switch_*`, `console_lock` | 아무것도 안 함 | |
+| `iommu_group` | NULL (IOMMU 안 켬) | |
+| cgroup | 없음(conftest) | |
+| OF·GPIO·clk·reset·플랫폼 장치·SoC | 찾는 것마다 없음 | Tegra 전용 |
+| I2C (`CONFIG_I2C` 꺼짐) | 어댑터 없음 | 외부 화면의 DDC는 NVKMS가(6단계) |
+| dma-buf (`CONFIG_DMA_SHARED_BUFFER` 꺼짐) | 없음 | 7단계 |
+| 프레임 버퍼·`screen_info` | 등록된 것 0, 부팅 프레임 버퍼 정보 없음 | NVIDIA가 콘솔 프레임 버퍼를 BAR에서 찾지 않음 |
+| `cpufreq_get` | 0 kHz | |
+| tracepoint | 빈 inline | |
+| `on_each_cpu` | 부른 CPU에서만(인터럽트 끄고) | 모듈 내릴 때 한 번 |
+| 부 번호 255 넘음 | 255에서 자름 | |
+| `NVreg_ImexChannelCount` | 0 | |
+
+### 노트북에서 첫 시험
+
+1. 빌드 기계에서 `make kernel NVIDIA=1 NVSRC=...`로 `build/ditto-nvidia.bin`을 만들어
+   노트북의 `ditto.bin` 자리에 넣습니다(앞의 것은 남겨 두기). 부팅 메뉴의 `E`로 커널
+   명령줄을 고칠 수 있습니다: `nvidia.off`(NVIDIA 건너뛰기, 문제가 있을 때 바로 돌아가는
+   길), `nvidia.NVreg_EnableMSI=0`(INTx로) 등.
+2. **GSP 펌웨어**: 같은 판 NVIDIA 드라이버 꾸러미(`NVIDIA-Linux-x86_64-621.73.07.run`)를
+   사용자가 받아, 설치 프로그램을 돌리지 말고 풀기만 해서(`sh NVIDIA-Linux-x86_64-621.73.07.run -x`)
+   나온 `firmware/gsp_ga10x.bin`을 노트북의 `/lib/firmware/nvidia/621.73.07/gsp_ga10x.bin`에
+   넣습니다(AD107은 GA10x 파일을 씀; `gsp_tu10x.bin`은 필요 없음). 판이 정확히 같아야
+   합니다. 이 저장소와 빌드는 펌웨어를 받거나 넣지 않습니다.
+3. 기대하는 기록: `NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  621.73.07`,
+   probe가 BAR0을 매핑하고 칩 번호(AD107)를 읽음, 펌웨어 읽기(`firmware:` 경고가 없어야
+   함), GSP 부팅, `/dev/nvidia0`·`/dev/nvidiactl`, `/proc/driver/nvidia/gpus/<버스>/information`.
+4. **기록 읽기**(직렬 포트가 없으므로): NVIDIA init은 PID 1 전에 돌므로, 부팅이 끝나면
+   셸에서 `dmesg > ~/nvidia-1.log`(또는 `/proc/driver/nvidia/version`,
+   `/proc/driver/nvidia/gpus/*/information`도 함께 `cat`)로 디스크에 남겨 가져옵니다.
+   init에서 멈추면 기록이 디스크에 남지 않으므로 `nvidia.off`로 다시 켜고 멈춘 화면을
+   사진으로 찍어 옵니다(콘솔에 커널 메시지가 나옴). 커널 기록을 디스크에 바로 쓰는 길은
+   아직 없습니다.
+
+### 5단계에 남은 것
+
+- **GPU가 있는 길은 QEMU에서 하나도 돌지 않음**: PCI 드라이버 등록, probe, `/dev/nvidia*`,
+  인터럽트, GSP. 노트북이 첫 시험입니다(위).
+- AML 해석기(ACPI `_DSM`·`_ROM`·`_PR3`), UEFI의 SMBIOS(EFI 구성 표), `/proc` 쓰기,
+  `current->fs`(임시 파일), 커널 기록을 디스크에 바로 쓰기.
+- `nvidia-modeset`(6단계)과 `nvidia-uvm`(8단계)은 아직 링크하지 않음. 커널이 14 MB쯤
+  커지므로 NVIDIA 커널은 기본으로 만들지 않습니다.
+
 ## QEMU에서 시험할 수 있는 것과 노트북이 필요한 것
 
 QEMU에는 NVIDIA GPU가 없으므로 NVIDIA에 고유한 것은 하나도 시험할 수 없습니다.
@@ -692,6 +859,6 @@ QEMU에는 NVIDIA GPU가 없으므로 NVIDIA에 고유한 것은 하나도 시�
 ## 소스
 
 - `tools/nvcore.sh`: 코어 빌드(`make nvidia-core NVSRC=...`). 결과는 `build/nvidia/`.
-- `kernel/linux/`: linuxkpi(1단계). `tools/nvglue.sh`: 글루 컴파일 시험
+- `kernel/linux/`: linuxkpi(1단계). `kernel/linux/kfile.c`(5단계: `filp_open`, 펌웨어, `/proc`, seq_file), `kernel/linux/nvidia/start.c`(NVIDIA 커널의 부팅 때 init), `kernel/fs/proc/procfs.c`의 실행 중 항목. `tools/nvglue.sh`: 글루 컴파일 시험
   (`make nvidia-glue NVSRC=...`, 결과는 `build/nvidia/glue/`).
 - NVIDIA 소스는 저장소에 넣지 않습니다(위의 `git clone`으로 받음).

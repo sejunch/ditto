@@ -46,7 +46,7 @@ set -- "$@" -I"$ko/common/inc" -I"$ko" -I"$ko/nvidia" \
     -D__KERNEL__ -DMODULE -DNVRM -DKBUILD_MODNAME='"nvidia"' \
     -DNV_VERSION_STRING="\"$version\"" -DNV_FILESYSTEM_ACCESS_AVAILABLE=1 \
     -DNV_UVM_ENABLE -DNV_SPECTRE_V2=0 -DNV_KERNEL_INTERFACE_LAYER \
-    -DNVIDIA_UNDEF_LEGACY_BIT_MACROS -DLIBSPDM_CONFIG='"nvspdm_rmconfig.h"' \
+    -DNV_UNIX -DNV_LINUX -DNVIDIA_UNDEF_LEGACY_BIT_MACROS -DLIBSPDM_CONFIG='"nvspdm_rmconfig.h"' \
     -UDEBUG -U_DEBUG -DNDEBUG
 
 # The common/inc headers of the base, each after the NVIDIA types it

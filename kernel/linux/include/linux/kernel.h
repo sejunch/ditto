@@ -75,6 +75,12 @@ char *lkpi_kvasprintf(gfp_t gfp, const char *fmt, va_list ap);
 #define sprintf    lkpi_sprintf
 #define kasprintf  lkpi_kasprintf
 #define kvasprintf lkpi_kvasprintf
+/* sscanf: %d %i %u %x %o %ld %lu %lx %lld %llu %llx %hhx %s %c %n, field widths,
+ * * (assign nothing), literal text and white space (kernel/linux/lib.c). */
+__attribute__((format(scanf, 2, 3))) int lkpi_sscanf(const char *str, const char *fmt, ...);
+int lkpi_vsscanf(const char *str, const char *fmt, va_list ap);
+#define sscanf lkpi_sscanf
+#define vsscanf lkpi_vsscanf
 static inline int vsprintf(char *buf, const char *fmt, va_list ap) { return lkpi_vsnprintf(buf, INT_MAX, fmt, ap); }
 
 /* Context and scheduling helpers that Linux keeps here. */

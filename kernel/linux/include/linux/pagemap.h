@@ -18,4 +18,5 @@ static inline void unlock_page(struct page *page) { (void)page; }
 static inline int trylock_page(struct page *page) { (void)page; return 1; }
 static inline void mapping_set_error(struct address_space *mapping, int error) { (void)mapping; (void)error; }
 static inline gfp_t mapping_gfp_mask(struct address_space *mapping) { (void)mapping; return GFP_KERNEL; }
+#include <linux/shrinker.h>
 #endif

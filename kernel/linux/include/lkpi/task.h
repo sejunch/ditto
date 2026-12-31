@@ -26,7 +26,14 @@ struct task_struct {
     struct mm_struct *mm;               /* NULL: no user address space yet */
     struct mm_struct *active_mm;
     struct task_struct *group_leader;   /* itself for now */
-    void *files;                        /* the Ditto descriptor table, NULL for none (checked, not used) */
+    void *files;                        /* the Ditto descriptor table, NULL for none (iterate_fd) */
+    /* The task's ids (uid gid suid sgid euid egid fsuid fsgid), refreshed
+     * with mm; cred and real_cred point at them as a Linux struct cred
+     * (linux/cred.h has the same layout).  fs is always NULL: the linuxkpi
+     * has no fs_struct (NVIDIA then opens no files for the task). */
+    unsigned int lkpi_ids[8];
+    const struct cred *cred, *real_cred;
+    void *fs;
 };
 
 #endif

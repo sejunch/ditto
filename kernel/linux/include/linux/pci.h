@@ -447,4 +447,15 @@ static inline bool pci_is_bridge(struct pci_dev *dev)
 {
     return dev->hdr_type == PCI_HEADER_TYPE_BRIDGE || dev->hdr_type == PCI_HEADER_TYPE_CARDBUS;
 }
+
+/* Whether any function matches an entry of ids (the ids end with an
+ * all-zero entry). */
+static inline int pci_dev_present(const struct pci_device_id *ids)
+{
+    for (; ids && (ids->vendor || ids->device || ids->class_mask); ids++) {
+        struct pci_dev *d = pci_get_device(ids->vendor, ids->device, NULL);
+        if (d) { pci_dev_put(d); return 1; }
+    }
+    return 0;
+}
 #endif

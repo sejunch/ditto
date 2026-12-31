@@ -36,11 +36,11 @@
 #define NV_CLASS_DEVNODE_HAS_CONST_ARG    /* devnode(const struct device *, ...), 6.2 */
 #undef NV_EVENTFD_SIGNAL_HAS_COUNTER_ARG    /* dropped in 6.8 (and no eventfd yet) */
 #undef NV_FOLLOW_PTE_ARG1_VMA    /* follow_pte() is gone in 6.12 */
-#undef NV_HAS_ENUM_PIDTYPE_TGID    /* no struct pid yet: step 5 decides */
+#define NV_HAS_ENUM_PIDTYPE_TGID    /* linux/pid.h (step 5) */
 #define NV_VM_FAULT_T_IS_PRESENT    /* linux/mm_types.h */
 
 /* ---- step 5, firmware, procfs, ACPI ---- */
-#undef NV_PROC_OPS_PRESENT
+#undef NV_PROC_OPS_PRESENT    /* proc_create_data takes file_operations (linux/proc_fs.h) */
 
 /* ---- steps 6-7, nvidia-modeset and nvidia-drm ---- */
 #undef NV_DMA_BUF_ATTACHMENT_HAS_PEER2PEER

@@ -23,6 +23,12 @@ static inline void put_page(struct page *p) { lkpi_os_page_put(p); }
 static inline int page_count(const struct page *p) { return lkpi_os_page_count(p); }
 static inline int page_ref_count(const struct page *p) { return lkpi_os_page_count(p); }
 static inline int page_to_nid(const struct page *p) { (void)p; return 0; }
+/* Ditto has no compound pages: every page is its own head, of order 0.
+ * page_zonenum: DMA32 below 4 GiB, Normal above (linux/mmzone.h). */
+static inline struct page *compound_head(struct page *p) { return p; }
+static inline unsigned int compound_order(struct page *p) { (void)p; return 0; }
+static inline bool PageCompound(const struct page *p) { (void)p; return false; }
+static inline int page_zonenum(const struct page *p) { return lkpi_os_page_to_phys(p) < (1ULL << 32) ? 0 : 1; }
 static inline unsigned long totalram_pages(void) { return (unsigned long)lkpi_os_total_pages(); }
 static inline unsigned long get_num_physpages(void) { return totalram_pages(); }
 static inline struct page *kmap_to_page(void *addr)

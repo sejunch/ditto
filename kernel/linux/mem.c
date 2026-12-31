@@ -359,3 +359,8 @@ struct pglist_data *lkpi_node_data(int nid)
     }
     return &node;
 }
+
+unsigned long lkpi_nr_free_pages(void)
+{
+    return (unsigned long)lkpi_os_free_page_count();
+}

@@ -21,6 +21,8 @@
 #include <kernel/uaccess.h>
 #include <lib/format.h>
 #include <lib/string.h>
+#include <kernel/procdyn.h>
+#include <kernel/sched.h>
 
 /* ---- text buffers ---- */
 
@@ -398,6 +400,140 @@ static int parse_number(const char *s)
     return v;
 }
 
+
+/* ---- entries added at run time (procdyn.h) ----
+ *
+ * A small table: an entry's id is its index.  A show runs without the
+ * table's lock, counted in users; removal marks the entry gone (lookups
+ * and listings stop seeing it at once) and waits for running shows, so the
+ * owner may free ctx when proc_dyn_remove returns.  Children of a removed
+ * directory go with it. */
+
+struct dyn_entry {
+    bool used, gone;
+    bool dir;
+    int parent;
+    int users;
+    uint32_t perm;
+    proc_dyn_show_fn show;
+    void *ctx;
+    char name[64];
+};
+static struct dyn_entry dyn[PROC_DYN_MAX];
+static spinlock_t dyn_lock = SPINLOCK_INIT("procdyn");
+
+static bool dyn_live(int i) { return i >= 0 && i < PROC_DYN_MAX && dyn[i].used && !dyn[i].gone; }
+
+int proc_dyn_add(int parent, const char *name, bool dir, uint32_t perm, proc_dyn_show_fn show, void *ctx)
+{
+    if (!name || !*name || strchr(name, '/') || strlen(name) >= sizeof dyn[0].name) return -EINVAL;
+    if (!dir && !show) return -EINVAL;
+    int id = -ENOSPC;
+    spin_lock(&dyn_lock);
+    if (parent != PROC_DYN_ROOT && !(dyn_live(parent) && dyn[parent].dir)) { id = -ENOENT; goto out; }
+    for (int i = 0; i < PROC_DYN_MAX; i++)
+        if (dyn_live(i) && dyn[i].parent == parent && !strcmp(dyn[i].name, name)) { id = -EEXIST; goto out; }
+    if (parent == PROC_DYN_ROOT)
+        for (int i = 1; i < proc_fixed_count; i++)
+            if (proc_fixed[i].parent == 0 && !strcmp(proc_fixed[i].name, name)) { id = -EEXIST; goto out; }
+    for (int i = 0; i < PROC_DYN_MAX; i++)
+        if (!dyn[i].used) {
+            dyn[i] = (struct dyn_entry){ .used = true, .dir = dir, .parent = parent,
+                                         .perm = perm & 0777, .show = show, .ctx = ctx };
+            strlcpy(dyn[i].name, name, sizeof dyn[i].name);
+            id = i;
+            break;
+        }
+out:
+    spin_unlock(&dyn_lock);
+    return id;
+}
+
+static void dyn_mark_gone(int id)
+{
+    dyn[id].gone = true;
+    for (int i = 0; i < PROC_DYN_MAX; i++)
+        if (dyn[i].used && !dyn[i].gone && dyn[i].parent == id) dyn_mark_gone(i);
+}
+
+void proc_dyn_remove(int id)
+{
+    if (id < 0 || id >= PROC_DYN_MAX) return;
+    spin_lock(&dyn_lock);
+    if (dyn_live(id)) dyn_mark_gone(id);
+    spin_unlock(&dyn_lock);
+    /* Wait for shows still running, then free the slots. */
+    for (;;) {
+        bool busy = false;
+        spin_lock(&dyn_lock);
+        for (int i = 0; i < PROC_DYN_MAX; i++)
+            if (dyn[i].used && dyn[i].gone) {
+                if (dyn[i].users) busy = true;
+                else dyn[i].used = false;
+            }
+        spin_unlock(&dyn_lock);
+        if (!busy) break;
+        msleep(1);
+    }
+}
+
+static struct inode *dyn_inode(int i, struct pid_ns *ns)
+{
+    struct pnode n = { .type = PN_DYN, .idx = i, .ns = ns };
+    if (dyn[i].dir) return proc_inode(&n, S_IFDIR | (dyn[i].perm ? dyn[i].perm : 0555), &dir_iops, &dir_fops);
+    return proc_inode(&n, S_IFREG | (dyn[i].perm & 0444), &file_iops, &file_fops);
+}
+
+/* NULL (and *err untouched) when parent has no such child. */
+static struct inode *lookup_dyn(int parent, const char *name, int *err, struct pid_ns *ns)
+{
+    if (!ns) return NULL;
+    spin_lock(&dyn_lock);
+    int found = -1;
+    for (int i = 0; i < PROC_DYN_MAX; i++)
+        if (dyn_live(i) && dyn[i].parent == parent && !strcmp(dyn[i].name, name)) { found = i; break; }
+    spin_unlock(&dyn_lock);
+    if (found < 0) return NULL;
+    struct inode *ino = dyn_inode(found, ns);
+    if (!ino) *err = -ENOMEM;
+    return ino;
+}
+
+/* The child of parent at or after slot *i: its name and inode number. */
+static bool next_dyn(int parent, int *i, char name[64], uint64_t *ino, uint8_t *dtype)
+{
+    bool ok = false;
+    spin_lock(&dyn_lock);
+    for (; *i < PROC_DYN_MAX; (*i)++)
+        if (dyn_live(*i) && dyn[*i].parent == parent) {
+            strlcpy(name, dyn[*i].name, 64);
+            struct pnode n = { .type = PN_DYN, .idx = *i };
+            *ino = pnode_ino(&n);
+            *dtype = dyn[*i].dir ? DT_DIR : DT_REG;
+            ok = true;
+            break;
+        }
+    spin_unlock(&dyn_lock);
+    return ok;
+}
+
+static void dyn_put(void *out, const void *data, size_t n) { sb_put(out, data, n); }
+
+static int dyn_show(struct pctx *c, struct sbuf *s)
+{
+    int i = c->n->idx;
+    spin_lock(&dyn_lock);
+    if (!dyn_live(i) || dyn[i].dir) { spin_unlock(&dyn_lock); return -ENOENT; }
+    dyn[i].users++;
+    proc_dyn_show_fn show = dyn[i].show;
+    void *ctx = dyn[i].ctx;
+    spin_unlock(&dyn_lock);
+    int r = show(ctx, dyn_put, s);
+    spin_lock(&dyn_lock);
+    dyn[i].users--;
+    spin_unlock(&dyn_lock);
+    return r;
+}
 /* ---- lookup ---- */
 
 static struct inode *lookup_fixed(int dir_idx, const char *name, int *err, struct pid_ns *ns)
@@ -410,6 +546,8 @@ static struct inode *lookup_fixed(int dir_idx, const char *name, int *err, struc
             return ino;
         }
     if (dir_idx != 0) return NULL;
+    struct inode *d = lookup_dyn(PROC_DYN_ROOT, name, err, ns);
+    if (d || *err != -ENOENT) return d;
     /* /proc/<pid>: any thread's id works, as on Linux, though only process
      * ids are listed.  The number is the namespace's. */
     int nr = parse_number(name);
@@ -528,6 +666,7 @@ static struct inode *proc_lookup(struct inode *dir, const char *name, int *err)
     *err = -ENOENT;
     switch (dn->type) {
     case PN_FIXED: return lookup_fixed(dn->idx, name, err, dn->ns);
+    case PN_DYN: return lookup_dyn(dn->idx, name, err, dn->ns);
 
     case PN_PID_DIR:
     case PN_TID_DIR: return lookup_process(dn, name, err);
@@ -581,7 +720,7 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
     pnode_fresh(dir);
     const struct pnode *dn = dir->priv;
     struct emit e = { buf, 0, len };
-    char name[16];
+    char name[64];
 
     if (f->pos == 0) {
         if (!emit(&e, dir->ino, 1, DT_DIR, ".")) return 0;
@@ -603,6 +742,17 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
             f->pos++;
         }
         if (dn->idx != 0) return (int64_t)e.used;
+        /* then the entries added at run time, at 2 + proc_fixed_count + slot */
+        uint64_t dbase = 2 + (uint64_t)proc_fixed_count;
+        if (f->pos < dbase) f->pos = dbase;
+        while (f->pos < dbase + PROC_DYN_MAX) {
+            int i = (int)(f->pos - dbase);
+            uint64_t dino;
+            uint8_t dt;
+            if (!next_dyn(PROC_DYN_ROOT, &i, name, &dino, &dt)) { f->pos = dbase + PROC_DYN_MAX; break; }
+            if (!emit(&e, dino, dbase + (uint64_t)i + 1, dt, name)) { f->pos = dbase + (uint64_t)i; return (int64_t)e.used; }
+            f->pos = dbase + (uint64_t)i + 1;
+        }
         if (f->pos < NUM_BASE) f->pos = NUM_BASE;
         while (f->pos < POS_END) {
             int pid = next_in_ns(dn->ns, (int)(f->pos - NUM_BASE), NULL);
@@ -612,6 +762,18 @@ static int64_t proc_getdents(struct file *f, void *buf, uint64_t len)
             snprintf(name, sizeof name, "%d", pid);
             if (!emit(&e, pnode_ino(&n), NUM_BASE + (uint64_t)pid + 1, DT_DIR, name)) break;
             f->pos = NUM_BASE + (uint64_t)pid + 1;
+        }
+        return (int64_t)e.used;
+    }
+
+    if (dn->type == PN_DYN) {
+        while (f->pos < 2 + PROC_DYN_MAX) {
+            int i = (int)(f->pos - 2);
+            uint64_t dino;
+            uint8_t dt;
+            if (!next_dyn(dn->idx, &i, name, &dino, &dt)) { f->pos = 2 + PROC_DYN_MAX; break; }
+            if (!emit(&e, dino, 3 + (uint64_t)i, dt, name)) { f->pos = 2 + (uint64_t)i; break; }
+            f->pos = 3 + (uint64_t)i;
         }
         return (int64_t)e.used;
     }
@@ -859,6 +1021,8 @@ static void file_methods(const struct pnode *n, proc_show_fn *show, proc_write_f
         *show = e->show;
         *write = e->write;
         *flags = e->flags;
+    } else if (n->type == PN_DYN) {
+        *show = dyn_show;
     } else if (n->type == PN_FDINFO) {
         extern int proc_show_fdinfo(struct pctx *c, struct sbuf *s);
         *show = proc_show_fdinfo;
@@ -880,7 +1044,7 @@ static int pf_open(struct inode *ino, struct file *f)
 
     struct pctx c = { .n = n, .ns = n->ns };
     if (!c.ns) return -ESRCH;                   /* its pid namespace is gone */
-    if (n->type != PN_FIXED) {
+    if (n->type != PN_FIXED && n->type != PN_DYN) {
         c.t = pnode_task(n);
         if (!c.t) return -ESRCH;
         if ((flags & PE_PRIVATE) && !proc_may_inspect(c.t)) { put_task(c.t); return -EACCES; }

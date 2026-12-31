@@ -55,4 +55,16 @@ static inline unsigned long zone_end_pfn(const struct zone *z) { return z->zone_
 static inline unsigned long zone_managed_pages(const struct zone *z) { return z->managed_pages; }
 static inline bool managed_zone(const struct zone *z) { return z->managed_pages != 0; }
 static inline bool populated_zone(const struct zone *z) { return z->present_pages != 0; }
+
+/* No movable zone: ZONE_MOVABLE is a number no page has (it indexes
+ * nothing).  Free page counts are the whole node's, read from Ditto. */
+#define ZONE_MOVABLE MAX_NR_ZONES
+enum zone_stat_item { NR_FREE_PAGES, NR_ZONE_LRU_BASE, NR_VM_ZONE_STAT_ITEMS };
+unsigned long lkpi_nr_free_pages(void);
+static inline unsigned long zone_page_state_snapshot(struct zone *z, enum zone_stat_item item)
+{ (void)z; return item == NR_FREE_PAGES ? lkpi_nr_free_pages() : 0; }
+static inline unsigned long zone_page_state(struct zone *z, enum zone_stat_item item)
+{ return zone_page_state_snapshot(z, item); }
+static inline unsigned long global_zone_page_state(enum zone_stat_item item)
+{ return item == NR_FREE_PAGES ? lkpi_nr_free_pages() : 0; }
 #endif

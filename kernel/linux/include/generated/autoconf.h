@@ -16,4 +16,5 @@
 #define CONFIG_MMU 1
 #define CONFIG_PCI 1
 #define CONFIG_PCI_MSI 1
+#define CONFIG_PROC_FS 1
 #endif

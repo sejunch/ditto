@@ -58,7 +58,9 @@
 #define NV_VM_FLAGS_SET_PRESENT    /* vm_flags_set() and the const vm_flags of 6.3 (linux/mm_types.h) */
 
 /* ---- step 5, firmware, procfs, ACPI ---- */
-#undef NV_PDE_DATA_LOWER_CASE_PRESENT
+#define NV_ASSIGN_STR_ARGUMENT_COUNT 1    /* 6.10's __assign_str(dst); tracepoints are empty (linux/tracepoint.h) */
+#define NV_SHRINKER_ALLOC_PRESENT    /* linux/shrinker.h: kept, never called (no reclaim) */
+#undef NV_PDE_DATA_LOWER_CASE_PRESENT    /* PDE_DATA (both spellings exist) */
 #undef NV_SEQ_READ_ITER_PRESENT
 #undef NV_STACK_TRACE_PRESENT
 #undef NV_SYSFS_SLAB_UNLINK_PRESENT
@@ -68,7 +70,7 @@
 #undef NV_ACPI_VIDEO_REGISTER_BACKLIGHT
 #undef NV_APERTURE_REMOVE_CONFLICTING_DEVICES_PRESENT
 #undef NV_APERTURE_REMOVE_CONFLICTING_PCI_DEVICES_PRESENT
-#undef NV_ASSIGN_STR_ARGUMENT_COUNT
+
 #undef NV_DMA_FENCE_CHAIN_ALLOC_PRESENT
 #undef NV_DMA_RESV_ADD_FENCE_PRESENT
 #undef NV_DMA_RESV_RESERVE_FENCES_PRESENT
@@ -108,7 +110,7 @@
 #undef NV_PAGE_PGMAP_PRESENT
 #undef NV_PFN_IS_MAP_MEMORY_PRESENT
 #undef NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT
-#undef NV_SHRINKER_ALLOC_PRESENT
+
 #undef NV_USE_DMA_IOMMU_PRESENT
 #undef NV_VMA_IS_HUGETLB_PRESENT
 

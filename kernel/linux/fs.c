@@ -58,10 +58,20 @@ static bool major_held(unsigned major)
     return false;
 }
 
+/* Ditto's minors are 0-255: a range that runs past 255 is cut there (NVIDIA
+ * asks for 8192 nvidia-caps minors, of which a PC uses a handful).  The
+ * cut is the same wherever the range is named again, so unregistering
+ * with the original count finds it. */
+static unsigned minors_in_range(unsigned base, unsigned count)
+{
+    return base <= 255 && count > 256 - base ? 256 - base : count;
+}
+
 /* Add a region of minors on major (0: a free major); the major, or -errno. */
 static int region_add(unsigned major, unsigned baseminor, unsigned count, const char *name,
                       struct chr_region **out)
 {
+    count = minors_in_range(baseminor, count);
     if (!count || baseminor > 255 || count > 256 - baseminor) return -EINVAL;
     if (major == 0) {
         int m = lkpi_os_chrdev_free_major();
@@ -126,6 +136,7 @@ int lkpi_alloc_chrdev_region(dev_t *dev, unsigned baseminor, unsigned count, con
 
 void lkpi_unregister_chrdev_region(dev_t from, unsigned count)
 {
+    count = minors_in_range(MINOR(from), count);
     mutex_lock(&chr_lock);
     struct chr_region *r = region_find(MAJOR(from), MINOR(from), count);
     if (r) region_remove(r);
@@ -151,6 +162,7 @@ struct cdev *lkpi_cdev_alloc(void)
 
 int lkpi_cdev_add(struct cdev *cdev, dev_t dev, unsigned count)
 {
+    count = minors_in_range(MINOR(dev), count);
     if (!count || MINOR(dev) > 255 || count > 256 - MINOR(dev)) return -EINVAL;
     mutex_lock(&chr_lock);
     struct cdev *c;

@@ -109,4 +109,5 @@ static inline unsigned int lkpi_smp_processor_id(void) { return lkpi_os_cpu_id()
 #define NR_CPUS 64
 
 #include <linux/string.h>
+#include <linux/cred.h>
 #endif

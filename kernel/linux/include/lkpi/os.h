@@ -62,6 +62,7 @@ int lkpi_os_page_count(const struct page *p);
 uint64_t lkpi_os_virt_to_phys(const void *va);
 void *lkpi_os_phys_to_virt(uint64_t pa);
 uint64_t lkpi_os_total_pages(void);
+uint64_t lkpi_os_free_page_count(void);     /* free pages now */
 
 /* ---- tasks and sleeping ---- */
 /* Linux task states, as the Linux world passes them. */
@@ -239,6 +240,32 @@ int lkpi_os_fd_reserve(bool cloexec);
 void lkpi_os_fd_fill(int fd, void *os_file);
 void lkpi_os_fd_unreserve(int fd);
 int lkpi_os_fd_close(int fd);             /* close(2): 0 or -EBADF */
+/* Call fn(p, lfile, fd) for each linuxkpi device file of the table os_files
+ * from descriptor n on, until it returns non-zero (that value), under the
+ * table's lock; 0 when none did. */
+int lkpi_os_iterate_fd(void *os_files, unsigned n, int (*fn)(const void *p, void *lfile, unsigned fd), const void *p);
+
+/* ---- files the kernel opens (filp_open, request_firmware) ---- */
+int lkpi_os_kfile_open(const char *path, int flags, unsigned mode, void **os_file);
+void lkpi_os_kfile_close(void *os_file);
+long lkpi_os_kfile_read(void *os_file, void *buf, size_t len, int64_t pos);
+long lkpi_os_kfile_write(void *os_file, const void *buf, size_t len, int64_t pos);
+int64_t lkpi_os_kfile_size(void *os_file);
+
+/* ---- /proc entries (the kernel's dynamic entries, kernel/fs/proc) ----
+ * parent -1 is /proc itself.  show writes the text with put(out, ...).
+ * Returns the entry's id or -errno; removing one removes its children. */
+typedef int (*lkpi_os_proc_show_fn)(void *ctx, void (*put)(void *out, const void *data, size_t n), void *out);
+int lkpi_os_proc_add(int parent, const char *name, bool dir, unsigned perm, lkpi_os_proc_show_fn show, void *ctx);
+void lkpi_os_proc_remove(int id);
+
+/* ---- firmware tables ---- */
+/* An SMBIOS string (LKPI_DMI_* of linux/dmi.h), or NULL. */
+const char *lkpi_os_dmi_string(int field);
+bool lkpi_os_efi_boot(void);              /* booted through UEFI */
+const char *lkpi_os_cmdline(void);       /* the kernel command line */
+/* Ids of the current task: uid gid suid sgid euid egid fsuid fsgid. */
+void lkpi_os_cred_ids(unsigned ids[8]);
 /* Wake whoever polls the file (the os_pollwq of lkpi_chr_open). */
 void lkpi_os_poll_wake(void *os_pollwq);
 

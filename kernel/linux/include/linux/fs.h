@@ -195,4 +195,32 @@ static inline void unmap_mapping_range(struct address_space *mapping, loff_t con
     unsigned long hlen = ((unsigned long)holelen + PAGE_SIZE - 1) >> PAGE_SHIFT;
     lkpi_unmap_mapping_pages(mapping, hba, hlen, even_cows);
 }
+
+/* ---- files the kernel opens itself (kernel/linux/fs.c) ----
+ * filp_open opens a path through Ditto's VFS; such a file has no f_op
+ * and is read and written with kernel_read/kernel_write only.  A file
+ * whose f_mode has FMODE_LKPI_KERNEL takes kernel buffers in its read
+ * method (the procfs texts, kernel/linux/procfs.c): seq_read honours it. */
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+#define FMODE_LKPI_KERNEL ((fmode_t)0x40000000)
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | O_DIRECTORY)
+#endif
+struct file *lkpi_filp_open(const char *name, int flags, umode_t mode);
+int lkpi_filp_close(struct file *file, void *id);
+ssize_t lkpi_kernel_read(struct file *file, void *buf, size_t count, loff_t *pos);
+ssize_t lkpi_kernel_write(struct file *file, const void *buf, size_t count, loff_t *pos);
+#define filp_open lkpi_filp_open
+#define filp_close lkpi_filp_close
+#define kernel_read lkpi_kernel_read
+#define kernel_write lkpi_kernel_write
+/* No preallocation: the file grows as it is written. */
+static inline int vfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+{ (void)file; (void)mode; (void)offset; (void)len; return -EOPNOTSUPP; }
+#define FALLOC_FL_KEEP_SIZE 0x01
+#include <linux/cdev.h>
 #endif

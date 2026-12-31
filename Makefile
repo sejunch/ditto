@@ -13,7 +13,7 @@ nvidia-glue: kernel
 check-linuxkpi: kernel
 	@bad=$$($(NM) -g --defined-only $(LKPI_OBJ) | awk 'NF == 3 && $$3 !~ /^lkpi_/ { print $$3 }'); \
 	    if [ -n "$$bad" ]; then echo "check-linuxkpi: symbols outside lkpi_*: $$bad"; exit 1; fi
-	@for h in kernel/linux/include/linux/*.h kernel/linux/include/linux/sched/*.h kernel/linux/include/asm/*.h kernel/linux/include/uapi/linux/*.h; do \
+	@for h in kernel/linux/include/linux/*.h kernel/linux/include/linux/*/*.h kernel/linux/include/asm/*.h kernel/linux/include/uapi/linux/*.h kernel/linux/include/sound/*.h kernel/linux/include/soc/*/*.h kernel/linux/include/acpi/*.h kernel/linux/include/trace/*.h; do \
 	    printf '#include <%s>\n' "$${h#kernel/linux/include/}" | \
 	    $(CC) $(LKPI_CFLAGS) -fsyntax-only -x c - || { echo "check-linuxkpi: $$h does not stand alone"; exit 1; }; \
 	done
@@ -1824,3 +1824,56 @@ $(SETTINGS_TEST_CPIO): $(DITTO_CPIO) tools/settings-rc.sh rootfs/etc/rc $(TOOLS_
 	$(Q)$(TOOLS_DIR)/mkcpio $@ +$(DITTO_CPIO) etc/rc=tools/settings-rc.sh lib/ditto/rc.real=rootfs/etc/rc keep/
 check-settings: kernel $(SETTINGS_TEST_CPIO) $(TOOLS_DIR)/settingstest $(TOOLS_DIR)/mkfs.dittofs
 	@timeout 900 $(TOOLS_DIR)/settingstest $(BUILD)/ditto.bin $(SETTINGS_TEST_CPIO) $(FONT_SRC)
+
+# ---- The NVIDIA kernel (docs/nvidia.md step 5) ----
+# `make kernel NVIDIA=1 NVSRC=<open-gpu-kernel-modules checkout>` also
+# builds build/ditto-nvidia.elf and .bin: the kernel with NVIDIA's glue
+# (kernel-open/nvidia, compiled against the linuxkpi by tools/nvglue.sh)
+# and core (nv-kernel.o, tools/nvcore.sh) linked in, and
+# kernel/linux/nvidia/start.c, which runs nvidia_init_module at boot.
+# The default kernel (build/ditto.elf) never contains NVIDIA code.
+NV_START := $(BUILD)/kernel/linux/nvidia/start.o
+ifeq ($(NVIDIA),1)
+kernel: $(BUILD)/ditto-nvidia.bin
+endif
+$(BUILD)/nvidia/nv-kernel.o:
+	@test -n "$(NVSRC)" || { echo "NVIDIA=1 needs NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	sh tools/nvcore.sh $(NVSRC) $(BUILD)/nvidia
+# Every glue file must compile and link: then they go into one object.
+$(BUILD)/nvidia/glue.o: $(BUILD)/ditto.elf $(BUILD)/nvidia/nv-kernel.o $(wildcard kernel/linux/include/*/*.h kernel/linux/include/*/*/*.h kernel/linux/nvidia/*.h kernel/linux/nvidia/conftest/*.h) tools/nvglue.sh
+	@test -n "$(NVSRC)" || { echo "NVIDIA=1 needs NVSRC=<open-gpu-kernel-modules checkout>"; exit 1; }
+	@sh tools/nvglue.sh $(NVSRC) $(BUILD)/nvidia/glue $(CC) $(BUILD)/ditto.elf > $(BUILD)/nvidia/glue.log 2>&1 || { cat $(BUILD)/nvidia/glue.log; exit 1; }
+	@tail -n 1 $(BUILD)/nvidia/glue.log
+	@! grep -q '^FAILED' $(BUILD)/nvidia/glue/summary.txt || { grep '^FAILED' $(BUILD)/nvidia/glue/summary.txt; exit 1; }
+	$(call msg,LD,$@)
+	$(Q)$(LD) -r -o $@ $$(awk '$$1 == "ok" { print "$(BUILD)/nvidia/glue/" $$2 ".o" }' $(BUILD)/nvidia/glue/summary.txt)
+$(NV_START): kernel/linux/nvidia/start.c
+	@mkdir -p $(dir $@)
+	$(call msg,CC,$<)
+	$(Q)$(CC) $(LKPI_CFLAGS) -c $< -o $@
+NV_OBJ := $(NV_START) $(BUILD)/nvidia/glue.o $(BUILD)/nvidia/nv-kernel.o
+$(BUILD)/ditto-nvidia.elf: $(KERNEL_OBJ) $(NV_OBJ) kernel/arch/x86_64/kernel.ld $(TOOLS_DIR)/gen_kallsyms
+	$(call msg,LD,$@)
+	$(Q)$(TOOLS_DIR)/gen_kallsyms > $(BUILD)/nvidia/kallsyms0.S
+	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/nvidia/kallsyms0.S -o $(BUILD)/nvidia/kallsyms0.o
+	$(Q)$(KLD) -o $(BUILD)/nvidia/pass1.elf $(KERNEL_OBJ) $(NV_OBJ) $(BUILD)/nvidia/kallsyms0.o
+	$(Q)$(NM) -n $(BUILD)/nvidia/pass1.elf > $(BUILD)/nvidia/pass1.nm
+	$(Q)$(TOOLS_DIR)/gen_kallsyms $(BUILD)/nvidia/pass1.nm > $(BUILD)/nvidia/kallsyms.S
+	$(Q)$(CC) $(KERNEL_ASFLAGS) -c $(BUILD)/nvidia/kallsyms.S -o $(BUILD)/nvidia/kallsyms.o
+	$(Q)$(KLD) -o $@ $(KERNEL_OBJ) $(NV_OBJ) $(BUILD)/nvidia/kallsyms.o
+$(BUILD)/ditto-nvidia.bin: $(BUILD)/ditto-nvidia.elf
+	$(call msg,OBJCOPY,$@)
+	$(Q)$(OBJCOPY) -O binary $< $@
+
+# Boot the NVIDIA kernel in QEMU, which has no NVIDIA GPU: the module
+# init runs, registers its PCI driver and /dev/nvidiactl, makes
+# /proc/driver/nvidia, finds no device, and the kernel goes on (the
+# lkpi_nvidia ktest checks what it left).  Skips without NVSRC.
+check-nvidia:
+	@if [ -z "$(NVSRC)" ]; then echo "check-nvidia: skipped (no NVSRC=<open-gpu-kernel-modules checkout>)"; exit 0; fi; \
+	$(MAKE) --no-print-directory kernel NVIDIA=1 NVSRC=$(NVSRC) || exit 1; \
+	timeout 180 $(QEMU) $(QEMU_FLAGS) -machine q35 -m 2G -kernel $(BUILD)/ditto-nvidia.bin -append ktest=lkpi_nvidia \
+	    -display none -serial file:$(BUILD)/ktest-nvidia.log; st=$$?; \
+	grep -E 'NVRM|nvidia|^ktest:|FAILED|    ' $(BUILD)/ktest-nvidia.log; \
+	test $$st -eq 1
+.PHONY: check-nvidia

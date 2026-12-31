@@ -43,4 +43,7 @@ struct dev_pm_ops {
     int (*runtime_resume)(struct device *dev);
     int (*runtime_idle)(struct device *dev);
 };
+/* VT switching around suspend: there are no VTs to switch. */
+static inline void pm_vt_switch_required(struct device *dev, bool required) { (void)dev; (void)required; }
+static inline void pm_vt_switch_unregister(struct device *dev) { (void)dev; }
 #endif

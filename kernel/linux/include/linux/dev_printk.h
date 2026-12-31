@@ -26,4 +26,9 @@ __printf(3, 4) void lkpi_dev_printk(const char *level, const struct device *dev,
 #define dev_info_ratelimited(dev, fmt, ...) dev_info(dev, fmt, ##__VA_ARGS__)
 #define dev_dbg_ratelimited(dev, fmt, ...)  dev_dbg(dev, fmt, ##__VA_ARGS__)
 #define dev_err_probe(dev, err, fmt, ...) ({ int __e = (err); dev_err(dev, fmt, ##__VA_ARGS__); __e; })
+/* %pV's argument.  dev_printk_emit takes only %s conversions before a
+ * final %pV (as NVIDIA's os_printf uses it); kernel/linux/lib.c. */
+struct va_format { const char *fmt; va_list *va; };
+__printf(3, 4) int lkpi_dev_printk_emit(int level, const struct device *dev, const char *fmt, ...);
+#define dev_printk_emit lkpi_dev_printk_emit
 #endif
