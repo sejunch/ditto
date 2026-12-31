@@ -10,7 +10,7 @@ nvidia-glue: kernel
 check-linuxkpi: kernel
 	@bad=$$($(NM) -g --defined-only $(LKPI_OBJ) | awk 'NF == 3 && $$3 !~ /^lkpi_/ { print $$3 }'); \
 	    if [ -n "$$bad" ]; then echo "check-linuxkpi: symbols outside lkpi_*: $$bad"; exit 1; fi
-	@for h in kernel/linux/include/linux/*.h kernel/linux/include/linux/sched/*.h kernel/linux/include/asm/*.h; do \
+	@for h in kernel/linux/include/linux/*.h kernel/linux/include/linux/sched/*.h kernel/linux/include/asm/*.h kernel/linux/include/uapi/linux/*.h; do \
 	    printf '#include <%s>\n' "$${h#kernel/linux/include/}" | \
 	    $(CC) $(LKPI_CFLAGS) -fsyntax-only -x c - || { echo "check-linuxkpi: $$h does not stand alone"; exit 1; }; \
 	done

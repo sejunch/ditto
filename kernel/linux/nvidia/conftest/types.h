@@ -7,7 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md step 1 (the linuxkpi base) provides.
+ * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
+ * PCI and interrupts) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -18,9 +19,9 @@
 #define _LKPI_NV_CONFTEST_TYPES_H
 
 /* ---- step 2, PCI and interrupts ---- */
-#undef NV_PCI_CHANNEL_STATE_PRESENT
-#undef NV_PCI_DRIVER_HAS_DRIVER_MANAGED_DMA
-#undef NV_PCI_RESIZE_RESOURCE_HAS_EXCLUDE_BARS_ARG
+#define NV_PCI_CHANNEL_STATE_PRESENT    /* pci_channel_state_t (linux/pci.h) */
+#define NV_PCI_DRIVER_HAS_DRIVER_MANAGED_DMA    /* struct pci_driver.driver_managed_dma */
+#undef NV_PCI_RESIZE_RESOURCE_HAS_EXCLUDE_BARS_ARG    /* not in 6.12 */
 
 /* ---- step 3, DMA and memory ---- */
 #undef NV_DMA_MAP_OPS_HAS_MAP_PHYS

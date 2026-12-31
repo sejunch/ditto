@@ -7,7 +7,8 @@
 설치합니다.
 
 이 문서는 첫 조사의 결과와 그다음 진행입니다. 아직 Ditto 커널에 NVIDIA 코드는
-없고, 1단계(리눅스 커널 API 층, linuxkpi)가 됐습니다([아래](#1단계-linuxkpi-바탕-됨)).
+없고, 1단계(리눅스 커널 API 층, linuxkpi)와 2단계(PCI와 인터럽트)가 됐습니다
+([1단계](#1단계-linuxkpi-바탕-됨), [2단계](#2단계-pci와-인터럽트-됨)).
 조사한 판은 **621.73.07**(2026년 12월의 최신 태그)입니다.
 
 ## 소스는 두 부분
@@ -113,9 +114,9 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
 
 | 묶음 | Ditto에 있는 것 | 없는 것 (해야 할 것) |
 |---|---|---|
-| PCI | 설정 공간 읽기·쓰기(포트 0xCF8/0xCFC, 256바이트), 장치·드라이버 짝짓기와 probe, `pci_enable`(버스 마스터) | PCIe 확장 설정 공간(ACPI MCFG의 ECAM, 0x100 이상: Resizable BAR, AER), 능력 목록 찾기, 64비트 BAR와 크기 재기(`pci_dev.bar`가 32비트 원값뿐), `pci_resource_*`, `pci_save/restore_state`, FLR, 브리지 찾기 |
-| MMIO | `ioremap(pa, size, cache)`, PAT 항목 1이 쓰기 결합(WC) | `iounmap`(지금은 영원히 매핑), `readl`/`writel`류 이름 |
-| 인터럽트 | INTx 공유(`pci_request_irq`), MSI용 벡터 받기(`irq_request_msi`) | PCI MSI·MSI-X 능력 프로그래밍(nvme·xhci도 아직 INTx), 스레드 인터럽트, `disable_irq` |
+| PCI | 설정 공간: 256바이트는 포트 0xCF8/0xCFC, PCIe 4 KB는 MCFG의 ECAM; 능력·확장 능력 목록, 64비트 BAR와 ROM 크기, D0~D3hot, FLR, 저장·복원, 장치·드라이버 짝짓기와 probe(2단계); linuxkpi `pci.h` | Resizable BAR, SR-IOV, ATS, AER 처리 |
+| MMIO | `ioremap(pa, size, cache)`, PAT 항목 1이 쓰기 결합(WC); linuxkpi `readl`/`writel`류, `ioremap_wc`, `pci_iomap` | `iounmap`은 아무것도 안 함(매핑이 영원함), 이미 매핑한 쪽의 캐시 방식 바꾸기 |
+| 인터럽트 | INTx 공유와 돌려주기, MSI·MSI-X 프로그래밍(nvme가 MSI-X), linuxkpi `request_threaded_irq`·`disable_irq`(2단계) | CPU 0 말고 다른 CPU로, 인터럽트 재매핑, xhci·virtio의 MSI-X |
 | DMA | 직접 매핑(`phys_to_virt`/`virt_to_phys`), IOMMU를 켜지 않으니 DMA 주소 = 물리 주소 | `dma_map_*`·`dma_alloc_coherent`·scatterlist(같은 주소를 돌려주면 됨), dma-buf |
 | 메모리 | 버디 할당(`alloc_pages(order)`, `struct page`, 참조 수), `kmalloc`, `vmalloc`; linuxkpi: gfp 플래그, `kmem_cache`, `kvmalloc`, 리눅스 순서의 `alloc_pages` | 임의 페이지의 `vmap`, 직접 매핑의 캐시 속성 바꾸기(`set_memory_uc`/`wc`), 사용자 페이지 고정(`pin_user_pages`), NUMA 함수(노드 하나로 답) |
 | mmap | `file_ops.map_page`(폴트마다 한 쪽: 페이지 또는 장치 메모리와 캐시 비트) | `vm_area_struct`와 `vm_operations`(open/close/fault), `remap_pfn_range`·`vmf_insert_pfn`을 map_page에, `unmap_mapping_range`(매핑 거두기: 역매핑이 없음) |
@@ -138,7 +139,7 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
    completion, kthread, 워크큐, 타이머·hrtimer·ktime·jiffies, `kmalloc`/`kmem_cache`/
    `vmalloc`, `module_param`(커널 명령줄 `nvidia.NVreg_...`), `EXPORT_SYMBOL`(빈
    매크로). 고정 `conftest.h`.
-2. **PCI와 인터럽트** (약 900줄): MCFG를 읽어 ECAM으로 4 KB 설정 공간, 능력 목록,
+2. **PCI와 인터럽트** (됨: 아래 "2단계"): MCFG를 읽어 ECAM으로 4 KB 설정 공간, 능력 목록,
    64비트 BAR와 크기, `struct pci_dev`/`pci_driver` 래퍼(장치 표 짝짓기), MSI와 MSI-X
    프로그래밍(nvme·xhci도 덕을 봄), `request_threaded_irq`. NVIDIA는
    `NVreg_EnableMSI=0`이면 INTx로도 돌아서 처음 시험은 INTx로 해도 됩니다.
@@ -288,6 +289,115 @@ NVIDIA의 Kbuild 플래그와 linuxkpi 헤더로 컴파일하고, 필요한 기�
   `get_task_struct`를 쥐고 있으면 허용). NVIDIA는 그렇게 하지 않음.
 - 실제 실행 시험: `nv-kthread-q.c`를 링크해 돌려 보는 것은 NVIDIA 소스를 빌드에
   넣는 5단계와 함께.
+
+## 2단계: PCI와 인터럽트 (됨)
+
+Ditto 커널의 PCI 층(`kernel/drivers/pci.c`, `kernel/include/kernel/pci.h`)을 넓히고,
+그 위에 리눅스의 PCI 드라이버 인터페이스를 linuxkpi로 얹었습니다.
+
+### Ditto 커널 쪽
+
+- **ECAM**: ACPI MCFG가 있으면(q35, PCIe가 있는 모든 PC) 함수마다 4 KB 쪽 하나를
+  매핑해 0x100 이상을 읽고 씁니다. 첫 256바이트는 예전처럼 포트 0xCF8/0xCFC라서
+  이미 있던 드라이버가 보는 것은 그대로입니다. 함수마다 ECAM과 포트로 읽은 ID를
+  비교해 다르면 ECAM을 버립니다(거짓말하는 표). 4 KB는 PCI Express 능력이 있는
+  함수에만(`cfg_size`, 리눅스와 같은 판단).
+- 능력 목록과 확장 능력 목록 찾기(고리가 있어도 끝남), 8비트 쓰기.
+- **BAR 크기 재기**: 열거할 때 모든 BAR와 확장 ROM을 잽니다(그동안 디코딩을 끔,
+  호스트 브리지는 빼고). `pci_dev.res[]`에 시작·길이·종류(I/O, 메모리, 64비트,
+  prefetch, ROM). 원래의 `bar[]` 값은 그대로 둡니다.
+- 명령 레지스터 도우미(디코딩, 버스 마스터, INTx 끄기), PM 능력으로 D0~D3hot,
+  PCIe FLR(설정을 저장하고 리셋 뒤 되돌림), `pci_save_state`/`pci_restore_state`
+  (헤더 64바이트, PCIe 제어 레지스터, MSI/MSI-X 프로그래밍).
+- **MSI·MSI-X**: `pci_intr_alloc(dev, min, max, 종류)`가 MSI-X, MSI, INTx 순으로
+  되는 것을 고릅니다. MSI는 32개까지(정렬된 벡터 묶음, 장치가 되면 벡터마다 가림),
+  MSI-X는 표와 PBA를 BAR에서 매핑하고 처리기가 붙을 때까지 항목을 가려 둡니다.
+  메시지는 CPU 0의 APIC로 갑니다(APIC ID가 255를 넘으면 x2APIC 재매핑이 필요해서
+  MSI를 쓰지 않음). 쓰는 동안 INTx를 끄고, `pci_intr_free`가 다시 켭니다.
+  `irq.c`는 정렬된 벡터 묶음을 주고, 벡터의 처리기를 바꾸고 돌려받습니다.
+- INTx 줄을 돌려받을 수 있게 됨(`pci_line_free`: 아무도 안 쓰는 줄은 가림), 줄의
+  처리기 목록은 잠금 아래에서 돕니다. 드라이버가 함수로 짝을 고르고(`match`)
+  등록을 풀 수 있음(`pci_unregister_driver`, `remove`).
+- **nvme**가 MSI-X를 씁니다(컨트롤러에 있으면; 없으면 예전처럼 INTx). MSI-X에서는
+  INTMS/INTMC를 건드리지 않습니다(규격). xhci는 그대로 INTx.
+
+### linuxkpi 쪽
+
+`include/linux/pci.h`, `pci_regs.h`(`uapi/linux/pci_regs.h`도), `pci_ids.h`,
+`mod_devicetable.h`, `ioport.h`, `io.h`·`asm/io.h`, `interrupt.h`·`irqreturn.h`,
+`pm.h`, `device.h`(드라이버, DMA 마스크 칸), 구현은 `pci.c`와 `irq.c`(리눅스 쪽),
+`bridge.c`의 `lkpi_os_pci_*`·`lkpi_os_irq_*`·`lkpi_os_ioremap`.
+
+- `struct pci_dev`는 Ditto 함수마다 처음 물을 때 만들고 영원히 둡니다(핫플러그가
+  없으니 `pci_dev_put`은 풀지 않음). `struct pci_bus`는 버스 번호마다 하나, 그 버스로
+  가는 브리지(`self`)는 2차 버스 번호로 찾습니다(`pci_upstream_bridge`).
+- `pci_register_driver`는 Ditto의 짝짓기를 거칩니다: Ditto 드라이버가 가진 장치는
+  리눅스 드라이버에 가지 않고, 그 반대도 같습니다. probe는 등록하는 쪽에서 돕니다.
+- 설정 공간(`pci_read/write_config_*`, `pci_bus_*`, `pcie_capability_*`),
+  `pci_find_(next_)(ext_)capability`, `pci_enable_device(_mem)`, `pci_set_master`,
+  `pci_intx`, `pci_resource_*`, `pci_request/release_region(s)`와
+  `request_mem_region`(겹침을 막는 짧은 목록), `pci_iomap`(I/O BAR는 포트 주소;
+  `ioread32`류가 둘을 가름)·`pci_iomap_wc`·`pci_ioremap_bar`, `ioremap`·
+  `ioremap_wc`·`ioremap_cache`·`ioremap_nocache`, `iounmap`(아무것도 안 함: Ditto의
+  매핑은 영원함, 처음 매핑한 캐시 방식이 남음), `readl`/`writel`류와 `_relaxed`,
+  `memcpy_fromio`, `pci_set_power_state`(D3cold는 D3hot으로), `pci_save/restore_state`,
+  `pcie_flr`·`pcie_reset_flr`·`pci_reset_function`, `pci_get_device`·`pci_get_class`·
+  `pci_get_domain_bus_and_slot`·`for_each_pci_dev`, `pci_set/get_drvdata`, `pci_name`.
+- 인터럽트 번호: INTx는 펌웨어가 정한 줄(1~15, Ditto 드라이버와도 나눔), MSI·MSI-X는
+  메시지마다 CPU 벡터(0x30~0xEF). `pci_alloc_irq_vectors`/`pci_irq_vector`/
+  `pci_free_irq_vectors`, `pci_enable_msi`, `pci_enable_msix_range`(항목 번호는
+  0, 1, 2… 차례여야 함), `request_irq`, `request_threaded_irq`(요청마다 커널 스레드,
+  `IRQF_ONESHOT`이면 스레드가 끝날 때까지 가림), `free_irq`, `disable_irq`(겹쳐 쓸 수
+  있고, 도는 처리기를 기다림)·`disable_irq_nosync`·`enable_irq`, `synchronize_irq`.
+  가릴 수 없는 MSI가 꺼진 동안 오면 `enable_irq`에서 처리기를 부릅니다(리눅스처럼
+  가장자리 인터럽트를 잃지 않음). 처리기는 잠금을 풀고 부르므로 제 인터럽트에
+  `disable_irq_nosync`를 불러도 됩니다.
+- conftest 답(2단계 11개): 있음으로 `pcie_reset_flr`, `pci_enable_atomic_ops_to_root`
+  (언제나 -EINVAL: AtomicOps 길을 열지 않음), `pci_channel_state_t`,
+  `pci_driver.driver_managed_dma`, `PCI_CLASS_MULTIMEDIA_HD_AUDIO`. 없음으로 Resizable
+  BAR(`pci_rebar_get_possible_sizes`: 브리지 창을 다시 나누지 못함), `vga_tryget`
+  (VGA 중재자 없음), `pci_resize_resource`의 6.17 인자, 내보낸 기호 시험 셋.
+
+### 시험
+
+- `make check-pci`: 모든 ktest를 q35(ECAM, PCIe 루트 포트 둘 뒤에 NVMe와 virtio-rng)와
+  pc(포트 I/O만)에서, 둘 다 QEMU의 `edu` 장치와 함께 돌립니다. 장치가 없는
+  `make check`에서는 이 시험들이 건너뛴다고 말하고 통과합니다.
+- `kernel/test/test_pci.c`: 모든 함수의 설정 공간(포트와 ECAM이 같음, 끝 너머는
+  모두 1), 능력 목록, 루트 포트의 확장 능력(AER, ACS, ECAM으로 쓰기), BAR 크기
+  (2의 거듭제곱, 정렬, 재고 나서 BAR가 그대로, 64비트 NVMe BAR 0, VGA의 16 MB
+  prefetch 프레임 버퍼와 ROM), NVMe가 MSI-X로 받는지(벡터에 인터럽트가 왔고 INTx는
+  꺼짐), virtio-rng에서 MSI-X 받기·가리기·돌려주기와 INTx로 돌아가기, D3hot과
+  D0, MSI-X를 켠 채로 FLR(BAR와 MSI-X가 남음).
+- `kernel/linux/test/test_lkpi_pci.c`: `for_each_pci_dev`와 설정 공간, PCIe 능력,
+  루트 포트 뒤 NVMe의 `pci_upstream_bridge`와 AER; 리눅스식 `edu` 드라이버를
+  `pci_register_driver`로 probe(`pci_enable_device`, `pci_request_regions`,
+  `pci_iomap`), BAR 0의 ID와 생존 레지스터, 계승 계산(폴링과 인터럽트), INTx 공유
+  인터럽트, MSI 하나에 스레드 처리기, `disable_irq` 동안 온 MSI를 `enable_irq`에서
+  받기, `pci_free_irq_vectors` 뒤 INTx로, `pci_unregister_driver`가 remove를 부르고
+  영역을 돌려줌. 결맞는 DMA는 3단계에서.
+- `make check-nvme`가 NVMe를 MSI-X로 pc·q35·CPU 넷에서 돌립니다.
+
+### NVIDIA 글루
+
+`make nvidia-glue`: 62개 가운데 15개가 컴파일되고 링크됩니다(1단계의 14개와
+`nv-pci-table.c`). `linux/pci.h`에서 막히던 `nv-pci.c`, `os-pci.c`, `nv-msi.c`는 이제
+다른 파일처럼 4단계의 `linux/pagemap.h`에서 막힙니다. 다음 단계의 헤더를 빈 파일로
+두고 이 셋과 `nv.c`를 끝까지 컴파일해 보면, 남은 오류에 PCI·인터럽트 것은 없고
+(이 시험으로 `uapi/linux/pci_regs.h`, `iomem_resource`, `pci_dev.ats_enabled`,
+`pci_stop_and_remove_bus_device`를 더함) 3~7단계(페이지 테이블 속성, `mm_struct`,
+`vm_area_struct`, DMA, `remap_pfn_range`)와 SoC 쪽(GPIO, OF)뿐입니다.
+
+### 2단계에 남은 것
+
+- `pm_runtime.h`(5단계에서 `NV_PM_RUNTIME_AVAILABLE`과 함께), `cpu.h`.
+- Resizable BAR(브리지 창을 다시 나누어야 함), SR-IOV, ATS, AER 처리기 부르기
+  (`err_handler`는 기록만), VPD, `pci_map_rom`(ROM BAR 켜고 읽기: VBIOS는 노트북에서
+  ACPI `_ROM`으로 오는 일이 많음).
+- MSI를 CPU 0 말고 다른 CPU로 보내기(친화도), 인터럽트 재매핑(x2APIC ID > 255).
+- `pci_enable_msix_range`에서 표의 아무 항목이나 고르기(지금은 0번부터 차례로).
+- 다른 드라이버의 MSI 전환: xhci(QEMU의 qemu-xhci·NEC 둘 다 MSI-X가 있음),
+  virtio(레거시 인터페이스는 MSI-X를 켜면 레지스터 자리가 바뀜), ahci, e1000.
 
 ## QEMU에서 시험할 수 있는 것과 노트북이 필요한 것
 

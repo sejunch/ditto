@@ -7,7 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md step 1 (the linuxkpi base) provides.
+ * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
+ * PCI and interrupts) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -21,7 +22,7 @@
 #undef NV_MODULE_IMPORT_NS_TAKES_CONSTANT    /* Linux 6.13's form; MODULE_IMPORT_NS() is empty anyway */
 
 /* ---- step 2, PCI and interrupts ---- */
-#undef NV_PCI_CLASS_MULTIMEDIA_HD_AUDIO_PRESENT
+#define NV_PCI_CLASS_MULTIMEDIA_HD_AUDIO_PRESENT    /* PCI_CLASS_MULTIMEDIA_HD_AUDIO (linux/pci_ids.h) */
 
 /* ---- step 5, firmware, procfs, ACPI ---- */
 #undef NV_PM_RUNTIME_AVAILABLE

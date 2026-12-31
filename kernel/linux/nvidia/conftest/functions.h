@@ -7,7 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md step 1 (the linuxkpi base) provides.
+ * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
+ * PCI and interrupts) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -23,10 +24,10 @@
 #define NV_LIST_IS_FIRST_PRESENT    /* list_is_first() (linux/list.h) */
 
 /* ---- step 2, PCI and interrupts ---- */
-#undef NV_PCIE_RESET_FLR_PRESENT
-#undef NV_PCI_ENABLE_ATOMIC_OPS_TO_ROOT_PRESENT
-#undef NV_PCI_REBAR_GET_POSSIBLE_SIZES_PRESENT
-#undef NV_VGA_TRYGET_PRESENT
+#define NV_PCIE_RESET_FLR_PRESENT    /* pcie_reset_flr() (linux/pci.h) */
+#define NV_PCI_ENABLE_ATOMIC_OPS_TO_ROOT_PRESENT    /* pci_enable_atomic_ops_to_root(): answers -EINVAL */
+#undef NV_PCI_REBAR_GET_POSSIBLE_SIZES_PRESENT    /* BARs cannot be resized (no bridge window reassignment) */
+#undef NV_VGA_TRYGET_PRESENT    /* no VGA arbiter (linux/vgaarb.h) */
 
 /* ---- step 3, DMA and memory ---- */
 #undef NV_FLUSH_CACHE_ALL_PRESENT

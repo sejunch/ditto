@@ -116,6 +116,67 @@ bool lkpi_os_hrtimer_cancel(struct lkpi_os_hrtimer *t);
 /* ---- randomness (Ditto's ChaCha20 generator) ---- */
 void lkpi_os_get_random_bytes(void *buf, size_t len);
 
+/* ---- device memory ---- */
+#define LKPI_OS_UC 0            /* uncached */
+#define LKPI_OS_WC 1            /* write-combining */
+#define LKPI_OS_WB 2            /* write-back */
+void *lkpi_os_ioremap(uint64_t pa, size_t size, int cache);
+
+/* ---- PCI (Ditto's struct pci_dev, opaque here: a "handle") ---- */
+struct lkpi_os_pci_info {
+    uint16_t vendor, device, subvendor, subdevice;
+    uint32_t class_code;                /* base << 16 | sub << 8 | prog-if */
+    uint8_t revision, bus, slot, func, hdr_type, irq_pin, irq_line;
+    uint16_t cfg_size;
+    struct { uint64_t start, len; uint32_t flags; } res[7];  /* LKPI_OS_RES_* */
+};
+#define LKPI_OS_RES_IO       0x01
+#define LKPI_OS_RES_MEM      0x02
+#define LKPI_OS_RES_MEM64    0x04
+#define LKPI_OS_RES_PREFETCH 0x08
+#define LKPI_OS_RES_ROM      0x10
+void *lkpi_os_pci_next(void *prev);     /* every function, from NULL */
+void lkpi_os_pci_info(void *h, struct lkpi_os_pci_info *info);
+uint32_t lkpi_os_pci_read(void *h, unsigned off, int size);
+void lkpi_os_pci_write(void *h, unsigned off, int size, uint32_t v);
+unsigned lkpi_os_pci_find_cap(void *h, unsigned pos, unsigned id);
+unsigned lkpi_os_pci_find_ext_cap(void *h, unsigned pos, unsigned id);
+void lkpi_os_pci_set_decode(void *h, bool io, bool mem);
+void lkpi_os_pci_set_master(void *h, bool on);
+void lkpi_os_pci_set_intx(void *h, bool on);
+int lkpi_os_pci_power_state(void *h);
+int lkpi_os_pci_set_power_state(void *h, int state);
+int lkpi_os_pci_reset(void *h);         /* FLR; -ENOTTY without it */
+void lkpi_os_pci_save(void *h);
+void lkpi_os_pci_restore(void *h);
+/* A driver: match and probe run in pci_register_driver's caller. */
+struct lkpi_os_pci_driver {
+    const char *name;
+    bool (*match)(void *ctx, void *h);
+    int (*probe)(void *ctx, void *h);
+    void (*remove)(void *ctx, void *h);
+    void *ctx;
+    void *os;                           /* Ditto's struct pci_driver */
+};
+int lkpi_os_pci_register(struct lkpi_os_pci_driver *drv);
+void lkpi_os_pci_unregister(struct lkpi_os_pci_driver *drv);
+/* MSI and MSI-X: kinds as LKPI_OS_INTR_*; returns messages or -errno. */
+#define LKPI_OS_INTR_INTX 1
+#define LKPI_OS_INTR_MSI  2
+#define LKPI_OS_INTR_MSIX 4
+int lkpi_os_pci_intr_alloc(void *h, int min, int max, unsigned kinds);
+int lkpi_os_pci_intr_kind(void *h);
+int lkpi_os_pci_intr_vector(void *h, int n);
+void lkpi_os_pci_intr_free(void *h);
+int lkpi_os_pci_msi_count(void *h, bool msix);
+
+/* ---- interrupts: numbers 1-15 are INTx lines, 0x30-0xEF MSI vectors ---- */
+#define LKPI_OS_IRQ_LINES 16
+typedef bool (*lkpi_os_irq_fn)(void *ctx);  /* true: it was ours */
+int lkpi_os_irq_attach(unsigned irq, lkpi_os_irq_fn fn, void *ctx, const char *name);
+void lkpi_os_irq_detach(unsigned irq, lkpi_os_irq_fn fn, void *ctx);
+void lkpi_os_irq_mask(unsigned irq, bool masked);
+
 /* ---- strings (Ditto's formatter) ---- */
 int lkpi_os_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
 

@@ -9,7 +9,9 @@
 #include <arch/layout.h>
 #include <arch/paging.h>
 #include <arch/percpu.h>
+#include <kernel/errno.h>
 #include <kernel/mm.h>
+#include <kernel/pci.h>
 #include <kernel/pmm.h>
 #include <kernel/printk.h>
 #include <kernel/random.h>
@@ -256,3 +258,162 @@ int lkpi_os_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap)
 /* ---- randomness ---- */
 
 void lkpi_os_get_random_bytes(void *buf, size_t len) { get_random_bytes(buf, len); }
+
+/* ---- device memory ---- */
+
+void *lkpi_os_ioremap(uint64_t pa, size_t size, int cache)
+{
+    if (!size) return NULL;
+    pte_t mode = cache == LKPI_OS_WC ? PTE_CACHE_WC : cache == LKPI_OS_WB ? PTE_CACHE_WB : PTE_CACHE_UC;
+    return ioremap(pa, size, mode);
+}
+
+/* ---- PCI ---- */
+
+STATIC_ASSERT(LKPI_OS_RES_IO == PCI_RES_IO && LKPI_OS_RES_MEM == PCI_RES_MEM &&
+              LKPI_OS_RES_MEM64 == PCI_RES_MEM64 && LKPI_OS_RES_PREFETCH == PCI_RES_PREFETCH &&
+              LKPI_OS_RES_ROM == PCI_RES_ROM, "resource flags as kernel/pci.h");
+STATIC_ASSERT(LKPI_OS_INTR_INTX == PCI_INTR_INTX && LKPI_OS_INTR_MSI == PCI_INTR_MSI &&
+              LKPI_OS_INTR_MSIX == PCI_INTR_MSIX, "interrupt kinds as kernel/pci.h");
+
+void *lkpi_os_pci_next(void *prev) { return pci_next(prev); }
+
+void lkpi_os_pci_info(void *h, struct lkpi_os_pci_info *i)
+{
+    struct pci_dev *d = h;
+    memset(i, 0, sizeof *i);
+    i->vendor = d->vendor;
+    i->device = d->device;
+    i->subvendor = d->subvendor;
+    i->subdevice = d->subdevice;
+    i->class_code = (uint32_t)d->class_code << 16 | (uint32_t)d->subclass << 8 | d->prog_if;
+    i->revision = d->revision;
+    i->bus = d->bus;
+    i->slot = d->slot;
+    i->func = d->func;
+    i->hdr_type = d->hdr_type;
+    i->irq_pin = d->irq_pin;
+    i->irq_line = d->irq_line;
+    i->cfg_size = d->cfg_size;
+    for (int r = 0; r < 7; r++) {
+        i->res[r].start = d->res[r].start;
+        i->res[r].len = d->res[r].len;
+        i->res[r].flags = d->res[r].flags;
+    }
+}
+
+uint32_t lkpi_os_pci_read(void *h, unsigned off, int size)
+{
+    if (size == 1) return pci_read8(h, (uint16_t)off);
+    if (size == 2) return pci_read16(h, (uint16_t)off);
+    return pci_read32(h, (uint16_t)off);
+}
+
+void lkpi_os_pci_write(void *h, unsigned off, int size, uint32_t v)
+{
+    if (size == 1) pci_write8(h, (uint16_t)off, (uint8_t)v);
+    else if (size == 2) pci_write16(h, (uint16_t)off, (uint16_t)v);
+    else pci_write32(h, (uint16_t)off, v);
+}
+
+unsigned lkpi_os_pci_find_cap(void *h, unsigned pos, unsigned id) { return pci_find_next_cap(h, (uint8_t)pos, (uint8_t)id); }
+unsigned lkpi_os_pci_find_ext_cap(void *h, unsigned pos, unsigned id) { return pci_find_next_ext_cap(h, (uint16_t)pos, (uint16_t)id); }
+void lkpi_os_pci_set_decode(void *h, bool io, bool mem) { pci_set_decode(h, io, mem); }
+void lkpi_os_pci_set_master(void *h, bool on) { pci_set_master(h, on); }
+void lkpi_os_pci_set_intx(void *h, bool on) { pci_set_intx(h, on); }
+int lkpi_os_pci_power_state(void *h) { return pci_power_state(h); }
+int lkpi_os_pci_set_power_state(void *h, int state) { return pci_set_power_state(h, state); }
+int lkpi_os_pci_reset(void *h) { return pci_reset_function(h); }
+void lkpi_os_pci_save(void *h) { pci_save_state(h); }
+void lkpi_os_pci_restore(void *h) { pci_restore_state(h); }
+
+static bool br_match(const struct pci_driver *drv, struct pci_dev *dev)
+{
+    const struct lkpi_os_pci_driver *ld = drv->ctx;
+    return ld->match(ld->ctx, dev);
+}
+
+static int br_probe(struct pci_dev *dev)
+{
+    const struct lkpi_os_pci_driver *ld = dev->driver->ctx;
+    return ld->probe(ld->ctx, dev);
+}
+
+static void br_remove(struct pci_dev *dev)
+{
+    const struct lkpi_os_pci_driver *ld = dev->driver->ctx;
+    if (ld->remove) ld->remove(ld->ctx, dev);
+}
+
+int lkpi_os_pci_register(struct lkpi_os_pci_driver *ld)
+{
+    struct pci_driver *drv = kzalloc(sizeof *drv);
+    if (!drv) return -ENOMEM;
+    drv->name = ld->name;
+    drv->match = br_match;
+    drv->probe = br_probe;
+    drv->remove = br_remove;
+    drv->ctx = ld;
+    ld->os = drv;
+    pci_register_driver(drv);
+    return 0;
+}
+
+void lkpi_os_pci_unregister(struct lkpi_os_pci_driver *ld)
+{
+    if (!ld->os) return;
+    pci_unregister_driver(ld->os);
+    kfree(ld->os);
+    ld->os = NULL;
+}
+
+int lkpi_os_pci_intr_alloc(void *h, int min, int max, unsigned kinds) { return pci_intr_alloc(h, min, max, kinds); }
+int lkpi_os_pci_intr_kind(void *h) { return pci_intr_kind(h); }
+int lkpi_os_pci_intr_vector(void *h, int n) { return pci_intr_vector(h, n); }
+void lkpi_os_pci_intr_free(void *h) { pci_intr_free(h); }
+int lkpi_os_pci_msi_count(void *h, bool msix) { return msix ? pci_msix_count(h) : pci_msi_count(h); }
+
+/* ---- interrupts ---- */
+
+/* An MSI vector's handler takes no answer; the Linux side's does. */
+struct vec_hook { lkpi_os_irq_fn fn; void *ctx; };
+static struct vec_hook vec_hook[256];
+
+static void vec_dispatch(void *arg)
+{
+    struct vec_hook *h = arg;
+    h->fn(h->ctx);
+}
+
+int lkpi_os_irq_attach(unsigned irq, lkpi_os_irq_fn fn, void *ctx, const char *name)
+{
+    if (irq > 0 && irq < LKPI_OS_IRQ_LINES) return pci_line_request((uint8_t)irq, fn, ctx, name);
+    int n;
+    struct pci_dev *d = irq < 256 ? pci_intr_owner((int)irq, &n) : NULL;
+    if (!d) return -EINVAL;
+    vec_hook[irq].fn = fn;
+    vec_hook[irq].ctx = ctx;
+    return pci_intr_set_handler(d, n, vec_dispatch, &vec_hook[irq], name);
+}
+
+void lkpi_os_irq_detach(unsigned irq, lkpi_os_irq_fn fn, void *ctx)
+{
+    if (irq > 0 && irq < LKPI_OS_IRQ_LINES) {
+        pci_line_free((uint8_t)irq, fn, ctx);
+        return;
+    }
+    int n;
+    struct pci_dev *d = irq < 256 ? pci_intr_owner((int)irq, &n) : NULL;
+    if (d) pci_intr_set_handler(d, n, NULL, NULL, NULL);
+}
+
+void lkpi_os_irq_mask(unsigned irq, bool masked)
+{
+    if (irq > 0 && irq < LKPI_OS_IRQ_LINES) {
+        pci_line_mask((uint8_t)irq, masked);
+        return;
+    }
+    int n;
+    struct pci_dev *d = irq < 256 ? pci_intr_owner((int)irq, &n) : NULL;
+    if (d) pci_intr_mask(d, n, masked);
+}
