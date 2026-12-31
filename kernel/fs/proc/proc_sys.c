@@ -506,10 +506,10 @@ static int64_t write_rt_time(bool runtime, const char *buf, size_t len)
     if (*end) return -EINVAL;
     if (runtime) {
         if (v < -1 || v > sched_rt_period_us) return -EINVAL;
-        sched_rt_runtime_us = v;
+        sched_set_rt_bandwidth(v, sched_rt_period_us);
     } else {
         if (v < 1000 || v > 1000000000L || (sched_rt_runtime_us >= 0 && v < sched_rt_runtime_us)) return -EINVAL;
-        sched_rt_period_us = v;
+        sched_set_rt_bandwidth(sched_rt_runtime_us, v);
     }
     return (int64_t)len;
 }

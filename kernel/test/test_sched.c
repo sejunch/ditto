@@ -164,7 +164,7 @@ static void pr_race(int p0, int r0, int n0, int p1, int r1, int n1, uint64_t ms,
     /* real-time spinners would keep this thread from stopping them */
     pr_until_ns = rt ? clock_monotonic_ns() + ms * NSEC_PER_MSEC : 0;
     int64_t runtime = sched_rt_runtime_us;
-    if (!pr_keep_throttle) sched_rt_runtime_us = -1;
+    if (!pr_keep_throttle) sched_set_rt_bandwidth(-1, sched_rt_period_us);
     struct task *a = kthread_create(pr_spin, (void *)0, "prio0");
     struct task *b = kthread_create(pr_spin, (void *)1, "prio1");
     sched_set_policy(a, p0, r0, n0, false);
@@ -185,7 +185,7 @@ static void pr_race(int p0, int r0, int n0, int p1, int r1, int n1, uint64_t ms,
     out[0] = pr_count[0];
     out[1] = pr_count[1];
     pr_until_ns = 0;
-    sched_rt_runtime_us = runtime;
+    sched_set_rt_bandwidth(runtime, sched_rt_period_us);
 }
 
 KTEST(nice_weights_give_cpu_shares)
@@ -247,11 +247,11 @@ KTEST(rt_throttle_leaves_time_for_normal_tasks)
     /* a runaway FIFO loop with 80 ms of every 100: the normal spinner
      * gets the other 20 */
     int64_t runtime = sched_rt_runtime_us, period = sched_rt_period_us;
-    sched_rt_period_us = 100000;
-    sched_rt_runtime_us = 80000;
+    sched_set_rt_bandwidth(80000, 100000);
     pr_race(SCHED_FIFO, 50, 0, SCHED_NORMAL, 0, 0, 1000, c);
-    sched_rt_runtime_us = runtime;
-    sched_rt_period_us = period;
+    sched_set_rt_bandwidth(runtime, period);
+    printk("ktest: rt throttle 80/100: fifo %lu normal %lu (%lu%%, 25 expected), throttled %lu times\n", c[0], c[1],
+           c[1] * 100 / (c[0] ? c[0] : 1), rt_throttle_count - before);
     KEXPECT(rt_throttle_count > before);
     KEXPECT(c[1] > 0);
     KEXPECT(c[1] * 100 > c[0] * 8);         /* 25% expected */
@@ -260,6 +260,8 @@ KTEST(rt_throttle_leaves_time_for_normal_tasks)
     before = rt_throttle_count;
     pr_race(SCHED_FIFO, 50, 0, SCHED_NORMAL, 0, 0, 2100, c);
     pr_keep_throttle = false;
+    printk("ktest: rt throttle 950/1000: fifo %lu normal %lu (%lu.%lu%%, 5.3 expected)\n", c[0], c[1],
+           c[1] * 100 / (c[0] ? c[0] : 1), c[1] * 1000 / (c[0] ? c[0] : 1) % 10);
     KEXPECT(rt_throttle_count > before);
     KEXPECT(c[1] * 1000 > c[0] * 15);       /* 50 ms or more of 2 s */
     KEXPECT(c[1] * 100 < c[0] * 15);

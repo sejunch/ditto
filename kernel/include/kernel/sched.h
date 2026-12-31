@@ -36,6 +36,8 @@ void sched_fork(struct task *child, const struct task *parent);
 /* RT throttling: real-time tasks get at most sched_rt_runtime_us of each
  * sched_rt_period_us on a CPU while normal tasks wait (-1: no limit). */
 extern int64_t sched_rt_runtime_us, sched_rt_period_us;
+/* Set both (checked by the caller); every CPU starts a new period. */
+void sched_set_rt_bandwidth(int64_t runtime_us, int64_t period_us);
 
 void sched_init(void);              /* turn the boot context into CPU 0's idle task */
 __noreturn void cpu_idle(void);

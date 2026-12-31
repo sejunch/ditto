@@ -45,7 +45,9 @@
  * Linux.  The safety net is Linux's RT throttling: on each CPU real-time
  * tasks get at most sched_rt_runtime_us of every sched_rt_period_us
  * (950 ms of each second) while normal tasks are waiting, so a runaway
- * real-time loop leaves the rest of the system 5% of the CPU.
+ * real-time loop leaves the rest of the system 5% of the CPU.  The time
+ * charged is every tick a timer interrupt stands for, and new limits
+ * (sched_set_rt_bandwidth) start a new period everywhere.
  *
  * The kernel is not preemptible: a task switches only when it blocks or
  * when it returns to user mode with need_resched set.  Long kernel loops
@@ -92,6 +94,7 @@ struct runq {
     uint64_t rt_period_start;
     int64_t rt_used;
     bool rt_throttled;
+    uint64_t ticks_seen;            /* the CPU's tick count at the last scheduler_tick */
     struct task *idle;
     struct task *switch_from;       /* the task being switched away from */
     uint64_t switches;
@@ -452,6 +455,27 @@ static void resched_cpu(int cpu)
     struct cpu *c = &cpus[cpu];
     c->need_resched = true;
     if (cpu != (int)this_cpu()->id && c->online && c->curr) smp_send_resched(cpu);
+}
+
+/* New limits start a new period on every CPU: a period that began under
+ * the old ones (and a throttle it set) would otherwise last as long as
+ * the new period says, holding real-time tasks back for up to that long
+ * at once. */
+void sched_set_rt_bandwidth(int64_t runtime_us, int64_t period_us)
+{
+    sched_rt_runtime_us = runtime_us;
+    sched_rt_period_us = period_us;
+    for (int i = 0; i < cpu_count; i++) {
+        struct runq *rq = &runqs[i];
+        uint64_t f = spin_lock_irqsave(&rq->lock);
+        rq->rt_period_start = jiffies;
+        rq->rt_used = 0;
+        bool lifted = rq->rt_throttled;
+        rq->rt_throttled = false;
+        spin_unlock_irqrestore(&rq->lock, f);
+        /* real-time tasks it held back may go now */
+        if (lifted && !deck_empty(&rq->rt_queue)) resched_cpu(i);
+    }
 }
 
 /* A CPU a woken real-time task can take at once: one that runs no
@@ -891,13 +915,20 @@ void scheduler_tick(bool user)
     struct runq *rq = &runqs[c->id];
     spin_lock(&rq->lock);
     bool was_throttled = rq->rt_throttled;
+    /* The ticks this interrupt stands for: with the one-shot timer a late
+     * one counts every tick it missed (timer.c), and the throttle must
+     * charge them all or a real-time task runs past its runtime. */
+    uint64_t n = c->ticks - rq->ticks_seen;
+    rq->ticks_seen = c->ticks;
+    if (n == 0 || n > HZ) n = 1;
     rt_held(rq);                    /* a new period lifts the throttle */
     if (t->flags & TF_IDLE) {
         c->idle_ticks++;
         if (rq_waiting(rq)) c->need_resched = true;
     } else if (task_is_rt(t)) {
         int64_t limit = sched_rt_runtime_us < 0 ? -1 : sched_rt_runtime_us * HZ / 1000000;
-        if (limit >= 0 && ++rq->rt_used >= limit && !rq->rt_throttled) {
+        rq->rt_used += (int64_t)n;
+        if (limit >= 0 && rq->rt_used >= limit && !rq->rt_throttled) {
             rq->rt_throttled = true;
             __atomic_add_fetch(&rt_throttle_count, 1, __ATOMIC_RELAXED);
         }
