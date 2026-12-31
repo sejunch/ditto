@@ -1,3 +1,6 @@
+# Plain "make" builds everything, whatever rule comes first below.
+.DEFAULT_GOAL := all
+
 
 # NVIDIA's Linux glue (kernel-open/nvidia/*.c) against the linuxkpi: which
 # files compile, and link against the kernel (tools/nvglue.sh).
