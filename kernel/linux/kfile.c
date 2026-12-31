@@ -31,6 +31,7 @@
 #include <linux/proc_fs.h>
 #include <linux/pid_namespace.h>
 #include <lkpi/os.h>
+#include <lkpi/devnode.h>
 
 struct pid_namespace lkpi_init_pid_ns;
 
@@ -272,6 +273,84 @@ struct proc_dir_entry {
 static DEFINE_MUTEX(proc_lock);
 static LIST_HEAD(proc_top);
 
+/* de's path below /proc ("driver/nvidia/version"); proc_lock held. */
+static void proc_path(const struct proc_dir_entry *de, char *buf, size_t len)
+{
+    const struct proc_dir_entry *chain[16];
+    int n = 0;
+    for (; de && n < 16; de = de->parent) chain[n++] = de;
+    size_t at = 0;
+    buf[0] = 0;
+    while (n-- > 0 && at < len)
+        at += (size_t)snprintf(buf + at, len - at, "%s%s", at ? "/" : "", chain[n]->name);
+}
+
+static void proc_changed(const struct proc_dir_entry *de)
+{
+    char path[256];
+    mutex_lock(&proc_lock);
+    proc_path(de, path, sizeof path);
+    mutex_unlock(&proc_lock);
+    lkpi_devnodes_proc_changed(path);
+}
+
+/* The entry at a path below /proc; proc_lock held. */
+static struct proc_dir_entry *proc_lookup(const char *path)
+{
+    struct list_head *in = &proc_top;
+    struct proc_dir_entry *de = NULL;
+    while (*path) {
+        const char *slash = strchr(path, '/');
+        size_t n = slash ? (size_t)(slash - path) : strlen(path);
+        struct proc_dir_entry *e, *found = NULL;
+        list_for_each_entry(e, in, link)
+            if (strlen(e->name) == n && !strncmp(e->name, path, n)) { found = e; break; }
+        if (!found) return NULL;
+        de = found;
+        in = &found->children;
+        path += n;
+        while (*path == '/') path++;
+    }
+    return de;
+}
+
+struct walk_item { struct list_head link; char path[256]; };
+
+static void walk_collect(struct proc_dir_entry *dir, struct list_head *out, int *n)
+{
+    struct proc_dir_entry *e;
+    list_for_each_entry(e, &dir->children, link) {
+        if (!e->fops) {
+            walk_collect(e, out, n);
+            continue;
+        }
+        struct walk_item *w = kmalloc(sizeof *w, GFP_KERNEL);
+        if (!w) continue;
+        proc_path(e, w->path, sizeof w->path);
+        list_add_tail(&w->link, out);
+        ++*n;
+    }
+}
+
+int lkpi_proc_walk(const char *dir, void (*fn)(void *ctx, const char *path), void *ctx)
+{
+    LIST_HEAD(items);
+    int n = 0;
+    mutex_lock(&proc_lock);
+    struct proc_dir_entry *d = proc_lookup(dir);
+    bool is_dir = d && !d->fops;
+    if (is_dir) walk_collect(d, &items, &n);
+    mutex_unlock(&proc_lock);
+    if (!is_dir) return -ENOENT;
+    struct walk_item *w, *t;
+    list_for_each_entry_safe(w, t, &items, link) {
+        fn(ctx, w->path);
+        list_del(&w->link);
+        kfree(w);
+    }
+    return n;
+}
+
 
 /* The kernel's show: open the entry, read it to the end, release it. */
 static int proc_show(void *ctx, void (*put)(void *out, const void *data, size_t n), void *out)
@@ -327,6 +406,7 @@ static struct proc_dir_entry *proc_add(const char *name, umode_t mode, struct pr
     de->id = id;
     list_add_tail(&de->link, parent ? &parent->children : &proc_top);
     mutex_unlock(&proc_lock);
+    proc_changed(de);
     return de;
 }
 
@@ -368,10 +448,13 @@ static void proc_free(struct proc_dir_entry *de)
 void lkpi_proc_remove(struct proc_dir_entry *de)
 {
     if (!de) return;
+    char path[256];
     mutex_lock(&proc_lock);
+    proc_path(de, path, sizeof path);
     lkpi_os_proc_remove(de->id);        /* and its children */
     proc_free(de);
     mutex_unlock(&proc_lock);
+    lkpi_devnodes_proc_changed(path);
 }
 
 void lkpi_remove_proc_entry(const char *name, struct proc_dir_entry *parent)

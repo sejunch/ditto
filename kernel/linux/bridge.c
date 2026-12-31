@@ -702,7 +702,28 @@ int lkpi_os_chrdev_free_major(void)
 int lkpi_os_devnode_add(const char *name, unsigned mode, unsigned major, unsigned minor)
 {
     if (major > 255 || minor > 255) return -EINVAL;
+    if (!*name || strstr(name, "..") || name[0] == '/' || strlen(name) > NAME_MAX) return -EINVAL;
+    /* the directories on the way, as udev makes them */
+    char path[NAME_MAX + 8];
+    snprintf(path, sizeof path, "/dev/%s", name);
+    for (char *s = path + 5; (s = strchr(s, '/')); s++) {
+        *s = 0;
+        int r = vfs_mkdir_at(vfs_root(), path, 0755);
+        *s = '/';
+        if (r && r != -EEXIST) return r;
+    }
     return devfs_add(name, S_IFCHR | (mode & 07777), MKDEV(major, minor));
+}
+
+void lkpi_os_devnode_owner(const char *name, unsigned uid, unsigned gid)
+{
+    char path[NAME_MAX + 8];
+    snprintf(path, sizeof path, "dev/%s", name);      /* from the first root, as devfs_set_owner */
+    struct dentry *d;
+    if (vfs_lookup_at(vfs_root(), path, LOOKUP_NOPERM, &d, NULL)) return;
+    d->inode->uid = uid;
+    d->inode->gid = gid;
+    dput(d);
 }
 
 void lkpi_os_devnode_remove(const char *name)
@@ -833,6 +854,21 @@ void *lkpi_os_ktest_open(const char *path, unsigned flags, int *err)
     struct file *f = NULL;
     *err = vfs_open(path, flags, 0, &f);
     return *err ? NULL : f;
+}
+
+int lkpi_os_ktest_stat(const char *path, unsigned *mode, unsigned *uid, unsigned *gid, unsigned *major,
+                       unsigned *minor)
+{
+    struct dentry *d;
+    int r = vfs_lookup(path, 0, &d);
+    if (r) return r;
+    *mode = d->inode->mode;
+    *uid = d->inode->uid;
+    *gid = d->inode->gid;
+    *major = MAJOR(d->inode->rdev);
+    *minor = MINOR(d->inode->rdev);
+    dput(d);
+    return 0;
 }
 
 void lkpi_os_ktest_close(void *os_file) { file_put(os_file); }

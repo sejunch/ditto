@@ -8,7 +8,8 @@
  * munmap, fork (and VM_DONTCOPY), taking the frames away again
  * (unmap_mapping_range: the next access is a SIGBUS while the driver
  * says so, and works again afterwards), find_vma and current->mm, and a
- * file that stays open while it is mapped.  Notifier chains too.
+ * file that stays open while it is mapped.  /dev nodes made by a rule
+ * (lkpi/devnode.h) for a driver that makes none.  Notifier chains too.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -28,7 +29,11 @@
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <asm/pgtable.h>
+#include <lkpi/os.h>
+#include <lkpi/devnode.h>
 
 #define NPAGES 4
 #define T_IOC_ECHO   0x4c01         /* returns arg * 2 */
@@ -437,6 +442,139 @@ KTEST(lkpi_cdev_register_chrdev)
     unregister_chrdev(major, "lkpi-whole");
     KEXPECT_EQ(register_chrdev_region(MKDEV(major, 5), 1, "free"), 0);
     unregister_chrdev_region(MKDEV(major, 5), 1);
+}
+
+/* ---- device nodes made by a rule (lkpi/devnode.h) ----
+ * A driver in NVIDIA's manner: a region and a cdev, no device_create.
+ * The rule gives a node per "probed" minor, one in a directory with an
+ * owner, and one per file under a /proc directory it watches (the file's
+ * name is the minor), as NVIDIA's capabilities. */
+
+static unsigned int nr_present;         /* minors 0.. the "driver probed" */
+static bool with_sub, with_stray;
+
+static void node_set(struct lkpi_devnode *n, dev_t devt, const char *name, umode_t mode, unsigned int id)
+{
+    strscpy(n->name, name, sizeof n->name);
+    n->mode = mode;
+    n->uid = n->gid = id;
+    n->devt = devt;
+}
+
+struct pwalk { dev_t first; struct lkpi_devnode *out; int k, max; };
+static void pnode(void *ctx, const char *path)
+{
+    struct pwalk *w = ctx;
+    const char *leaf = strrchr(path, '/');
+    unsigned int minor;
+    char name[32];
+    if (!leaf || sscanf(leaf + 1, "%u", &minor) != 1 || w->k >= w->max) return;
+    snprintf(name, sizeof name, "lkpi-node-p%u", minor);
+    node_set(&w->out[w->k++], MKDEV(MAJOR(w->first), minor), name, 0640, 0);
+}
+
+static int t_nodes(const struct lkpi_devnode_rule *r, dev_t first, unsigned int count, struct lkpi_devnode *out,
+                   int max)
+{
+    (void)r;
+    int k = 0;
+    char name[32];
+    for (unsigned int i = 0; i < nr_present && i < count && k < max; i++) {
+        snprintf(name, sizeof name, "lkpi-node%u", i);
+        node_set(&out[k++], MKDEV(MAJOR(first), MINOR(first) + i), name, 0666, 0);
+    }
+    if (with_sub && k < max) node_set(&out[k++], MKDEV(MAJOR(first), 7), "lkpi-nodes/sub7", 0660, 1000);
+    if (with_stray && k < max) node_set(&out[k++], MKDEV(MAJOR(first) + 1, 0), "lkpi-node-stray", 0666, 0);   /* not its own */
+    struct pwalk w = { first, out, k, max };
+    lkpi_proc_walk("lkpi-nodes-test", pnode, &w);
+    return w.k;
+}
+
+static struct lkpi_devnode_rule t_rule = { .region = "lkpi-nodes", .proc_watch = "lkpi-nodes-test", .nodes = t_nodes };
+
+static bool node_is(const char *path, unsigned int mode, unsigned int id, dev_t devt)
+{
+    unsigned int m, u, g, ma, mi;
+    if (lkpi_os_ktest_stat(path, &m, &u, &g, &ma, &mi)) return false;
+    return m == (S_IFCHR | mode) && u == id && g == id && ma == MAJOR(devt) && mi == MINOR(devt);
+}
+
+static bool node_there(const char *path)
+{
+    unsigned int m, u, g, ma, mi;
+    return lkpi_os_ktest_stat(path, &m, &u, &g, &ma, &mi) == 0;
+}
+
+static int t_pshow(struct seq_file *m, void *v) { (void)m; (void)v; return 0; }
+static int t_popen(struct inode *inode, struct file *file) { return single_open(file, t_pshow, NULL); }
+static const struct file_operations t_pfops = { .open = t_popen, .read = seq_read, .release = single_release };
+
+KTEST(lkpi_cdev_devnode_rules)
+{
+    dev_t dev = 0;
+    struct cdev cd;
+    nr_present = 1;
+    with_sub = false;
+    with_stray = true;
+    t_whole_opens = 0;
+    KEXPECT_EQ(alloc_chrdev_region(&dev, 0, 8, "lkpi-nodes"), 0);
+    cdev_init(&cd, &t_whole_fops);
+    KEXPECT_EQ(cdev_add(&cd, dev, 8), 0);
+    KEXPECT(!node_there("/dev/lkpi-node0"));                   /* no rule yet: no node, as on Linux */
+    /* a rule added later makes the nodes of a cdev already there */
+    lkpi_devnode_rule_add(&t_rule);
+    KEXPECT(lkpi_devnode_rule_find("lkpi-nodes") == &t_rule);
+    KEXPECT(node_is("/dev/lkpi-node0", 0666, 0, MKDEV(MAJOR(dev), 0)));
+    KEXPECT(!node_there("/dev/lkpi-node1"));
+    KEXPECT(!node_there("/dev/lkpi-node-stray"));               /* another major's: refused */
+    with_stray = false;
+    int err = 0;
+    void *f = lkpi_os_ktest_open("/dev/lkpi-node0", O_RDWR, &err);
+    KEXPECT(f != NULL && t_whole_opens == 1);                  /* it opens the driver's cdev */
+    if (f) lkpi_os_ktest_close(f);
+    /* more minors in use: a refresh adds theirs, fewer takes them away */
+    nr_present = 3;
+    lkpi_devnodes_refresh();
+    KEXPECT(node_there("/dev/lkpi-node1") && node_is("/dev/lkpi-node2", 0666, 0, MKDEV(MAJOR(dev), 2)));
+    nr_present = 2;
+    lkpi_devnodes_refresh();
+    KEXPECT(node_there("/dev/lkpi-node1") && !node_there("/dev/lkpi-node2"));
+    /* a node in a directory, with an owner */
+    with_sub = true;
+    lkpi_devnodes_refresh();
+    KEXPECT(node_is("/dev/lkpi-nodes/sub7", 0660, 1000, MKDEV(MAJOR(dev), 7)));
+    /* a node someone made already is left alone, and stays */
+    KEXPECT_EQ(lkpi_os_devnode_add("lkpi-node2", 0600, MAJOR(dev), 2), 0);
+    nr_present = 3;
+    lkpi_devnodes_refresh();
+    KEXPECT(node_is("/dev/lkpi-node2", 0600, 0, MKDEV(MAJOR(dev), 2)));
+    /* a /proc file under the watched directory: a node, from a work item */
+    struct proc_dir_entry *pd = proc_mkdir("lkpi-nodes-test/caps", NULL);
+    struct proc_dir_entry *pf = pd ? proc_create_data("5", 0444, pd, &t_pfops, NULL) : NULL;
+    KEXPECT(pd && pf);
+    lkpi_devnodes_flush();
+    KEXPECT(node_is("/dev/lkpi-node-p5", 0640, 0, MKDEV(MAJOR(dev), 5)));
+    proc_remove(pf);
+    lkpi_devnodes_flush();
+    KEXPECT(!node_there("/dev/lkpi-node-p5"));
+    remove_proc_entry("lkpi-nodes-test", NULL);
+    /* cdev_del takes the rule's nodes away (not the one made by hand) */
+    cdev_del(&cd);
+    KEXPECT(!node_there("/dev/lkpi-node0") && !node_there("/dev/lkpi-node1") && !node_there("/dev/lkpi-nodes/sub7"));
+    KEXPECT(node_there("/dev/lkpi-node2"));
+    lkpi_os_devnode_remove("lkpi-node2");
+    /* a cdev added while the rule is there gets its nodes at once */
+    nr_present = 1;
+    with_sub = false;
+    cdev_init(&cd, &t_whole_fops);
+    KEXPECT_EQ(cdev_add(&cd, dev, 8), 0);
+    KEXPECT(node_there("/dev/lkpi-node0"));
+    /* and removing the rule takes them away */
+    lkpi_devnode_rule_remove(&t_rule);
+    KEXPECT(!node_there("/dev/lkpi-node0"));
+    KEXPECT(lkpi_devnode_rule_find("lkpi-nodes") == NULL);
+    cdev_del(&cd);
+    unregister_chrdev_region(dev, 8);
 }
 
 static int nb_calls[3];

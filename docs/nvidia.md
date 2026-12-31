@@ -582,7 +582,8 @@ VMA가 됩니다. 매핑을 드라이버가 채우고 다시 거둘 수 있게 D
 - **poll**: 드라이버의 `poll_wait`가 대기 큐마다 파일당 한 항목을 걸고(파일을 풀 때,
   드라이버의 `release` 전에 뗌), 그 항목이 Ditto의 poll·select·epoll을 깨웁니다.
 - **장치 노드**: `class_create`, `device_create`(udev처럼 `/dev/NAME`, 0600 또는
-  클래스의 `devnode`가 정한 권한), `device_destroy`. sysfs는 없음.
+  클래스의 `devnode`가 정한 권한), `device_destroy`. sysfs는 없음. 노드를 만들지 않는 드라이버를 위한
+  규칙(`lkpi/devnode.h`, 6단계 뒤의 안정화: 아래 "`/dev/nvidia*` 장치 노드")도.
 - **서술자**: `fget`(linuxkpi 장치의 파일만; 다른 파일은 없는 서술자처럼 NULL),
   `fput`, `get_file`, `get_unused_fd_flags`(자리표 파일로 예약), `fd_install`,
   `put_unused_fd`, `close_fd`. `current->files`는 있는지만 봄.
@@ -940,24 +941,51 @@ ktest: lkpi_nvidia                      ok
 - NVKMS의 소프트 부동소수(커널은 FPU를 안 씀): f16↔f32, 곱하기, 나누기(1/3), 더하기,
   정수 변환. 코어의 코드가 실제로 도는 유일한 곳입니다.
 
-### `/dev/nvidia-modeset` (GPU가 있을 때)
+### `/dev/nvidia*` 장치 노드 (GPU가 있을 때)
 
 `nvkms_init`은 195:254(`NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE`)를 `register_chrdev_region`과
 `cdev_add`로 잡습니다. linuxkpi는 주 번호 하나에 여러 범위를 두므로 `nvidia`의 195:0~
-(GPU)·195:255(`nvidiactl`)와 함께 갑니다. **장치 노드는 커널이 만들지 않습니다**:
-`nvidia`도 `nvidia-modeset`도 `device_create`를 부르지 않고(리눅스에서도 udev가 만들지
-않음), 리눅스에서는 사용자 드라이버의 `nvidia-modprobe`(setuid)나 배포판의 udev 규칙이
-`mknod`합니다. Ditto에서도 같습니다(`mknodat`이 있음):
+(GPU)·195:255(`nvidiactl`)와 함께 갑니다. `nvidia`도 `nvidia-modeset`도 `device_create`를
+부르지 않습니다(리눅스에서도 udev가 노드를 만들지 않음). 리눅스에서는 사용자 드라이버의
+`nvidia-modprobe`(setuid)나 배포판의 udev 규칙이 `mknod`합니다.
+
+**Ditto에서는 커널이 만듭니다.** linuxkpi의 장치 노드 규칙(`kernel/linux/include/lkpi/devnode.h`,
+`fs.c`)은 장치 번호 영역의 이름마다 그 영역의 cdev가 가질 노드를 정합니다. 노드는 `cdev_add`
+때 생기고 `cdev_del` 때(또는 규칙을 뺄 때) 없어지며, `lkpi_devnodes_refresh()`가 규칙에 다시
+물어 그 뒤에 쓰이게 된 부 번호의 노드를 더합니다. `/proc`을 지켜보는 규칙은 그 아래 linuxkpi
+항목이 생기거나 없어질 때마다 워크 큐에서 다시 물립니다. 이미 있는 노드(손으로 만든 것,
+`device_create`의 것)는 건드리지도 지우지도 않습니다. `kernel/linux/nvidia/start.c`가 init 전에
+`nvidia-modprobe`와 같은 규칙을 넣습니다:
+
+| 노드 | 장치 번호 | 언제 |
+|---|---|---|
+| `/dev/nvidiactl` | 195:255 | `nvidia`의 init 끝(`nv_register_chrdev`, probe 뒤) |
+| `/dev/nvidia0`.. | 195:0.. | 같이, `nvidia` PCI 드라이버가 붙은 GPU마다 하나(`nv.c`가 probe 순서대로 0부터 번호를 줌) |
+| `/dev/nvidia-modeset` | 195:254 | `nvkms_init` |
+| `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools` | `nvidia-uvm`의 주 번호:0, 1 | `nvidia-uvm`(8단계)을 링크하면 |
+| `/dev/nvidia-caps/nvidia-capN` | `nvidia-caps`의 주 번호:N | 능력 파일이 생길 때마다 |
+
+권한은 NVIDIA의 기본값인 0666, 주인 root이고, `nvidia.NVreg_DeviceFileMode=`,
+`nvidia.NVreg_DeviceFileUID=`, `nvidia.NVreg_DeviceFileGID=`로 바꿉니다.
+`nvidia.NVreg_ModifyDeviceFiles=0`이면 하나도 만들지 않습니다(`nvidia-modprobe`가
+`/proc/driver/nvidia/params`에서 읽는 것과 같음). 능력 노드는 `nvidia-modprobe -f`처럼 능력
+파일(`/proc/driver/nvidia/capabilities/...`, `/proc/driver/nvidia-nvlink/capabilities/...`)의
+`DeviceFileMinor`·`DeviceFileMode`를 따르고, `DeviceFileModify: 0`이면 만들지 않습니다.
+
+시험: `ktest lkpi_cdev_devnode_rules`(`make check`: 가짜 드라이버의 영역·cdev로 노드가 생기고
+열리며, 다시 묻기, 디렉터리와 주인, 이미 있는 노드, 다른 주 번호의 노드는 거절, `/proc` 파일을
+따라 생기고 없어짐, `cdev_del`과 규칙 빼기), `ktest lkpi_nvidia_devnodes`(`make check-nvidia`:
+GPU가 없으니 노드가 없음, 규칙마다 나오는 노드와 `NVreg_*` 매개변수, `nvidiactl`이라는 영역에
+`cdev_add`하면 `/dev/nvidiactl`이 0666으로 생겨 열리고 `cdev_del`로 없어짐).
+
+규칙이 노드를 만들지 못했을 때(기록에 `linuxkpi: /dev/...` 경고)나
+`NVreg_ModifyDeviceFiles=0`일 때는 손으로 만들 수 있습니다(`mknodat`이 있음):
 
 ```
 mknod -m 666 /dev/nvidiactl c 195 255
 mknod -m 666 /dev/nvidia0 c 195 0
 mknod -m 666 /dev/nvidia-modeset c 195 254
 ```
-
-이것은 5단계의 `/dev/nvidiactl`·`/dev/nvidia0`에도 해당합니다(그 "기대하는 기록"의 장치
-파일은 이렇게 만든 뒤에 보입니다). 부팅 때 Ditto가 udev 규칙처럼 만들어 줄지는 노트북 시험
-뒤에 정합니다.
 
 ### 노트북에서 6단계가 더하는 것
 
@@ -966,7 +994,8 @@ mknod -m 666 /dev/nvidia-modeset c 195 254
 1. 기록: `nvidia-modeset: module init done`과 NVKMS의
    `nvidia-modeset: Loading NVIDIA UNIX Open Kernel Mode Setting Driver for x86_64  621.73.07  Release Build  (Ditto)`,
    `/proc/driver/nvidia-modeset/`가 생김. 문제가 있으면 `nvidia_modeset.off`로 `nvidia`만 켭니다.
-2. 위의 `mknod` 셋(또는 사용자 드라이버의 `nvidia-modprobe`).
+2. `ls -l /dev/nvidia*`: `nvidiactl`, `nvidia0`, `nvidia-modeset`이 `crw-rw-rw-`로 있는지(커널이
+   만듦; 없으면 위의 `mknod`).
 3. **NVKMS가 GPU를 봄**: NVKMS는 init 때 RM 루트 클라이언트만 만들고, GPU는 클라이언트가
    장치를 할당할 때(`NVKMS_IOCTL_ALLOC_DEVICE`, 사용자 드라이버나 7단계의 `nvidia-drm`) 엽니다.
    그때 디스플레이 엔진(EVO/NVDisplay)과 RTX에 직접 이어진 출력(MUX 없는 노트북이면 내장
@@ -985,7 +1014,9 @@ mknod -m 666 /dev/nvidia-modeset c 195 254
 
 - **GPU가 있는 길은 QEMU에서 하나도 돌지 않음**: `nvkms_init`, 장치 번호 등록, ioctl,
   NVKMS의 RM 호출, DisplayPort 라이브러리(C++), 셰이더 풀기. 노트북이 첫 시험입니다.
-- 장치 노드를 부팅 때 만들지(udev 규칙처럼), 사용자 드라이버의 `nvidia-modprobe`에 맡길지.
+- 장치 노드: GPU 노드는 `nvidia` PCI 드라이버가 붙은 GPU 수로 `nvidia0`..`N-1`을 만듦(`nv.c`의
+  번호 매기기와 같음; 실행 중 GPU를 빼고 넣는 일은 없음). `nvidia-modprobe`가 돌면 노드가 이미
+  있어 그대로 둠.
 - 백라이트(`nvkms_register_backlight`; `linux/backlight.h`는 "없음"), suspend·resume
   (Ditto에 없음), `config_file`로 읽는 NVKMS 설정 파일(경로만 있으면 `filp_open`으로 읽지만
   시험 안 함).

@@ -20,7 +20,10 @@
  * file's Ditto pollers (select, poll, epoll).  The entries come off
  * before the driver's release, which may free the queues.
  *
- * Device nodes: device_create() makes /dev/NAME, as udev would.
+ * Device nodes: device_create() makes /dev/NAME, as udev would.  For
+ * drivers that make none (NVIDIA's), a rule (lkpi/devnode.h) gives the
+ * nodes a region's cdevs get when they are added, as nvidia-modprobe or
+ * a udev rule would.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -34,9 +37,14 @@
 #include <linux/mutex.h>
 #include <linux/list.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
 #include <lkpi/os.h>
+#include <lkpi/devnode.h>
 
 static DEFINE_MUTEX(chr_lock);         /* regions, cdevs, inodes, device nodes */
+static DEFINE_MUTEX(node_lock);        /* the nodes rules make (lkpi/devnode.h); before chr_lock */
+static void cdev_nodes_added(struct cdev *cdev);
+static void cdev_nodes_gone(struct cdev *cdev);
 
 /* ---- device numbers ---- */
 
@@ -164,6 +172,7 @@ int lkpi_cdev_add(struct cdev *cdev, dev_t dev, unsigned count)
 {
     count = minors_in_range(MINOR(dev), count);
     if (!count || MINOR(dev) > 255 || count > 256 - MINOR(dev)) return -EINVAL;
+    mutex_lock(&node_lock);
     mutex_lock(&chr_lock);
     struct cdev *c;
     int r = 0;
@@ -180,14 +189,19 @@ int lkpi_cdev_add(struct cdev *cdev, dev_t dev, unsigned count)
         list_add_tail(&cdev->list, &cdevs);
     }
     mutex_unlock(&chr_lock);
+    if (!r) cdev_nodes_added(cdev);
+    mutex_unlock(&node_lock);
     return r;
 }
 
 void lkpi_cdev_del(struct cdev *cdev)
 {
+    mutex_lock(&node_lock);
+    cdev_nodes_gone(cdev);
     mutex_lock(&chr_lock);
     if (!list_empty(&cdev->list)) list_del_init(&cdev->list);
     mutex_unlock(&chr_lock);
+    mutex_unlock(&node_lock);
     /* Open files have their f_op already; nothing refers to the cdev. */
     if (cdev->lkpi_allocated) kfree(cdev);
 }
@@ -505,4 +519,193 @@ void lkpi_device_destroy(const struct class *cls, dev_t devt)
     if (!found) return;
     if (MAJOR(devt)) lkpi_os_devnode_remove(found->lkpi_name);
     kfree(found);
+}
+
+/* ---- device nodes left to user space (lkpi/devnode.h) ---- */
+
+/* node_lock is held across a rule's nodes() and the VFS calls; rules_lock
+ * only over the list, so lkpi_devnodes_proc_changed() never waits for a
+ * refresh. */
+static DEFINE_MUTEX(rules_lock);
+static LIST_HEAD(rules);
+
+struct made_node {
+    struct list_head link;
+    const struct cdev *cdev;
+    const struct lkpi_devnode_rule *rule;
+    struct lkpi_devnode n;
+};
+static LIST_HEAD(made);                 /* under node_lock */
+
+static bool node_same(const struct lkpi_devnode *a, const struct lkpi_devnode *b)
+{
+    return !strcmp(a->name, b->name) && a->mode == b->mode && a->uid == b->uid && a->gid == b->gid &&
+           a->devt == b->devt;
+}
+
+static void node_drop(struct made_node *m)
+{
+    lkpi_os_devnode_remove(m->n.name);
+    list_del(&m->link);
+    kfree(m);
+}
+
+/* The name of the region that holds minor dev; chr_lock held. */
+static const char *region_name(dev_t dev)
+{
+    struct chr_region *r;
+    list_for_each_entry(r, &regions, link)
+        if (r->major == MAJOR(dev) && MINOR(dev) >= r->baseminor && MINOR(dev) < r->baseminor + r->count)
+            return r->name;
+    return NULL;
+}
+
+static struct lkpi_devnode_rule *rule_for(const char *region)
+{
+    struct lkpi_devnode_rule *r, *found = NULL;
+    if (!region) return NULL;
+    mutex_lock(&rules_lock);
+    list_for_each_entry(r, &rules, link)
+        if (!strcmp(r->region, region)) { found = r; break; }
+    mutex_unlock(&rules_lock);
+    return found;
+}
+
+/* Make cdev c's nodes what rule (NULL: none) says now; node_lock held. */
+static void nodes_sync(const struct cdev *c, dev_t first, unsigned count, const struct lkpi_devnode_rule *rule)
+{
+    struct lkpi_devnode *want = NULL;
+    int n = 0;
+    if (rule) {
+        want = kcalloc(LKPI_DEVNODE_MAX, sizeof *want, GFP_KERNEL);
+        if (!want) return;              /* keep what there is */
+        n = rule->nodes(rule, first, count, want, LKPI_DEVNODE_MAX);
+        if (n < 0) n = 0;
+        if (n > LKPI_DEVNODE_MAX) n = LKPI_DEVNODE_MAX;
+    }
+    struct made_node *m, *t;
+    list_for_each_entry_safe(m, t, &made, link) {
+        if (m->cdev != c) continue;
+        bool keep = false;
+        for (int i = 0; i < n && !keep; i++) keep = m->rule == rule && node_same(&m->n, &want[i]);
+        if (!keep) node_drop(m);
+    }
+    for (int i = 0; i < n; i++) {
+        struct lkpi_devnode *w = &want[i];
+        w->name[sizeof w->name - 1] = 0;
+        bool have = false;
+        list_for_each_entry(m, &made, link)
+            if (m->cdev == c && node_same(&m->n, w)) { have = true; break; }
+        if (have || !w->name[0]) continue;
+        if (MAJOR(w->devt) != MAJOR(first) || MINOR(w->devt) < MINOR(first) ||
+            MINOR(w->devt) >= MINOR(first) + count) {
+            pr_warn("linuxkpi: %s: node %s (%u:%u) is not the cdev's\n", rule->region, w->name, MAJOR(w->devt),
+                    MINOR(w->devt));
+            continue;
+        }
+        m = kzalloc(sizeof *m, GFP_KERNEL);
+        if (!m) break;
+        int r = lkpi_os_devnode_add(w->name, w->mode & 07777, MAJOR(w->devt), MINOR(w->devt));
+        if (r) {
+            if (r != -EEXIST) pr_warn("linuxkpi: /dev/%s: %d\n", w->name, r);
+            kfree(m);
+            continue;
+        }
+        if (w->uid || w->gid) lkpi_os_devnode_owner(w->name, w->uid, w->gid);
+        m->cdev = c;
+        m->rule = rule;
+        m->n = *w;
+        list_add_tail(&m->link, &made);
+    }
+    kfree(want);
+}
+
+/* Every added cdev's nodes again (or those of one rule's region). */
+static void nodes_sync_all(const char *only)
+{
+    struct snap { const struct cdev *c; dev_t dev; unsigned count; const char *region; } *s;
+    mutex_lock(&node_lock);
+    mutex_lock(&chr_lock);
+    int n = 0;
+    struct cdev *c;
+    list_for_each_entry(c, &cdevs, list) n++;
+    s = kcalloc(n ? n : 1, sizeof *s, GFP_KERNEL);
+    int k = 0;
+    if (s) {
+        list_for_each_entry(c, &cdevs, list) {
+            const char *name = region_name(c->dev);
+            if (only && (!name || strcmp(name, only))) continue;
+            s[k++] = (struct snap){ c, c->dev, c->count, name };
+        }
+    }
+    mutex_unlock(&chr_lock);
+    /* cdev_del takes node_lock first, so none of these goes meanwhile */
+    for (int i = 0; i < k; i++) nodes_sync(s[i].c, s[i].dev, s[i].count, rule_for(s[i].region));
+    mutex_unlock(&node_lock);
+    kfree(s);
+}
+
+void lkpi_devnode_rule_add(struct lkpi_devnode_rule *rule)
+{
+    mutex_lock(&rules_lock);
+    list_add_tail(&rule->link, &rules);
+    mutex_unlock(&rules_lock);
+    nodes_sync_all(rule->region);
+}
+
+void lkpi_devnode_rule_remove(struct lkpi_devnode_rule *rule)
+{
+    mutex_lock(&node_lock);
+    mutex_lock(&rules_lock);
+    list_del_init(&rule->link);
+    mutex_unlock(&rules_lock);
+    struct made_node *m, *t;
+    list_for_each_entry_safe(m, t, &made, link)
+        if (m->rule == rule) node_drop(m);
+    mutex_unlock(&node_lock);
+}
+
+struct lkpi_devnode_rule *lkpi_devnode_rule_find(const char *region) { return rule_for(region); }
+
+void lkpi_devnodes_refresh(void) { nodes_sync_all(NULL); }
+
+static void refresh_fn(struct work_struct *w)
+{
+    (void)w;
+    lkpi_devnodes_refresh();
+}
+static DECLARE_WORK(refresh_work, refresh_fn);
+
+void lkpi_devnodes_flush(void) { flush_work(&refresh_work); }
+
+void lkpi_devnodes_proc_changed(const char *path)
+{
+    bool watched = false;
+    struct lkpi_devnode_rule *r;
+    mutex_lock(&rules_lock);
+    list_for_each_entry(r, &rules, link) {
+        size_t l = r->proc_watch ? strlen(r->proc_watch) : 0;
+        if (l && !strncmp(path, r->proc_watch, l)) { watched = true; break; }
+    }
+    mutex_unlock(&rules_lock);
+    /* later, from a work item: the entry's driver may hold locks its
+     * read takes */
+    if (watched) schedule_work(&refresh_work);
+}
+
+/* cdev_add's and cdev_del's part. */
+static void cdev_nodes_added(struct cdev *cdev)
+{
+    mutex_lock(&chr_lock);
+    const char *name = list_empty(&cdev->list) ? NULL : region_name(cdev->dev);
+    mutex_unlock(&chr_lock);
+    struct lkpi_devnode_rule *rule = rule_for(name);
+    if (rule) nodes_sync(cdev, cdev->dev, cdev->count, rule);
+}
+
+static void cdev_nodes_gone(struct cdev *cdev)
+{
+    struct made_node *m, *t;
+    list_for_each_entry_safe(m, t, &made, link)
+        if (m->cdev == cdev) node_drop(m);
 }

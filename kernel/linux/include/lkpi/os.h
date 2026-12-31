@@ -223,8 +223,12 @@ void lkpi_os_chrdev_unregister(unsigned major);
 /* A free major from the top of the dynamic range down (Linux's
  * 234-254), or -EBUSY. */
 int lkpi_os_chrdev_free_major(void);
-/* /dev/NAME as a character device node; mode the permission bits. */
+/* /dev/NAME as a character device node; mode the permission bits.  NAME
+ * may hold directories (made 0755 when missing).  -EEXIST when there is
+ * one. */
 int lkpi_os_devnode_add(const char *name, unsigned mode, unsigned major, unsigned minor);
+/* Its owner. */
+void lkpi_os_devnode_owner(const char *name, unsigned uid, unsigned gid);
 void lkpi_os_devnode_remove(const char *name);
 /* References to a Ditto open file (the os_file of lkpi_chr_open). */
 void lkpi_os_file_get(void *os_file);
@@ -324,6 +328,9 @@ int lkpi_os_ktest_mm_map_io(void *os_mm, uint64_t addr, uint64_t phys);
 /* Files and mappings for the tests, as the system calls would (user
  * buffers in the test address space). */
 void *lkpi_os_ktest_open(const char *path, unsigned flags, int *err);
+/* stat: 0 and the node's mode (with its type), owner and device, or -errno. */
+int lkpi_os_ktest_stat(const char *path, unsigned *mode, unsigned *uid, unsigned *gid, unsigned *major,
+                       unsigned *minor);
 void lkpi_os_ktest_close(void *os_file);
 long lkpi_os_ktest_read(void *os_file, void *ubuf, size_t len);
 long lkpi_os_ktest_write(void *os_file, const void *ubuf, size_t len);
