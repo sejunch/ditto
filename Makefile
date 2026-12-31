@@ -72,7 +72,7 @@ LKPI_CFLAGS := $(filter-out -Ikernel/include -std=c11,$(KERNEL_CFLAGS)) -std=gnu
 	-nostdinc -isystem $(shell $(CC) -print-resource-dir)/include
 KERNEL_OBJ += $(BUILD)/kernel/linux/bridge.o $(LKPI_OBJ)
 
-.PHONY: nvidia-core nvidia-glue check-linuxkpi check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: nvidia-core nvidia-glue check-linuxkpi check-pci check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -1579,6 +1579,25 @@ check-appimage: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkr
 	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
 	@$(MAKE) -s fish-debs appimage-files; timeout 2400 $(TOOLS_DIR)/appimagetest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(FONT_SRC)
 
+
+# PCI on QEMU's q35 (ECAM; PCIe root ports, so extended capabilities and
+# FLR) and on pc (port I/O only), with an NVMe disk (MSI-X), a virtio-rng
+# no driver takes, and the edu device for the linuxkpi's PCI driver test:
+# every in-kernel test on each (kernel/test/test_pci.c,
+# kernel/linux/test/test_lkpi_pci.c).
+check-pci: kernel
+	@truncate -s 16M $(BUILD)/pci-nvme.img
+	@for m in q35 pc; do \
+	    if [ $$m = q35 ]; then b1=,bus=rp1; b2=,bus=rp2; \
+	        ports="-device pcie-root-port,id=rp1,chassis=1,slot=1 -device pcie-root-port,id=rp2,chassis=2,slot=2"; \
+	    else b1=; b2=; ports=; fi; \
+	    timeout 180 $(QEMU) $(QEMU_FLAGS) -machine $$m -nic none $$ports -device edu \
+	        -drive if=none,id=nv0,file=$(BUILD)/pci-nvme.img,format=raw -device nvme,serial=ktest,drive=nv0$$b1 \
+	        -device virtio-rng-pci$$b2 -kernel $(BUILD)/ditto.bin -append ktest \
+	        -display none -serial file:$(BUILD)/ktest-pci-$$m.log; st=$$?; \
+	    echo "check-pci: $$m"; grep -E '^ktest: .*(pci|FAIL)|^ktest: [0-9]+ tests|FAILED|^    skipped' $(BUILD)/ktest-pci-$$m.log; \
+	    test $$st -eq 1 || exit 1; \
+	done
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

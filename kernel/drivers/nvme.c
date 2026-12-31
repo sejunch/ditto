@@ -16,10 +16,12 @@
  * work too: reads cut whole blocks into the 512-byte sectors the block
  * layer uses, and a write that covers part of a block reads it first.
  *
- * Interrupts come by the legacy INTx pin, since the kernel has no MSI
- * yet.  The pin stays asserted while completions are unread, so the
- * handler masks the controller's interrupt (INTMS), wakes the waiter, and
- * the waiter unmasks it (INTMC) once it has taken the completion.  The
+ * Interrupts come by MSI-X when the controller has it (every real NVMe
+ * SSD does): one message for both queues, which only wakes the waiter.
+ * Otherwise by the legacy INTx pin, which stays asserted while
+ * completions are unread, so the handler masks the controller's
+ * interrupt (INTMS), wakes the waiter, and the waiter unmasks it (INTMC)
+ * once it has taken the completion (MSI-X forbids touching those).  The
  * waiter also looks every 10 ms, so a lost interrupt costs time and never
  * a hang; a command that takes more than 30 s fails with EIO.
  *
@@ -122,6 +124,7 @@ struct ctrl {
     uint32_t dstrd;                 /* doorbell stride, bytes */
     uint32_t max_bytes;             /* per command: MDTS and the bounce buffer */
     bool irq, vwc;
+    bool msix;                      /* interrupts by MSI-X, not INTx */
     struct queue admin, io;
     uint8_t *bounce;                /* BOUNCE_SIZE, physically contiguous */
     paddr_t bounce_pa;
@@ -214,6 +217,13 @@ static bool nvme_irq(void *ctx)
     return true;
 }
 
+/* MSI-X: the vector is the controller's alone, and nothing to mask. */
+static void nvme_msix(void *ctx)
+{
+    struct ctrl *c = ctx;
+    wake_up(&c->wq);
+}
+
 /*
  * Put one command on q and wait for its completion.  The caller holds
  * c->lock (or is the probe, before the disk exists).  Returns 0, or -EIO
@@ -245,11 +255,11 @@ static int submit(struct ctrl *c, struct queue *q, struct sqe *cmd, uint32_t *re
             break;
         }
         if (clock_monotonic_ns() > end) break;
-        if (c->irq) wr32(c, REG_INTMC, 1);
+        if (c->irq && !c->msix) wr32(c, REG_INTMC, 1);
         schedule_timeout(ms_to_ticks(10) ? ms_to_ticks(10) : 1);
     }
     finish_wait(&c->wq);
-    if (c->irq) wr32(c, REG_INTMC, 1);
+    if (c->irq && !c->msix) wr32(c, REG_INTMC, 1);
     if (r) {
         if (r == -ETIMEDOUT) c->timeouts++;
         else c->errors++;
@@ -473,8 +483,13 @@ static int nvme_probe(struct pci_dev *pci)
         return -ENODEV;
     }
     pci->priv = c;
-    c->irq = pci_request_irq(pci, nvme_irq, c) == 0;
-    wr32(c, REG_INTMC, 1);
+    if (pci_intr_alloc(pci, 1, 1, PCI_INTR_MSIX) == 1 &&
+        pci_intr_set_handler(pci, 0, nvme_msix, c, "nvme") == 0) {
+        c->irq = c->msix = true;
+    } else {
+        c->irq = pci_request_irq(pci, nvme_irq, c) == 0;
+        wr32(c, REG_INTMC, 1);
+    }
 
     /* who is it? */
     if (identify(c, 1, 0)) {
@@ -507,7 +522,7 @@ static int nvme_probe(struct pci_dev *pci)
     snprintf(ver, sizeof ver, "%u.%u", vs >> 16, (vs >> 8) & 0xFF);
     printk("nvme%d: %04x:%04x NVMe %s, %s #%s (펌웨어 %s), 쓰기 캐시 %s, irq %s\n", c->no,
            pci->vendor, pci->device, ver, c->model, c->serial, c->firmware, c->vwc ? "있음" : "없음",
-           c->irq ? "있음" : "없음(10ms마다 살핌)");
+           c->msix ? "있음(MSI-X)" : c->irq ? "있음(INTx)" : "없음(10ms마다 살핌)");
     if (nctrls < 8) ctrls[nctrls] = c;
     if (nctrls == 0) power_on_shutdown(nvme_shutdown);
     nctrls++;
@@ -526,7 +541,13 @@ static int nvme_probe(struct pci_dev *pci)
     return 0;
 
 fail:
-    wr32(c, REG_INTMS, 0xFFFFFFFF);
+    if (c->msix) {
+        pci_intr_set_handler(pci, 0, NULL, NULL, NULL);
+        pci_intr_free(pci);
+        c->msix = c->irq = false;
+    } else {
+        wr32(c, REG_INTMS, 0xFFFFFFFF);
+    }
     wr32(c, REG_CC, rd32(c, REG_CC) & ~CC_EN);
     /* the IRQ handler stays registered with c: keep c, drop its memory */
     queue_free(&c->io);

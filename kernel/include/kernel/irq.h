@@ -18,6 +18,15 @@ int irq_request_gsi(uint32_t gsi, bool active_low, bool level,
                     irq_fn_t fn, void *ctx, const char *name);
 /* A free vector for MSI; the handler runs like any other. */
 int irq_request_msi(irq_fn_t fn, void *ctx, const char *name);
+/* count vectors (a power of two, at most 32) aligned to count, as
+ * multiple-message MSI needs, with no handler yet; returns the first or a
+ * negative errno.  irq_set_handler() attaches one (fn NULL: none, the
+ * interrupt is only counted); irq_free_vector() gives one back. */
+int irq_alloc_vectors(int count, const char *name);
+void irq_set_handler(int vec, irq_fn_t fn, void *ctx, const char *name);
+void irq_free_vector(int vec);
+/* How many times the vector has come since it was handed out. */
+uint64_t irq_vector_count(int vec);
 void irq_mask_isa(uint8_t irq, bool masked);
 
 /* Text like /proc/interrupts into buf; returns the length. */

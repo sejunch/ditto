@@ -45,7 +45,8 @@ static void dispatch(struct trap_frame *f, void *arg)
 {
     struct irq_desc *d = arg;
     d->count++;
-    if (d->fn) d->fn(d->ctx);
+    irq_fn_t fn = *(irq_fn_t volatile *)&d->fn;
+    if (fn) fn(*(void *volatile *)&d->ctx);
     if (d->src == SRC_PIC) pic_eoi((uint8_t)d->line);
     else lapic_eoi();
 }
@@ -139,6 +140,59 @@ int irq_request_msi(irq_fn_t fn, void *ctx, const char *name)
     if (vec >= 0) attach(vec, SRC_MSI, 0, fn, ctx, name);
     spin_unlock_irqrestore(&lock, f);
     return vec;
+}
+
+int irq_alloc_vectors(int count, const char *name)
+{
+    if (count < 1 || count > 32 || (count & (count - 1))) return -EINVAL;
+    uint64_t f = spin_lock_irqsave(&lock);
+    int vec = -ENOSPC;
+    for (int v = ALIGN_UP(VEC_DEV_FIRST, count); v + count - 1 <= VEC_DEV_LAST; v += count) {
+        bool free = true;
+        for (int i = 0; i < count && free; i++)
+            if (descs[v + i].src != SRC_NONE || v + i == VEC_IA32) free = false;
+        if (!free) continue;
+        for (int i = 0; i < count; i++) attach(v + i, SRC_MSI, 0, NULL, NULL, name);
+        vec = v;
+        break;
+    }
+    spin_unlock_irqrestore(&lock, f);
+    return vec;
+}
+
+void irq_set_handler(int vec, irq_fn_t fn, void *ctx, const char *name)
+{
+    if (vec < VEC_DEV_FIRST || vec > VEC_DEV_LAST) return;
+    struct irq_desc *d = &descs[vec];
+    uint64_t f = spin_lock_irqsave(&lock);
+    /* dispatch reads fn, then ctx: never a new fn with an old ctx */
+    *(irq_fn_t volatile *)&d->fn = NULL;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    d->ctx = ctx;
+    if (name) d->name = name;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *(irq_fn_t volatile *)&d->fn = fn;
+    spin_unlock_irqrestore(&lock, f);
+}
+
+void irq_free_vector(int vec)
+{
+    if (vec < VEC_DEV_FIRST || vec > VEC_DEV_LAST) return;
+    struct irq_desc *d = &descs[vec];
+    uint64_t f = spin_lock_irqsave(&lock);
+    if (d->src == SRC_MSI) {
+        /* The trap handler stays: a late message is counted and acknowledged. */
+        *(irq_fn_t volatile *)&d->fn = NULL;
+        d->ctx = NULL;
+        d->src = SRC_NONE;
+    }
+    spin_unlock_irqrestore(&lock, f);
+}
+
+uint64_t irq_vector_count(int vec)
+{
+    if (vec < 0 || vec > 255) return 0;
+    return *(volatile uint64_t *)&descs[vec].count;
 }
 
 size_t irq_describe(char *buf, size_t len)
