@@ -309,6 +309,7 @@ static inline void pci_clear_master(struct pci_dev *dev) { lkpi_pci_set_master(d
 static inline void pci_intx(struct pci_dev *dev, int enable) { lkpi_pci_intx(dev, enable); }
 
 #define pci_resource_start(dev, bar) ((dev)->resource[(bar)].start)
+#define pci_bus_address(dev, bar) ((dma_addr_t)pci_resource_start(dev, bar))   /* no IOMMU, no offset */
 #define pci_resource_end(dev, bar)   ((dev)->resource[(bar)].end)
 #define pci_resource_flags(dev, bar) ((dev)->resource[(bar)].flags)
 #define pci_resource_len(dev, bar) \

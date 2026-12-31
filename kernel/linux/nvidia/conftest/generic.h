@@ -7,8 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
- * PCI and interrupts) provide.
+ * Answered now: what docs/nvidia.md steps 1 to 3 (the linuxkpi base,
+ * PCI and interrupts, DMA and memory) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).

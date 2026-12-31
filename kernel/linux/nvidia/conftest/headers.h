@@ -7,8 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
- * PCI and interrupts) provide.
+ * Answered now: what docs/nvidia.md steps 1 to 3 (the linuxkpi base,
+ * PCI and interrupts, DMA and memory) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -28,7 +28,8 @@
 #define NV_LINUX_STDARG_H_PRESENT    /* the compiler's stdarg.h */
 
 /* ---- step 3, DMA and memory ---- */
-#undef NV_ASM_PGTABLE_TYPES_H_PRESENT    /* <asm/pgtable_types.h> */
+#define NV_ASM_SET_MEMORY_H_PRESENT    /* <asm/set_memory.h> (step 3) */
+#define NV_ASM_PGTABLE_TYPES_H_PRESENT    /* <asm/pgtable_types.h>: pgprot_t, PAGE_KERNEL* */
 #undef NV_LINUX_DMA_DIRECT_H_PRESENT    /* <linux/dma-direct.h>: only nvidia-uvm asks (step 8) */
 #define NV_LINUX_DMA_MAP_OPS_H_PRESENT    /* <linux/dma-map-ops.h>: get_dma_ops() is NULL (dma-direct) */
 #undef NV_LINUX_PFN_T_H_PRESENT    /* <linux/pfn_t.h>: only nvidia-drm asks (step 7) */
@@ -56,7 +57,6 @@
 #undef NV_SOUND_HDA_CODEC_H_PRESENT    /* <sound/hda_codec.h> */
 
 /* ---- step 8, nvidia-uvm ---- */
-#undef NV_ASM_SET_MEMORY_H_PRESENT    /* <asm/set_memory.h> */
 #undef NV_LINUX_IOMMU_DMA_H_PRESENT    /* <linux/iommu-dma.h> */
 #undef NV_LINUX_NVGRACE_EGM_H_PRESENT    /* <linux/nvgrace-egm.h> */
 

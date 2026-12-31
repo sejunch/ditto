@@ -9,6 +9,8 @@
 #include <arch/layout.h>
 #include <arch/paging.h>
 #include <arch/percpu.h>
+#include <arch/cpu.h>
+#include <arch/smp.h>
 #include <kernel/errno.h>
 #include <kernel/mm.h>
 #include <kernel/pci.h>
@@ -20,6 +22,8 @@
 #include <kernel/task.h>
 #include <kernel/time.h>
 #include <kernel/timer.h>
+#include <kernel/uaccess.h>
+#include <kernel/vm.h>
 #include <kernel/vmm.h>
 #include <kernel/wait.h>
 #include <lib/format.h>
@@ -274,6 +278,44 @@ void *lkpi_os_ioremap(uint64_t pa, size_t size, int cache)
     return ioremap(pa, size, mode);
 }
 
+static pte_t cache_bits(int cache)
+{
+    return cache == LKPI_OS_WC ? PTE_CACHE_WC : cache == LKPI_OS_WB ? PTE_CACHE_WB : PTE_CACHE_UC;
+}
+
+int lkpi_os_set_cache(void *const *va, size_t nruns, size_t run_pages, int cache)
+{
+    if (!nruns || !run_pages) return 0;
+    if (cache != LKPI_OS_UC && cache != LKPI_OS_WC && cache != LKPI_OS_WB) return -EINVAL;
+    STATIC_ASSERT(sizeof(vaddr_t) == sizeof(void *), "addresses");
+    return kmap_set_cache((const vaddr_t *)va, nruns, run_pages, cache_bits(cache));
+}
+
+int lkpi_os_cache_type(const void *va, uint64_t *pte) { return kmap_cache_type((vaddr_t)va, pte); }
+
+void *lkpi_os_vmap(const uint64_t *frames, size_t n, uint64_t prot)
+{
+    /* The bits a kernel mapping may have; the PAT entries past 3 are not
+     * Linux's (WP, WT there; WT, UC here), so those become UC. */
+    pte_t f = prot & (PTE_W | PTE_PWT | PTE_PCD | PTE_PAT | PTE_A | PTE_D | PTE_G | PTE_NX);
+    if (f & PTE_PAT) f = (f & ~PTE_PAT) | PTE_CACHE_UC;
+    if (!cpu_features.nx) f &= ~PTE_NX;
+    if (!cpu_features.pge) f &= ~PTE_G;
+    return vmap_phys(frames, n, f);
+}
+
+void lkpi_os_vunmap(void *p) { vunmap(p); }
+
+void lkpi_os_clflush(const void *va, size_t len)
+{
+    __asm__ volatile("mfence" ::: "memory");
+    for (uintptr_t p = ALIGN_DOWN((uintptr_t)va, 64); p < (uintptr_t)va + len; p += 64)
+        __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+void lkpi_os_flush_tlb_kernel(uint64_t start, uint64_t end) { tlb_shootdown_kernel(start, end); }
+
 /* ---- PCI ---- */
 
 STATIC_ASSERT(LKPI_OS_RES_IO == PCI_RES_IO && LKPI_OS_RES_MEM == PCI_RES_MEM &&
@@ -422,4 +464,77 @@ void lkpi_os_irq_mask(unsigned irq, bool masked)
     int n;
     struct pci_dev *d = irq < 256 ? pci_intr_owner((int)irq, &n) : NULL;
     if (d) pci_intr_mask(d, n, masked);
+}
+
+/* ---- user memory ---- */
+
+long lkpi_os_get_user_pages(void *os_mm, uint64_t start, size_t n, bool write, bool pin, struct page **pages)
+{
+    struct mm *mm = os_mm ? os_mm : current->mm;
+    if (!mm) return -EFAULT;
+    if (pin && !pages) return -EINVAL;
+    if (!n) return 0;
+    start = ALIGN_DOWN(start, PAGE_SIZE);
+    uint64_t len;
+    if (__builtin_mul_overflow((uint64_t)n, PAGE_SIZE, &len) || start + len < start ||
+        start + len > USER_TOP)
+        return -EFAULT;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        struct page *pg = mm_get_user_page(mm, start + i * PAGE_SIZE, write, NULL);
+        if (IS_ERR(pg)) {
+            if (i == 0) return PTR_ERR(pg);
+            break;
+        }
+        if (pin) {
+            page_pin(pg);
+            page_put(pg);       /* the pin is the reference now */
+        }
+        if (pages) pages[i] = pg;
+        else page_put(pg);
+    }
+    return (long)i;
+}
+
+void lkpi_os_unpin_page(struct page *p) { page_unpin(p); }
+int lkpi_os_copy_to_user(void *udst, const void *src, size_t n) { return copy_to_user(udst, src, n); }
+int lkpi_os_copy_from_user(void *dst, const void *usrc, size_t n) { return copy_from_user(dst, usrc, n); }
+int lkpi_os_clear_user(void *udst, size_t n) { return clear_user(udst, n); }
+
+/* ---- for the tests ---- */
+
+void lkpi_os_ktest_mm_use(void *os_mm)
+{
+    current->mm = os_mm;
+    mm_activate(os_mm);
+}
+
+void *lkpi_os_ktest_mm_new(void)
+{
+    struct mm *mm = mm_create();
+    if (mm) lkpi_os_ktest_mm_use(mm);
+    return mm;
+}
+
+void lkpi_os_ktest_mm_put(void *os_mm) { mm_put(os_mm); }
+void *lkpi_os_ktest_mm_fork(void *os_mm) { return mm_dup(os_mm); }
+
+int64_t lkpi_os_ktest_mm_map(void *os_mm, uint64_t len, bool writable)
+{
+    return mm_map(os_mm, 0, len, PROT_READ | (writable ? PROT_WRITE : 0),
+                  MAP_PRIVATE | MAP_ANONYMOUS, NULL, 0);
+}
+
+int lkpi_os_ktest_mm_unmap(void *os_mm, uint64_t addr, uint64_t len) { return mm_unmap(os_mm, addr, len); }
+
+int lkpi_os_ktest_mm_map_io(void *os_mm, uint64_t addr, uint64_t phys)
+{
+    struct mm *mm = os_mm;
+    uint64_t ps;
+    pte_t *e = pt_walk(mm->root, addr, &ps, pt_alloc_page);
+    if (!e || ps != PAGE_SIZE || *e) return -EINVAL;
+    *e = (phys & PTE_ADDR_MASK) | PTE_P | PTE_U | PTE_W | PTE_SHARED | PTE_NOREF | PTE_CACHE_UC |
+         (cpu_features.nx ? PTE_NX : 0);
+    mm->rss_pages++;
+    return 0;
 }

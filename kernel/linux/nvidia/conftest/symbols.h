@@ -7,8 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
- * PCI and interrupts) provide.
+ * Answered now: what docs/nvidia.md steps 1 to 3 (the linuxkpi base,
+ * PCI and interrupts, DMA and memory) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -31,10 +31,10 @@
 
 /* ---- step 3, DMA and memory ---- */
 #define NV_IS_EXPORT_SYMBOL_GPL_dma_iova_try_alloc 0    /* no IOMMU: no IOVA allocator */
-#define NV_IS_EXPORT_SYMBOL_GPL_vmap_pfn 0
+#define NV_IS_EXPORT_SYMBOL_GPL_vmap_pfn 0    /* nothing is GPL-only */
 #define NV_IS_EXPORT_SYMBOL_PRESENT_swiotlb_dma_ops 0    /* no swiotlb (as 5.0+: dma-direct) */
 #define NV_IS_EXPORT_SYMBOL_PRESENT_swiotlb_map_sg_attrs 0    /* no swiotlb */
-#define NV_IS_EXPORT_SYMBOL_PRESENT_vmap_pfn 0
+#define NV_IS_EXPORT_SYMBOL_PRESENT_vmap_pfn 0    /* not yet: only confidential computing uses it; vmap() is there */
 
 /* ---- step 4, device files and mmap ---- */
 #define NV_IS_EXPORT_SYMBOL_PRESENT___close_fd 0

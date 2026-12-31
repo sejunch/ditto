@@ -117,7 +117,6 @@ paddr_t pt_translate(paddr_t root, vaddr_t va)
  *   PWT=0 PCD=0 -> 0 WB,  PWT=1 PCD=0 -> 1 WC,  PWT=0 PCD=1 -> 2 UC-,
  *   PWT=1 PCD=1 -> 3 UC.
  */
-#define MSR_PAT 0x277
 void paging_init_pat(void)
 {
     uint64_t pat = rdmsr(MSR_PAT);

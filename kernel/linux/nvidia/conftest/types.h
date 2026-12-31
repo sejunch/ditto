@@ -7,8 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
- * PCI and interrupts) provide.
+ * Answered now: what docs/nvidia.md steps 1 to 3 (the linuxkpi base,
+ * PCI and interrupts, DMA and memory) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -24,6 +24,9 @@
 #undef NV_PCI_RESIZE_RESOURCE_HAS_EXCLUDE_BARS_ARG    /* not in 6.12 */
 
 /* ---- step 3, DMA and memory ---- */
+#define NV_MM_HAS_MMAP_LOCK    /* mm_struct.mmap_lock, mmap_read_lock() (linux/mmap_lock.h; step 3) */
+#define NV_FOLL_LONGTERM_PRESENT    /* FOLL_LONGTERM (linux/mm.h; step 3): pins are long-term anyway */
+#undef NV_GET_USER_PAGES_HAS_VMAS_ARG    /* no vmas argument since 6.5 (step 3) */
 #undef NV_DMA_MAP_OPS_HAS_MAP_PHYS    /* 6.12 has map_resource (linux/dma-map-ops.h) */
 #define NV_SG_DMA_PAGE_ITER_PRESENT    /* struct sg_dma_page_iter (linux/scatterlist.h) */
 #undef NV_VMALLOC_HAS_PGPROT_T_ARG    /* gone in 5.8 */
@@ -33,8 +36,6 @@
 #undef NV_CLASS_DEVNODE_HAS_CONST_ARG
 #undef NV_EVENTFD_SIGNAL_HAS_COUNTER_ARG
 #undef NV_FOLLOW_PTE_ARG1_VMA
-#undef NV_FOLL_LONGTERM_PRESENT
-#undef NV_GET_USER_PAGES_HAS_VMAS_ARG
 #undef NV_HAS_ENUM_PIDTYPE_TGID
 #undef NV_VM_FAULT_T_IS_PRESENT
 
@@ -116,7 +117,6 @@
 #undef NV_MISC_CGROUP_PRESENT
 #undef NV_MMU_INTERVAL_NOTIFIER
 #undef NV_MMU_NOTIFIER_OPS_HAS_ARCH_INVALIDATE_SECONDARY_TLBS
-#undef NV_MM_HAS_MMAP_LOCK
 #undef NV_MPOL_PREFERRED_MANY_PRESENT
 #undef NV_NR_KERNEL_MISC_RECLAIMABLE_PRESENT
 #undef NV_PAGEMAP_OPS_HAS_FOLIO_FREE

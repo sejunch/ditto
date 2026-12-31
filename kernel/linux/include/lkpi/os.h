@@ -123,6 +123,18 @@ void lkpi_os_get_random_bytes(void *buf, size_t len);
 #define LKPI_OS_WC 1            /* write-combining */
 #define LKPI_OS_WB 2            /* write-back */
 void *lkpi_os_ioremap(uint64_t pa, size_t size, int cache);
+/* The cache mode of direct-map memory: nruns runs of run_pages pages
+ * starting at va[i], to LKPI_OS_UC/WC/WB; 0 or -errno. */
+int lkpi_os_set_cache(void *const *va, size_t nruns, size_t run_pages, int cache);
+/* The PAT memory type of the kernel mapping of va (0 UC, 1 WC, 4 WT,
+ * 5 WP, 6 WB, 7 UC-), and its page-table entry in *pte; -1 unmapped. */
+int lkpi_os_cache_type(const void *va, uint64_t *pte);
+/* Frames into one virtual range; prot is x86 page-table bits (a Linux
+ * pgprot_t).  NULL on failure. */
+void *lkpi_os_vmap(const uint64_t *frames, size_t n, uint64_t prot);
+void lkpi_os_vunmap(void *p);
+void lkpi_os_clflush(const void *va, size_t len);
+void lkpi_os_flush_tlb_kernel(uint64_t start, uint64_t end);
 
 /* ---- PCI (Ditto's struct pci_dev, opaque here: a "handle") ---- */
 struct lkpi_os_pci_info {
@@ -178,6 +190,29 @@ typedef bool (*lkpi_os_irq_fn)(void *ctx);  /* true: it was ours */
 int lkpi_os_irq_attach(unsigned irq, lkpi_os_irq_fn fn, void *ctx, const char *name);
 void lkpi_os_irq_detach(unsigned irq, lkpi_os_irq_fn fn, void *ctx);
 void lkpi_os_irq_mask(unsigned irq, bool masked);
+
+/* ---- user memory ---- */
+/* Fault in and take n pages of an address space from start (NULL: the
+ * current task's), writable if write; with pin, as pins (page_pin).
+ * pages may be NULL without pin.  The count taken (short at a hole), or
+ * -errno if not even the first: -EFAULT for no mapping, no permission
+ * or device memory (no struct page). */
+long lkpi_os_get_user_pages(void *os_mm, uint64_t start, size_t n, bool write, bool pin, struct page **pages);
+void lkpi_os_unpin_page(struct page *p);
+/* 0, or -EFAULT (nothing is copied past a bad address). */
+int lkpi_os_copy_to_user(void *udst, const void *src, size_t n);
+int lkpi_os_copy_from_user(void *dst, const void *usrc, size_t n);
+int lkpi_os_clear_user(void *udst, size_t n);
+
+/* ---- for the tests: address spaces without a process ---- */
+void *lkpi_os_ktest_mm_new(void);                       /* and use it */
+void lkpi_os_ktest_mm_use(void *os_mm);                 /* NULL: none */
+void lkpi_os_ktest_mm_put(void *os_mm);
+void *lkpi_os_ktest_mm_fork(void *os_mm);
+int64_t lkpi_os_ktest_mm_map(void *os_mm, uint64_t len, bool writable);
+int lkpi_os_ktest_mm_unmap(void *os_mm, uint64_t addr, uint64_t len);
+/* Device memory at addr (not yet touched), as remap_pfn_range would. */
+int lkpi_os_ktest_mm_map_io(void *os_mm, uint64_t addr, uint64_t phys);
 
 /* ---- strings (Ditto's formatter) ---- */
 int lkpi_os_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);

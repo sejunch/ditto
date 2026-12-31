@@ -64,6 +64,8 @@ pte_t *pt_walk(paddr_t root, vaddr_t va, uint64_t *page_size, pt_alloc_fn alloc)
 /* Physical address `va` maps to, or (paddr_t)-1. */
 paddr_t pt_translate(paddr_t root, vaddr_t va);
 
+#define MSR_PAT 0x277
+/* Program the PAT as the PTE_CACHE_* modes expect; every CPU, at start. */
 void paging_init_pat(void);
 
 static inline void tlb_flush_all(void)

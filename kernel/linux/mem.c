@@ -304,3 +304,58 @@ unsigned int lkpi_kmem_cache_size(struct kmem_cache *c) { return c->size; }
 
 /* For tests: objects waiting for reuse. */
 unsigned int lkpi_kmem_cache_nfree(struct kmem_cache *c) { return c->nfree; }
+
+/* ---- vmap and cache modes ---- */
+
+void *lkpi_vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
+{
+    (void)flags;
+    if (!count) return NULL;
+    u64 *pa = kvmalloc_array(count, sizeof *pa, GFP_KERNEL);
+    if (!pa) return NULL;
+    for (unsigned int i = 0; i < count; i++) pa[i] = page_to_phys(pages[i]);
+    void *v = lkpi_os_vmap(pa, count, pgprot_val(prot));
+    kvfree(pa);
+    return v;
+}
+
+int lkpi_set_pages_array(struct page **pages, int n, int cache)
+{
+    if (n <= 0) return n ? -EINVAL : 0;
+    void **va = kvmalloc_array((size_t)n, sizeof *va, GFP_KERNEL);
+    if (!va) return -ENOMEM;
+    for (int i = 0; i < n; i++) va[i] = page_address(pages[i]);
+    int r = lkpi_os_set_cache(va, (size_t)n, 1, cache);
+    kvfree(va);
+    return r;
+}
+
+/* ---- user pages ---- */
+
+long lkpi_get_user_pages(struct mm_struct *mm, bool remote, unsigned long start, unsigned long nr_pages,
+                         unsigned int gup_flags, struct page **pages, bool pin)
+{
+    if (remote && (!mm || !mm->lkpi_os)) return -EFAULT;     /* no mm_struct yet (step 4) */
+    if (pin && !pages) return -EINVAL;
+    return lkpi_os_get_user_pages(remote ? mm->lkpi_os : NULL, start, nr_pages,
+                                  gup_flags & FOLL_WRITE, pin, pages);
+}
+
+/* ---- the one node ---- */
+
+/* Ditto's zones as Linux shows them: DMA32 below 4 GiB, Normal above,
+ * up to the end of the page array. */
+struct pglist_data *lkpi_node_data(int nid)
+{
+    static struct pglist_data node;
+    if (nid != 0) return NULL;
+    if (!node.nr_zones) {
+        unsigned long end = (unsigned long)lkpi_os_total_pages();
+        unsigned long low = min(end, 1UL << (32 - PAGE_SHIFT));
+        node.node_zones[ZONE_DMA32] = (struct zone){ 0, low, low, low, "DMA32" };
+        node.node_zones[ZONE_NORMAL] = (struct zone){ low, end - low, end - low, end - low, "Normal" };
+        node.node_spanned_pages = node.node_present_pages = end;
+        node.nr_zones = MAX_NR_ZONES;
+    }
+    return &node;
+}

@@ -32,8 +32,10 @@
  * clear.  The handler runs without the lock.  Mappings that only appear
  * (a first touch) need nothing: the TLB never caches a missing page, and a
  * stale read-only entry only costs a spurious fault that the fault handler
- * already recognises.  The kernel's own half needs no flushes: kernel
- * mappings are only ever added, and freed vmalloc addresses are not reused.
+ * already recognises.  The kernel's own half is shared by every address
+ * space: mappings that only appear need nothing, but a change of cache
+ * mode (set_memory_uc and friends) or a vunmap goes to every CPU
+ * (tlb_shootdown_kernel), global entries included.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -132,8 +134,31 @@ void smp_set_root(uint64_t root)
     __atomic_store_n(&active_root[my_id()], root, __ATOMIC_RELEASE);
 }
 
+#define TLB_KERNEL_ROOT 1          /* tlb_req.root of kernel requests (no CR3 is odd) */
+
+/* Kernel entries, global ones too: invlpg drops those, a CR3 reload
+ * does not. */
+static void tlb_flush_kernel_local(uint64_t start, uint64_t end)
+{
+    if (end - start > TLB_FULL_FLUSH_PAGES * PAGE_SIZE) {
+        uint64_t cr4 = read_cr4();
+        if (cr4 & CR4_PGE) {
+            write_cr4(cr4 & ~CR4_PGE);
+            write_cr4(cr4);
+        } else {
+            write_cr3(read_cr3());
+        }
+        return;
+    }
+    for (uint64_t va = start; va < end; va += PAGE_SIZE) invlpg(va);
+}
+
 static void tlb_flush_local(void)
 {
+    if (tlb_req.root == TLB_KERNEL_ROOT) {
+        tlb_flush_kernel_local(tlb_req.start, tlb_req.end);
+        return;
+    }
     uint64_t cr3 = read_cr3();
     if ((cr3 & PTE_ADDR_MASK) != tlb_req.root) return;
     if (tlb_req.end - tlb_req.start > TLB_FULL_FLUSH_PAGES * PAGE_SIZE) {
@@ -161,6 +186,30 @@ void tlb_shootdown(uint64_t root, uint64_t start, uint64_t end)
             mask |= 1ULL << i;
     if (!mask) return;
     tlb_req.root = root;
+    tlb_req.start = start;
+    tlb_req.end = end;
+    __atomic_store_n(&tlb_pending, mask, __ATOMIC_RELEASE);
+    for (int i = 0; i < cpu_count; i++)
+        if (mask & (1ULL << i)) lapic_send_ipi(cpus[i].apic_id, VEC_IPI_TLB);
+    while (__atomic_load_n(&tlb_pending, __ATOMIC_ACQUIRE)) cpu_relax();
+    __atomic_add_fetch(&smp_stats.shootdowns, 1, __ATOMIC_RELAXED);
+}
+
+void tlb_shootdown_kernel(uint64_t start, uint64_t end)
+{
+    if (start >= end) return;
+    start = ALIGN_DOWN(start, PAGE_SIZE);
+    uint64_t f = irq_save();
+    tlb_flush_kernel_local(start, end);
+    irq_restore(f);
+    if (cpu_count == 1) return;
+    int me = my_id();
+    uint64_t mask = 0;
+    for (int i = 0; i < cpu_count; i++)
+        if (i != me && __atomic_load_n(&active_root[i], __ATOMIC_ACQUIRE))
+            mask |= 1ULL << i;      /* started: it may hold kernel entries */
+    if (!mask) return;
+    tlb_req.root = TLB_KERNEL_ROOT;
     tlb_req.start = start;
     tlb_req.end = end;
     __atomic_store_n(&tlb_pending, mask, __ATOMIC_RELEASE);
@@ -225,6 +274,7 @@ __noreturn void smp_ap_main(struct cpu *c)
     gdt_init_cpu(c);                /* GS now points at c */
     idt_load();
     cpu_init_bsp();                 /* same control registers as CPU 0 */
+    paging_init_pat();              /* and the same PAT (WC is entry 1) */
     fpu_init_cpu();
     lapic_init();
     smp_set_root(kernel_root);

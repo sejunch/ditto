@@ -143,7 +143,7 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
    64비트 BAR와 크기, `struct pci_dev`/`pci_driver` 래퍼(장치 표 짝짓기), MSI와 MSI-X
    프로그래밍(nvme·xhci도 덕을 봄), `request_threaded_irq`. NVIDIA는
    `NVreg_EnableMSI=0`이면 INTx로도 돌아서 처음 시험은 INTx로 해도 됩니다.
-3. **DMA와 메모리** (약 700줄): `dma_map_*`(물리 주소 그대로), `dma_alloc_coherent`,
+3. **DMA와 메모리** (됨: 아래 "3단계"): `dma_map_*`(물리 주소 그대로), `dma_alloc_coherent`,
    scatterlist, `set_memory_uc`/`wc`(직접 매핑의 PAT 비트 바꾸기와 TLB 비우기),
    `ioremap_wc`/`ioremap_cache`/`iounmap`, `vmap`, `pin_user_pages`.
 4. **장치 파일과 mmap** (약 1,000줄): `/dev/nvidiactl`, `/dev/nvidia0`
@@ -375,7 +375,7 @@ Ditto 커널의 PCI 층(`kernel/drivers/pci.c`, `kernel/include/kernel/pci.h`)�
   `pci_iomap`), BAR 0의 ID와 생존 레지스터, 계승 계산(폴링과 인터럽트), INTx 공유
   인터럽트, MSI 하나에 스레드 처리기, `disable_irq` 동안 온 MSI를 `enable_irq`에서
   받기, `pci_free_irq_vectors` 뒤 INTx로, `pci_unregister_driver`가 remove를 부르고
-  영역을 돌려줌. 결맞는 DMA는 3단계에서.
+  영역을 돌려줌. DMA 엔진은 3단계에서(아래).
 - `make check-nvme`가 NVMe를 MSI-X로 pc·q35·CPU 넷에서 돌립니다.
 
 ### NVIDIA 글루
@@ -398,6 +398,136 @@ Ditto 커널의 PCI 층(`kernel/drivers/pci.c`, `kernel/include/kernel/pci.h`)�
 - `pci_enable_msix_range`에서 표의 아무 항목이나 고르기(지금은 0번부터 차례로).
 - 다른 드라이버의 MSI 전환: xhci(QEMU의 qemu-xhci·NEC 둘 다 MSI-X가 있음),
   virtio(레거시 인터페이스는 MSI-X를 켜면 레지스터 자리가 바뀜), ahci, e1000.
+
+## 3단계: DMA와 메모리 (됨)
+
+IOMMU를 켜지 않으므로 DMA 주소는 물리 주소이고, x86의 캐시는 DMA와 결맞으므로
+리눅스의 dma-direct를 그대로 흉내 냅니다. 메모리 쪽은 Ditto 커널에 직접 매핑의
+캐시 방식 바꾸기, `vmap`, 사용자 페이지 고정(pin)을 더했습니다.
+
+### Ditto 커널 쪽
+
+- **마스크 아래 할당**: `alloc_pages_below(order, gfp, limit)`(`kernel/mm/pmm.c`).
+  4 GiB 아래는 DMA32 구역에서, 그보다 좁은 마스크(QEMU `edu`는 28비트)는 빈
+  블록 목록을 훑어 끝이 한계 아래인 블록의 앞쪽을 씁니다.
+- **직접 매핑의 캐시 방식**: `kmap_set_cache()`(`kernel/mm/vmm.c`). 직접 매핑은
+  1 GiB·2 MiB 쪽이라 바꿀 쪽을 4 KB 쪽까지 쪼개고(같은 속성으로), 모든 CPU의 TLB에서
+  큰 쪽을 지운 다음 PAT 비트(PWT/PCD/PAT)를 바꾸고 다시 지우며, UC·WC로 바꿀 때는
+  그 범위의 캐시 줄을 `clflush`로 내보냅니다. 이웃 쪽은 WB 그대로입니다.
+- **커널 TLB 비우기**: `tlb_shootdown_kernel()`(`kernel/arch/x86_64/smp.c`). 커널
+  반쪽은 모든 주소 공간이 나누므로 켜진 CPU 모두에게, 전역(G) 항목까지(`invlpg`,
+  넓으면 CR4.PGE를 껐다 켬).
+- **PAT**: 0 WB, 1 WC, 2 UC-, 3 UC(리눅스와 같음). 지금까지는 CPU 0만 PAT를 설정해
+  다른 CPU에서는 1번이 WT였습니다(프레임 버퍼의 WC가 AP에서는 WT). 이제 AP도 켤 때
+  설정합니다. MTRR은 펌웨어 그대로(RAM은 WB)이고 PAT가 그 위에서 정합니다.
+- **`vmap_phys()`/`vunmap()`**: 주어진 프레임을 vmalloc 창에 원하는 속성으로.
+  `vunmap`은 모든 CPU의 TLB에서 지웁니다(쪽이 주인에게 돌아가 다른 캐시 방식으로
+  매핑될 수 있으므로).
+- **고정(pin)**: `struct page`의 `pins`(참조 가운데 고정 수), `page_pin`/`page_unpin`.
+  고정된 개인 쪽은 fork 때 자식이 바로 복사본을 받습니다(쓰기 시 복사로 나누면
+  부모가 다음에 쓸 때 장치가 쓰는 쪽에서 떨어져 나감: 리눅스의
+  `page_maybe_dma_pinned`와 같은 판단).
+
+### linuxkpi 쪽
+
+`linux/dma-mapping.h`, `dma-direction.h`, `dma-map-ops.h`(`get_dma_ops()`는 NULL),
+`scatterlist.h`, `highmem.h`, `uaccess.h`, `asm/pgtable_types.h`, `asm/pgtable.h`,
+`asm/set_memory.h`, `asm/cacheflush.h`, `asm/tlbflush.h`, `asm/uaccess.h`,
+`vmalloc.h`의 `vmap`, `mm.h`의 GUP. 구현은 `dma.c`와 `mem.c`.
+
+- 마스크: `dma_set_mask(_and_coherent)`, `dma_set_coherent_mask`(24비트 아래는
+  -EIO), `dma_get_mask`, `dma_get_required_mask`, `dma_set/get_max_seg_size`
+  (`pci_dev`에 `dma_parms`; 기본 64 KB).
+- `dma_alloc_coherent`/`dma_free_coherent`/`_attrs`: 결맞는 마스크 아래의 통째 쪽,
+  0으로 채움, WB.
+- 스트리밍: `dma_map_single`/`page`/`resource`/`sg`/`sgtable`(`_attrs` 형태도)는
+  물리 주소를 돌려주고, 마스크 밖이면 `DMA_MAPPING_ERROR`(되튐 버퍼 없음),
+  `dma_unmap_*`은 아무것도 안 함, `dma_sync_*`는 장벽(장치에 줄 때 `sfence`, 받을 때
+  `lfence`).
+- scatterlist: 리눅스 모양(`page_link`의 SG_CHAIN·SG_END), `sg_alloc_table`(길어도
+  배열 하나, kvmalloc), `sg_alloc_table_from_pages(_segment)`(물리적으로 이어진 쪽을
+  한 항목으로, 세그먼트 한계), `sg_chain`, `sg_next`, `for_each_sg`,
+  `for_each_sgtable_(dma_)sg/page`, `sg_dma_page_iter`, `sg_copy_*`, `sg_init_one`.
+- 캐시 방식: `set_memory_uc/wc/wb`, `set_pages_uc/wc/wb`,
+  `set_pages_array_uc/wc/wb`(여러 쪽에 TLB 비우기 한 번). `set_memory_uc`는 UC
+  (리눅스는 UC-지만 RAM에서는 같음). `set_memory_encrypted/decrypted`는 할 일 없음.
+- `vmap(pages, n, flags, prot)`/`vunmap`, `pgprot_t`와 `PAGE_KERNEL*`,
+  `pgprot_writecombine`(PAT 1), `pgprot_noncached`(UC-, 리눅스처럼). PAT 비트(4~7번)를
+  쓰는 보호는 Ditto의 4~7번이 리눅스와 달라 UC로 바꿉니다.
+- `kmap`류는 직접 매핑(x86-64에는 high memory가 없음), `flush_cache_all`은 리눅스
+  x86처럼 아무것도 안 함, `clflush_cache_range`, `flush_tlb_kernel_range`.
+- 사용자 쪽: `get_user_pages(_fast/_unlocked)`, `pin_user_pages(_fast/_unlocked)`,
+  `unpin_user_page(s)(_dirty_lock)`, `FOLL_*`. 없는 쪽은 채워 넣고(쓰기면 쓰기 시
+  복사를 끊고), 매핑이 없거나 권한이 없거나 장치 메모리(`struct page` 없음)면
+  -EFAULT, 중간에 구멍이 있으면 거기까지의 수. 고정한 쪽은 munmap 뒤에도 풀 때까지
+  남습니다. `copy_to_user`/`copy_from_user`/`clear_user`/`get_user`/`put_user`
+  (Ditto의 것, 리눅스처럼 복사 못 한 바이트 수).
+- conftest 답(3단계 19개와 고정 몇 개): 있음으로 `set_memory_uc`,
+  `set_pages_uc`, `set_pages_array_uc`, `flush_cache_all`, `ioremap_cache`,
+  `ioremap_wc`, `for_each_sgtable_dma_page`, `sg_dma_page_iter`, 헤더
+  `asm/set_memory.h`·`asm/pgtable_types.h`·`linux/dma-map-ops.h`, `pin_user_pages`·
+  `pin_user_pages_remote`(6.5 뒤 인자), `FOLL_LONGTERM`, `mm_struct.mmap_lock`. 없음으로
+  `set_memory_array_uc`(리눅스에서 없어짐), `phys_to_dma`(6.12에서는
+  `dma-direct.h`에만; NVIDIA의 대신 길도 같은 항등), `dma_map_ops.map_phys`(6.12는
+  `map_resource`), `__vmalloc`의 pgprot 인자(5.8에서 없어짐), `linux/dma-direct.h`
+  (UVM만), `linux/pfn_t.h`(nvidia-drm만), 기호 `dma_iova_try_alloc`·`vmap_pfn`·
+  swiotlb 둘.
+
+### 시험
+
+- `kernel/linux/test/test_lkpi_dma.c`(`make check`): 마스크(24비트 아래 거절, 마스크가
+  없는 장치), 64·32·30·28비트 마스크 아래의 결맞는 메모리(크기 넷, 0으로 채워짐,
+  주소 = 물리 주소, 28비트 아래에 32개 한꺼번에), 스트리밍 매핑과 마스크 밖 거절
+  (넘치는 범위, 4 GiB 걸침, 끝에서 넘침), 흩어진 쪽 16개의 sg 표와 그 DMA 주소·
+  DMA 쪽 반복자, 이어진 쪽 묶기와 오프셋·짧은 끝, 세그먼트 한계, 5000항목 표,
+  손으로 이은 배열(`sg_chain`), `sg_copy_*`.
+- `test_lkpi_cache.c`: kmalloc·커널 이미지는 WB, 8쪽 가운데 4쪽을 WC→UC→WB로
+  (항목의 PAT 비트와 CPU의 PAT가 주는 메모리 형을 둘 다 보고, 양옆은 WB 그대로,
+  내용 유지), 흩어진 쪽에 `set_pages_array_*`, `vmap`을 WB·WC(`pgprot_writecombine`:
+  PAT 1번, NX)·UC-로, `vunmap` 뒤 매핑 없음.
+- `test_lkpi_pin.c`: 쪽 참조 수, 시험용 주소 공간에서 `pin_user_pages`(아직 안 만진
+  쪽도 채움, 참조 = 매핑 + 고정, 커널과 프로세스가 같은 메모리), 정렬 안 된 시작,
+  고정한 채 munmap(풀 때까지 남음), 거절(구멍, 구멍에서 짧게, 읽기 전용에 쓰기,
+  커널 주소, 주소 끝 넘침, 장치 메모리, `pages` 없는 pin, `mm_struct` 없는 remote),
+  고정한 채 fork(부모가 고정된 쪽을 지키고 자식은 복사본; 고정 안 된 쪽은 여전히
+  쓰기 시 복사). 고정 복사를 끄면 이 시험이 실패하는 것을 확인함.
+- `test_lkpi_pci.c`의 `edu`: 28비트 마스크로 `dma_alloc_coherent`, RAM→edu 버퍼→RAM을
+  DMA 엔진으로 옮기고 MSI로 끝을 받아 내용 비교, kmalloc 버퍼의 스트리밍 매핑(5 GiB에서는
+  마스크 밖이라 거절됨을 확인)과 결맞는 버퍼 안의 스트리밍 매핑으로 DMA.
+- `make check-pci`의 q35는 이제 5 GiB(4 GiB 위에 RAM이 있어 32비트 마스크가 실제로
+  다른 쪽을 고름: kmalloc은 4 GiB 위, 결맞는 메모리는 아래). `make check CPUS=4`에서도
+  돎(직접 매핑 바꾸기와 vunmap의 TLB 비우기가 다른 CPU로 감).
+
+### NVIDIA 글루
+
+`make nvidia-glue`: 62개 가운데 15개(그대로). 막히는 첫 헤더가 이제 모두 4단계 이후
+것입니다(`linux/pagemap.h` 40개, `linux/fs.h` 2개, `of.h`·`i2c.h`·`dma-buf.h`·
+`backlight.h` 하나씩). 없는 헤더를 빈 파일로 두고 `nv-dma.c`, `nv-vm.c`,
+`os-mlock.c`, `nv.c`, `nv-mmap.c`, `os-interface.c`, `nv-pci.c`, `nv-msi.c`,
+`os-pci.c`를 끝까지 컴파일해 보면 DMA·scatterlist·캐시 방식·`pgprot`·고정에서 나는
+오류는 없고(이 시험으로 `cachemode2protval`, `__PAGE_KERNEL_NOCACHE`, `NODE_DATA`와
+구역, `node_state`, `get_num_physpages`, `pci_bus_address`, `linux/iommu.h`,
+`mmap_lock`을 더함), 남은 것은 4단계(`vm_area_struct`, `struct file`/`inode`,
+`vm_flags_t`, `VM_FAULT_*`, `remap_pfn_range`, `find_vma_intersection`,
+`mmgrab`/`mmdrop`, `rss_stat`), 5단계(`notifier_block`), SoC(GPIO, OF)와 아래의
+남은 것입니다. `nv-dma.c`는 27개 모두 4단계 이후의 것입니다.
+
+### 3단계에 남은 것
+
+- `vmap_pfn`(기밀 컴퓨팅만 씀), DMA 풀(`dma_pool_*`: 글루가 쓰지 않음),
+  `linux/memremap.h`(`memremap`), `linux/memory.h`(메모리 핫플러그 알림),
+  `linux/sched/mm.h`(`mmgrab`·`memalloc_*`), `asm/cache.h`, `clear_page`.
+- 축소기(`shrinker`): 6.12에는 `shrinker_alloc`(conftest `NV_SHRINKER_ALLOC_PRESENT`,
+  8단계 무리)인데, Ditto에는 메모리 회수가 없어 부를 일이 없음. `nv-vm.c`의 쪽 풀이
+  씀.
+- 직접 매핑은 쪼갠 채로 남음(WB로 돌아가도 큰 쪽으로 다시 합치지 않음, 리눅스도
+  바로는 안 함). 같은 쪽을 다른 캐시 방식으로 두 번 매핑하는 것을 막지 않음(리눅스의
+  PAT memtype 기록 없음): 드라이버가 `set_pages_array_*`로 먼저 맞춰야 함.
+- 고정: 읽기로 고정한 쓰기 시 복사 쪽은 fork 뒤 쓰면 갈라질 수 있음(쓰기 고정은
+  고정할 때 복사를 끊으므로 괜찮음), `FOLL_FORCE`는 무시, 디버거 쓰기(`own_page`)는
+  고정된 개인 쪽도 바꿔 끼움. `_remote` 형태와 `current->mm`은 4단계의
+  `mm_struct`와 함께.
+- 다른 CPU의 PAT가 같은지 보는 시험은 없음(AP 시작 코드에서 설정만 함).
 
 ## QEMU에서 시험할 수 있는 것과 노트북이 필요한 것
 

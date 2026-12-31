@@ -40,6 +40,10 @@ void smp_set_root(uint64_t root);
 /* Entries for [start, end) of the address space `root` changed: make the
  * other CPUs that use it forget them.  Returns once they have. */
 void tlb_shootdown(uint64_t root, uint64_t start, uint64_t end);
+/* Kernel entries for [start, end) changed or went away: every CPU
+ * forgets them, global ones included (this one too).  A range over 32
+ * pages flushes everything. */
+void tlb_shootdown_kernel(uint64_t start, uint64_t end);
 
 void smp_send_resched(int cpu);     /* wake an idle CPU to run new work */
 

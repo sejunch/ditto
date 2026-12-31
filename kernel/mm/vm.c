@@ -534,6 +534,20 @@ static int copy_tables(struct mm *dst, struct mm *src, struct vma *v)
         if (!*se) continue;
         pte_t *de = pte_of(dst, va, true);
         if (!de) return -ENOMEM;
+        /* A pinned private page (a device DMAs into it) stays the
+         * parent's: the child gets a copy now.  Shared copy-on-write, the
+         * parent's next write would move it off the page the device
+         * uses (Linux decides the same with page_maybe_dma_pinned). */
+        if ((*se & PTE_P) && !(*se & (PTE_NOREF | PTE_COW)) && !(v->flags & VM_SHARED) &&
+            page_pinned(phys_to_page(PTE_ADDR(*se)))) {
+            struct page *np = alloc_pages(0, 0);
+            if (!np) return -ENOMEM;
+            memcpy(page_address(np), page_address(phys_to_page(PTE_ADDR(*se))), PG);
+            np->flags |= PG_USER;
+            *de = page_to_phys(np) | PTE_FLAGS(*se);
+            if (++dst->rss_pages > dst->hiwater_rss) dst->hiwater_rss = dst->rss_pages;
+            continue;
+        }
         /* Every private page becomes copy-on-write, writable or not:
          * a later mprotect(PROT_WRITE) must not hand both processes the
          * same frame. */

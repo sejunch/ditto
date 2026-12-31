@@ -7,8 +7,8 @@
  * The tests were read from conftest.sh, header-presence-tests.mk and
  * the *.Kbuild lists of 621.73.07.
  *
- * Answered now: what docs/nvidia.md steps 1 and 2 (the linuxkpi base,
- * PCI and interrupts) provide.
+ * Answered now: what docs/nvidia.md steps 1 to 3 (the linuxkpi base,
+ * PCI and interrupts, DMA and memory) provide.
  * The rest is "absent" until the step named above each group decides it
  * (steps of docs/nvidia.md; "SoC" and "virt" are features a laptop never
  * uses: Tegra, and virtualisation or confidential computing).
@@ -30,24 +30,26 @@
 #undef NV_VGA_TRYGET_PRESENT    /* no VGA arbiter (linux/vgaarb.h) */
 
 /* ---- step 3, DMA and memory ---- */
-#undef NV_FLUSH_CACHE_ALL_PRESENT
+#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK    /* 6.12 form (linux/mm.h; step 3) */
+#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_VMAS
+#undef NV_PIN_USER_PAGES_HAS_ARGS_VMAS    /* no vmas argument since 6.5 */
+#define NV_PIN_USER_PAGES_PRESENT    /* pin_user_pages() (linux/mm.h; step 3) */
+#undef NV_PIN_USER_PAGES_REMOTE_HAS_ARGS_TSK_VMAS    /* no tsk (5.9) or vmas (6.5) */
+#undef NV_PIN_USER_PAGES_REMOTE_HAS_ARGS_VMAS
+#define NV_PIN_USER_PAGES_REMOTE_PRESENT    /* pin_user_pages_remote() (linux/mm.h; its mm_struct is step 4) */
+#undef NV_SET_MEMORY_ARRAY_UC_PRESENT    /* gone from Linux; set_pages_array_*() instead */
+#define NV_SET_MEMORY_UC_PRESENT    /* set_memory_uc/wc/wb() (asm/set_memory.h; step 3) */
+#define NV_FLUSH_CACHE_ALL_PRESENT    /* a no-op, as Linux on x86 (asm/cacheflush.h) */
 #define NV_FOR_EACH_SGTABLE_DMA_PAGE_PRESENT    /* linux/scatterlist.h */
 #define NV_IOREMAP_CACHE_PRESENT    /* ioremap_cache() (asm/io.h) */
 #define NV_IOREMAP_WC_PRESENT    /* ioremap_wc() (asm/io.h) */
 #undef NV_PHYS_TO_DMA_PRESENT    /* in linux/dma-direct.h, not dma-mapping.h, as 6.12; the fallback is the same identity */
-#undef NV_SET_PAGES_ARRAY_UC_PRESENT
-#undef NV_SET_PAGES_UC_PRESENT
+#define NV_SET_PAGES_ARRAY_UC_PRESENT    /* set_pages_array_uc/wc/wb() (asm/set_memory.h) */
+#define NV_SET_PAGES_UC_PRESENT    /* set_pages_uc/wc/wb() (asm/set_memory.h) */
 
 /* ---- step 4, device files and mmap ---- */
 #undef NV_FOLLOW_PFN_PRESENT
 #undef NV_GET_TASK_IOPRIO_PRESENT
-#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK
-#undef NV_GET_USER_PAGES_REMOTE_HAS_ARGS_TSK_VMAS
-#undef NV_PIN_USER_PAGES_HAS_ARGS_VMAS
-#undef NV_PIN_USER_PAGES_PRESENT
-#undef NV_PIN_USER_PAGES_REMOTE_HAS_ARGS_TSK_VMAS
-#undef NV_PIN_USER_PAGES_REMOTE_HAS_ARGS_VMAS
-#undef NV_PIN_USER_PAGES_REMOTE_PRESENT
 #undef NV_PTEP_GET_PRESENT
 #undef NV_VMA_FLAGS_SET_WORD_PRESENT
 #undef NV_VMF_INSERT_MIXED_PRESENT
@@ -105,8 +107,6 @@
 #undef NV_OFFLINE_AND_REMOVE_MEMORY_PRESENT
 #undef NV_PAGE_PGMAP_PRESENT
 #undef NV_PFN_IS_MAP_MEMORY_PRESENT
-#undef NV_SET_MEMORY_ARRAY_UC_PRESENT
-#undef NV_SET_MEMORY_UC_PRESENT
 #undef NV_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT_PRESENT
 #undef NV_SHRINKER_ALLOC_PRESENT
 #undef NV_USE_DMA_IOMMU_PRESENT
