@@ -91,7 +91,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := vkgen vkgen32 mkbmp gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs
+TOOL_NAMES := vkgen vkgen32 mkbmp gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs glibcver
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -658,9 +658,12 @@ winrun: $(WINRUN)
 WINRUN_LINUX := $(BUILD)/user/w64/winrun-linux
 W64L_DIR     := $(BUILD)/user/w64/linux
 W64L_SRCS    := $(W64_SRCS) $(TLS_SRCS) user/win/dwin.c user/win/gfx.c
+DITTO_ROOT_GLIBC ?= 2.35
+GLIBC_PINS   := $(W64L_DIR)/glibc-pins-$(DITTO_ROOT_GLIBC).h
 W64L_OBJS    := $(addprefix $(W64L_DIR)/,$(notdir $(W64L_SRCS:.c=.o))) $(W64L_DIR)/vkthunk32.o
 W64L_CFLAGS  := -std=gnu11 -D_GNU_SOURCE -O2 -g -fPIE -Wall -Wextra $(WERROR) -Wno-unused-parameter -Wno-sign-compare \
-	-Iuser/lib -Ikernel/include/uapi -I$(BUILD)/user/w64 -Iuser/win
+	-Iuser/lib -Ikernel/include/uapi -I$(BUILD)/user/w64 -Iuser/win \
+	-include user/w64/linux-glibc.h -I$(W64L_DIR) -DGLIBC_PINS_H='"glibc-pins-$(DITTO_ROOT_GLIBC).h"'
 $(W64L_DIR)/exports.o: $(BUILD)/user/w64/exports.inc
 $(W64L_DIR)/vkthunk32.o: $(VKTHUNK32) $(W64_H)
 	@mkdir -p $(dir $@)
@@ -678,9 +681,12 @@ $(W64L_DIR)/%.o: user/win/%.c $(wildcard user/win/*.h)
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
 	$(Q)$(HOST_CC) $(W64L_CFLAGS) -c $< -o $@
-$(WINRUN_LINUX): $(W64L_OBJS)
+$(W64L_OBJS): $(GLIBC_PINS) user/w64/linux-glibc.h
+$(WINRUN_LINUX): $(W64L_OBJS) $(TOOLS_DIR)/glibcver
 	$(call msg,HOSTLD,$@)
-	$(Q)$(HOST_CC) -pie $^ -ldl -lpthread -lm -o $@
+	$(Q)$(HOST_CC) -pie $(W64L_OBJS) -ldl -lpthread -lm -o $@.new
+	$(Q)$(TOOLS_DIR)/glibcver check $(DITTO_ROOT_GLIBC) $@.new
+	$(Q)mv $@.new $@
 winrun-linux: $(WINRUN_LINUX)
 
 # DittoFS tools (user/fs): mkfs.dittofs and fsck.dittofs, built for Ditto
@@ -695,6 +701,21 @@ DFS_HOST      := $(addprefix $(BUILD)/host/,$(DFS_TOOLS))
 HOST_CC       ?= cc
 HOST_CFLAGS   := -std=gnu11 -D_GNU_SOURCE -O2 -g -Wall -Wextra $(WERROR) -Wno-unused-parameter \
 	-Wno-sign-compare -Iuser/lib -Ikernel/include
+
+# The oldest glibc a Ditto root disk is taken to have.  mkrootfs copies the
+# build machine's own Ubuntu, so a root has that Ubuntu's glibc (22.04's
+# 2.35 or later), while winrun-linux is built against whatever glibc the
+# build machine has (an Arch laptop's can be newer than any Ubuntu's).  So
+# winrun-linux asks for no glibc function version newer than this: the
+# pins tools/glibcver makes from the build machine's libc and libm
+# (user/w64/linux-glibc.h includes them), and a check of the linked file.
+# check-root and check-win check every ELF file of the image the same way.
+# (DITTO_ROOT_GLIBC and GLIBC_PINS are set with winrun-linux above.)
+HOST_GLIBC_SO = $(wildcard $(foreach l,libc.so.6 libm.so.6,$(shell $(HOST_CC) -print-file-name=$(l) 2>/dev/null)))
+$(GLIBC_PINS): $(TOOLS_DIR)/glibcver $(HOST_GLIBC_SO)
+	@mkdir -p $(dir $@)
+	$(call msg,GEN,$@)
+	$(Q)$(TOOLS_DIR)/glibcver pins $(DITTO_ROOT_GLIBC) $(HOST_GLIBC_SO) > $@.new && mv $@.new $@
 
 $(BUILD)/user/sbin/%.dittofs: user/fs/%.c $(DFS_TOOL_DEPS)
 	@mkdir -p $(dir $@)
@@ -880,7 +901,8 @@ check-linux: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/linuxtest
 # The root on the disk (user/sbin/init.c, rootsetup.h): moving an old
 # Linux programs' partition into the one tree, keeping changes across
 # boots, ditto.root=ram, and coming up from the image when it is damaged.
-check-root: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/roottest
+check-root: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/roottest $(TOOLS_DIR)/glibcver
+	@$(TOOLS_DIR)/glibcver check-cpio $(DITTO_ROOT_GLIBC) $(DITTO_CPIO)
 	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
 	@$(MAKE) -s fish-debs; timeout 2400 $(TOOLS_DIR)/roottest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
@@ -1574,7 +1596,8 @@ bench-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/ffbench
 check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
 	@timeout 1800 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
-check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest
+check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest $(TOOLS_DIR)/glibcver
+	@$(TOOLS_DIR)/glibcver check-cpio $(DITTO_ROOT_GLIBC) $(DITTO_CPIO)
 	@timeout 520 $(TOOLS_DIR)/wintest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # fish in Ditto's terminal, on a disk root that has it (tools/fishtest.c):

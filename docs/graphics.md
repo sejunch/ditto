@@ -229,6 +229,14 @@ Wine의 winevulkan과 같은 방식입니다. 윈도우 프로그램의 Vulkan �
   로더가 없는 곳(디스크 루트 없이 켠 Ditto)에서는 그대로 winrun이 돌고 Vulkan은
   `VK_ERROR_INITIALIZATION_FAILED`입니다. `WINRUN_LINUX=0`이면 바꾸지 않습니다.
   `WINRUN_VULKAN_DEBUG=1`은 숨긴 확장, 만든 스왑체인 같은 것을 알려 줍니다.
+  winrun-linux는 빌드하는 기계의 glibc로 링크되지만 돌기는 루트 디스크의 glibc(mkrootfs가
+  가져온 우분투의 것)에서 돕니다. 빌드 기계의 glibc가 더 새로우면(아치 리눅스) 함수마다
+  새 버전(`fmod@GLIBC_2.38`, `GLIBC_2.44`...)이 붙어 루트에서 "version not found"로
+  안 뜨므로, 함수를 루트가 가진 가장 새 버전(`DITTO_ROOT_GLIBC`, 2.35 이하)에 묶습니다:
+  `tools/glibcver`가 빌드 기계의 libc·libm에서 고정할 것을 만들어 모든 파일에 넣고
+  (`user/w64/linux-glibc.h`, C23의 `__isoc23_strtol` 같은 새 이름도 피함), 링크한
+  뒤와 `make check-root`·`check-win`에서 이미지의 모든 ELF 파일이 그보다 새 버전을
+  찾지 않는지 봅니다.
 
 ### 32비트 윈도우 프로그램: 32비트 vulkan-1.dll
 
