@@ -26,7 +26,7 @@ struct page {
     uint8_t zone;
     uint16_t slab_inuse;        /* objects in use (PG_SLAB) */
     int32_t refcount;           /* mappings + kernel references */
-    uint32_t pad;
+    uint32_t pins;              /* of the references, pins (page_pin) */
     void *owner;                /* slab cache (PG_SLAB) */
     void *freelist;             /* slab free objects (PG_SLAB) */
 };
@@ -46,6 +46,9 @@ paddr_t pmm_max_phys(void);             /* end of the highest RAM range */
 void pmm_init(void);
 
 struct page *alloc_pages(unsigned order, unsigned gfp);
+/* A block that lies wholly below the physical address limit (a device's
+ * DMA mask + 1), or NULL. */
+struct page *alloc_pages_below(unsigned order, unsigned gfp, paddr_t limit);
 void free_pages(struct page *p, unsigned order);
 paddr_t alloc_page_phys(unsigned gfp);  /* 0 on failure */
 void free_page_phys(paddr_t pa);
@@ -57,6 +60,12 @@ void *page_address(const struct page *p);
 /* Reference counting for pages shared between address spaces. */
 void page_get(struct page *p);
 void page_put(struct page *p);   /* frees at zero */
+/* A pin is a reference that also says the page must stay the one the
+ * mapping holds (DMA into a user buffer): fork gives the child a copy of
+ * a pinned private page at once instead of sharing it copy-on-write. */
+void page_pin(struct page *p);
+void page_unpin(struct page *p);  /* page_put too */
+static inline bool page_pinned(const struct page *p) { return __atomic_load_n(&p->pins, __ATOMIC_ACQUIRE) != 0; }
 
 struct pmm_stats {
     uint64_t total_pages, free_pages, reserved_pages;

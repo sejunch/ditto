@@ -4,7 +4,8 @@
  * device (`-device edu`, docs/specs/edu.rst in QEMU): probe through
  * pci_register_driver(), BAR 0 by pci_iomap(), its identification and
  * liveness registers, the factorial it computes, and its interrupt by
- * INTx and by MSI (threaded, and while disabled).
+ * INTx and by MSI (threaded, and while disabled), and its DMA engine
+ * on coherent memory and a streaming mapping.
  *
  * `make check-pci` gives QEMU the devices; without them the tests say so
  * and pass.
@@ -20,6 +21,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/atomic.h>
+#include <linux/dma-mapping.h>
 
 #define SKIP_UNLESS(cond, what) do { \
     if (!(cond)) { printk("    skipped: %s\n", what); return; } \
@@ -94,6 +96,15 @@ KTEST(lkpi_pci_lookup)
 #define EDU_IRQ_STATUS 0x24
 #define EDU_IRQ_RAISE  0x60
 #define EDU_IRQ_ACK    0x64
+#define EDU_DMA_SRC    0x80
+#define EDU_DMA_DST    0x88
+#define EDU_DMA_COUNT  0x90
+#define EDU_DMA_CMD    0x98
+#define  EDU_DMA_RUN    0x1
+#define  EDU_DMA_TO_RAM 0x2         /* direction: from edu's buffer to RAM */
+#define  EDU_DMA_IRQ    0x4
+#define EDU_DMA_BUF    0x40000     /* edu's own 4 KiB buffer, in its DMA space */
+#define EDU_DMA_DONE   0x100       /* interrupt status bit */
 
 struct edu {
     struct pci_dev *pdev;
@@ -210,6 +221,20 @@ static bool edu_raise(struct edu *e, u32 v, atomic_t *count, int want)
     return atomic_read(count) >= want && (e->status & v) == v;
 }
 
+/* One DMA transfer of n bytes; true once edu has said by interrupt (the
+ * want-th) that it is done. */
+static bool edu_dma(struct edu *e, u64 src, u64 dst, u32 n, u32 dir, int want)
+{
+    e->status = 0;
+    writeq(src, e->mmio + EDU_DMA_SRC);
+    writeq(dst, e->mmio + EDU_DMA_DST);
+    writeq(n, e->mmio + EDU_DMA_COUNT);
+    writeq(EDU_DMA_RUN | EDU_DMA_IRQ | dir, e->mmio + EDU_DMA_CMD);
+    wait_event_timeout(e->wq, atomic_read(&e->hard) >= want, 2 * HZ);
+    return atomic_read(&e->hard) >= want && (e->status & EDU_DMA_DONE) &&
+           !(readq(e->mmio + EDU_DMA_CMD) & EDU_DMA_RUN);
+}
+
 KTEST(lkpi_pci_edu)
 {
     struct pci_dev *pdev = pci_get_device(PCI_VENDOR_ID_QEMU, 0x11e8, NULL);
@@ -304,6 +329,51 @@ KTEST(lkpi_pci_edu)
     KEXPECT(pdev->msi_enabled);
     pci_disable_msi(pdev);
     KEXPECT(!pdev->msi_enabled);
+
+    /* DMA: edu's engine (28 address bits) copies RAM into its buffer and
+     * back out, and says it is done by interrupt */
+    KEXPECT_EQ(dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(28)), 0);
+    dma_addr_t h = 0;
+    u8 *buf = dma_alloc_coherent(&pdev->dev, 2 * PAGE_SIZE, &h, GFP_KERNEL);
+    KEXPECT(buf != NULL && h + 2 * PAGE_SIZE <= (1ULL << 28));
+    KEXPECT_EQ(pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI), 1);
+    irq = pci_irq_vector(pdev, 0);
+    if (buf && irq > 0 && request_irq(irq, edu_irq, 0, "lkpi-edu", e) == 0) {
+        for (int i = 0; i < (int)PAGE_SIZE; i++) buf[i] = (u8)(i * 13 + 1);
+        atomic_set(&e->hard, 0);
+        dma_sync_single_for_device(&pdev->dev, h, PAGE_SIZE, DMA_TO_DEVICE);
+        KEXPECT(edu_dma(e, h, EDU_DMA_BUF, PAGE_SIZE, 0, 1));
+        KEXPECT(edu_dma(e, EDU_DMA_BUF, h + PAGE_SIZE, PAGE_SIZE, EDU_DMA_TO_RAM, 2));
+        dma_sync_single_for_cpu(&pdev->dev, h + PAGE_SIZE, PAGE_SIZE, DMA_FROM_DEVICE);
+        KEXPECT(memcmp(buf, buf + PAGE_SIZE, PAGE_SIZE) == 0);
+        /* a streaming mapping of a kmalloc buffer: edu reaches it, or the
+         * mapping says it cannot (no bounce buffers) */
+        u8 *s = kzalloc(256, GFP_KERNEL);
+        KEXPECT(s != NULL);
+        if (s) {
+            dma_addr_t sa = dma_map_single(&pdev->dev, s, 256, DMA_FROM_DEVICE);
+            if (dma_mapping_error(&pdev->dev, sa)) {
+                KEXPECT(virt_to_phys(s) + 255 > DMA_BIT_MASK(28));
+            } else {
+                KEXPECT(edu_dma(e, EDU_DMA_BUF + 512, sa, 256, EDU_DMA_TO_RAM, 3));
+                dma_unmap_single(&pdev->dev, sa, 256, DMA_FROM_DEVICE);
+                KEXPECT(memcmp(s, buf + 512, 256) == 0);
+            }
+            kfree(s);
+        }
+        /* and one into memory below the mask (part of the coherent buffer) */
+        u8 *t = buf + PAGE_SIZE + 2048;
+        memset(t, 0, 256);
+        dma_addr_t ta = dma_map_single(&pdev->dev, t, 256, DMA_FROM_DEVICE);
+        KEXPECT(!dma_mapping_error(&pdev->dev, ta) && ta == h + PAGE_SIZE + 2048);
+        KEXPECT(edu_dma(e, EDU_DMA_BUF + 512, ta, 256, EDU_DMA_TO_RAM, atomic_read(&e->hard) + 1));
+        dma_unmap_single(&pdev->dev, ta, 256, DMA_FROM_DEVICE);
+        KEXPECT(memcmp(t, buf + 512, 256) == 0);
+        KEXPECT(free_irq(irq, e) != NULL);
+    }
+    pci_free_irq_vectors(pdev);
+    dma_free_coherent(&pdev->dev, 2 * PAGE_SIZE, buf, h);
+    KEXPECT_EQ(dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32)), 0);
 
     pci_unregister_driver(&edu_driver);
     KEXPECT_EQ(edu_removed, 1);

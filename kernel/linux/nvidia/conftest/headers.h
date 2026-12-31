@@ -29,9 +29,9 @@
 
 /* ---- step 3, DMA and memory ---- */
 #undef NV_ASM_PGTABLE_TYPES_H_PRESENT    /* <asm/pgtable_types.h> */
-#undef NV_LINUX_DMA_DIRECT_H_PRESENT    /* <linux/dma-direct.h> */
-#undef NV_LINUX_DMA_MAP_OPS_H_PRESENT    /* <linux/dma-map-ops.h> */
-#undef NV_LINUX_PFN_T_H_PRESENT    /* <linux/pfn_t.h> */
+#undef NV_LINUX_DMA_DIRECT_H_PRESENT    /* <linux/dma-direct.h>: only nvidia-uvm asks (step 8) */
+#define NV_LINUX_DMA_MAP_OPS_H_PRESENT    /* <linux/dma-map-ops.h>: get_dma_ops() is NULL (dma-direct) */
+#undef NV_LINUX_PFN_T_H_PRESENT    /* <linux/pfn_t.h>: only nvidia-drm asks (step 7) */
 
 /* ---- steps 6-7, nvidia-modeset and nvidia-drm ---- */
 #undef NV_DRM_CLIENTS_DRM_CLIENT_SETUP_H_PRESENT    /* <drm/clients/drm_client_setup.h> */

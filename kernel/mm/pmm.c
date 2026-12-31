@@ -247,16 +247,11 @@ void pmm_init(void)
            (freed * PAGE_SIZE) >> 20, (mem_map_pages * PAGE_SIZE) >> 20, bytes >> 10);
 }
 
-static struct page *alloc_from_zone(struct zone *z, unsigned order)
+/* Take the free block p of order o off its deck and keep its first
+ * 2^order pages.  Zone lock held. */
+static struct page *take_block_locked(struct zone *z, struct page *p, unsigned o, unsigned order)
 {
-    uint64_t f = spin_lock_irqsave(&z->lock);
-    unsigned o = order;
-    while (o <= MAX_ORDER && deck_empty(&z->free[o])) o++;
-    if (o > MAX_ORDER) {
-        spin_unlock_irqrestore(&z->lock, f);
-        return NULL;
-    }
-    struct page *p = deck_entry(deck_pop_front(&z->free[o]), struct page, node);
+    deck_remove(&z->free[o], &p->node);
     p->flags &= ~PG_FREE;
     uint64_t pfn = (uint64_t)(p - mem_map);
     /* Split: hand the upper halves back as smaller free blocks.  They are
@@ -270,7 +265,40 @@ static struct page *alloc_from_zone(struct zone *z, unsigned order)
     }
     p->order = (uint8_t)order;
     p->refcount = 1;
+    p->pins = 0;
     z->free_pages -= 1ULL << order;
+    return p;
+}
+
+static struct page *alloc_from_zone(struct zone *z, unsigned order)
+{
+    uint64_t f = spin_lock_irqsave(&z->lock);
+    unsigned o = order;
+    while (o <= MAX_ORDER && deck_empty(&z->free[o])) o++;
+    struct page *p = NULL;
+    if (o <= MAX_ORDER) p = take_block_locked(z, deck_entry(deck_front(&z->free[o]), struct page, node), o, order);
+    spin_unlock_irqrestore(&z->lock, f);
+    return p;
+}
+
+/* The first free block whose first 2^order pages end at or below
+ * limit_pfn: the lowest pages of a bigger block will do, since splitting
+ * keeps them.  This walks the free decks, which is fine for the rare
+ * device that addresses less than 32 bits. */
+static struct page *alloc_from_zone_below(struct zone *z, unsigned order, uint64_t limit_pfn)
+{
+    uint64_t f = spin_lock_irqsave(&z->lock);
+    struct page *p = NULL;
+    for (unsigned o = order; o <= MAX_ORDER && !p; o++) {
+        struct deck_node *pos, *tmp;
+        deck_for_each(pos, tmp, &z->free[o]) {
+            struct page *b = deck_entry(pos, struct page, node);
+            if ((uint64_t)(b - mem_map) + (1ULL << order) <= limit_pfn) {
+                p = take_block_locked(z, b, o, order);
+                break;
+            }
+        }
+    }
     spin_unlock_irqrestore(&z->lock, f);
     return p;
 }
@@ -281,6 +309,23 @@ struct page *alloc_pages(unsigned order, unsigned gfp)
     struct page *p = NULL;
     if (!(gfp & GFP_DMA32)) p = alloc_from_zone(&zones[ZONE_NORMAL], order);
     if (!p) p = alloc_from_zone(&zones[ZONE_DMA32], order);
+    if (p && (gfp & GFP_ZERO)) memset(page_address(p), 0, PAGE_SIZE << order);
+    return p;
+}
+
+struct page *alloc_pages_below(unsigned order, unsigned gfp, paddr_t limit)
+{
+    BUG_ON(order > MAX_ORDER);
+    uint64_t limit_pfn = limit >> PAGE_SHIFT;
+    if (limit_pfn >= mem_map_pages) return alloc_pages(order, gfp);
+    struct page *p = NULL;
+    if (limit > DMA32_LIMIT) {
+        /* Normal memory may be low enough; else any DMA32 block is. */
+        p = alloc_from_zone_below(&zones[ZONE_NORMAL], order, limit_pfn);
+        if (!p) p = alloc_from_zone(&zones[ZONE_DMA32], order);
+    } else {
+        p = alloc_from_zone_below(&zones[ZONE_DMA32], order, limit_pfn);
+    }
     if (p && (gfp & GFP_ZERO)) memset(page_address(p), 0, PAGE_SIZE << order);
     return p;
 }
@@ -320,6 +365,19 @@ void page_put(struct page *p)
         p->flags &= ~PG_USER;
         free_pages(p, p->order);
     }
+}
+
+void page_pin(struct page *p)
+{
+    page_get(p);
+    __atomic_fetch_add(&p->pins, 1, __ATOMIC_RELEASE);
+}
+
+void page_unpin(struct page *p)
+{
+    uint32_t was = __atomic_fetch_sub(&p->pins, 1, __ATOMIC_ACQ_REL);
+    BUG_ON(was == 0);
+    page_put(p);
 }
 
 void pmm_get_stats(struct pmm_stats *s)

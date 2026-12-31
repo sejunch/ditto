@@ -30,10 +30,10 @@
 #define NV_IS_EXPORT_SYMBOL_PRESENT_pci_find_host_bridge 0
 
 /* ---- step 3, DMA and memory ---- */
-#define NV_IS_EXPORT_SYMBOL_GPL_dma_iova_try_alloc 0
+#define NV_IS_EXPORT_SYMBOL_GPL_dma_iova_try_alloc 0    /* no IOMMU: no IOVA allocator */
 #define NV_IS_EXPORT_SYMBOL_GPL_vmap_pfn 0
-#define NV_IS_EXPORT_SYMBOL_PRESENT_swiotlb_dma_ops 0
-#define NV_IS_EXPORT_SYMBOL_PRESENT_swiotlb_map_sg_attrs 0
+#define NV_IS_EXPORT_SYMBOL_PRESENT_swiotlb_dma_ops 0    /* no swiotlb (as 5.0+: dma-direct) */
+#define NV_IS_EXPORT_SYMBOL_PRESENT_swiotlb_map_sg_attrs 0    /* no swiotlb */
 #define NV_IS_EXPORT_SYMBOL_PRESENT_vmap_pfn 0
 
 /* ---- step 4, device files and mmap ---- */

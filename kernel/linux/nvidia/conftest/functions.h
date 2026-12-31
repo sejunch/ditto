@@ -31,10 +31,10 @@
 
 /* ---- step 3, DMA and memory ---- */
 #undef NV_FLUSH_CACHE_ALL_PRESENT
-#undef NV_FOR_EACH_SGTABLE_DMA_PAGE_PRESENT
-#undef NV_IOREMAP_CACHE_PRESENT
-#undef NV_IOREMAP_WC_PRESENT
-#undef NV_PHYS_TO_DMA_PRESENT
+#define NV_FOR_EACH_SGTABLE_DMA_PAGE_PRESENT    /* linux/scatterlist.h */
+#define NV_IOREMAP_CACHE_PRESENT    /* ioremap_cache() (asm/io.h) */
+#define NV_IOREMAP_WC_PRESENT    /* ioremap_wc() (asm/io.h) */
+#undef NV_PHYS_TO_DMA_PRESENT    /* in linux/dma-direct.h, not dma-mapping.h, as 6.12; the fallback is the same identity */
 #undef NV_SET_PAGES_ARRAY_UC_PRESENT
 #undef NV_SET_PAGES_UC_PRESENT
 

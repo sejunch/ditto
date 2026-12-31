@@ -1584,12 +1584,13 @@ check-appimage: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkr
 # FLR) and on pc (port I/O only), with an NVMe disk (MSI-X), a virtio-rng
 # no driver takes, and the edu device for the linuxkpi's PCI driver test:
 # every in-kernel test on each (kernel/test/test_pci.c,
-# kernel/linux/test/test_lkpi_pci.c).
+# kernel/linux/test/test_lkpi_pci.c).  q35 has 5 GiB, so that RAM lies above
+# 4 GiB and 32-bit DMA masks matter (kernel/linux/test/test_lkpi_dma.c).
 check-pci: kernel
 	@truncate -s 16M $(BUILD)/pci-nvme.img
 	@for m in q35 pc; do \
 	    if [ $$m = q35 ]; then b1=,bus=rp1; b2=,bus=rp2; \
-	        ports="-device pcie-root-port,id=rp1,chassis=1,slot=1 -device pcie-root-port,id=rp2,chassis=2,slot=2"; \
+	        ports="-device pcie-root-port,id=rp1,chassis=1,slot=1 -device pcie-root-port,id=rp2,chassis=2,slot=2 -m 5G"; \
 	    else b1=; b2=; ports=; fi; \
 	    timeout 180 $(QEMU) $(QEMU_FLAGS) -machine $$m -nic none $$ports -device edu \
 	        -drive if=none,id=nv0,file=$(BUILD)/pci-nvme.img,format=raw -device nvme,serial=ktest,drive=nv0$$b1 \

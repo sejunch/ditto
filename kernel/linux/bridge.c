@@ -85,6 +85,12 @@ struct page *lkpi_os_alloc_pages(unsigned order, unsigned flags)
     return alloc_pages(order, gfp);
 }
 
+struct page *lkpi_os_alloc_pages_below(unsigned order, unsigned flags, uint64_t limit)
+{
+    if (order > MAX_ORDER) return NULL;
+    return alloc_pages_below(order, (flags & LKPI_OS_ZERO) ? GFP_ZERO : 0, limit);
+}
+
 void lkpi_os_free_pages(struct page *p, unsigned order) { free_pages(p, order); }
 void *lkpi_os_page_address(const struct page *p) { return page_address(p); }
 uint64_t lkpi_os_page_to_phys(const struct page *p) { return page_to_phys(p); }

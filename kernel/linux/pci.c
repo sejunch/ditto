@@ -99,6 +99,7 @@ static struct pci_dev *dev_of(void *h)
     d->dma_mask = 0xffffffffULL;
     d->dev.dma_mask = &d->dma_mask;
     d->dev.coherent_dma_mask = 0xffffffffULL;
+    d->dev.dma_parms = &d->dma_parms;
     d->dev.numa_node = -1;
     snprintf(d->lkpi_name, sizeof d->lkpi_name, "0000:%02x:%02x.%d", i.bus, i.slot, i.func);
     d->dev.init_name = d->lkpi_name;

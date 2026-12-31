@@ -124,6 +124,7 @@ struct pci_dev {
     u16 pcie_flags_reg;
     struct pci_driver *driver;
     u64 dma_mask;
+    struct device_dma_parameters dma_parms;
     struct device dev;
     int cfg_size;
     unsigned int irq;               /* INTx, or the first MSI vector */

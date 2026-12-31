@@ -24,9 +24,9 @@
 #undef NV_PCI_RESIZE_RESOURCE_HAS_EXCLUDE_BARS_ARG    /* not in 6.12 */
 
 /* ---- step 3, DMA and memory ---- */
-#undef NV_DMA_MAP_OPS_HAS_MAP_PHYS
-#undef NV_SG_DMA_PAGE_ITER_PRESENT
-#undef NV_VMALLOC_HAS_PGPROT_T_ARG
+#undef NV_DMA_MAP_OPS_HAS_MAP_PHYS    /* 6.12 has map_resource (linux/dma-map-ops.h) */
+#define NV_SG_DMA_PAGE_ITER_PRESENT    /* struct sg_dma_page_iter (linux/scatterlist.h) */
+#undef NV_VMALLOC_HAS_PGPROT_T_ARG    /* gone in 5.8 */
 
 /* ---- step 4, device files and mmap ---- */
 #undef NV_CLASS_CREATE_HAS_NO_OWNER_ARG

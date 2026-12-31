@@ -50,6 +50,8 @@ void lkpi_os_vfree(void *p);
 bool lkpi_os_is_vmalloc_addr(const void *p);
 struct page *lkpi_os_vmalloc_to_page(const void *p);
 struct page *lkpi_os_alloc_pages(unsigned order, unsigned flags);
+/* Wholly below the physical address limit (a DMA mask + 1). */
+struct page *lkpi_os_alloc_pages_below(unsigned order, unsigned flags, uint64_t limit);
 void lkpi_os_free_pages(struct page *p, unsigned order);
 void *lkpi_os_page_address(const struct page *p);
 uint64_t lkpi_os_page_to_phys(const struct page *p);

@@ -1,7 +1,7 @@
 /*
  * linux/device.h: struct device, as far as drivers use it: a name, a
  * parent, driver data, the driver and its power callbacks, DMA masks
- * (for step 3).  Buses, classes and sysfs are not modelled.
+ * and segment limits (linux/dma-mapping.h).  Buses, classes and sysfs are not modelled.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -21,6 +21,12 @@ struct device_driver {
     bool suppress_bind_attrs;
 };
 
+struct device_dma_parameters {
+    unsigned int max_segment_size;
+    unsigned int min_align_mask;
+    unsigned long segment_boundary_mask;
+};
+
 struct device {
     struct device *parent;
     const char *init_name;
@@ -29,6 +35,7 @@ struct device {
     const struct device_driver *driver;
     u64 *dma_mask;
     u64 coherent_dma_mask;
+    struct device_dma_parameters *dma_parms;
     int numa_node;
 };
 static inline const char *dev_name(const struct device *dev) { return dev && dev->init_name ? dev->init_name : "(no name)"; }
