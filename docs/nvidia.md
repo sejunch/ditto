@@ -641,6 +641,15 @@ VMA가 됩니다. 매핑을 드라이버가 채우고 다시 거둘 수 있게 D
   옮기고 둘째 쪽으로 되돌려 매핑으로 읽기, `VM_DONTCOPY`.
 - 바꾸는 시험으로 확인: `unmap_mapping_range`를 빈 함수로 만들면 거두기 시험 9개가
   실패함.
+- **사용자 프로그램으로**(`make check-pci`의 마지막 부팅, 6단계 뒤에 더함): `lkpi_testdev`를
+  명령줄에 주면 시험용 리눅스식 드라이버(`kernel/linux/test/lkpi_testdev.c`)가 edu에 붙어
+  `/dev/lkpi-mmap`을 만들고, 그 mmap은 BAR 0을 폴트 메서드(`vmf_insert_pfn`, UC)로 채웁니다.
+  `user/tests/lkpi_mmap.c`가 진짜 프로세스에서 매핑하고 edu의 레지스터를 4바이트로 읽고
+  씀(식별 값, liveness의 반전, 팩토리얼 5 = 120; 쪽 하나에 폴트 한 번), 드라이버가 ioctl로
+  매핑을 거두면(`unmap_mapping_range`, 그 뒤 폴트는 `VM_FAULT_SIGBUS`) 다음 접근이 SIGBUS
+  (`BUS_ADRERR`, 만진 주소), fork한 자식도 같고, 처리기가 없으면 SIGBUS로 죽음, 다시 허락하면
+  폴트로 돌아옴, BAR보다 긴 mmap은 `EINVAL`. 다른 부팅(`make test`)에서는 장치가 없어 건너뜀.
+  `unmap_mapping_range`를 빈 함수로 만들면 이 시험의 SIGBUS 검사 일곱이 실패함.
 
 ### NVIDIA 글루
 
@@ -657,11 +666,6 @@ SoC 도움 함수(GPIO·OF, 파일마다 11개)뿐이고, 남은 것은 5단계 
 
 ### 4단계에 남은 것
 
-- **사용자 프로그램으로 하는 시험**: 지금 시험은 커널 안의 시험 주소 공간에서
-  `copy_*_user`와 폴트 처리기를 직접 부릅니다. 실제 프로세스에서 SIGBUS를 받는 것,
-  BAR의 레지스터를 4바이트 읽기·쓰기로 만지는 것(커널의 사용자 복사는 바이트 단위라
-  edu가 받지 않음)은 부팅 때 edu 장치 파일을 만들고 `user/tests`의 프로그램을 돌리는
-  시험(`check-pci`에 utest 한 번)으로 해야 합니다.
 - `vm_operations`의 `access`(ptrace·`/proc/PID/mem`으로 장치 매핑 읽기), `may_split`,
   `mremap`, `pfn_mkwrite`/`page_mkwrite`: 부르지 않음. 장치 매핑은 옮기거나 늘이지 못함.
 - `MAP_PRIVATE` 장치 매핑도 공유로 다룸(리눅스는 쓰기 시 복사).

@@ -1121,8 +1121,12 @@ const char *lkpi_os_dmi_string(int field)
  * nvidia.off on the command line skips it. */
 extern int lkpi_nvidia_boot(void) __attribute__((weak));
 
+int lkpi_testdev_boot(void);           /* kernel/linux/test/lkpi_testdev.c */
+
 void lkpi_drivers_init(void)
 {
+    /* make check-pci's user-space test of a driver's mapping */
+    if (boot_cmdline_has("lkpi_testdev")) lkpi_testdev_boot();
     if (!lkpi_nvidia_boot) return;
     if (boot_cmdline_has("nvidia.off")) {
         printk("nvidia: skipped (nvidia.off)\n");

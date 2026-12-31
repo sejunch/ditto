@@ -1593,7 +1593,11 @@ check-appimage: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkr
 # every in-kernel test on each (kernel/test/test_pci.c,
 # kernel/linux/test/test_lkpi_pci.c).  q35 has 5 GiB, so that RAM lies above
 # 4 GiB and 32-bit DMA masks matter (kernel/linux/test/test_lkpi_dma.c).
-check-pci: kernel
+# Then one user-space test on q35 with edu: a process maps the device of a
+# Linux-style driver (kernel/linux/test/lkpi_testdev.c, with lkpi_testdev),
+# touches edu's registers through it, and gets SIGBUS once the driver
+# revokes the mapping (user/tests/lkpi_mmap.c).
+check-pci: kernel $(BUILD)/test-initramfs.cpio
 	@truncate -s 16M $(BUILD)/pci-nvme.img
 	@for m in q35 pc; do \
 	    if [ $$m = q35 ]; then b1=,bus=rp1; b2=,bus=rp2; \
@@ -1606,6 +1610,13 @@ check-pci: kernel
 	    echo "check-pci: $$m"; grep -E '^ktest: .*(pci|FAIL)|^ktest: [0-9]+ tests|FAILED|^    skipped' $(BUILD)/ktest-pci-$$m.log; \
 	    test $$st -eq 1 || exit 1; \
 	done
+	@timeout 120 $(QEMU) $(QEMU_FLAGS) -machine q35 -nic none -device edu -kernel $(BUILD)/ditto.bin \
+	    -initrd $(BUILD)/test-initramfs.cpio -append "panic=exit console=ttyS0 initarg=lkpi_mmap lkpi_testdev" \
+	    -display none -serial file:$(BUILD)/utest-pci.log; st=$$?; \
+	    echo "check-pci: q35, a process mapping a Linux driver's device"; \
+	    grep -E '^lkpi-mmap:|^  (ok  |FAIL|skipped)|^    |^\[ (PASS|FAIL) \]' $(BUILD)/utest-pci.log; \
+	    grep -q '^\[ PASS \] lkpi_mmap' $(BUILD)/utest-pci.log && ! grep -q '^  skipped' $(BUILD)/utest-pci.log && \
+	    test $$st -eq 1
 
 # Run the in-kernel unit tests; exit status 0 means every test passed.
 # isa-debug-exit turns the kernel's code c into (c << 1) | 1.

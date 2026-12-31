@@ -90,7 +90,7 @@ static void kernel_init(void *arg)
     e1000_init();
     virtio_gpu_init();              /* a virtio GPU, for the screen if there is no other */
     sound_init();                   /* a sound card, if any: /dev/dsp */
-    lkpi_drivers_init();            /* Linux drivers linked in (NVIDIA=1 kernels), else nothing */
+    lkpi_drivers_init();            /* Linux drivers linked in (NVIDIA=1 kernels, lkpi_testdev), else nothing */
     if (boot_cmdline_has("ktest")) {
         int failed = ktest_run_all(boot_cmdline_get("ktest"));
         qemu_exit(failed ? 1 : 0);
