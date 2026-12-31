@@ -82,12 +82,16 @@ void ctl_register(void);                /* controls.c: EDIT, LISTBOX, COMBOBOX..
 void comctl_register(void);             /* comctl.c: list and tree views, status bars... */
 
 int gui_message_box(HANDLE owner, const WCHAR *text, const WCHAR *caption, UINT type);
-/* a dialog from a template; caller, if given, calls proc (a 32-bit program's) */
-intptr_t gui_dialog_box(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+/* a dialog from a template of module inst (where its pictures are);
+ * caller, if given, calls proc (a 32-bit program's) */
+intptr_t gui_dialog_box(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM init,
                         intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM));
 int gui_dialog_long(HANDLE hwnd, int i, int bits32, LONG_PTR *v, int set);
-HANDLE gui_create_dialog(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+HANDLE gui_create_dialog(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM init,
                          intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM));
+/* pe32.c sets it: a bitmap (IMAGE_BITMAP) from a 32-bit module's
+ * resources, for LoadImage and a static's SS_BITMAP; NULL if none */
+extern HANDLE (*gui_res_bitmap)(HANDLE inst, const WCHAR *name, int cx, int cy);
 
 /* gdi.c, for gui.c */
 HANDLE gdi_window_dc(HANDLE hwnd, int whole, const RECT *paint);    /* paint: clip to it (BeginPaint) */
@@ -97,6 +101,8 @@ HANDLE gdi_stock_brush(int i);           /* GetStockObject(i) */
 HANDLE gdi_sys_brush(int i);            /* GetSysColorBrush(i) */
 uint32_t gdi_brush_rgb(HANDLE brush, int *ok);  /* a solid brush's colour */
 BOOL gdi_fill_rect(HANDLE hdc, const RECT *r, HANDLE brush);
+/* a bitmap from a DIB: packed (bits NULL) or with its pixels apart; scaled to cx x cy unless 0 */
+HANDLE gdi_bitmap_from_dib(const void *bmi, size_t size, const void *bits, int cx, int cy);
 /* the HUD-style text both halves need: draw UTF-16 at (x, y) in rgb */
 int gdi_text_width(const WCHAR *s, int n, int scale);
 int gdi_text_height(int scale);

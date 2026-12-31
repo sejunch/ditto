@@ -1,0 +1,8 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleHandleW@4
+GetTempPathW@8
+CreateFileW@28
+WriteFile@20
+CloseHandle@4
+DeleteFileW@4

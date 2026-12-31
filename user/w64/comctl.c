@@ -1134,7 +1134,8 @@ static void tv_free(HANDLE hwnd, struct treeview *t, struct tv_node *n)
     notify_parent(hwnd, &nm, TVN_DELETEITEMW);
     if (t->sel == n) t->sel = NULL;
     free(n->text);
-    free(n);
+    if (w64_low_dibs) h32_free(n);
+    else free(n);
     t->count--;
 }
 
@@ -1150,7 +1151,8 @@ static struct tv_node *tv_insert(HANDLE hwnd, struct treeview *t, struct tv_node
                                  const struct tvitem_w *it)
 {
     if (!parent || parent == TVI_ROOT) parent = &t->root;
-    struct tv_node *n = calloc(1, sizeof *n);
+    /* an item's handle is where it is: below 4 GiB for a 32-bit program */
+    struct tv_node *n = w64_low_dibs ? h32_alloc(sizeof *n, 1) : calloc(1, sizeof *n);
     if (!n) return NULL;
     n->parent = parent;
     if (it->mask & TVIF_TEXT) n->text = (uintptr_t)it->text == (uintptr_t)-1 ? NULL : wdup(it->text);

@@ -259,9 +259,16 @@ struct whash {
 
 #define WHASH_MAGIC 0x48736877u     /* "whsH" */
 
+/* A hash object: its handle is its address, which a 32-bit program keeps
+ * in 4 bytes, so for one it is below 4 GiB */
+static struct whash *whash_alloc(void)
+{
+    return w64_low_dibs ? h32_alloc(sizeof(struct whash), 1) : calloc(1, sizeof(struct whash));
+}
+
 static struct whash *whash_new(int alg, const uint8_t *key, size_t klen, int hmac)
 {
-    struct whash *h = calloc(1, sizeof *h);
+    struct whash *h = whash_alloc();
     if (!h) return NULL;
     h->magic = WHASH_MAGIC;
     h->alg = alg;
@@ -310,7 +317,8 @@ static struct whash *whash_get(ULONG_PTR handle)
 static void whash_free(struct whash *h)
 {
     memset(h, 0, sizeof *h);
-    free(h);
+    if (w64_low_dibs) h32_free(h);
+    else free(h);
 }
 
 /* ---- CryptoAPI ---- */
@@ -428,7 +436,7 @@ WINAPI BOOL advapi32_CryptDuplicateHash(ULONG_PTR handle, DWORD *reserved, DWORD
         set_error(h ? ERROR_INVALID_PARAMETER : NTE_BAD_HASH);
         return FALSE;
     }
-    struct whash *c = malloc(sizeof *c);
+    struct whash *c = whash_alloc();
     if (!c) {
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
@@ -611,7 +619,7 @@ WINAPI NTSTATUS bcrypt_BCryptDuplicateHash(void *p, void **out, uint8_t *objbuf,
     struct whash *h = whash_get((ULONG_PTR)p);
     if (!h) return STATUS_INVALID_HANDLE;
     if (!out) return STATUS_INVALID_PARAMETER;
-    struct whash *c = malloc(sizeof *c);
+    struct whash *c = whash_alloc();
     if (!c) return STATUS_NO_MEMORY;
     *c = *h;
     *out = c;

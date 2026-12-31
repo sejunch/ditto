@@ -1767,6 +1767,58 @@ WINAPI HANDLE gdi32_CreateDIBitmap(HANDLE dc, const BITMAPINFOHEADER *bih, DWORD
     return b;
 }
 
+/* A bitmap from a packed DIB (a BITMAPINFOHEADER, its colours, then its
+ * pixels, as in a resource) or, with bits, the header and pixels apart (a
+ * .bmp file).  cx and cy, when not 0, are the size wanted: the picture is
+ * scaled to it (bilinear), as LoadImage does.  NULL if it can't be read. */
+HANDLE gdi_bitmap_from_dib(const void *bmi_v, size_t size, const void *bits, int cx, int cy)
+{
+    const BITMAPINFOHEADER *bi = bmi_v;
+    if (size < 40 || bi->biSize < 40 || bi->biSize > size) return NULL;
+    if (!bits) {
+        /* packed: the pixels follow the colours (and the three masks) */
+        size_t off = bi->biSize;
+        if (bi->biBitCount <= 8) off += (size_t)(bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) * 4;
+        if (bi->biCompression == 3 && bi->biSize < 52) off += 12;
+        bits = (const uint8_t *)bmi_v + off;
+    }
+    dib d;
+    if (!dib_open(&d, bmi_v, bits, 0)) return NULL;
+    if ((const uint8_t *)bits < (const uint8_t *)bmi_v ||
+        (size_t)((const uint8_t *)bits - (const uint8_t *)bmi_v) + (size_t)d.stride * d.h > size)
+        return NULL;
+    int w = cx > 0 ? cx : d.w, h = cy > 0 ? cy : d.h;
+    gobj *o = new_bitmap(w, h, 0);
+    if (!o) return NULL;
+    for (int y = 0; y < h; y++) {
+        uint32_t *out = gs_row(&o->u.bmp.s, y);
+        if (w == d.w && h == d.h) {
+            const uint8_t *row = dib_row(&d, y);
+            for (int x = 0; x < w; x++) out[x] = dib_px(&d, row, x);
+            continue;
+        }
+        /* the source point under this pixel's centre, and its four neighbours */
+        double sy = (y + 0.5) * d.h / h - 0.5;
+        int y0 = sy < 0 ? 0 : (int)sy, y1 = y0 + 1 < d.h ? y0 + 1 : y0;
+        double fy = sy < 0 ? 0 : sy - y0;
+        const uint8_t *r0 = dib_row(&d, y0), *r1 = dib_row(&d, y1);
+        for (int x = 0; x < w; x++) {
+            double sx = (x + 0.5) * d.w / w - 0.5;
+            int x0 = sx < 0 ? 0 : (int)sx, x1 = x0 + 1 < d.w ? x0 + 1 : x0;
+            double fx = sx < 0 ? 0 : sx - x0;
+            uint32_t a = dib_px(&d, r0, x0), b = dib_px(&d, r0, x1), c = dib_px(&d, r1, x0), e = dib_px(&d, r1, x1);
+            uint32_t px = 0;
+            for (int k = 0; k < 24; k += 8) {
+                double top = (a >> k & 255) * (1 - fx) + (b >> k & 255) * fx;
+                double bot = (c >> k & 255) * (1 - fx) + (e >> k & 255) * fx;
+                px |= (uint32_t)(top * (1 - fy) + bot * fy + 0.5) << k;
+            }
+            out[x] = px;
+        }
+    }
+    return add(o);
+}
+
 WINAPI int gdi32_GetObjectW(HANDLE h, int size, void *out)
 {
     gobj *o = O(h);

@@ -212,7 +212,8 @@ void pe32_args(int argc, char **argv);
 void *w64_map_view_low(HANDLE hm, DWORD access, DWORD off_high, DWORD off_low, SIZE_T n);   /* mem.c */
 void *h32_alloc(size_t n, int zero);                                              /* heap32.c: below 4 GiB */
 void h32_free(void *p);
-extern int w64_low_dibs;                 /* gdi.c: DIB section pixels below 4 GiB (32-bit programs) */
+extern int w64_low_dibs;                 /* a 32-bit program: DIB section pixels and objects whose
+                                            handle is their address (tree items, hashes) below 4 GiB */
 void *h32_realloc(void *p, size_t n);
 size_t h32_size(void *p);
 int h32_owns(const void *p);

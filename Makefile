@@ -91,7 +91,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := vkgen vkgen32 gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs
+TOOL_NAMES := vkgen vkgen32 mkbmp gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -1504,10 +1504,43 @@ $(PE_T32API): $(PE32_DIR)/t32api.obj $(PE32_DIR)/k32.lib
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start@0 /subsystem:console /nodefaultlib /dynamicbase /out:$@ $^
 
+# dlgcheck32.exe: a dialog from the program's own resources, built from
+# user/w64/test/pe32/dlgcheck.rc with llvm-rc (its bitmap made by
+# tools/mkbmp.c), painted and read back (user/w64/test/pe32/dlgcheck.c)
+PE_RC       ?= llvm-rc
+PE_DLGCHECK := $(PE32_DIR)/dlgcheck32.exe
+$(PE32_DIR)/dlg%.lib: user/w64/test/pe32/dlg%.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE32_DIR)/dlgcheck.bmp: $(TOOLS_DIR)/mkbmp
+	@mkdir -p $(dir $@)
+	$(Q)$(TOOLS_DIR)/mkbmp $@ 16 8 ff0000 00ff00 0000ff ffff00
+$(PE32_DIR)/dlgcheck.res: user/w64/test/pe32/dlgcheck.rc $(PE32_DIR)/dlgcheck.bmp
+	$(call msg,RC,$<)
+	$(Q)$(PE_RC) /nologo /I $(PE32_DIR) /fo $@ $<
+$(PE32_DIR)/dlgcheck32.obj: user/w64/test/pe32/dlgcheck.c user/w64/test/win.h user/w64/test/wingui.h user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility \
+	    -fms-extensions -Iuser/w64/test/inc -Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+	    -Wno-missing-field-initializers $(WERROR) -c $< -o $@
+$(PE_DLGCHECK): $(PE32_DIR)/dlgcheck32.obj $(PE32_DIR)/dlgcheck.res $(PE_DIR)/pe32/vkcrt.lib $(PE32_DIR)/dlgk32.lib \
+	    $(PE32_DIR)/dlgu32.lib $(PE32_DIR)/dlggdi.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
+
+# NSIS_SETUP: an NSIS installer (made with the Modern UI, e.g. NSIS's own
+# nsis-3.*-setup.exe) for check-pe32 to install silently and to page
+# through; none is shipped, and without one that part is skipped
+NSIS_SETUP ?=
+
 check-pe32: kernel $(DITTO_CPIO) $(TOOLS_DIR)/pe32test
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) && \
-	    timeout 900 $(TOOLS_DIR)/pe32test $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK); \
+	    dlg=none; if command -v $(PE_RC) >/dev/null; then dlg=$(PE_DLGCHECK); else echo "check-pe32: dlgcheck32.exe skipped (needs llvm-rc)"; fi; \
+	    $(MAKE) --no-print-directory $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) $$([ $$dlg = none ] || echo $$dlg) && \
+	    timeout 900 $(TOOLS_DIR)/pe32test $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) \
+	        dlgcheck=$$dlg nsis=$(if $(NSIS_SETUP),$(abspath $(NSIS_SETUP)),none); \
 	else echo "check-pe32: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest

@@ -178,7 +178,28 @@ Firefox는 원래대로 여러 프로세스로 돕니다. 부모 프로세스가
     `TCM_ADJUSTRECT`), 트랙 바, 업다운(짝 EDIT에 숫자). 이미지 목록은 그림 수만 셉니다.
     도구 모음·툴팁 같은 나머지 클래스는 바탕만 칠하는 창이라, 만드는 프로그램이
     멈추지 않습니다.
-  - 자식 창의 `WS_BORDER`와 `WS_EX_CLIENTEDGE` 테두리를 winrun이 그립니다.
+  - 자식 창의 `WS_BORDER`와 `WS_EX_CLIENTEDGE` 테두리를 winrun이 그립니다(기본
+    `WM_NCPAINT`).
+  - STATIC: 글자(`SS_LEFT`·`SS_CENTER`·`SS_RIGHT`·`SS_SIMPLE`·`SS_LEFTNOWORDWRAP`),
+    채운·테두리 사각형, 새긴 선(`SS_ETCHEDHORZ` 등), 그림(`SS_BITMAP`: 템플릿이 이름 붙인
+    리소스나 `STM_SETIMAGE`, 따로 말하지 않으면 컨트롤이 그림 크기가 됨), 주인이 그리는 것.
+    바탕과 글자색은 윈도우처럼 부모가 `WM_CTLCOLORSTATIC`으로 고르고, 부모가 고르지 않으면
+    `DefWindowProc`이 버튼 면 색을 DC에도 정해 줍니다(글자 뒤가 하얗지 않음). `SS_NOTIFY`가
+    없는 STATIC과 무리 상자는 마우스가 지나갑니다(`WindowFromPoint`).
+  - 무리 상자는 테두리와 제목만 그리고 안쪽은 건드리지 않아서, 템플릿에서 무리 상자보다
+    앞에 적힌 컨트롤(NSIS의 폴더 칸과 "찾아보기" 단추)도 보입니다.
+- **대화상자** (`DialogBox*`, `CreateDialog*`, 32비트 프로그램은 자기 리소스에서): 대화상자
+  단위는 윈도우처럼 템플릿의 글꼴(`DS_SETFONT`)에서 나옵니다(가로는 라틴 글자 52개의 평균
+  너비의 4분의 1, 세로는 글꼴 높이의 8분의 1). Ditto의 글꼴은 16픽셀이라 대화상자가 윈도우의
+  "MS Shell Dlg" 8포인트(13픽셀)보다 크고, 대신 두 줄짜리 글자도 컨트롤 안에 들어갑니다.
+  글꼴은 대화상자와 각 컨트롤에 `WM_SETFONT`로 알리고, 편집·목록 컨트롤의 `WS_BORDER`는
+  윈도우의 3D 모양처럼 `WS_EX_CLIENTEDGE`가 됩니다. 바탕은 대화상자가 `WM_CTLCOLORDLG`로 준
+  붓으로 칠합니다. `LoadImage`는 .bmp 파일(`LR_LOADFROMFILE`)과 32비트 프로그램의 비트맵
+  리소스를 읽고, 요청한 크기로 늘입니다.
+- **창 덤프**: `WINRUN_SHOT=폴더`이면 최상위 창의 그림이 바뀔 때마다(초에 두 번까지, 마지막
+  것은 꼭) `window<n>.ppm`과 함께 `window<n>.txt`에 보이는 자식 창을 한 줄씩 적습니다: 클래스,
+  ID, 스타일, 위치와 크기, 그 안의 흰·면 색·어두운 픽셀 수, STATIC 글자가 차지하는 높이(`need=`).
+  시험이 화면 없이 창을 확인할 때 씁니다.
 - **입력**: dwin이 보낸 키보드·마우스 입력을 그 창을 가진 스레드의 큐에 넣고,
   `TranslateMessage`가 글자를 만듭니다. `GetKeyState`는 윈도우처럼 지금까지
   꺼낸 메시지 기준의 키 상태입니다. `SendInput`도 됩니다.
@@ -1044,11 +1065,25 @@ $ winrun --info32-all setup.exe    # 아직 못 넘기는 함수를 하나하나
   번호는 이름으로 이어 두었다가 불리면 그 이름을 밝히고 멈춥니다.
 - **64비트 나눗셈**: 32비트 코드의 64비트 나눗셈과 나머지(`_alldiv`, `_aulldiv`,
   `_allrem`, `_aullrem`, `_allmul`)를 ntdll과 msvcrt에서 가져오는 프로그램도 됩니다.
+- **공용 컨트롤에 보내는 구조체**: 목록 보기·트리 보기·탭의 메시지(`LVM_INSERTITEMW`,
+  `LVM_INSERTCOLUMNW`, `LVM_GETITEMTEXTW`, `TVM_INSERTITEMW`, `TVM_GETITEMW`, `TVM_HITTEST`,
+  `TCM_INSERTITEMW` 등)는 구조체 안의 포인터가 4바이트라서, `SendMessage`·`SendDlgItemMessage`가
+  64비트 꼴로 옮겨 보내고 컨트롤이 쓴 것을 되돌려 줍니다. NSIS의 설치 기록 목록이 이것을
+  씁니다. 트리 항목의 핸들은 그 주소라서 32비트 프로그램에는 4GiB 아래에 만듭니다(CryptoAPI의
+  해시 핸들도). 컨트롤이 부모에게 보내는 `WM_NOTIFY`는 32비트 꼴로 바꿔서(`NMTREEVIEWW`는
+  필드마다) 32비트 창 함수와 대화상자 함수에 줍니다.
 
 시험: `make check-pe32`가 `user/w64/test/pe32/t32api.c`(108가지)를 실행 비트 없는
 파일로 Ditto에 넣고 `./t32api.exe`로 돌립니다. 함수는 모두 NSIS의 System 플러그인처럼
 `GetProcAddress`로 찾습니다. 같은 디스크의 `glcheck32.exe`가 32비트 OpenGL을 시험합니다
-(위의 "32비트 프로그램의 OpenGL").
+(위의 "32비트 프로그램의 OpenGL"). `dlgcheck32.exe`(`user/w64/test/pe32/dlgcheck.c`, 리소스는
+`dlgcheck.rc`를 llvm-rc로)는 NSIS 폴더 쪽처럼 꾸민 자기 리소스의 대화상자를 그려 보고 픽셀을
+다시 읽습니다: 흰 머리 띠, 회색 위의 글자, 무리 상자 안의 편집 칸과 단추, 두 줄 부제목,
+`SS_BITMAP`과 `LoadImage`, 글꼴에서 나온 대화상자 단위(30가지). `NSIS_SETUP=설치파일.exe`를
+주면 그 NSIS(Modern UI) 설치기를 `WINRUN_SHOT`으로 창을 덤프하며 돌려서, 보인 쪽마다 머리 띠가
+희고 글자가 잘리지 않고 회색 위에 흰 상자가 없는지(폴더 쪽이면 편집 칸과 "찾아보기"가 있는지),
+그리고 설치가 끝나 Program Files 아래의 파일과 레지스트리의 Uninstall 키가 생겼는지 봅니다(설치
+파일은 저장소에 없어서 주지 않으면 건너뜀).
 
 **예외**: 32비트 프로그램의 예외 처리기는 `fs:[0]`이 가리키는 스택 위의 사슬입니다.
 CPU의 오류(널 포인터, 0으로 나누기, `int3`)는 32비트 코드가 도는 중에 시그널로
@@ -1214,7 +1249,8 @@ fd 자체가 객체라서 등록부에는 이름과 가진 프로세스만 적�
 - **GDI의 빈 곳**: 트루타입 글꼴(어떤 글꼴이든 Ditto 비트맵 글꼴로 그림),
   기울어진 글자, 사각형이 아닌 영역,
   32비트가 아닌 DIB 섹션, 메타파일, 인쇄, 공용 대화상자(파일 열기 등), 메뉴
-  막대, 대화상자 리소스(`DialogBox`)가 없습니다.
+  막대가 없습니다. 64비트 프로그램의 리소스(대화상자 템플릿, 비트맵)는 아직 읽지 않습니다
+  (32비트 프로그램의 것은 읽음). `OleLoadPicturePath`(IPicture)도 없습니다.
 - **C++ 표준 라이브러리 DLL(msvcp)**: msvcp100~140의 스레드·잠금·시계·예외를 던지는 함수와
   `char`의 iostream·로캘, msvcp60~90의 `std::string`·`std::wstring`이 있습니다(위의 "C++ 표준
   라이브러리 DLL"; 32비트 msvcp60~90의 iostream과 그 DLL이 내보내는 `basic_filebuf`·`basic_stringbuf`와

@@ -378,6 +378,7 @@ static uint32_t W s_lstrcpyW(uint64_t d, uint64_t a);
 static uint32_t W k32_LoadLibraryExW(uint64_t name, uint64_t file, uint64_t flags);
 static uint32_t W k32_LoadLibraryExA(uint64_t name, uint64_t file, uint64_t flags);
 static uint32_t W sh_ShellExecuteExW(uint64_t p);
+static uint32_t W sh32_SHParseDisplayName(uint64_t name, uint64_t bc, uint64_t out, uint64_t want, uint64_t attrs);
 static uint32_t W u32_MessageBoxIndirectW(uint64_t p);
 static uint32_t W adv_LookupPrivilegeValue(uint64_t sys, uint64_t name, uint64_t luid);
 static uint32_t W s_lstrcatW(uint64_t d, uint64_t a);
@@ -425,6 +426,10 @@ static uint32_t W u32_DialogBoxIndirectParam(uint64_t m, uint64_t tmpl, uint64_t
 static uint32_t W u32_CreateDialogParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp);
 static uint32_t W u32_CreateDialogParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp);
 static uint32_t W u32_CreateDialogIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp);
+static uint32_t W u32_SendMessageW(uint64_t h, uint64_t msg, uint64_t wp, uint64_t lp);
+static uint32_t W u32_SendMessageA(uint64_t h, uint64_t msg, uint64_t wp, uint64_t lp);
+static uint32_t W u32_SendDlgItemMessageW(uint64_t d, uint64_t id, uint64_t msg, uint64_t wp, uint64_t lp);
+static uint32_t W u32_SendDlgItemMessageA(uint64_t d, uint64_t id, uint64_t msg, uint64_t wp, uint64_t lp);
 static uint32_t W crt_qsort(uint64_t base, uint64_t n, uint64_t size, uint64_t cmp);
 static uint32_t W k32_ExitThread32(uint64_t code);
 static uint32_t W k32_EndThread32(void);
@@ -837,7 +842,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "FlsGetValue", "u", NULL },
     { "FlsSetValue", "uu", NULL },
     { "CryptAcquireContextW", "oppuu", NULL },
-    { "CryptReleaseContext", "hu", NULL },
+    { "CryptReleaseContext", "uu", NULL },
     { "GetUserNameW", "pp", NULL },
     { "GetUserNameA", "pp", NULL },
     { "CombineRgn", "hhhi", NULL },
@@ -868,6 +873,7 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "PtInRect", "pii", (void *)u32_PtInRect },
     { "MsgWaitForMultipleObjects", "upuuu", (void *)u32_MsgWaitForMultipleObjects },
     { "SHGetSpecialFolderLocation", "hip", (void *)sh32_SHGetSpecialFolderLocation },
+    { "SHParseDisplayName", "ppupp", (void *)sh32_SHParseDisplayName },
     { "SHGetPathFromIDListW", "pp", (void *)sh32_SHGetPathFromIDListW },
     { "ILFree", "p", (void *)sh32_ILFree },
     { "SHBrowseForFolderW", "p", (void *)sh32_SHBrowseForFolder },
@@ -1012,6 +1018,8 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "MessageBoxIndirectW", "p", (void *)u32_MessageBoxIndirectW },
     { "LoadImageW", "mpuiiu", NULL },
     { "LoadImageA", "mpuiiu", NULL },
+    { "LoadBitmapW", "mp", NULL },
+    { "LoadBitmapA", "mp", NULL },
     { "GetDC", "h", NULL },
     { "ReleaseDC", "hh", NULL },
     { "GetDeviceCaps", "hi", NULL },
@@ -1130,12 +1138,12 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "SetDlgItemTextA", "hip", NULL },
     { "GetDlgItemTextW", "hipi", NULL },
     { "GetDlgItemTextA", "hipi", NULL },
-    { "SendDlgItemMessageW", "hiuuu", NULL },
-    { "SendDlgItemMessageA", "hiuuu", NULL },
+    { "SendDlgItemMessageW", "hiuuu", (void *)u32_SendDlgItemMessageW },
+    { "SendDlgItemMessageA", "hiuuu", (void *)u32_SendDlgItemMessageA },
     { "CheckDlgButton", "hiu", NULL },
     { "IsDlgButtonChecked", "hi", NULL },
-    { "SendMessageW", "huuu", NULL },
-    { "SendMessageA", "huuu", NULL },
+    { "SendMessageW", "huuu", (void *)u32_SendMessageW },
+    { "SendMessageA", "huuu", (void *)u32_SendMessageA },
     { "PostMessageW", "huuu", NULL },
     { "PostMessageA", "huuu", NULL },
     { "SetWindowTextW", "hp", NULL },
@@ -1792,13 +1800,13 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "GetAce", "puo", NULL },
     { "GetAclInformation", "ppui", NULL },
     { "CryptAcquireContextA", "oppuu", NULL },
-    { "CryptGenRandom", "hup", NULL },
-    { "CryptCreateHash", "huhuo", NULL },
-    { "CryptHashData", "hpuu", NULL },
-    { "CryptGetHashParam", "huppu", NULL },
-    { "CryptSetHashParam", "hupu", NULL },
-    { "CryptDestroyHash", "h", NULL },
-    { "CryptDuplicateHash", "hpuo", NULL },
+    { "CryptGenRandom", "uup", NULL },
+    { "CryptCreateHash", "uuuuo", NULL },
+    { "CryptHashData", "upuu", NULL },
+    { "CryptGetHashParam", "uuppu", NULL },
+    { "CryptSetHashParam", "uupu", NULL },
+    { "CryptDestroyHash", "u", NULL },
+    { "CryptDuplicateHash", "upuo", NULL },
     { "SystemFunction036", "pu", NULL },           /* RtlGenRandom */
     { "RegisterEventSourceA", "pp", NULL },
     { "RegisterEventSourceW", "pp", NULL },
@@ -4455,6 +4463,8 @@ static uint8_t *map_image32(const char *path, const uint8_t *f, size_t fsize, ui
     return img;
 }
 
+static HANDLE res_bitmap32(HANDLE inst, const WCHAR *name, int cx, int cy);
+
 int pe32_run(const char *path, const uint8_t *f, size_t fsize)
 {
     uint32_t size;
@@ -4464,6 +4474,7 @@ int pe32_run(const char *path, const uint8_t *f, size_t fsize)
     const struct pe_dirent nodir = { 0, 0 };
     const struct pe_dirent *dimp = o->number_of_rva_and_sizes > 1 ? &o->dir[1] : &nodir;
     image32 = (uint32_t)(uintptr_t)img;
+    gui_res_bitmap = res_bitmap32;                     /* LoadImage and SS_BITMAP from its resources */
     exe_path = path;
     w64_brings_dll = beside;                          /* its own msvcp*.dll, if it brings one (own_cpp) */
     w64_low_dibs = 1;                                   /* the program sees DIB sections' pixels */
@@ -6272,6 +6283,28 @@ static uint32_t W k32_SizeofResource(uint64_t m, uint64_t r)
     return (uint32_t)r ? ((const uint32_t *)(uintptr_t)(uint32_t)r)[1] : 0;
 }
 
+/* gui.c's gui_res_bitmap: a BITMAP resource of the program (inst NULL or
+ * its own base), a packed DIB, made a bitmap of cx x cy (0: its size) */
+static HANDLE res_bitmap32(HANDLE inst, const WCHAR *name, int cx, int cy)
+{
+    uint32_t m = (uint32_t)(uintptr_t)inst;
+    if ((m && m != image32) || !res_size) {
+        set_error(1812);                                /* ERROR_RESOURCE_DATA_NOT_FOUND */
+        return NULL;
+    }
+    uintptr_t n = (uintptr_t)name;
+    uint32_t t = rsrc_find(0, 2, NULL, NULL);           /* RT_BITMAP */
+    uint32_t e = (t & 0x80000000u) ? rsrc_find(t & 0x7fffffffu, n < 0x10000 ? (uint32_t)n : 0, NULL,
+                                               n < 0x10000 ? NULL : name) : 0;
+    uint32_t l = (e & 0x80000000u) ? rsrc_find(e & 0x7fffffffu, ~0u, NULL, NULL) : 0;
+    if (!l || (l & 0x80000000u) || l + 16 > res_size) {
+        set_error(1814);                                /* ERROR_RESOURCE_NAME_NOT_FOUND */
+        return NULL;
+    }
+    const uint32_t *de = (const uint32_t *)(uintptr_t)(image32 + res_rva + l);
+    return gdi_bitmap_from_dib((const void *)(uintptr_t)(image32 + de[0]), de[1], NULL, cx, cy);
+}
+
 /* RT_STRING: blocks of 16 strings, each a length and that many WCHARs */
 static const uint16_t *string_res(uint32_t m, uint32_t id, uint32_t *len)
 {
@@ -6433,12 +6466,21 @@ static uint32_t W crt_qsort(uint64_t base, uint64_t n, uint64_t size, uint64_t c
 
 /* Messages whose parameters are 64-bit pointers (structures winrun made)
  * are not passed to a 32-bit procedure: it gets the default handling. */
+static uint32_t *notify32(const uint8_t *n);
+
 static intptr_t call_dlgproc32(void *proc, HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if ((uint64_t)wp >> 32 || (int64_t)lp > 0xffffffffll || (int64_t)lp < -0x80000000ll) return 0;
-    if ((uint64_t)(uintptr_t)hwnd >> 32) return 0;
+    if ((uint64_t)(uintptr_t)hwnd >> 32 || (uint64_t)wp >> 32) return 0;
+    uint32_t *nm = NULL;
+    if (msg == 0x004E && (uint64_t)lp >> 32 && lp > 0) {          /* WM_NOTIFY from winrun's controls */
+        if (!(nm = notify32((const uint8_t *)(uintptr_t)lp))) return 0;
+        lp = (LPARAM)(uintptr_t)nm;
+    }
+    if ((int64_t)lp > 0xffffffffll || (int64_t)lp < -0x80000000ll) return 0;
     uint32_t args[4] = { (uint32_t)(uintptr_t)hwnd, msg, (uint32_t)wp, (uint32_t)lp };
-    return (intptr_t)(int32_t)call32((uint32_t)(uintptr_t)proc, args, 4);
+    intptr_t r = (intptr_t)(int32_t)call32((uint32_t)(uintptr_t)proc, args, 4);
+    if (nm) h32_free(nm);
+    return r;
 }
 
 static const void *dialog_template(uint32_t m, uint32_t name, int wide)
@@ -6447,49 +6489,49 @@ static const void *dialog_template(uint32_t m, uint32_t name, int wide)
     return r ? (const void *)(uintptr_t)k32_LoadResource(m, r) : NULL;
 }
 
-static uint32_t dialog_box32(const void *tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
+static uint32_t dialog_box32(uint64_t m, const void *tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
 {
     if (!tmpl) return 0xffffffffu;
-    return (uint32_t)gui_dialog_box(tmpl, (HANDLE)(uintptr_t)(uint32_t)parent, (void *)(uintptr_t)(uint32_t)proc,
+    return (uint32_t)gui_dialog_box((HANDLE)(uintptr_t)(uint32_t)m, tmpl, (HANDLE)(uintptr_t)(uint32_t)parent, (void *)(uintptr_t)(uint32_t)proc,
                                     (LPARAM)(uint32_t)lp, call_dlgproc32);
 }
 
-static uint32_t create_dialog32(const void *tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
+static uint32_t create_dialog32(uint64_t m, const void *tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
 {
     if (!tmpl) return 0;
-    return (uint32_t)(uintptr_t)gui_create_dialog(tmpl, (HANDLE)(uintptr_t)(uint32_t)parent,
+    return (uint32_t)(uintptr_t)gui_create_dialog((HANDLE)(uintptr_t)(uint32_t)m, tmpl, (HANDLE)(uintptr_t)(uint32_t)parent,
                                                    (void *)(uintptr_t)(uint32_t)proc, (LPARAM)(uint32_t)lp,
                                                    call_dlgproc32);
 }
 
 static uint32_t W u32_DialogBoxParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
 {
-    return dialog_box32(dialog_template((uint32_t)m, (uint32_t)name, 1), parent, proc, lp);
+    return dialog_box32(m, dialog_template((uint32_t)m, (uint32_t)name, 1), parent, proc, lp);
 }
 
 static uint32_t W u32_DialogBoxParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
 {
-    return dialog_box32(dialog_template((uint32_t)m, (uint32_t)name, 0), parent, proc, lp);
+    return dialog_box32(m, dialog_template((uint32_t)m, (uint32_t)name, 0), parent, proc, lp);
 }
 
 static uint32_t W u32_DialogBoxIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
 {
-    return dialog_box32((const void *)(uintptr_t)(uint32_t)tmpl, parent, proc, lp);
+    return dialog_box32(m, (const void *)(uintptr_t)(uint32_t)tmpl, parent, proc, lp);
 }
 
 static uint32_t W u32_CreateDialogParamW(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
 {
-    return create_dialog32(dialog_template((uint32_t)m, (uint32_t)name, 1), parent, proc, lp);
+    return create_dialog32(m, dialog_template((uint32_t)m, (uint32_t)name, 1), parent, proc, lp);
 }
 
 static uint32_t W u32_CreateDialogParamA(uint64_t m, uint64_t name, uint64_t parent, uint64_t proc, uint64_t lp)
 {
-    return create_dialog32(dialog_template((uint32_t)m, (uint32_t)name, 0), parent, proc, lp);
+    return create_dialog32(m, dialog_template((uint32_t)m, (uint32_t)name, 0), parent, proc, lp);
 }
 
 static uint32_t W u32_CreateDialogIndirectParam(uint64_t m, uint64_t tmpl, uint64_t parent, uint64_t proc, uint64_t lp)
 {
-    return create_dialog32((const void *)(uintptr_t)(uint32_t)tmpl, parent, proc, lp);
+    return create_dialog32(m, (const void *)(uintptr_t)(uint32_t)tmpl, parent, proc, lp);
 }
 
 WINAPI LONG_PTR user32_SetWindowLongPtrW(HANDLE hwnd, int i, LONG_PTR v);
@@ -7357,6 +7399,171 @@ static uint32_t W a32_FreeSid(uint64_t sid)
     return 0;
 }
 
+
+WINAPI int user32_GetClassNameW(HANDLE hwnd, WCHAR *buf, int n);
+WINAPI LRESULT user32_SendMessageW(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+WINAPI LRESULT user32_SendMessageA(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp);
+WINAPI HANDLE user32_GetDlgItem(HANDLE dlg, int id);
+/* ---- messages with structures, from a 32-bit program to winrun's controls ----
+ *
+ * The common controls (comctl.c) read and write their structures in the
+ * 64-bit layout, where a pointer or a handle takes 8 bytes and makes the
+ * fields after it move.  A 32-bit program sends them in the 32-bit
+ * layout: the structure is copied to its 64-bit form for the control and
+ * what the control writes is copied back.  Text buffers stay where the
+ * program has them (a 32-bit address is a valid 64-bit one).  Tree items'
+ * handles are below 4 GiB for a 32-bit program (comctl.c), so they pass
+ * as they are; TVI_ROOT, TVI_FIRST and the like are sign-extended. */
+
+struct lvitem64 { UINT mask; int item, sub; UINT state, mask_state; uint64_t text; int cap, image; int64_t param; int indent; };
+struct lvcol64 { UINT mask; int fmt, cx; uint64_t text; int cap, sub; };
+struct tvitem64 { UINT mask; uint64_t item; UINT state, mask_state; uint64_t text; int cap, image, sel_image, children;
+                  int64_t param; int integral; UINT state_ex; uint64_t hwnd; int expanded_image, reserved; };
+struct tcitem64 { UINT mask, state, mask_state; uint64_t text; int cap, image; int64_t param; };
+
+static uint64_t item64(uint32_t h) { return h >= 0xffff0000u ? (uint64_t)(int64_t)(int32_t)h : h; }
+
+/* LVITEM: mask item sub state statemask text cap image lparam indent (40 bytes of the 32-bit one) */
+static void lvitem_in(const uint32_t *s, struct lvitem64 *d)
+{
+    *d = (struct lvitem64){ s[0], (int)s[1], (int)s[2], s[3], s[4], s[5], (int)s[6], (int)s[7], (int32_t)s[8], (int)s[9] };
+}
+
+static void lvitem_out(const struct lvitem64 *d, uint32_t *s)
+{
+    s[3] = d->state;
+    s[6] = (uint32_t)d->cap;
+    s[7] = (uint32_t)d->image;
+    s[8] = (uint32_t)d->param;
+    if (s[0] & 0x10) s[9] = (uint32_t)d->indent;             /* LVIF_INDENT */
+}
+
+/* TVITEM(EX): mask item state statemask text cap image selimage children lparam [integral stateex hwnd expimage reserved] */
+static void tvitem_in(const uint32_t *s, struct tvitem64 *d, int ex)
+{
+    *d = (struct tvitem64){ s[0], item64(s[1]), s[2], s[3], s[4], (int)s[5], (int)s[6], (int)s[7], (int)s[8],
+                            (int32_t)s[9], ex ? (int)s[10] : 0, ex ? s[11] : 0, ex ? s[12] : 0, ex ? (int)s[13] : 0, 0 };
+}
+
+static void tvitem_out(const struct tvitem64 *d, uint32_t *s)
+{
+    s[2] = d->state;
+    s[6] = (uint32_t)d->image;
+    s[7] = (uint32_t)d->sel_image;
+    s[8] = (uint32_t)d->children;
+    s[9] = (uint32_t)d->param;
+}
+
+static int class_is(HANDLE hwnd, const char *name)
+{
+    WCHAR c[64];
+    int n = user32_GetClassNameW(hwnd, c, 64);
+    for (int i = 0; i < n; i++)
+        if (!name[i] || toupper(c[i] < 128 ? c[i] : 0) != toupper((unsigned char)name[i])) return 0;
+    return n > 0 && !name[n];
+}
+
+static uint32_t send32(HANDLE hwnd, UINT msg, uint32_t wp, uint32_t lp, int wide)
+{
+    uint32_t *s = (uint32_t *)(uintptr_t)lp;
+    LRESULT r;
+    if (msg >= 0x1000 && msg < 0x1400 && lp && wide) {
+        if (msg >= 0x1000 && msg < 0x1100 && class_is(hwnd, "SysListView32")) {
+            switch (msg) {
+            case 0x104d: case 0x104c: case 0x104b: case 0x1074: case 0x1073: case 0x102b: {
+                /* LVM_INSERTITEMW, SETITEMW, GETITEMW, SETITEMTEXTW, GETITEMTEXTW, SETITEMSTATE */
+                struct lvitem64 d;
+                lvitem_in(s, &d);
+                r = user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+                if (msg == 0x104b || msg == 0x1073) lvitem_out(&d, s);
+                return (uint32_t)r;
+            }
+            case 0x1061: case 0x1060: case 0x105f: {         /* LVM_INSERTCOLUMNW, SETCOLUMNW, GETCOLUMNW */
+                struct lvcol64 d = { s[0], (int)s[1], (int)s[2], s[3], (int)s[4], (int)s[5] };
+                r = user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+                if (msg == 0x105f) {
+                    s[1] = (uint32_t)d.fmt;
+                    s[2] = (uint32_t)d.cx;
+                    s[5] = (uint32_t)d.sub;
+                }
+                return (uint32_t)r;
+            }
+            case 0x1053: {                                   /* LVM_FINDITEMW: LVFINDINFOW */
+                struct { UINT flags; uint64_t psz; int64_t param; POINT pt; UINT dir; } d =
+                    { s[0], s[1], (int32_t)s[2], { (LONG)s[3], (LONG)s[4] }, s[5] };
+                return (uint32_t)user32_SendMessageW(hwnd, msg, (WPARAM)(int32_t)wp, (LPARAM)(uintptr_t)&d);
+            }
+            }
+        } else if (msg >= 0x1100 && msg < 0x1200 && class_is(hwnd, "SysTreeView32")) {
+            switch (msg) {
+            case 0x1132: {                                   /* TVM_INSERTITEMW: parent, after, TVITEMEXW */
+                struct { uint64_t parent, after; struct tvitem64 it; } d = { item64(s[0]), item64(s[1]), { 0 } };
+                tvitem_in(s + 2, &d.it, 1);
+                return (uint32_t)user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+            }
+            case 0x113e: case 0x113f: {                      /* TVM_GETITEMW, TVM_SETITEMW */
+                struct tvitem64 d;
+                tvitem_in(s, &d, 0);
+                r = user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+                if (msg == 0x113e) tvitem_out(&d, s);
+                return (uint32_t)r;
+            }
+            case 0x1111: {                                   /* TVM_HITTEST: point, flags, item */
+                struct { POINT pt; UINT flags; uint64_t item; } d = { { (LONG)s[0], (LONG)s[1] }, s[2], 0 };
+                r = user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+                s[2] = d.flags;
+                s[3] = (uint32_t)d.item;
+                return (uint32_t)r;
+            }
+            case 0x1104: {                                   /* TVM_GETITEMRECT: the item in, the RECT out */
+                RECT d;
+                uint64_t it = item64(s[0]);
+                memcpy(&d, &it, sizeof it);
+                r = user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+                memcpy(s, &d, sizeof d);
+                return (uint32_t)r;
+            }
+            }
+        } else if (msg >= 0x1300 && msg < 0x1400 && class_is(hwnd, "SysTabControl32")) {
+            if (msg == 0x133e || msg == 0x133d || msg == 0x133c) {   /* TCM_INSERTITEMW, SETITEMW, GETITEMW */
+                struct tcitem64 d = { s[0], s[1], s[2], s[3], (int)s[4], (int)s[5], (int32_t)s[6] };
+                r = user32_SendMessageW(hwnd, msg, (WPARAM)wp, (LPARAM)(uintptr_t)&d);
+                if (msg == 0x133c) {
+                    s[1] = d.state;
+                    s[5] = (uint32_t)d.image;
+                    s[6] = (uint32_t)d.param;
+                }
+                return (uint32_t)r;
+            }
+        }
+    }
+    /* a tree item or TVI_ROOT in lParam (TVM_EXPAND, TVM_GETNEXTITEM, TVM_SELECTITEM, TVM_DELETEITEM...) */
+    LPARAM l = (LPARAM)lp;
+    if (msg >= 0x1100 && msg < 0x1200 && lp >= 0xffff0000u && class_is(hwnd, "SysTreeView32")) l = (LPARAM)(int64_t)(int32_t)lp;
+    return (uint32_t)(wide ? user32_SendMessageW(hwnd, msg, (WPARAM)wp, l) : user32_SendMessageA(hwnd, msg, (WPARAM)wp, l));
+}
+
+static uint32_t W u32_SendMessageW(uint64_t h, uint64_t msg, uint64_t wp, uint64_t lp)
+{
+    return send32(h32(h), (UINT)msg, (uint32_t)wp, (uint32_t)lp, 1);
+}
+
+static uint32_t W u32_SendMessageA(uint64_t h, uint64_t msg, uint64_t wp, uint64_t lp)
+{
+    return send32(h32(h), (UINT)msg, (uint32_t)wp, (uint32_t)lp, 0);
+}
+
+static uint32_t W u32_SendDlgItemMessageW(uint64_t d, uint64_t id, uint64_t msg, uint64_t wp, uint64_t lp)
+{
+    HANDLE c = user32_GetDlgItem(h32(d), (int)(int32_t)id);
+    return c ? send32(c, (UINT)msg, (uint32_t)wp, (uint32_t)lp, 1) : 0;
+}
+
+static uint32_t W u32_SendDlgItemMessageA(uint64_t d, uint64_t id, uint64_t msg, uint64_t wp, uint64_t lp)
+{
+    HANDLE c = user32_GetDlgItem(h32(d), (int)(int32_t)id);
+    return c ? send32(c, (UINT)msg, (uint32_t)wp, (uint32_t)lp, 0) : 0;
+}
 /* ---- 32-bit window procedures ----
  *
  * winrun's window code calls a window procedure as a 64-bit function.  A
@@ -7416,11 +7623,45 @@ static void free_low(const void *orig, void *copy)
     if (copy && copy != orig) h32_free(copy);
 }
 
+
+/* WM_NOTIFY from winrun's controls, for a 32-bit procedure: the NMHDR
+ * (hwndFrom, idFrom, code: 24 bytes in 64 bits, 12 in 32) and what
+ * follows it in the 32-bit layout, below 4 GiB.  NMTREEVIEW's two items
+ * are converted field by field; after another header the fields are
+ * 4-byte values in the same order (an LPARAM at the end is cut to 4
+ * bytes).  The caller frees it with h32_free. */
+static uint32_t *notify32(const uint8_t *n)
+{
+    uint32_t *o = h32_alloc(128, 1);
+    if (!o) return NULL;
+    o[0] = (uint32_t)*(const uint64_t *)n;
+    o[1] = (uint32_t)*(const uint64_t *)(n + 8);
+    o[2] = *(const uint32_t *)(n + 16);
+    int code = (int)o[2];
+    if (code <= -450 && code >= -458) {                 /* TVN_SELCHANGINGW...TVN_DELETEITEMW: NMTREEVIEWW */
+        o[3] = *(const uint32_t *)(n + 24);             /* action */
+        for (int k = 0; k < 2; k++) {
+            const uint8_t *it = n + 32 + 56 * k;        /* TVITEMW64: mask item state statemask text cap image sel children param */
+            uint32_t *d = o + 4 + 10 * k;
+            d[0] = *(const uint32_t *)it;
+            d[1] = (uint32_t)*(const uint64_t *)(it + 8);
+            d[2] = *(const uint32_t *)(it + 16);
+            d[3] = *(const uint32_t *)(it + 20);
+            d[4] = (uint32_t)*(const uint64_t *)(it + 24);
+            memcpy(d + 5, it + 32, 16);                 /* cap image sel children */
+            d[9] = (uint32_t)*(const uint64_t *)(it + 48);
+        }
+        memcpy(o + 24, n + 144, 8);                     /* ptDrag */
+    } else {
+        memcpy(o + 3, n + 24, 64);
+    }
+    return o;
+}
 static intptr_t W wndproc32_bridge(uint64_t p, HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if ((uint64_t)(uintptr_t)hwnd >> 32) return user32_DefWindowProcW(hwnd, msg, wp, lp);
     uint32_t args[4] = { (uint32_t)(uintptr_t)hwnd, msg, (uint32_t)wp, (uint32_t)lp };
-    uint32_t *cs = NULL;
+    uint32_t *cs = NULL, *nm = NULL;
     WCHAR *name = NULL, *cls = NULL;
     const uint8_t *c64 = (const uint8_t *)(uintptr_t)lp;
     int high = (uint64_t)lp >> 32 && (int64_t)lp > 0;
@@ -7439,10 +7680,15 @@ static intptr_t W wndproc32_bridge(uint64_t p, HANDLE hwnd, UINT msg, WPARAM wp,
         cs[10] = (uint32_t)(uintptr_t)cls;
         cs[11] = *(const uint32_t *)(c64 + 72);                   /* dwExStyle */
         args[3] = (uint32_t)(uintptr_t)cs;
+    } else if (msg == 0x004E && high && !((uint64_t)wp >> 32)) {     /* WM_NOTIFY */
+        nm = notify32(c64);
+        if (!nm) return 0;
+        args[3] = (uint32_t)(uintptr_t)nm;
     } else if ((uint64_t)wp >> 32 || (int64_t)lp > 0xffffffffll || (int64_t)lp < -0x80000000ll) {
         return user32_DefWindowProcW(hwnd, msg, wp, lp);
     }
     intptr_t r = (intptr_t)(int32_t)call32((uint32_t)p, args, 4);
+    if (nm) h32_free(nm);
     if (cs) {
         free_low(*(const WCHAR *const *)(c64 + 56), name);
         free_low(*(const WCHAR *const *)(c64 + 64), cls);
@@ -7777,6 +8023,16 @@ static uint32_t W sh32_SHGetSpecialFolderLocation(uint64_t hwnd, uint64_t csidl,
     w[i] = 0;
     *o = make_pidl(w);
     return *o ? 0 : 0x8007000eu;                         /* E_OUTOFMEMORY */
+}
+
+static uint32_t W sh32_SHParseDisplayName(uint64_t name, uint64_t bc, uint64_t out, uint64_t want, uint64_t attrs)
+{
+    const WCHAR *n = (const WCHAR *)(uintptr_t)(uint32_t)name;
+    uint32_t *o = (uint32_t *)(uintptr_t)(uint32_t)out, *a = (uint32_t *)(uintptr_t)(uint32_t)attrs;
+    if (!n || !o) return 0x80070057u;                   /* E_INVALIDARG */
+    if (a) *a = 0;
+    *o = make_pidl(n);
+    return *o ? 0 : 0x8007000eu;
 }
 
 static uint32_t W sh32_SHGetPathFromIDListW(uint64_t pidl, uint64_t buf)

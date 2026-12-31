@@ -2,7 +2,7 @@
  * pe32test: 32-bit Windows programs on Ditto (make check-pe32).
  *
  *   pe32test build/ditto.bin build/ditto-initramfs.cpio build/pe/pe32/t32api.exe \
- *       [build/pe/pe32/glcheck32.exe build/pe/glcheck.exe]
+ *       [build/pe/pe32/glcheck32.exe build/pe/glcheck.exe] [dlgcheck=EXE] [nsis=SETUP.EXE]
  *
  * Puts t32api.exe (user/w64/test/pe32/t32api.c) on an ext4 disk without
  * an execute bit, as a downloaded program has none, boots Ditto with the
@@ -22,15 +22,32 @@
  * a lit scene set up through the vector calls whose array's size their
  * pname gives (glcheck32.exe vhash) drawn alike kept, crossing and x64.
  *
+ * With dlgcheck=dlgcheck32.exe (user/w64/test/pe32/dlgcheck.c): a dialog
+ * from the program's resources, laid out as an installer's page, painted
+ * and read back (group box, edit, transparent static text, DS_SETFONT
+ * dialog units, SS_BITMAP, LoadImage).
+ *
+ * With nsis=SETUP.EXE (an NSIS installer made with the Modern UI; none is
+ * shipped, so make check-pe32 passes NSIS_SETUP=): the installer runs
+ * with winrun dumping its window (WINRUN_SHOT, user/w64/gui.c), each page
+ * seen is checked (the header band white, no text cut off or on a white
+ * box, the folder page's edit and Browse button), then that the install
+ * finished: status 0, files under Program Files, the Uninstall registry key.
+ * The dumps go to build/pe32test-nsis-pages.txt.
+ *
  * SPDX-License-Identifier: MIT
  */
 #include "vm.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define MIN_CHECKS 70
+
+static const char *kernel_path;
 
 /* the run's own count: "t32api: N passed, M failed" as its last line */
 static bool all_passed(const char *out, int *n)
@@ -62,13 +79,201 @@ static char *gl_hash(const char *out)
     return xstrdup(h);
 }
 
+
+/* ---- an NSIS installer's pages, from winrun's window dumps (WINRUN_SHOT) ---- */
+
+/* one control line of a window<n>.txt: "<depth> <class> id=<id> style=<hex> x y w h white= face= dark= other= [need=] ..." */
+struct ctl {
+    int depth, id, x, y, w, h, white, face, dark, need;
+    char cls[48];
+    const char *text;
+};
+
+static bool parse_ctl(const char *line, struct ctl *c)
+{
+    static char buf[200][600];                          /* the line, cut at its end (one for each control) */
+    static int next;
+    char *l = buf[next++ % 200];
+    snprintf(l, 600, "%.*s", (int)strcspn(line, "\n"), line);
+    memset(c, 0, sizeof *c);
+    c->need = -1;
+    unsigned style;
+    int other;
+    if (sscanf(l, "%d %47s id=%d style=%x %d %d %d %d white=%d face=%d dark=%d other=%d", &c->depth, c->cls, &c->id,
+               &style, &c->x, &c->y, &c->w, &c->h, &c->white, &c->face, &c->dark, &other) != 12)
+        return false;
+    const char *n = strstr(l, " need=");
+    if (n) c->need = atoi(n + 6);
+    c->text = strchr(l, '"');
+    return true;
+}
+
+/* the controls of one dump (lines after the "window" line) */
+static int page_ctls(const char *dump, struct ctl *out, int max)
+{
+    int n = 0;
+    for (const char *l = dump; l && *l && n < max; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+        if (parse_ctl(l, &out[n])) n++;
+    return n;
+}
+
+static const struct ctl *find_ctl(const struct ctl *c, int n, const char *cls, int id)
+{
+    for (int i = 0; i < n; i++)
+        if (c[i].id == id && !strcasecmp(c[i].cls, cls)) return &c[i];
+    return NULL;
+}
+
+/* the header's title (control 1037), or "" */
+static char *page_title(const struct ctl *c, int n)
+{
+    const struct ctl *t = find_ctl(c, n, "STATIC", 1037);
+    if (!t || !t->text) return xstrdup("");
+    const char *e = strchr(t->text + 1, '"');
+    return xstrndup(t->text + 1, e ? (size_t)(e - t->text - 1) : 0);
+}
+
+/* What the pages of Modern UI (MUI2) look like on Windows: the header
+ * band white, its title and subtitle within their controls, the text of
+ * a grey page on grey, the folder page's edit (white) and Browse button
+ * in their group box. */
+static void check_page(const char *title, const struct ctl *c, int n)
+{
+    char *nm;
+    const struct ctl *band = find_ctl(c, n, "STATIC", 1034);
+    if (band) {
+        nm = xasprintf("NSIS page \"%s\": the header band is white", title);
+        vm_check(nm, band->white > band->w * band->h / 3 && band->face == 0, NULL);
+        free(nm);
+    }
+    int clipped = 0, on_white = 0, grey_page = 0;
+    char detail[400] = "";
+    for (int i = 0; i < n; i++) {
+        if (!strcasecmp(c[i].cls, "#32770") && c[i].depth == 1 && c[i].face > c[i].white) grey_page = 1;
+        if (c[i].need > c[i].h) {
+            clipped++;
+            snprintf(detail + strlen(detail), sizeof detail - strlen(detail), "id %d: %d of %d pixels; ", c[i].id,
+                     c[i].need, c[i].h);
+        }
+    }
+    for (int i = 0; i < n && grey_page; i++)
+        if (c[i].depth >= 2 && !strcasecmp(c[i].cls, "STATIC") && c[i].need > 0 && c[i].white > 0) {
+            on_white++;
+            snprintf(detail + strlen(detail), sizeof detail - strlen(detail), "id %d on white; ", c[i].id);
+        }
+    nm = xasprintf("NSIS page \"%s\": no text cut off, none on a white box on the grey", title);
+    vm_check(nm, !clipped && !on_white, detail);
+    free(nm);
+    const struct ctl *edit = find_ctl(c, n, "EDIT", 1019);
+    if (edit) {
+        const struct ctl *browse = find_ctl(c, n, "BUTTON", 1001), *box = find_ctl(c, n, "BUTTON", 1020);
+        nm = xasprintf("NSIS page \"%s\": the folder's edit and its Browse button are drawn in the group box", title);
+        vm_check(nm, edit->white > edit->w * edit->h * 3 / 4 && browse && browse->dark > 0 && box &&
+                          edit->x >= box->x && edit->x + edit->w <= box->x + box->w, NULL);
+        free(nm);
+    }
+}
+
+/* a page's dump: its controls checked under its title */
+static char *pages_log;                 /* the dumps checked, for build/pe32test-nsis-pages.txt */
+
+static void check_dump(const char *dump)
+{
+    static struct ctl cs[200];
+    int n = page_ctls(dump, cs, 200);
+    char *title = page_title(cs, n);
+    char *t = xasprintf("%s---- %s\n%s\n", pages_log, title, dump);
+    free(pages_log), pages_log = t;
+    check_page(title, cs, n);
+    free(title);
+}
+
+/* Run the installer with winrun dumping its window, as it goes; every
+ * page seen is checked.  An installer that waits for a click on its
+ * first page is checked there, then stopped and run again silently. */
+static void nsis_test(struct vm *vm, const char *exe_name)
+{
+    int st = 0;
+    char *c = xasprintf("printf '%%s\\n' '#!/bin/sh' 'cd /tmp' 'rm -rf /tmp/shot; mkdir -p /tmp/shot; touch /tmp/nsis.start' "
+                        "'WINRUN_SHOT=/tmp/shot winrun /mnt/%s \"$@\" > /tmp/nsis.log 2>&1' "
+                        "'echo nsis-exit $? >> /tmp/nsis.log' > /tmp/nsis.sh; chmod +x /tmp/nsis.sh", exe_name);
+    free(ditto_run(vm, c, 60, &st));
+    free(c);
+    free(ditto_run(vm, "/tmp/nsis.sh & true", 60, &st));
+    char *titles = xstrdup("");
+    pages_log = xstrdup("");
+    char *last_title = NULL, *last_dump = NULL;
+    double t0 = now(), idle_since = now();
+    bool ended = false;
+    char *prev = NULL;
+    while (now() - t0 < 600) {
+        char *out = ditto_run(vm, "cat /tmp/shot/window*.txt 2>/dev/null; grep nsis-exit /tmp/nsis.log", 60, &st);
+        ended = has(out, "nsis-exit");
+        struct ctl cs[200];
+        int n = page_ctls(out, cs, 200);
+        char *title = page_title(cs, n);
+        if (n && *title && (!last_title || strcmp(title, last_title))) {
+            /* a new page: the one before is checked as it was last drawn */
+            if (last_dump) check_dump(last_dump);
+            char *t = xasprintf("%s%s\"%s\"", titles, *titles ? ", " : "", title);
+            free(titles), titles = t;
+            free(last_title), last_title = xstrdup(title);
+        }
+        if (n && *title) free(last_dump), last_dump = xstrdup(out);
+        if (!prev || strcmp(prev, out)) idle_since = now();
+        free(prev), prev = out;
+        free(title);
+        if (ended) break;
+        if (now() - idle_since > 60) break;              /* a page that waits for the user */
+        sleep_s(1);
+    }
+    if (last_dump) check_dump(last_dump);
+    free(last_dump);
+    char *log_path = xasprintf("%s/pe32test-nsis-pages.txt", dir_of(kernel_path));
+    write_file(log_path, pages_log, strlen(pages_log));
+    printf("    pages seen: %s (the dumps: %s)\n", *titles ? titles : "none", log_path);
+    vm_check("an NSIS installer shows its pages (winrun's window dumps)", *titles != 0, NULL);
+    if (!ended) {
+        free(ditto_run(vm, "kill %1; sleep 1", 60, &st));
+        free(ditto_run(vm, "/tmp/nsis.sh /S", 600, &st));
+    }
+    char *out = ditto_run(vm, "cat /tmp/nsis.log", 60, &st);
+    vm_check("the NSIS installer ends with status 0", has(out, "nsis-exit 0"), out);
+    free(out);
+    out = ditto_run(vm, "find '/Program Files' '/Program Files (x86)' -newer /tmp/nsis.start -type f 2>/dev/null | wc -l", 60, &st);
+    int files = atoi(out);
+    free(out);
+    out = ditto_run(vm, "find / -xdev -newer /tmp/nsis.start -iname '*.exe' 2>/dev/null | grep -v '^/tmp' | head -3", 60, &st);
+    char *lnk = ditto_run(vm, "find / -xdev -newer /tmp/nsis.start -iname '*.lnk' 2>/dev/null | grep -c .", 60, &st);
+    char *reg = ditto_run(vm, "grep -ic 'CurrentVersion.Uninstall.' /Windows/System32/config/ditto.reg", 60, &st);
+    char *d = xasprintf("%d files under Program Files; programs written: %s; %d shortcuts; %d Uninstall registry lines",
+                        files, out, atoi(lnk), atoi(reg));
+    printf("    %s\n", d);
+    vm_check("the install is there: its files under Program Files, its Uninstall key in the registry",
+             files > 0 && atoi(reg) > 0, d);
+    free(d), free(out), free(lnk), free(reg), free(prev), free(last_title), free(titles), free(pages_log), free(log_path);
+}
 int main(int argc, char **argv)
 {
     tool_name = "pe32test";
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc != 4 && argc != 6) die("usage: pe32test KERNEL INITRD T32API.EXE [GLCHECK32.EXE GLCHECK.EXE]");
-    const char *kernel = argv[1], *initrd = argv[2], *exe = argv[3];
-    const char *gl32 = argc == 6 ? argv[4] : NULL, *gl64 = argc == 6 ? argv[5] : NULL;
+    /* KERNEL INITRD T32API.EXE [GLCHECK32.EXE GLCHECK.EXE] [dlgcheck=EXE|none] [nsis=EXE|none] */
+    const char *dlg = NULL, *nsis = NULL, *pos[5] = { NULL };
+    int npos = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strncmp(argv[i], "dlgcheck=", 9)) dlg = strcmp(argv[i] + 9, "none") ? argv[i] + 9 : NULL;
+        else if (!strncmp(argv[i], "nsis=", 5)) nsis = strcmp(argv[i] + 5, "none") ? argv[i] + 5 : NULL;
+        else if (npos < 5) pos[npos++] = argv[i];
+    }
+    if (npos != 3 && npos != 5)
+        die("usage: pe32test KERNEL INITRD T32API.EXE [GLCHECK32.EXE GLCHECK.EXE] [dlgcheck=EXE] [nsis=SETUP.EXE]");
+    const char *kernel = pos[0], *initrd = pos[1], *exe = pos[2];
+    const char *gl32 = npos == 5 ? pos[3] : NULL, *gl64 = npos == 5 ? pos[4] : NULL;
+    kernel_path = kernel;
+    if (nsis && access(nsis, R_OK)) {
+        printf("pe32test: %s is not there; the NSIS part is skipped\n", nsis);
+        nsis = NULL;
+    }
     if (!have_prog("mkfs.ext4")) {
         printf("pe32test: skipped (needs mkfs.ext4)\n");
         return 0;
@@ -85,6 +290,17 @@ int main(int argc, char **argv)
         copy_file(gl32, g);
         copy_file(gl64, g64);
         free(g), free(g64);
+    }
+    if (dlg) {
+        char *g = xasprintf("%s/dlgcheck32.exe", root);
+        copy_file(dlg, g);
+        free(g);
+    }
+    if (nsis) {
+        char *g = xasprintf("%s/nsis-setup.exe", root);
+        copy_file(nsis, g);
+        if (chmod(g, 0644)) die_errno("%s", g);
+        free(g);
     }
     char *sh = xasprintf("%s/noexec.sh", root);
     write_file(sh, "#!/bin/sh\necho ran\n", 19);
@@ -170,6 +386,19 @@ int main(int argc, char **argv)
         }
         vm_check("glcheck32.exe bench: immediate mode through the 32-bit call layer, timed", benched, NULL);
     }
+
+    if (dlg) {
+        out = ditto_run(&vm, "/mnt/dlgcheck32.exe", 300, &st);
+        const char *l = strstr(out, "dlgcheck32: ");
+        int p = 0, f = -1;
+        ok = st == 0 && l && sscanf(l, "dlgcheck32: %d passed, %d failed", &p, &f) == 2 && f == 0 && p >= 30;
+        if (!ok) print_last_lines("    | ", out, 40);
+        name = xasprintf("dlgcheck32.exe: a dialog from its resources, painted and read back, %d checks pass", p);
+        vm_check(name, ok, NULL);
+        free(name);
+        free(out);
+    }
+    if (nsis) nsis_test(&vm, "nsis-setup.exe");
 
     out = ditto_run(&vm, "/mnt/noexec.sh", 60, &st);
     vm_check("a script without an execute bit is still refused", st == 126 && !has(out, "ran"), out);

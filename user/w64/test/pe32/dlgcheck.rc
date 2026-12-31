@@ -1,0 +1,33 @@
+// dlgcheck32.exe's dialog (user/w64/test/pe32/dlgcheck.c), laid out as an
+// NSIS "Modern UI" installer's folder page is: a white header band with a
+// title, a two-line subtitle and a picture at the right, text on the
+// dialog's grey, an edit and a button listed before the group box around
+// them, a line that must not wrap, an etched separator.  Styles are
+// numbers (no Windows SDK headers here):
+//   0x80C800C0  WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT
+//   0x50000000  WS_CHILD | WS_VISIBLE (SS_LEFT, BS_PUSHBUTTON)
+//   0x5000000E  ... | SS_BITMAP        0x5000000C  ... | SS_LEFTNOWORDWRAP
+//   0x50000010  ... | SS_ETCHEDHORZ    0x50000007  ... | BS_GROUPBOX
+//   0x50810080  ... | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL
+// SPDX-License-Identifier: MIT
+
+100 DIALOGEX 0, 0, 300, 180
+STYLE 0x80C800C0
+CAPTION "dlgcheck"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "", 1034, "Static", 0x50000000, 0, 0, 300, 35
+    CONTROL "Choose Install Location", 1037, "Static", 0x50000000, 10, 5, 200, 10
+    CONTROL "Choose the folder in which to install the test program, then go on.", 1038, "Static", 0x50000000, 15, 16, 200, 16
+    CONTROL 101, 1046, "Static", 0x5000000E, 250, 2, 40, 30
+    CONTROL "Setup will install the test program in the following folder.", 1006, "Static", 0x50000000, 10, 45, 280, 20
+    CONTROL "", 1019, "Edit", 0x50810080, 20, 105, 200, 12
+    CONTROL "Browse...", 1001, "Button", 0x50010000, 230, 103, 55, 15
+    CONTROL "Destination Folder", 1020, "Button", 0x50000007, 10, 90, 280, 35
+    CONTROL "Space required: 1.0 MB", 1023, "Static", 0x5000000C, 10, 130, 140, 8
+    CONTROL "", 1050, "Static", 0x5000000E, 200, 128, 20, 20
+    CONTROL "", 1035, "Static", 0x50000010, 0, 150, 300, 1
+    CONTROL "OK", 1, "Button", 0x50010001, 240, 160, 50, 14
+END
+
+101 BITMAP "dlgcheck.bmp"

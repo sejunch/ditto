@@ -242,6 +242,15 @@ static int wcieq(const WCHAR *a, const WCHAR *b)
     }
 }
 
+/* a name, any case, against an ASCII one */
+static int same_ascii(const WCHAR *a, const char *b)
+{
+    for (;; a++, b++) {
+        if (wupper(*a) != wupper((WCHAR)(unsigned char)*b)) return 0;
+        if (!*a) return 1;
+    }
+}
+
 /* a class name, or an atom in the low word of the pointer */
 static int is_atom(const void *name) { return (uintptr_t)name < 0x10000; }
 
@@ -270,6 +279,9 @@ WINAPI BOOL user32_ShowWindow(HANDLE hwnd, int cmd);
 static LRESULT WINAPI static_proc(HANDLE, UINT, WPARAM, LPARAM);
 static LRESULT WINAPI msgbox_proc(HANDLE, UINT, WPARAM, LPARAM);
 static LRESULT WINAPI progress_proc(HANDLE, UINT, WPARAM, LPARAM);
+WINAPI DWORD user32_GetSysColor(int i);
+extern WINAPI COLORREF gdi32_SetTextColor(HANDLE, COLORREF);
+extern WINAPI COLORREF gdi32_SetBkColor(HANDLE, COLORREF);
 
 static ATOM class_add(const WNDCLASSEXW *wc, int unicode)
 {
@@ -485,6 +497,7 @@ typedef struct wnd {
     /* a button's or a static's state */
     int pressed, checked, tracking;
     HANDLE font;
+    HANDLE image;                       /* a static's picture (STM_SETIMAGE) */
     void *ctl;                          /* a control's state (controls.c) */
 } wnd;
 
@@ -713,36 +726,178 @@ void gui_damage(HANDLE hwnd, RECT r)
     rect_union(&t->damage, &r);
 }
 
-/* WINRUN_SHOT=dir: with no display server, a top-level window's picture
- * goes to dir/window<n>.ppm whenever it changes (at most twice a
- * second), so a run on the build machine can be looked at */
-static void shoot(int i, wnd *t)
+/* WINRUN_SHOT=dir: a top-level window's picture goes to dir/window<n>.ppm
+ * whenever it changes (at most twice a second, the last change always),
+ * with dir/window<n>.txt beside it: the window and each of its visible
+ * descendants, one a line, so a test (or a person) can see what a
+ * program's window holds without a screen to look at:
+ *
+ *   window 3 662x444 shown "Title"     (shown: a window of the window system, else a picture of its own)
+ *   <depth> <class> id=<id> style=<hex> <x> <y> <w> <h> white=<n> face=<n> dark=<n> other=<n> [need=<h>] [image=<w>x<h>:<rrggbb>] "text"
+ *
+ * x and y are in the window's picture; white, face (COLOR_BTNFACE) and
+ * dark count the pixels of the control's client area; need is the
+ * height a static's text takes in its font and width; image, a static's
+ * picture (STM_SETIMAGE) and its middle pixel.  A picture is taken once
+ * the window and its children are all painted.  Both files are written
+ * beside and renamed into place, whole. */
+static const char *shot_dir(void)
 {
     static const char *dir;
     static int asked;
-    static uint64_t last[MAX_WINDOWS];
     if (!asked) {
         dir = getenv("WINRUN_SHOT");
         asked = 1;
     }
-    if (!dir || !*dir || !t->own) return;
+    return dir && *dir ? dir : NULL;
+}
+
+static uint64_t shot_last[MAX_WINDOWS];
+static char shot_pending[MAX_WINDOWS];
+
+static uint64_t mono_ms(void)
+{
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-    if (last[i] && now - last[i] < 500) return;
-    last[i] = now;
-    int cw = t->cw > 0 ? t->cw : 1, ch = t->ch > 0 ? t->ch : 1;
-    char path[512];
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static void put_utf8(FILE *f, const WCHAR *s, int max)
+{
+    if (!s) return;
+    char *u = w2u(s, -1);
+    if (!u) return;
+    for (int k = 0; u[k] && k < max; k++) fputc(u[k] == '\n' || u[k] == '\r' || u[k] == '"' ? ' ' : u[k], f);
+    free(u);
+}
+
+extern WINAPI HANDLE gdi32_CreateCompatibleDC(HANDLE);
+extern WINAPI BOOL gdi32_DeleteDC(HANDLE);
+static LRESULT WINAPI static_proc(HANDLE, UINT, WPARAM, LPARAM);
+extern WINAPI HANDLE gdi32_SelectObject(HANDLE, HANDLE);
+extern WINAPI int user32_DrawTextW(HANDLE, const WCHAR *, int, RECT *, UINT);
+extern WINAPI int gdi32_GetObjectW(HANDLE, int, void *);
+extern WINAPI COLORREF gdi32_GetPixel(HANDLE, int, int);
+
+static void shot_tree(FILE *f, gsurf s, HANDLE parent, int depth)
+{
+    uint32_t face = rgb_of(user32_GetSysColor(15));
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        wnd *c = &windows[i];
+        if (!c->h || !(c->style & WS_CHILD) || c->parent != parent || !c->visible) continue;
+        int x, y;
+        in_picture(c, &x, &y);
+        int nw = 0, nf = 0, nd = 0, no = 0;
+        for (int yy = y; yy < y + c->ch; yy++) {
+            if (yy < 0 || yy >= s.h) continue;
+            const uint32_t *row = gs_row(&s, yy);
+            for (int xx = x; xx < x + c->cw; xx++) {
+                if (xx < 0 || xx >= s.w) continue;
+                uint32_t p = row[xx] & 0xffffff;
+                if (p == 0xffffff) nw++;
+                else if (p == face) nf++;
+                else if ((p >> 16) < 96 && (p >> 8 & 255) < 96 && (p & 255) < 96) nd++;
+                else no++;
+            }
+        }
+        char cls[80];
+        int k = 0;
+        for (; c->cls && c->cls->name[k] && k < 79; k++) cls[k] = c->cls->name[k] < 128 ? (char)c->cls->name[k] : '?';
+        cls[k] = 0;
+        fprintf(f, "%d %s id=%u style=%08x %d %d %d %d white=%d face=%d dark=%d other=%d", depth, k ? cls : "?",
+                (unsigned)c->id, (unsigned)c->style, x, y, c->cw, c->ch, nw, nf, nd, no);
+        int st = (int)(c->style & 0x1f);
+        if (c->cls && c->cls->proc == static_proc && c->title && (st <= 2 || st == 0x0b || st == 0x0c)) {
+            HANDLE dc = gdi32_CreateCompatibleDC(NULL);
+            if (c->font) gdi32_SelectObject(dc, c->font);
+            RECT r = { 0, 0, c->cw, 0 };
+            user32_DrawTextW(dc, c->title, -1, &r, 0x400 | (st <= 2 ? 0x10 : 0x20));   /* DT_CALCRECT, word break or one line */
+            gdi32_DeleteDC(dc);
+            fprintf(f, " need=%d", (int)r.bottom);
+        }
+        if (c->image) {                                 /* a static's picture: its size, its middle pixel */
+            struct { LONG type, w, h, wbytes; WORD planes, bpp; void *bits; } bm;
+            if (gdi32_GetObjectW(c->image, (int)sizeof bm, &bm) >= (int)sizeof bm) {
+                HANDLE dc = gdi32_CreateCompatibleDC(NULL), old = gdi32_SelectObject(dc, c->image);
+                fprintf(f, " image=%dx%d:%06x", (int)bm.w, (int)bm.h, rgb_of(gdi32_GetPixel(dc, (int)bm.w / 2, (int)bm.h / 2)));
+                gdi32_SelectObject(dc, old);
+                gdi32_DeleteDC(dc);
+            } else {
+                fputs(" image=bad", f);
+            }
+        }
+        fputs(" \"", f);
+        put_utf8(f, c->title, 120);
+        fputs("\"\n", f);
+        shot_tree(f, s, c->h, depth + 1);
+    }
+}
+
+/* gui lock held */
+static void shoot(int i, wnd *t)
+{
+    const char *dir = shot_dir();
+    if (!dir) return;
+    gsurf s = top_pic(t);
+    if (!s.px) return;
+    uint64_t now = mono_ms();
+    if (shot_last[i] && now - shot_last[i] < 500) {
+        shot_pending[i] = 1;                    /* wait_queue comes back for it */
+        return;
+    }
+    for (int k = 0; k < MAX_WINDOWS; k++) {
+        wnd *c = &windows[k];
+        if (!c->h || !c->visible || !(c->style & WS_CHILD) || rect_empty_r(&c->update) || top_of(c) != t) continue;
+        int shown = 1;                          /* inside a hidden parent it waits for no paint */
+        for (wnd *p = c; shown && (p->style & WS_CHILD) && W(p->parent);) {
+            p = W(p->parent);
+            shown = p->visible;
+        }
+        if (shown) {
+            shot_pending[i] = 1;                /* half painted: when its children are done */
+            return;
+        }
+    }
+    shot_last[i] = now;
+    shot_pending[i] = 0;
+    char path[512], tmp[520];
     snprintf(path, sizeof path, "%s/window%d.ppm", dir, i);
-    FILE *f = fopen(path, "wb");
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "wb");
     if (!f) return;
-    fprintf(f, "P6\n%d %d\n255\n", cw, ch);
-    for (int k = 0; k < cw * ch; k++) {
-        uint32_t px = t->own[k];
-        unsigned char rgb[3] = {(unsigned char)(px >> 16), (unsigned char)(px >> 8), (unsigned char)px};
-        fwrite(rgb, 1, 3, f);
+    fprintf(f, "P6\n%d %d\n255\n", s.w, s.h);
+    for (int y = 0; y < s.h; y++) {
+        const uint32_t *row = gs_row(&s, y);
+        for (int x = 0; x < s.w; x++) {
+            unsigned char rgb[3] = { (unsigned char)(row[x] >> 16), (unsigned char)(row[x] >> 8), (unsigned char)row[x] };
+            fwrite(rgb, 1, 3, f);
+        }
     }
     fclose(f);
+    rename(tmp, path);
+    snprintf(path, sizeof path, "%s/window%d.txt", dir, i);
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    if (!(f = fopen(tmp, "w"))) return;
+    fprintf(f, "window %d %dx%d %s \"", i, s.w, s.h, t->dw ? "shown" : "unshown");
+    put_utf8(f, t->title, 120);
+    fputs("\"\n", f);
+    shot_tree(f, s, t->h, 1);
+    fclose(f);
+    rename(tmp, path);
+}
+
+/* how long until a shot put off must be taken (-1: none) */
+static int shot_wait_ms(void)
+{
+    if (!shot_dir()) return -1;
+    uint64_t now = mono_ms();
+    int best = -1;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (shot_pending[i]) {
+            int left = shot_last[i] + 500 > now ? (int)(shot_last[i] + 500 - now) : 0;
+            if (best < 0 || left < best) best = left;
+        }
+    return best;
 }
 
 static void flush_damage(void)
@@ -750,12 +905,16 @@ static void flush_damage(void)
     gui_lock();
     for (int i = 0; i < MAX_WINDOWS; i++) {
         wnd *t = &windows[i];
-        if (t->h && !t->dw && t->visible && !rect_empty_r(&t->damage)) {
-            shoot(i, t);
+        if (!t->h) {
+            shot_pending[i] = 0;
+            continue;
+        }
+        if (t->visible && (!rect_empty_r(&t->damage) || shot_pending[i])) shoot(i, t);
+        if (!t->dw) {
             t->damage = (RECT){ 0, 0, 0, 0 };
             continue;
         }
-        if (!t->h || !t->dw || rect_empty_r(&t->damage)) continue;
+        if (rect_empty_r(&t->damage)) continue;
         RECT d = rect_and_r(t->damage, (RECT){ 0, 0, t->dw->pic.w, t->dw->pic.h });
         if (!rect_empty_r(&d)) dw_damage(t->dw, mkrect(d.left, d.top, d.right - d.left, d.bottom - d.top));
         t->damage = (RECT){ 0, 0, 0, 0 };
@@ -2360,15 +2519,27 @@ WINAPI BOOL user32_TranslateMessage(const MSG *m)
 
 /* ---- the mouse ---- */
 
-static HANDLE child_at(HANDLE top, int x, int y, int *cx, int *cy)
+/* A window whose WM_NCHITTEST is HTTRANSPARENT: a static without
+ * SS_NOTIFY and a group box, as Windows' own; the mouse reaches what is
+ * under them (gui lock held, so by the class, not by asking) */
+static int mouse_through(const wnd *c)
 {
-    /* the deepest visible child under (x, y), a point in top's client area */
+    if (!c->cls || !c->cls->builtin) return 0;
+    if (c->cls->proc == static_proc) return !(c->style & 0x0100);         /* SS_NOTIFY */
+    return c->cls->proc == button_proc && (c->style & 0x0f) == 7;         /* BS_GROUPBOX */
+}
+
+static HANDLE child_at(HANDLE top, int x, int y, int *cx, int *cy, int through)
+{
+    /* the deepest visible child under (x, y), a point in top's client area;
+     * through: as the mouse finds it, past statics and group boxes */
     HANDLE cur = top;
     for (;;) {
         HANDLE found = NULL;
         for (int i = 0; i < MAX_WINDOWS; i++) {
             wnd *c = &windows[i];
             if (!c->h || !(c->style & WS_CHILD) || c->parent != cur || !c->visible) continue;
+            if (through && mouse_through(c)) continue;
             if (x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->ht) found = c->h;
         }
         if (!found) break;
@@ -2420,7 +2591,7 @@ static void mouse_event_in(HANDLE top, int x, int y, int kind, int button, int w
         cx = cursor.x - ox;
         cy = cursor.y - oy;
     } else {
-        target = child_at(top, x, y, &cx, &cy);
+        target = child_at(top, x, y, &cx, &cy, 1);
     }
     wnd *tw = W(target);
     int dbl = tw && tw->cls && (tw->cls->style & CS_DBLCLKS);
@@ -2511,7 +2682,7 @@ WINAPI HANDLE user32_WindowFromPoint(POINT p)
         screen_origin(t, &x, &y);
         if (p.x >= x && p.y >= y && p.x < x + t->cw && p.y < y + t->ch) {
             int cx, cy;
-            r = child_at(t->h, p.x - x, p.y - y, &cx, &cy);
+            r = child_at(t->h, p.x - x, p.y - y, &cx, &cy, 1);
         }
     }
     gui_unlock();
@@ -2522,7 +2693,7 @@ WINAPI HANDLE user32_ChildWindowFromPoint(HANDLE parent, POINT p)
 {
     int cx, cy;
     gui_lock();
-    HANDLE r = W(parent) ? child_at(parent, p.x, p.y, &cx, &cy) : NULL;
+    HANDLE r = W(parent) ? child_at(parent, p.x, p.y, &cx, &cy, 0) : NULL;
     gui_unlock();
     return r;
 }
@@ -2795,6 +2966,25 @@ static void kill_timers_of(HANDLE hwnd)
 
 /* ---- painting ---- */
 
+/* a part of w's client area needs painting, and of each child over it:
+ * a parent's painting draws over its children here (nothing clips them
+ * out), so they are drawn again after it, as Windows does for a parent
+ * without WS_CLIPCHILDREN */
+static void invalidate_part(wnd *w, RECT a, int erase)
+{
+    a = rect_and_r(a, (RECT){ 0, 0, w->cw, w->ch });
+    if (rect_empty_r(&a)) return;
+    rect_union(&w->update, &a);
+    if (erase) w->erase = 1;
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        wnd *c = &windows[i];
+        if (!c->h || !(c->style & WS_CHILD) || c->parent != w->h || !c->visible) continue;
+        int ox, oy;
+        client_origin(c, &ox, &oy);
+        invalidate_part(c, (RECT){ a.left - ox, a.top - oy, a.right - ox, a.bottom - oy }, erase);
+    }
+}
+
 WINAPI BOOL user32_InvalidateRect(HANDLE hwnd, const RECT *r, BOOL erase)
 {
     gui_lock();
@@ -2808,13 +2998,14 @@ WINAPI BOOL user32_InvalidateRect(HANDLE hwnd, const RECT *r, BOOL erase)
     wnd *w = Wset(hwnd);
     if (w) {
         RECT all = { 0, 0, w->cw, w->ch };
-        RECT a = r ? rect_and_r(*r, all) : all;
-        rect_union(&w->update, &a);
-        if (erase) w->erase = 1;
         if (!r) {
+            rect_union(&w->update, &all);
+            if (erase) w->erase = 1;
             for (int i = 0; i < MAX_WINDOWS; i++)
                 if (windows[i].h && (windows[i].style & WS_CHILD) && windows[i].parent == hwnd)
                     invalidate_all(&windows[i], erase);
+        } else {
+            invalidate_part(w, *r, erase);
         }
     }
     queue *q = w ? w->q : NULL;
@@ -2860,7 +3051,15 @@ static void erase_bg(HANDLE hwnd, HANDLE hdc)
 
 static void frame3d(HANDLE dc, RECT r, uint32_t hi, uint32_t lo);
 
-/* the border WS_BORDER (1: a dark line) and WS_EX_CLIENTEDGE (2: sunken) give a child window */
+/* the border a child's style asks for (1: WS_BORDER, 2: WS_EX_CLIENTEDGE),
+ * if its frame (WM_NCCALCSIZE's answer) has room for it */
+static int child_frame_of(const wnd *w)
+{
+    int f = ((w->style & WS_BORDER) ? 1 : 0) | ((w->exstyle & WS_EX_CLIENTEDGE) ? 2 : 0);
+    int need = (f & 1) + (f & 2);
+    return f && w->ncl >= need && w->nct >= need && w->ncr >= need && w->ncb >= need ? f : 0;
+}
+
 static void child_frame(HANDLE hwnd, int frame, int w, int h)
 {
     HANDLE dc = gdi_window_dc(hwnd, 1, NULL);
@@ -2890,16 +3089,15 @@ WINAPI HANDLE user32_BeginPaint(HANDLE hwnd, PAINTSTRUCT *ps)
         gui_unlock();
         return NULL;
     }
-    /* a child's border: no window system draws it */
-    int frame = (w->style & WS_CHILD) && !w->nc_set ? ((w->style & WS_BORDER) ? 1 : 0) | ((w->exstyle & WS_EX_CLIENTEDGE) ? 2 : 0) : 0;
-    int fw = w->w, fh = w->ht;
+    /* a child's border: no window system draws it, WM_NCPAINT does (DefWindowProc's, below) */
+    int frame = (w->style & WS_CHILD) && child_frame_of(w);
     RECT upd = w->update;
     if (rect_empty_r(&upd)) upd = (RECT){ 0, 0, 0, 0 };
     int erase = w->erase;
     w->update = (RECT){ 0, 0, 0, 0 };
     w->erase = 0;
     gui_unlock();
-    if (frame) child_frame(hwnd, frame, fw, fh);
+    if (frame) sendm(hwnd, WM_NCPAINT, 1, 0);
     HANDLE dc = gdi_window_dc(hwnd, 0, &upd);
     memset(ps, 0, sizeof *ps);
     ps->hdc = dc;
@@ -3052,6 +3250,8 @@ static void wait_queue(queue *q, int timeout_ms)
         if (left < 0) left = 0;
         if (timeout_ms < 0 || left < timeout_ms) timeout_ms = left;
     }
+    int shot = shot_wait_ms();                  /* WINRUN_SHOT's last picture, put off */
+    if (shot >= 0 && (timeout_ms < 0 || shot < timeout_ms)) timeout_ms = shot > 0 ? shot : 1;
     struct pollfd p[2];
     int n = 0;
     if (q->wake[0] >= 0) p[n++] = (struct pollfd){ q->wake[0], POLLIN, 0 };
@@ -3197,6 +3397,15 @@ static LRESULT def_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp, int unicode
         gui_unlock();
         return 0;
     }
+    case WM_NCPAINT: {
+        /* a child's border (a top-level window's frame is the window system's) */
+        gui_lock();
+        wnd *w = W(hwnd);
+        int frame = w && (w->style & WS_CHILD) ? child_frame_of(w) : 0, fw = w ? w->w : 0, fh = w ? w->ht : 0;
+        gui_unlock();
+        if (frame) child_frame(hwnd, frame, fw, fh);
+        return 0;
+    }
     case WM_WINDOWPOSCHANGED: {
         const WINDOWPOS *p = (const WINDOWPOS *)lp;
         gui_lock();
@@ -3290,9 +3499,15 @@ static LRESULT def_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp, int unicode
         gui_unlock();
         return n;
     }
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-        return (LRESULT)(uintptr_t)gdi_sys_brush(15);     /* the face colour */
+    case 0x0132: case 0x0133: case 0x0134: case WM_CTLCOLORBTN: case 0x0136: case 0x0137: case WM_CTLCOLORSTATIC: {
+        /* WM_CTLCOLORMSGBOX...STATIC: the system's colours, set on the DC
+         * too, so a control's text is drawn on its own background: white
+         * for EDIT and LISTBOX, the face colour for the rest */
+        int win = msg == 0x0133 || msg == 0x0134;
+        gdi32_SetTextColor((HANDLE)wp, user32_GetSysColor(8));                    /* COLOR_WINDOWTEXT */
+        gdi32_SetBkColor((HANDLE)wp, user32_GetSysColor(win ? 5 : 15));           /* COLOR_WINDOW, COLOR_BTNFACE */
+        return (LRESULT)(uintptr_t)gdi_sys_brush(win ? 5 : 15);
+    }
     case WM_SETFONT: {
         wnd *w = W(hwnd);
         if (w) w->font = (HANDLE)wp;
@@ -3421,7 +3636,9 @@ static LRESULT WINAPI button_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HANDLE br = (HANDLE)sendm(parent, check || radio || type == 7 ? WM_CTLCOLORSTATIC : WM_CTLCOLORBTN,
                                   (WPARAM)dc, (LPARAM)hwnd);
         if (!br) br = gdi_sys_brush(15);
-        gdi_fill_rect(dc, &r, br);
+        /* a group box leaves what is inside it alone: the controls in it
+         * may have been drawn already (dialogs often list it after them) */
+        if (type != 7) gdi_fill_rect(dc, &r, br);
         gdi32_SetBkMode(dc, 1);
         gdi32_SetTextColor(dc, (w->style & WS_DISABLED) ? 0x808080 : 0);
         if (w->font) gdi32_SelectObject(dc, w->font);
@@ -3584,24 +3801,180 @@ static LRESULT WINAPI button_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return user32_DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+/* STATIC: text (SS_LEFT, SS_CENTER, SS_RIGHT, SS_SIMPLE, SS_LEFTNOWORDWRAP),
+ * filled and framed rectangles, etched lines and frames, a bitmap
+ * (SS_BITMAP: STM_SETIMAGE, or a resource named by its title), an
+ * owner-drawn one.  As on Windows, the parent picks the brush and the
+ * DC's colours (WM_CTLCOLORSTATIC, DefWindowProc's when it doesn't), and
+ * the mouse goes through it to what is under it unless SS_NOTIFY. */
+#define SS_TYPEMASK 0x1f
+#define SS_ICON 0x03
+#define SS_BITMAP 0x0e
+#define STM_SETICON 0x0170
+#define STM_GETICON 0x0171
+#define STM_SETIMAGE 0x0172
+#define STM_GETIMAGE 0x0173
+#define SS_NOTIFY 0x0100
+#define SS_CENTERIMAGE 0x0200
+#define SS_REALSIZECONTROL 0x0040
+#define SS_NOPREFIX 0x0080
+
+extern WINAPI HANDLE gdi32_CreateCompatibleDC(HANDLE);
+extern WINAPI BOOL gdi32_DeleteDC(HANDLE);
+extern WINAPI BOOL gdi32_BitBlt(HANDLE, int, int, int, int, HANDLE, int, int, DWORD);
+extern WINAPI BOOL gdi32_StretchBlt(HANDLE, int, int, int, int, HANDLE, int, int, int, int, DWORD);
+extern WINAPI int gdi32_GetObjectW(HANDLE, int, void *);
+WINAPI HANDLE user32_LoadImageW(HANDLE inst, const WCHAR *name, UINT type, int cx, int cy, UINT flags);
+WINAPI BOOL user32_SetWindowPos(HANDLE hwnd, HANDLE after, int x, int y, int cx, int cy, UINT flags);
+
+/* the brush to paint a static (or a group box) on, the DC's colours set */
+static HANDLE static_brush(wnd *w, HANDLE hwnd, HANDLE dc)
+{
+    HANDLE parent = w->parent ? w->parent : hwnd;
+    HANDLE br = (HANDLE)sendm(parent, WM_CTLCOLORSTATIC, (WPARAM)dc, (LPARAM)hwnd);
+    if (!br) br = (HANDLE)user32_DefWindowProcW(parent, WM_CTLCOLORSTATIC, (WPARAM)dc, (LPARAM)hwnd);
+    return br;
+}
+
+static int bitmap_size(HANDLE bmp, int *bw, int *bh)
+{
+    struct { LONG type, w, h, wbytes; WORD planes, bpp; void *bits; } bm;
+    if (!bmp || gdi32_GetObjectW(bmp, (int)sizeof bm, &bm) < (int)sizeof bm) return 0;
+    *bw = bm.w;
+    *bh = bm.h;
+    return 1;
+}
+
+/* SS_BITMAP: a new picture; the control takes its size unless told not to */
+static HANDLE static_set_image(HANDLE hwnd, HANDLE img)
+{
+    wnd *w = W(hwnd);
+    if (!w) return NULL;
+    HANDLE old = w->image;
+    w->image = img;
+    int bw, bh;
+    if ((w->style & SS_TYPEMASK) == SS_BITMAP && !(w->style & (SS_CENTERIMAGE | SS_REALSIZECONTROL)) &&
+        bitmap_size(img, &bw, &bh))
+        user32_SetWindowPos(hwnd, NULL, 0, 0, bw, bh, 0x0002 | 0x0004 | 0x0010);   /* NOMOVE, NOZORDER, NOACTIVATE */
+    user32_InvalidateRect(hwnd, NULL, TRUE);
+    return old;
+}
+
+static void static_paint(HANDLE hwnd, wnd *w, HANDLE dc)
+{
+    RECT r = { 0, 0, w->cw, w->ch };
+    int type = (int)(w->style & SS_TYPEMASK);
+    switch (type) {
+    case 4: case 5: case 6:                     /* SS_BLACKRECT, SS_GRAYRECT, SS_WHITERECT */
+        gdi_fill_rect(dc, &r, gdi_sys_brush(type == 4 ? 21 : type == 5 ? 16 : 20));
+        return;
+    case 7: case 8: case 9: {                   /* SS_BLACKFRAME, SS_GRAYFRAME, SS_WHITEFRAME */
+        uint32_t c = rgb_of(user32_GetSysColor(type == 7 ? 21 : type == 8 ? 16 : 20));
+        frame3d(dc, r, c, c);
+        return;
+    }
+    case 0x10: case 0x11: case 0x12: {          /* SS_ETCHEDHORZ, SS_ETCHEDVERT, SS_ETCHEDFRAME */
+        uint32_t sh = rgb_of(user32_GetSysColor(16)), hi = rgb_of(user32_GetSysColor(20));
+        HANDLE b1 = gdi32_CreateSolidBrush(colorref_of(sh)), b2 = gdi32_CreateSolidBrush(colorref_of(hi));
+        if (type == 0x10) {
+            RECT a = { 0, 0, w->cw, 1 }, b = { 0, 1, w->cw, 2 };
+            gdi_fill_rect(dc, &a, b1);
+            gdi_fill_rect(dc, &b, b2);
+        } else if (type == 0x11) {
+            RECT a = { 0, 0, 1, w->ch }, b = { 1, 0, 2, w->ch };
+            gdi_fill_rect(dc, &a, b1);
+            gdi_fill_rect(dc, &b, b2);
+        } else {
+            RECT in = { 1, 1, w->cw, w->ch };
+            frame3d(dc, in, hi, hi);
+            RECT out = { 0, 0, w->cw - 1, w->ch - 1 };
+            frame3d(dc, out, sh, sh);
+        }
+        gdi32_DeleteObject(b1);
+        gdi32_DeleteObject(b2);
+        return;
+    }
+    case 0x0d: {                                /* SS_OWNERDRAW */
+        struct {
+            UINT type, id, item, action, state;
+            HANDLE hwnd, dc;
+            RECT rc;
+            ULONG_PTR data;
+        } di = { 5 /* ODT_STATIC */, (UINT)w->id, 0, 1 /* ODA_DRAWENTIRE */, (w->style & WS_DISABLED) ? 4u : 0u,
+                 hwnd, dc, r, 0 };
+        if (w->parent) sendm(w->parent, WM_DRAWITEM, (WPARAM)w->id, (LPARAM)(uintptr_t)&di);
+        return;
+    }
+    }
+    HANDLE br = static_brush(w, hwnd, dc);
+    if (type == SS_BITMAP || type == SS_ICON) {
+        gdi_fill_rect(dc, &r, br);
+        int bw, bh;
+        if (type == SS_BITMAP && bitmap_size(w->image, &bw, &bh)) {
+            HANDLE mdc = gdi32_CreateCompatibleDC(dc);
+            HANDLE old = gdi32_SelectObject(mdc, w->image);
+            if (w->style & SS_CENTERIMAGE)
+                gdi32_BitBlt(dc, (w->cw - bw) / 2, (w->ch - bh) / 2, bw, bh, mdc, 0, 0, 0xCC0020);
+            else if (w->style & SS_REALSIZECONTROL)
+                gdi32_StretchBlt(dc, 0, 0, w->cw, w->ch, mdc, 0, 0, bw, bh, 0xCC0020);
+            else
+                gdi32_BitBlt(dc, 0, 0, bw, bh, mdc, 0, 0, 0xCC0020);
+            gdi32_SelectObject(mdc, old);
+            gdi32_DeleteDC(mdc);
+        }
+        return;
+    }
+    /* text */
+    UINT fmt = type == 1 ? 1 : type == 2 ? 2 : 0;                   /* DT_CENTER, DT_RIGHT */
+    if (type == 0 || type == 1 || type == 2) fmt |= 0x10;           /* DT_WORDBREAK */
+    if (type == 0x0b) fmt |= 0x20;                                  /* SS_SIMPLE: DT_SINGLELINE */
+    if (w->style & SS_NOPREFIX) fmt |= 0x800;                       /* DT_NOPREFIX */
+    if (w->style & SS_CENTERIMAGE) fmt = (fmt & ~0x10u) | 0x20 | 0x04;   /* DT_SINGLELINE | DT_VCENTER */
+    if (type != 0x0b) gdi_fill_rect(dc, &r, br);
+    if (w->style & WS_DISABLED) gdi32_SetTextColor(dc, user32_GetSysColor(17));   /* COLOR_GRAYTEXT */
+    if (w->font) gdi32_SelectObject(dc, w->font);
+    if (w->title) user32_DrawTextW(dc, w->title, -1, &r, fmt);
+}
+
 static LRESULT WINAPI static_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     wnd *w = W(hwnd);
     if (!w) return 0;
-    if (msg == WM_PAINT) {
+    int type = (int)(w->style & SS_TYPEMASK);
+    switch (msg) {
+    case WM_CREATE: {
+        /* SS_BITMAP's title names its picture among the module's resources */
+        const CREATESTRUCTW *cs = (const CREATESTRUCTW *)lp;
+        if (type == SS_BITMAP && cs->lpszName && (is_atom(cs->lpszName) || *(const WCHAR *)cs->lpszName)) {
+            HANDLE img = user32_LoadImageW(cs->hInstance, cs->lpszName, 0 /* IMAGE_BITMAP */, 0, 0, 0);
+            if (img) static_set_image(hwnd, img);
+        }
+        return 0;
+    }
+    case WM_PAINT: {
         PAINTSTRUCT ps;
         HANDLE dc = user32_BeginPaint(hwnd, &ps);
-        RECT r = { 0, 0, w->cw, w->ch };
-        HANDLE br = (HANDLE)sendm(w->parent, WM_CTLCOLORSTATIC, (WPARAM)dc, (LPARAM)hwnd);
-        if (!br) br = gdi_sys_brush(15);
-        gdi_fill_rect(dc, &r, br);
-        if (w->font) gdi32_SelectObject(dc, w->font);
-        UINT align = (w->style & 3) == 1 ? 1 : (w->style & 3) == 2 ? 2 : 0;   /* SS_CENTER, SS_RIGHT */
-        if (w->title) user32_DrawTextW(dc, w->title, -1, &r, align | 0x10);  /* DT_WORDBREAK */
+        static_paint(hwnd, w, dc);
         user32_EndPaint(hwnd, &ps);
         return 0;
     }
-    if (msg == WM_ERASEBKGND) return 1;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST:
+        return (w->style & SS_NOTIFY) ? 1 /* HTCLIENT */ : -1 /* HTTRANSPARENT */;
+    case WM_GETDLGCODE:
+        return 0x0100;                          /* DLGC_STATIC */
+    case WM_ENABLE:
+        user32_InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    case STM_SETIMAGE:
+    case STM_SETICON:
+        if (msg == STM_SETIMAGE && wp != 0 && wp != 1) return 0;   /* IMAGE_BITMAP, IMAGE_ICON */
+        return (LRESULT)(uintptr_t)static_set_image(hwnd, msg == STM_SETICON ? (HANDLE)wp : (HANDLE)lp);
+    case STM_GETIMAGE:
+    case STM_GETICON:
+        return (LRESULT)(uintptr_t)w->image;
+    }
     return user32_DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -3878,14 +4251,60 @@ WINAPI BOOL user32_GetClipCursor(RECT *r)
 }
 WINAPI BOOL user32_DestroyCursor(HANDLE c) { return TRUE; }
 WINAPI BOOL user32_DestroyIcon(HANDLE c) { return TRUE; }
+/* LoadImage: bitmaps from a .bmp file (LR_LOADFROMFILE) or from a 32-bit
+ * program's resources (pe32.c's gui_res_bitmap), scaled to cx x cy when
+ * asked (LR_DEFAULTSIZE or 0: the picture's own size).  Icons and cursors
+ * stay the stand-in handles LoadIcon gives. */
+#define IMAGE_BITMAP 0
+#define LR_LOADFROMFILE 0x0010
+HANDLE (*gui_res_bitmap)(HANDLE inst, const WCHAR *name, int cx, int cy);
+
+static HANDLE bitmap_file(const char *path, int cx, int cy)
+{
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (fd < 0) {
+        set_error(2);                               /* ERROR_FILE_NOT_FOUND */
+        return NULL;
+    }
+    off_t n = lseek(fd, 0, SEEK_END);
+    uint8_t *b = n > 54 && n < (64 << 20) ? malloc((size_t)n) : NULL;
+    HANDLE r = NULL;
+    if (b && pread(fd, b, (size_t)n, 0) == n && b[0] == 'B' && b[1] == 'M') {
+        uint32_t off;
+        memcpy(&off, b + 10, 4);                    /* bfOffBits */
+        if (off >= 14 + 40 && off < (uint32_t)n) r = gdi_bitmap_from_dib(b + 14, (size_t)n - 14, b + off, cx, cy);
+    }
+    free(b);
+    close(fd);
+    if (!r) set_error(ERROR_INVALID_PARAMETER);
+    return r;
+}
+
 WINAPI HANDLE user32_LoadImageW(HANDLE inst, const WCHAR *name, UINT type, int cx, int cy, UINT flags)
 {
+    if (type == IMAGE_BITMAP && name) {
+        if (flags & LR_LOADFROMFILE) {
+            char *p = is_atom(name) ? NULL : wwin_to_unix(name);
+            HANDLE r = bitmap_file(p, cx, cy);
+            free(p);
+            return r;
+        }
+        if (gui_res_bitmap) return gui_res_bitmap(inst, name, cx, cy);
+    }
     return (HANDLE)(uintptr_t)(0x40000 | ((uintptr_t)name & 0xffff));
 }
+
 WINAPI HANDLE user32_LoadImageA(HANDLE inst, const char *name, UINT type, int cx, int cy, UINT flags)
 {
-    return user32_LoadImageW(inst, (const WCHAR *)name, type, cx, cy, flags);
+    if (!name || is_atom(name)) return user32_LoadImageW(inst, (const WCHAR *)name, type, cx, cy, flags);
+    WCHAR *w = u2w(name, -1, NULL);
+    HANDLE r = user32_LoadImageW(inst, w, type, cx, cy, flags);
+    free(w);
+    return r;
 }
+
+WINAPI HANDLE user32_LoadBitmapW(HANDLE inst, const WCHAR *name) { return user32_LoadImageW(inst, name, IMAGE_BITMAP, 0, 0, 0); }
+WINAPI HANDLE user32_LoadBitmapA(HANDLE inst, const char *name) { return user32_LoadImageA(inst, name, IMAGE_BITMAP, 0, 0, 0); }
 
 WINAPI DWORD user32_GetSysColor(int i)
 {
@@ -4282,6 +4701,8 @@ typedef struct {
     int ended;
     intptr_t result;
     LONG_PTR msgresult, user;
+    HANDLE font;                        /* DS_SETFONT's, the dialog's to delete */
+    int bx, by;                         /* its base units: 4 x and 8 y dialog units */
 } dialog;
 
 static dialog dialogs[DIALOG_MAX];
@@ -4328,10 +4749,12 @@ static LRESULT dialog_proc(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp, int *han
         else if (wp == VK_ESCAPE) user32_PostMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
         return 0;
     case WM_ERASEBKGND: {
+        /* the brush the dialog picks for itself (WM_CTLCOLORDLG), as DefDlgProc does */
         wnd *w = W(hwnd);
         if (w) {
             RECT rc = { 0, 0, w->cw, w->ch };
-            gdi_fill_rect((HANDLE)wp, &rc, gdi_sys_brush(15));
+            HANDLE br = (HANDLE)sendm(hwnd, 0x0136 /* WM_CTLCOLORDLG */, wp, (LPARAM)hwnd);
+            gdi_fill_rect((HANDLE)wp, &rc, br ? br : gdi_sys_brush(15));
         }
         return 1;
     }
@@ -4356,22 +4779,60 @@ static const uint16_t *sz_or_ord(const uint16_t *p, const WCHAR **str, int *ord)
 
 static const uint16_t *align4(const uint16_t *p) { return (const uint16_t *)(((uintptr_t)p + 3) & ~(uintptr_t)3); }
 
-/* dialog units: the system font's average character, 4 x and 8 y units */
-#define DLU_X(v) ((int)(v) * 6 / 4)
-#define DLU_Y(v) ((int)(v) * 13 / 8)
+/* Dialog units, as Windows has them: a quarter of the dialog font's
+ * average character width across and an eighth of its height down.  The
+ * average width is that of the 52 Latin letters (rounded up from half a
+ * letter), the height the font's own.  Ditto's font is taller than the
+ * 13 pixels of Windows' "MS Shell Dlg" at 8 points, so a dialog here is
+ * bigger than on Windows, and its text fits its controls as it does
+ * there. */
+extern WINAPI HANDLE gdi32_CreateFontW(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+                                       const WCHAR *);
+extern WINAPI BOOL gdi32_GetTextMetricsW(HANDLE, void *);
 
-WINAPI LONG user32_GetDialogBaseUnits(void) { return (13 << 16) | 6; }
+static void font_base_units(HANDLE font, int *bx, int *by)
+{
+    static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    WCHAR w[52];
+    for (int i = 0; i < 52; i++) w[i] = (WCHAR)abc[i];
+    HANDLE dc = user32_GetDC(NULL);
+    HANDLE old = font ? gdi32_SelectObject(dc, font) : NULL;
+    SIZE sz = { 0, 0 };
+    gdi32_GetTextExtentPoint32W(dc, w, 52, &sz);
+    struct { LONG height, rest[14]; } tm = { 0 };           /* TEXTMETRICW: tmHeight first */
+    gdi32_GetTextMetricsW(dc, &tm);
+    if (old) gdi32_SelectObject(dc, old);
+    user32_ReleaseDC(NULL, dc);
+    *bx = sz.cx > 0 ? ((int)sz.cx / 26 + 1) / 2 : 8;
+    *by = tm.height > 0 ? (int)tm.height : 16;
+}
+
+static int dlu(int v, int base, int div)
+{
+    long r = (long)v * base;
+    return (int)(r >= 0 ? (r + div / 2) / div : -((-r + div / 2) / div));    /* MulDiv's rounding */
+}
+
+WINAPI LONG user32_GetDialogBaseUnits(void)
+{
+    int bx, by;
+    font_base_units(NULL, &bx, &by);
+    return (LONG)((uint32_t)by << 16 | (uint32_t)bx);
+}
 
 WINAPI BOOL user32_MapDialogRect(HANDLE dlg, RECT *r)
 {
-    r->left = DLU_X(r->left);
-    r->right = DLU_X(r->right);
-    r->top = DLU_Y(r->top);
-    r->bottom = DLU_Y(r->bottom);
+    dialog *d = dialog_of(dlg);
+    int bx = d ? d->bx : 0, by = d ? d->by : 0;
+    if (!d) font_base_units(NULL, &bx, &by);
+    r->left = dlu(r->left, bx, 4);
+    r->right = dlu(r->right, bx, 4);
+    r->top = dlu(r->top, by, 8);
+    r->bottom = dlu(r->bottom, by, 8);
     return TRUE;
 }
 
-static HANDLE dialog_create(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+static HANDLE dialog_create(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM init,
                             intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM))
 {
     if (!tmpl) {
@@ -4404,36 +4865,51 @@ static HANDLE dialog_create(const void *tmpl, HANDLE parent, void *proc, LPARAM 
     p = sz_or_ord(p, &menu, &menu_ord);
     p = sz_or_ord(p, &cls, &cls_ord);
     p = sz_or_ord(p, &title, &title_ord);
+    /* the font the dialog and its controls use (0x7fff points: the message box font, winrun's own) */
+    HANDLE font = NULL;
     if (style & DS_SETFONT) {
-        p += ex ? 3 : 1;                            /* point size (weight, italic, charset) */
-        while (*p) p++;                             /* the typeface: winrun's own font */
+        int pt = p[0], weight = ex ? p[1] : 400, italic = ex ? (p[2] & 0xff) : 0, charset = ex ? p[2] >> 8 : 1;
+        p += ex ? 3 : 1;
+        const WCHAR *face = (const WCHAR *)p;
+        while (*p) p++;
         p++;
+        if (pt != 0x7fff) font = gdi32_CreateFontW(-((pt * 96 + 36) / 72), 0, 0, 0, weight, (DWORD)italic, 0, 0,
+                                                    (DWORD)charset, 0, 0, 0, 0, face);
     }
+    int bx, by;
+    font_base_units(font, &bx, &by);
     /* the window: the client area in dialog units, centred on the parent or the screen */
     static const WCHAR dlg_cls[] = { '#', '3', '2', '7', '7', '0', 0 };
-    DWORD wstyle = (style & ~(DWORD)0xffff) | (style & 0x0f00 ? 0 : 0);
+    DWORD wstyle = style & ~(DWORD)0xffff;
     if (!(wstyle & WS_CHILD)) wstyle |= WS_POPUP;
-    RECT wr = { 0, 0, DLU_X(cx), DLU_Y(cy) };
+    RECT wr = { 0, 0, dlu(cx, bx, 4), dlu(cy, by, 8) };
     user32_AdjustWindowRectEx(&wr, wstyle, FALSE, exstyle);
     int sw, sh;
     gui_screen_size(&sw, &sh);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     int px = (sw - ww) / 2, py = (sh - wh) / 2;
-    if (wstyle & WS_CHILD) px = DLU_X(x), py = DLU_Y(y);
-    HANDLE hwnd = create_window(exstyle, dlg_cls, title, wstyle & ~WS_VISIBLE, px, py, ww, wh, parent, NULL, NULL, NULL);
-    if (!hwnd) return NULL;
+    if (wstyle & WS_CHILD) px = dlu(x, bx, 4), py = dlu(y, by, 8);
+    HANDLE hwnd = create_window(exstyle, dlg_cls, title, wstyle & ~WS_VISIBLE, px, py, ww, wh, parent, NULL, inst, NULL);
+    if (!hwnd) {
+        if (font) gdi32_DeleteObject(font);
+        return NULL;
+    }
     pthread_mutex_lock(&dialogs_lock);
     dialog *d = NULL;
     for (int i = 0; i < DIALOG_MAX && !d; i++)
         if (!dialogs[i].hwnd || !user32_IsWindow(dialogs[i].hwnd)) d = &dialogs[i];   /* or a destroyed one's */
-    if (d) *d = (dialog){ hwnd, proc, caller, 0, 0, 0, 0 };
+    HANDLE old_font = d ? d->font : NULL;
+    if (d) *d = (dialog){ hwnd, proc, caller, 0, 0, 0, 0, font, bx, by };
     pthread_mutex_unlock(&dialogs_lock);
+    if (old_font) gdi32_DeleteObject(old_font);
     if (!d) {
         user32_DestroyWindow(hwnd);
+        if (font) gdi32_DeleteObject(font);
         set_error(ERROR_NOT_ENOUGH_MEMORY);
         return NULL;
     }
-    /* the controls */
+    if (font) sendm(hwnd, WM_SETFONT, (WPARAM)font, 0);
+    /* the controls, each told the dialog's font */
     static const char *const ordinal_cls[] = { "BUTTON", "EDIT", "STATIC", "LISTBOX", "SCROLLBAR", "COMBOBOX" };
     for (int i = 0; i < n; i++) {
         p = align4(p);
@@ -4468,13 +4944,23 @@ static HANDLE dialog_create(const void *tmpl, HANDLE parent, void *proc, LPARAM 
             icls = cbuf;
         }
         if (!icls) continue;
-        /* a class winrun lacks (EDIT, LISTBOX and the rest for now) shows its text as a label */
+        /* the 3D look Windows gives a dialog's edit and list controls: their
+         * WS_BORDER is drawn as a sunken edge (WS_EX_CLIENTEDGE) */
+        if ((is & WS_BORDER) && (same_ascii(icls, "EDIT") || same_ascii(icls, "LISTBOX") || same_ascii(icls, "COMBOBOX"))) {
+            is &= ~(DWORD)WS_BORDER;
+            iex |= WS_EX_CLIENTEDGE;
+        }
+        /* a title by number is a resource's (a static's picture): passed as one, as Windows does */
+        if (!ititle && ititle_ord >= 0) ititle = (const WCHAR *)(uintptr_t)(uint16_t)ititle_ord;
+        /* a class winrun lacks shows its text as a label */
         gui_lock();
         int known = class_find_w(icls) != NULL;
         gui_unlock();
         static const WCHAR static_cls[] = { 'S', 'T', 'A', 'T', 'I', 'C', 0 };
-        create_window(iex, known ? icls : static_cls, ititle, (is | WS_CHILD) & ~(DWORD)WS_POPUP,
-                      DLU_X(ix), DLU_Y(iy), DLU_X(icx), DLU_Y(icy), hwnd, (HANDLE)(uintptr_t)id, NULL, NULL);
+        HANDLE c = create_window(iex, known ? icls : static_cls, ititle, (is | WS_CHILD) & ~(DWORD)WS_POPUP,
+                                 dlu(ix, bx, 4), dlu(iy, by, 8), dlu(icx, bx, 4), dlu(icy, by, 8), hwnd,
+                                 (HANDLE)(uintptr_t)id, inst, NULL);
+        if (c && font) sendm(c, WM_SETFONT, (WPARAM)font, 0);
     }
     intptr_t r = call_dlgproc(d, WM_INITDIALOG, 0, init);
     (void)r;
@@ -4490,10 +4976,10 @@ static void dialog_forget(HANDLE hwnd)
     pthread_mutex_unlock(&dialogs_lock);
 }
 
-intptr_t gui_dialog_box(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+intptr_t gui_dialog_box(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM init,
                         intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM))
 {
-    HANDLE hwnd = dialog_create(tmpl, parent, proc, init, caller);
+    HANDLE hwnd = dialog_create(inst, tmpl, parent, proc, init, caller);
     if (!hwnd) return -1;
     dialog *d = dialog_of(hwnd);
     int owner_on = parent && user32_IsWindowEnabled(parent);
@@ -4523,10 +5009,10 @@ intptr_t gui_dialog_box(const void *tmpl, HANDLE parent, void *proc, LPARAM init
     return result;
 }
 
-HANDLE gui_create_dialog(const void *tmpl, HANDLE parent, void *proc, LPARAM init,
+HANDLE gui_create_dialog(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM init,
                          intptr_t (*caller)(void *, HANDLE, UINT, WPARAM, LPARAM))
 {
-    return dialog_create(tmpl, parent, proc, init, caller);
+    return dialog_create(inst, tmpl, parent, proc, init, caller);
 }
 
 /* A dialog's own longs, by the 32-bit indices (DWL_MSGRESULT 0, DWL_DLGPROC 4,
@@ -4569,17 +5055,17 @@ WINAPI LRESULT user32_DefDlgProcW(HANDLE hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 WINAPI intptr_t user32_DialogBoxIndirectParamW(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    return gui_dialog_box(tmpl, parent, proc, lp, NULL);
+    return gui_dialog_box(inst, tmpl, parent, proc, lp, NULL);
 }
 
 WINAPI intptr_t user32_DialogBoxIndirectParamA(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    return gui_dialog_box(tmpl, parent, proc, lp, NULL);
+    return gui_dialog_box(inst, tmpl, parent, proc, lp, NULL);
 }
 
 WINAPI HANDLE user32_CreateDialogIndirectParamW(HANDLE inst, const void *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    return gui_create_dialog(tmpl, parent, proc, lp, NULL);
+    return gui_create_dialog(inst, tmpl, parent, proc, lp, NULL);
 }
 
 /* by name: from a 64-bit program's resources, which winrun does not read yet */
