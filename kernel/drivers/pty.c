@@ -20,7 +20,12 @@
  *
  * The node is /dev/pts/N in devtmpfs, mode 0620, owned by whoever opened
  * the master, created locked: the slave cannot be opened until the master
- * unlocks it (unlockpt).
+ * unlocks it (unlockpt).  The name is the kernel's: it goes when the master
+ * does, whoever closes the last master file (an ordinary user, a process
+ * in a Landlock sandbox or a user namespace), with no permission checks,
+ * as it came.  Numbers are handed out lowest first, so a name that no
+ * terminal owns (one an older kernel left, or made by hand) is replaced
+ * by the next terminal of that number instead of keeping it from opening.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -46,6 +51,7 @@ void devpts_remove(void *instance, int index);
 struct pty_pair {
     int index;
     void *devpts;           /* opened through a devpts mount's ptmx: its instance */
+    struct inode *node;     /* else: the /dev/pts/N it made (a reference) */
     bool locked;
     int slave_opens;
     int live;               /* halves not yet destroyed */
@@ -165,8 +171,13 @@ static void master_destroy(struct tty *t)
         devpts_remove(p->devpts, p->index);
     } else {
         char path[32];
-        snprintf(path, sizeof path, "dev/pts/%d", p->index);   /* from the first root */
-        vfs_unlink_at(vfs_root(), path, false);
+        snprintf(path, sizeof path, "pts/%d", p->index);
+        /* for the kernel, whoever closed the last master: an ordinary user
+         * or a sandboxed process may not remove names in /dev/pts, and a
+         * name left behind would take the number from the next terminal */
+        int r = devfs_remove(path, p->node);
+        if (r && r != -ENOENT && r != -ESTALE) printk("pty: cannot remove /dev/%s: %d\n", path, r);
+        if (p->node) inode_put(p->node);
     }
 
     fl = spin_lock_irqsave(&pty_lock);
@@ -244,6 +255,13 @@ int ptmx_open(struct inode *ino, struct file *f)
     } else {
         snprintf(path, sizeof path, "pts/%d", idx);
         r = devfs_add(path, S_IFCHR | 0620, slave_dev(idx));
+        if (r == -EEXIST && devfs_remove(path, NULL) == 0) {
+            /* The number is free (no terminal holds it), so the name is one
+             * left behind: by a kernel that could not remove it, or made by
+             * hand.  It must not keep every later terminal from opening. */
+            printk("pty: replaced a stale /dev/%s\n", path);
+            r = devfs_add(path, S_IFCHR | 0620, slave_dev(idx));
+        }
     }
     if (r == 0 && !p->devpts) {
 
@@ -252,6 +270,7 @@ int ptmx_open(struct inode *ino, struct file *f)
         if (vfs_lookup_at(vfs_root(), path, LOOKUP_NOPERM, &d, NULL) == 0) {
             d->inode->uid = current->group->cred.fsuid;
             d->inode->gid = TTY_GID;
+            p->node = inode_get(d->inode);
             dput(d);
         }
     }

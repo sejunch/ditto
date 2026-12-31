@@ -800,12 +800,18 @@ static bool is_mountpoint_or_root(struct dentry *d)
     return d->mounted || d->mnt_root || d == root_dentry;
 }
 
-int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
+/* Remove a name.  kernel: the kernel's own nodes (devtmpfs, /dev/pts),
+ * removed for the kernel and not for whichever process caused it (a pty's
+ * last master closed by an ordinary user or inside a sandbox): no
+ * permission or Landlock checks, as vfs_mknod_exact makes them; and with
+ * `only`, only while the name still is that inode (-ESTALE otherwise). */
+static int do_unlink(struct dentry *base, const char *path, bool want_dir, bool kernel,
+                     const struct inode *only)
 {
     mutex_lock(&ns_lock);
     struct dentry *dir, *victim;
     char name[NAME_MAX + 1];
-    int r = parent_and_name(base, path, &dir, name, 0);
+    int r = parent_and_name(base, path, &dir, name, kernel ? LOOKUP_NOPERM : 0);
     if (r) {
         if (r == -EEXIST) r = want_dir ? -EBUSY : -EISDIR;  /* ".", "..", "/" */
         goto out;
@@ -814,9 +820,10 @@ int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
     if (r) goto put_dir;
     struct inode *vi = victim->inode, *di = dir->inode;
     if (is_mountpoint_or_root(victim)) { r = -EBUSY; goto put; }
+    if (only && vi != only) { r = -ESTALE; goto put; }
     if (sb_readonly(dir)) { r = -EROFS; goto put; }
-    if ((r = landlock_check_remove(dir, want_dir))) goto put;
-    if ((r = may_delete(di, vi))) goto put;
+    if (!kernel && (r = landlock_check_remove(dir, want_dir))) goto put;
+    if (!kernel && (r = may_delete(di, vi))) goto put;
     if (want_dir) {
         if (!S_ISDIR(vi->mode)) { r = -ENOTDIR; goto put; }
         r = di->iops && di->iops->rmdir ? di->iops->rmdir(di, name, vi) : -EPERM;
@@ -842,6 +849,20 @@ put_dir:
 out:
     mutex_unlock(&ns_lock);
     return r;
+}
+
+int vfs_unlink_at(struct dentry *base, const char *path, bool want_dir)
+{
+    return do_unlink(base, path, want_dir, false, NULL);
+}
+
+/* The other half of vfs_mknod_exact: the kernel's own node at path, from
+ * the first mount namespace's root, whoever the caller is; only while it
+ * still is `only`, when that is given. */
+int vfs_unlink_exact(const char *path, const struct inode *only)
+{
+    while (*path == '/') path++;
+    return do_unlink(vfs_root(), path, false, true, only);
 }
 
 int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,

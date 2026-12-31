@@ -128,6 +128,15 @@ int devfs_add(const char *name, uint32_t mode, uint64_t rdev)
     return vfs_mknod_exact(path, mode, rdev);
 }
 
+/* Take /dev/NAME away again, for the kernel (whoever's close caused it);
+ * with `only`, only while the name is still that node. */
+int devfs_remove(const char *name, const struct inode *only)
+{
+    char path[NAME_MAX + 8];
+    snprintf(path, sizeof path, "/dev/%s", name);
+    return vfs_unlink_exact(path, only);
+}
+
 /* Give /dev/NAME a mode (permission bits) and a group, as udev would. */
 void devfs_set_owner(const char *name, uint32_t perm, uint32_t gid)
 {

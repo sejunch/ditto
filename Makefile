@@ -1575,7 +1575,7 @@ check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
 	@timeout 1800 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO)
 
 check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest
-	@timeout 400 $(TOOLS_DIR)/wintest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
+	@timeout 520 $(TOOLS_DIR)/wintest $(BUILD)/ditto.bin $(DITTO_CPIO) $(FONT_SRC)
 
 # fish in Ditto's terminal, on a disk root that has it (tools/fishtest.c):
 # Hangul, a wide character edited in the middle, autosuggestions, Tab.

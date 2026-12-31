@@ -10,10 +10,13 @@
  * by typing its name in Hangul, dragging a window by its title bar,
  * switching with Alt+Tab, resizing the terminal by its corner (bigger,
  * then smaller), closing a window with its X, writing a file in the text
- * editor and putting it in the trash with the file manager, and leaving
- * with Ctrl+Alt+Backspace.  Each step is checked on screen dumps: text by
- * matching cells against the font (tools/screen.c), the rest by the
- * colours of the pixels.
+ * editor and putting it in the trash with the file manager, opening new
+ * terminals where ended ones were (the pty number comes back), and leaving
+ * with Ctrl+Alt+Backspace.  Then a second desktop whose terminal cannot get
+ * a pty at first (it says so, and Enter starts the shell once it can) and
+ * one of whose programs cannot run (a notice on the task bar).  Each step
+ * is checked on screen dumps: text by matching cells against the font
+ * (tools/screen.c), the rest by the colours of the pixels.
  *
  * With WINTEST_SNAP=dir, pictures of some steps are kept there.
  *
@@ -72,9 +75,12 @@ static struct rgb px(int x, int y) { return pixel(&px_img, x, y); }
 
 /* The terminal's text: its cells, cut out of a screen dump and read
    against the font; the lines that are not blank. */
+/* where the terminal being read is: the first window, or a later one */
+static int term_org[2] = {TERM[0], TERM[1]};
+
 static struct lines term_lines(int cols, int rows)
 {
-    int x0 = TERM[0] + 4, y0 = TERM[1] + 4;
+    int x0 = term_org[0] + 4, y0 = term_org[1] + 4;
     struct lines all = machine_screen(&m, glyphs);
     lines_free(&all);
     struct image im;
@@ -185,6 +191,42 @@ static void launch(const char *hangul_keys)
     machine_type(&m, hangul_keys);
     machine_press(&m, "alt_r");
     machine_type(&m, "\n");
+}
+
+static size_t serial_len(void)
+{
+    char *s = machine_serial(&m);
+    size_t n = strlen(s);
+    free(s);
+    return n;
+}
+
+/* Where dwin (DWIN_DEBUG) last put a window with this title, after the
+   serial line's first `from` bytes; false when it put none. */
+static bool window_at(const char *title, size_t from, int *x, int *y)
+{
+    char *s = machine_serial(&m);
+    bool found = false;
+    for (char *p = strlen(s) > from ? s + from : s + strlen(s); (p = strstr(p, "dwin: window ")); p++) {
+        int wx, wy, k = 0;
+        if (sscanf(p, "dwin: window %*u at %d %d %*dx%*d %n", &wx, &wy, &k) != 2 || !k) continue;
+        size_t tl = strlen(title);
+        if (strncmp(p + k, title, tl) || (p[k + tl] != '\n' && p[k + tl] != '\r')) continue;
+        *x = wx, *y = wy;
+        found = true;
+    }
+    free(s);
+    return found;
+}
+
+static bool wait_window(const char *title, size_t from, int *x, int *y, double timeout)
+{
+    double end = now() + timeout;
+    while (!window_at(title, from, x, y)) {
+        if (now() > end) return false;
+        sleep_s(0.3);
+    }
+    return true;
 }
 
 int main(int argc, char **argv)
@@ -356,6 +398,37 @@ int main(int argc, char **argv)
     sleep_s(1.5);
     snap("files-deleted");
 
+    /* Terminals that end and new ones from the launcher: each new one opens
+       with a shell.  The terminal runs as the desktop's user, and the
+       number of the pty it leaves is the next one's again, so its
+       /dev/pts/N has to go even though that user cannot remove it. */
+    int reopened = 0;
+    char *why = xstrdup("");
+    for (int round = 0; round < 3; round++) {
+        size_t mark = serial_len();
+        launch("xjalsjf");                     /* 터미널 */
+        int tx, ty;
+        if (!wait_window("터미널", mark, &tx, &ty, 15)) {
+            free(why);
+            why = xasprintf("round %d: no terminal window", round);
+            break;
+        }
+        term_org[0] = tx, term_org[1] = ty;
+        if (!wait_term(NULL, 80, 25, 20)) {
+            char *t = term_detail(80, 25, 3, 0);
+            free(why);
+            why = xasprintf("round %d: no shell in the window at %d %d\n%s", round, tx, ty, t);
+            free(t);
+            break;
+        }
+        machine_type(&m, "exit\n");            /* the window goes with its shell */
+        sleep_s(1.5);
+        reopened++;
+    }
+    term_org[0] = TERM[0], term_org[1] = TERM[1];
+    wcheck("a_terminal_opens_again_after_one_ended", reopened == 3, why);
+    free(why);
+
     machine_press(&m, "ctrl-alt-backspace");
     struct lines con = machine_wait_for(&m, glyphs, two_prompts, NULL, 15);
     struct lines nb = lines_nonblank(&con);
@@ -380,6 +453,39 @@ int main(int argc, char **argv)
     wcheck("the_file_manager_puts_files_in_the_trash", lines_has(&con, "abc 123") && gone, d);
     free(d);
     lines_free(&nb), lines_free(&con);
+
+    /* A terminal that cannot get a pty (DTERM_PTMX names one that is not
+       there yet) keeps its window and says so; once there is one, Enter
+       starts the shell.  A program that cannot run at all gets a notice on
+       the task bar.  dwin goes on through both. */
+    machine_type(&m, "echo '#!/bin/sh' > /tmp/later; echo 'sleep 6; ln -s /dev/ptmx /tmp/ptmx' >> /tmp/later; "
+                     "chmod 755 /tmp/later\n");
+    sleep_s(1);
+    size_t mark = serial_len();
+    machine_type(&m, "DTERM_PTMX=/tmp/ptmx DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dterm -e /tmp/later "
+                     "-e /bin/no-such-program\n");
+    lines = wait_term("터미널을 시작하지 못했습니다", 80, 25, 20);
+    d = term_detail(80, 25, 3, 0);
+    wcheck("a_terminal_without_a_pty_says_so", lines && lines_has(lines, "pty: No such file or directory"), d);
+    free(d);
+    char *ser = machine_serial(&m);
+    bool told = strstr(ser + (strlen(ser) > mark ? mark : strlen(ser)), "dwin: failed to start no-such-program") != NULL;
+    free(ser);
+    wcheck("a_program_that_cannot_run_gets_a_notice", told, "no \"dwin: failed to start\" on the serial line");
+    sleep_s(7);                                 /* /tmp/later made the pty there */
+    machine_type(&m, "\n");
+    lines = wait_term(NULL, 80, 25, 20);
+    d = term_detail(80, 25, 3, 0);
+    wcheck("enter_tries_the_terminal_again", lines != NULL, d);
+    free(d);
+    machine_press(&m, "ctrl-alt-backspace");
+    sleep_s(2);
+    machine_type(&m, "echo back again\n");
+    con = machine_wait_for(&m, glyphs, pred_line, "back again", 15);
+    d = lines_tail_nonblank(&con, 3);
+    wcheck("the_desktop_ends_only_when_asked", lines_has(&con, "back again"), d);
+    free(d);
+    lines_free(&con);
 
     machine_stop(&m);
     remove_tree(tmp);

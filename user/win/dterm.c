@@ -8,6 +8,10 @@
  * on the console.  Resizing the window changes the terminal's size and
  * tells the program (TIOCSWINSZ, which sends SIGWINCH).
  *
+ * When no pty can be had (or no process made), the window stays and says
+ * why; Enter tries again.  DTERM_PTMX=path opens that instead of
+ * /dev/ptmx (the tests use it).
+ *
  * usage: dterm [PROGRAM [ARG]...]   default: the login shell of /etc/passwd
  *
  * SPDX-License-Identifier: MIT
@@ -168,18 +172,41 @@ static void layout(void)
     if (master >= 0) ioctl(master, TIOCSWINSZ, &ws);
 }
 
-static void spawn(char **argv)
+/* Why the program is not running, shown in the window; the program to run. */
+static char spawn_why[200];
+static char **prog_argv;
+static bool ever_started;
+
+static bool spawn_failed(const char *what, int e)
 {
-    master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    fprintf(stderr, "dterm: %s: %s\n", what, strerror(e));
+    snprintf(spawn_why, sizeof spawn_why, "%s: %s", what, strerror(e));
+    return false;
+}
+
+/* Start argv on a new pty; false (with spawn_why) when it cannot be. */
+static bool spawn(char **argv)
+{
+    /* DTERM_PTMX: another multiplexer instead of /dev/ptmx (the tests) */
+    const char *ptmx = getenv("DTERM_PTMX");
+    master = ptmx && *ptmx ? open(ptmx, O_RDWR | O_NOCTTY | O_CLOEXEC) : posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0) {
-        perror("dterm: pty");
-        exit(1);
+        int e = errno;
+        if (master >= 0) close(master);
+        master = -1;
+        return spawn_failed("pty", e);
     }
     char *name = ptsname(master);
     struct winsize ws = { (unsigned short)scr.rows, (unsigned short)scr.cols, 0, 0 };
     ioctl(master, TIOCSWINSZ, &ws);
     child = fork();
-    if (child < 0) { perror("dterm: fork"); exit(1); }
+    if (child < 0) {
+        int e = errno;
+        child = 0;
+        close(master);
+        master = -1;
+        return spawn_failed("fork", e);
+    }
     if (child == 0) {
         setsid();
         int s = open(name, O_RDWR);
@@ -207,6 +234,26 @@ static void spawn(char **argv)
         _exit(127);
     }
     fcntl(master, F_SETFL, O_NONBLOCK);
+    ever_started = true;
+    return true;
+}
+
+/* The window says what went wrong and how to go on: the terminal stays,
+ * so a terminal that cannot start is not one that never appears. */
+static void show_failure(void)
+{
+    char msg[512];
+    int n = snprintf(msg, sizeof msg,
+                     "\x1b[H\x1b[2J\x1b[1;31m터미널을 시작하지 못했습니다\x1b[0m\r\n%s\r\n\r\n"
+                     "Enter: 다시 해 보기 · 창을 닫으면 끝납니다\r\n", spawn_why);
+    if (n > (int)sizeof msg - 1) n = (int)sizeof msg - 1;
+    term_write(&term, msg, (size_t)n);
+}
+
+static void retry(void)
+{
+    term_write(&term, "\x1b[H\x1b[2J", 7);
+    if (!spawn(prog_argv)) show_failure();
 }
 
 static void send_bytes(const char *s, size_t n)
@@ -230,6 +277,10 @@ static void send_bytes(const char *s, size_t n)
 static void key(const struct dw_ev_key *k)
 {
     if (!k->down) return;
+    if (master < 0) {
+        if (k->text[0] == '\r' && !k->text[1]) retry();
+        return;
+    }
     const char *seq = NULL;
     switch (k->code) {
     case KEY_UP: seq = "\x1b[A"; break;
@@ -303,7 +354,8 @@ int main(int argc, char **argv)
     scr.move_rows = s_move_rows;
     scr.cursor = s_cursor;
     layout();
-    spawn(prog);
+    prog_argv = prog;
+    if (!spawn(prog)) show_failure();
     flush();
 
     char title[DW_TITLE_MAX];
@@ -353,5 +405,6 @@ out:
         for (int i = 0; i < 20 && child; i++) { usleep(10000); reap(); }
     }
     dw_destroy(win);
+    if (!ever_started) return 1;
     return child_status >= 0 && WIFEXITED(child_status) ? WEXITSTATUS(child_status) : 0;
 }

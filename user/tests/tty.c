@@ -8,13 +8,18 @@
  * SPDX-License-Identifier: MIT
  */
 #include "t.h"
+#include "sbx.h"
 
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -575,6 +580,197 @@ T(session_leader_exit_hangs_up_foreground)
     close(s); close(m);
 }
 
+
+/* ---- /dev/pts/N comes and goes with its master, whoever closes it ----
+ *
+ * The desktop's programs run as an ordinary user, and sandboxes (Landlock,
+ * a user namespace) close terminals too: the name must go all the same,
+ * or the next terminal, which gets the lowest free number, finds it taken.
+ * Each child reports what went wrong as bits of its exit status. */
+
+#define PTY_UID 1000
+#define PTY_GID 1000
+
+static int child_status(pid_t pid)
+{
+    int st = -1;
+    if (waitpid(pid, &st, 0) != pid) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 200 + WTERMSIG(st);
+}
+
+/* n terminals opened, used and closed one after another: 0 when every one
+ * opened, carried a line and left no name behind. */
+static int pty_cycles(int n)
+{
+    for (int i = 0; i < n; i++) {
+        int m, s;
+        if (open_pair(&m, &s)) return 1;
+        char name[32];
+        snprintf(name, sizeof name, "%s", ptsname(m));
+        char buf[16];
+        type(m, "x\n");
+        if (read_wait(s, buf, sizeof buf, 1000) != 2) { close(s); close(m); return 2; }
+        close(s);
+        close(m);
+        struct stat st;
+        if (stat(name, &st) == 0 || errno != ENOENT) return 4;
+    }
+    return 0;
+}
+
+static int become_user(void)
+{
+    return setgroups(0, NULL) || setgid(PTY_GID) || setuid(PTY_UID) ? -1 : 0;
+}
+
+T(user_closes_and_reopens)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (become_user()) _exit(100);
+        _exit(pty_cycles(40));
+    }
+    CHECK_EQ(child_status(pid), 0);
+    CHECK_EQ(pty_cycles(3), 0);                 /* and root after it */
+}
+
+/* A terminal opened by root, handed on, whose last holder is an ordinary user. */
+T(user_holds_the_last_master)
+{
+    int m, s;
+    CHECK_EQ(open_pair(&m, &s), 0);
+    char name[32];
+    snprintf(name, sizeof name, "%s", ptsname(m));
+    close(s);
+    int go[2];
+    CHECK_EQ(pipe(go), 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        if (become_user()) _exit(100);
+        char c;
+        if (read(go[0], &c, 1) != 0) _exit(101);    /* until the parent let go */
+        close(m);                                   /* the last master */
+        _exit(0);
+    }
+    close(go[0]);
+    close(m);
+    close(go[1]);
+    CHECK_EQ(child_status(pid), 0);
+    struct stat st;
+    CHECK_ERR(stat(name, &st), ENOENT);
+    CHECK_EQ(pty_cycles(3), 0);
+}
+
+/* Landlock that handles removing and making files and allows them nowhere
+ * near /dev: the kernel's own name goes and comes all the same. */
+static int landlocked(void)
+{
+    struct landlock_ruleset_attr ra = {
+        .handled_access_fs = LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                             LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_REG,
+    };
+    int rs = (int)sbx_ll_create(&ra, sizeof ra, 0);
+    if (rs < 0) return -1;
+    mkdir("/tmp/pty-ll", 0755);
+    struct landlock_path_beneath_attr pb = { ra.handled_access_fs, open("/tmp/pty-ll", O_PATH | O_CLOEXEC) };
+    if (pb.parent_fd < 0 || sbx_ll_add(rs, LANDLOCK_RULE_PATH_BENEATH, &pb, 0)) return -1;
+    close(pb.parent_fd);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    if (syscall(NR_landlock_restrict_self, rs, 0)) return -1;
+    close(rs);
+    return 0;
+}
+
+T(landlocked_process_closes_the_last_master)
+{
+    /* opened outside the sandbox, closed inside it */
+    int m, s;
+    CHECK_EQ(open_pair(&m, &s), 0);
+    char name[32];
+    snprintf(name, sizeof name, "%s", ptsname(m));
+    close(s);
+    int go[2];
+    CHECK_EQ(pipe(go), 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        if (landlocked()) _exit(100);
+        char c;
+        if (read(go[0], &c, 1) != 0) _exit(101);    /* until the parent let go */
+        close(m);                                   /* the last master */
+        _exit(0);
+    }
+    close(go[0]);
+    close(m);
+    close(go[1]);
+    CHECK_EQ(child_status(pid), 0);
+    struct stat st;
+    CHECK_ERR(stat(name, &st), ENOENT);
+
+    /* and opened and closed inside it, as root and as a user */
+    pid = fork();
+    if (pid == 0) {
+        if (landlocked()) _exit(100);
+        _exit(pty_cycles(20));
+    }
+    CHECK_EQ(child_status(pid), 0);
+    pid = fork();
+    if (pid == 0) {
+        if (become_user() || landlocked()) _exit(100);
+        _exit(pty_cycles(20));
+    }
+    CHECK_EQ(child_status(pid), 0);
+    CHECK_EQ(pty_cycles(3), 0);
+}
+
+/* "root" of a user namespace of an ordinary user (Firefox's and
+ * bubblewrap's sandboxes) is nobody to the first namespace's /dev. */
+T(user_namespace_closes_the_last_master)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (become_user()) _exit(100);
+        if (unshare(CLONE_NEWUSER)) _exit(101);
+        if (sbx_write_file("/proc/self/setgroups", "deny\n") < 0) _exit(102);
+        if (sbx_write_file("/proc/self/uid_map", "0 1000 1\n") < 0) _exit(103);
+        if (sbx_write_file("/proc/self/gid_map", "0 1000 1\n") < 0) _exit(104);
+        _exit(pty_cycles(20));
+    }
+    CHECK_EQ(child_status(pid), 0);
+    CHECK_EQ(pty_cycles(3), 0);
+}
+
+/* A name that no terminal owns (left by an older kernel, or made by hand)
+ * does not take its number away: the next terminal replaces it. */
+T(stale_name_is_replaced)
+{
+    int m, s;
+    CHECK_EQ(open_pair(&m, &s), 0);
+    unsigned int n = 0;
+    CHECK_EQ(ioctl(m, TIOCGPTN, &n), 0);
+    char name[32];
+    snprintf(name, sizeof name, "%s", ptsname(m));
+    close(s);
+    close(m);
+    CHECK_EQ(mknod(name, S_IFCHR | 0620, makedev(136 + n / 256, n % 256)), 0);
+    CHECK_EQ(chown(name, PTY_UID, PTY_GID), 0);
+    CHECK_EQ(open_pair(&m, &s), 0);             /* the same number again */
+    unsigned int n2 = ~0u;
+    CHECK_EQ(ioctl(m, TIOCGPTN, &n2), 0);
+    CHECK_EQ(n2, n);
+    struct stat st;
+    CHECK_EQ(stat(name, &st), 0);
+    CHECK_EQ(st.st_uid, getuid());              /* the new terminal's own node */
+    char buf[16];
+    type(m, "y\n");
+    CHECK_EQ(read_wait(s, buf, sizeof buf, 1000), 2);
+    close(s);
+    close(m);
+    CHECK_ERR(stat(name, &st), ENOENT);
+    CHECK_EQ(pty_cycles(3), 0);
+}
+
 T_MAIN("tty",
        TCASE(open_and_identify), TCASE(locked_slave_cannot_open),
        TCASE(canonical_line_and_echo), TCASE(line_editing), TCASE(hangul_erases_two_columns),
@@ -582,4 +778,7 @@ T_MAIN("tty",
        TCASE(backpressure), TCASE(controlling_terminal), TCASE(ctrl_c_interrupts_foreground),
        TCASE(job_control_stops_background_reader), TCASE(tostop_stops_background_writer),
        TCASE(window_size), TCASE(hangup_when_master_closes),
-       TCASE(master_reads_eio_after_slave_closes), TCASE(session_leader_exit_hangs_up_foreground))
+       TCASE(master_reads_eio_after_slave_closes), TCASE(session_leader_exit_hangs_up_foreground),
+       TCASE(user_closes_and_reopens), TCASE(user_holds_the_last_master),
+       TCASE(landlocked_process_closes_the_last_master), TCASE(user_namespace_closes_the_last_master),
+       TCASE(stale_name_is_replaced))

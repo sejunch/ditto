@@ -37,6 +37,7 @@
 #include <dirent.h>
 
 #include <errno.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/kd.h>
@@ -831,6 +832,93 @@ static int task_buttons(struct window **ws, rect *rs)
     return n;
 }
 
+/* ---- a program that could not start ----
+ *
+ * A program from the launcher that ends at once with a failure (it could
+ * not run, or gave up before showing anything) would otherwise just not
+ * appear: its error goes to the console behind the desktop.  The task bar
+ * says so for a while instead, and the console still gets the line; the
+ * tile is there to try again.  dwin itself goes on, whatever its programs
+ * do. */
+
+static uint64_t mono_ns(void);
+
+#define START_GRACE_NS 5000000000ull    /* "at once": within 5 s of starting */
+#define NOTICE_NS 8000000000ull
+
+static struct started { pid_t pid; uint64_t at; char name[48]; } started[32];
+static char notice[200];
+static uint64_t notice_until;
+
+/* SIGCHLD only wakes the loop (its poll returns early) */
+static void on_child(int sig) { (void)sig; }
+
+static rect notice_rect(void)
+{
+    int cw = text_width(clock_text);
+    int right = W - cw - 16 - 14 - 30 - 12;             /* left of 한/A */
+    int w = text_width(notice) + 24;
+    return mkrect(right - w, H - BAR_H + 8, w, 28);
+}
+
+static void show_notice(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(notice, sizeof notice, fmt, ap);
+    va_end(ap);
+    notice_until = mono_ns() + NOTICE_NS;
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+static void draw_notice(surface *v, int ox, int oy)
+{
+    if (!notice[0]) return;
+    rect r = shift(notice_rect(), ox, oy);
+    fill_round(v, r, 8, 0xFFb3412f, CORNERS_ALL);
+    draw_text(v, r.x + 12, r.y + 6, notice, 0xffffff, surface_rect(v));
+}
+
+static void remember_start(pid_t pid, const char *name)
+{
+    int slot = 0;
+    for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) {
+        if (!started[i].pid) { slot = i; break; }
+        if (started[i].at < started[slot].at) slot = i;     /* else the oldest goes */
+    }
+    started[slot].pid = pid;
+    started[slot].at = mono_ns();
+    snprintf(started[slot].name, sizeof started[slot].name, "%s", name);
+}
+
+/* Children that ended (dwin's own are reaped here, one place); a started
+ * program that failed at once gets the notice. */
+static void reap_children(void)
+{
+    int st;
+    pid_t pid;
+    while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+        for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) {
+            if (started[i].pid != pid) continue;
+            started[i].pid = 0;
+            bool failed = WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
+            if (!failed || mono_ns() - started[i].at > START_GRACE_NS) break;
+            char how[48];
+            if (WIFSIGNALED(st)) snprintf(how, sizeof how, "시그널 %d", WTERMSIG(st));
+            else if (WEXITSTATUS(st) == 127) snprintf(how, sizeof how, "실행할 수 없음");
+            else snprintf(how, sizeof how, "끝 상태 %d", WEXITSTATUS(st));
+            fprintf(stderr, "dwin: %s: 시작하지 못했습니다 (%s)\n", started[i].name, how);
+            if (debug_fd >= 0) dprintf(debug_fd, "dwin: failed to start %s (%s)\n", started[i].name, how);
+            show_notice("'%s'을(를) 시작하지 못했습니다 (%s) · 다시 누르면 다시 해 봅니다", started[i].name, how);
+            break;
+        }
+    }
+    if (notice[0] && mono_ns() > notice_until) {
+        notice[0] = 0;
+        damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+    }
+}
+
 static void draw_bar(surface *v, int ox, int oy)
 {
     rect all = surface_rect(v);
@@ -869,6 +957,7 @@ static void draw_bar(surface *v, int ox, int oy)
     fill_round(v, ime, 6, 0xFF000000 | (hangul_on ? C_ACCENT : th.ime_off), CORNERS_ALL);
     const char *m = hangul_on ? "한" : "A";
     draw_text(v, ime.x + (ime.w - text_width(m)) / 2, ime.y + 4, m, hangul_on ? 0xffffff : th.ime_text, all);
+    draw_notice(v, ox, oy);
 }
 
 static void draw_launcher(surface *v, int ox, int oy)
@@ -1913,9 +2002,13 @@ static void become_user(void)
     else if (chdir("/") == 0) setenv("PWD", "/", 1);
 }
 
-static void launch(const char *program, const char *arg1, const char *arg2)
+static void launch(const char *name, const char *program, const char *arg1, const char *arg2)
 {
     pid_t p = fork();
+    if (p < 0) {
+        show_notice("'%s'을(를) 시작하지 못했습니다 (%s)", name, strerror(errno));
+        return;
+    }
     if (p == 0) {
         setsid();
         sigset_t none;
@@ -1932,6 +2025,7 @@ static void launch(const char *program, const char *arg1, const char *arg2)
         else execl(program, program, (char *)NULL);
         _exit(127);
     }
+    remember_start(p, name);
 }
 
 /* Running from the USB stick: init leaves /run/ditto/live-usb when the
@@ -1984,7 +2078,7 @@ static void launch_shown(int k)
     if (k < 0 || k >= n) return;
     const struct app *a = app_at(shown[k]);
     if (debug_fd >= 0) dprintf(debug_fd, "dwin: launch %s%s%s\n", a->program, a->arg2 ? " " : "", a->arg2 ? a->arg2 : "");
-    launch(a->program, a->arg1, a->arg2);
+    launch(a->name, a->program, a->arg1, a->arg2);
     toggle_menu();
 }
 
@@ -2295,6 +2389,7 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
             if (w->y + w->h + BORDER > H - BAR_H) w->y = H - BAR_H - w->h - BORDER;
         }
         if (w->y < TITLE_H + BORDER) w->y = TITLE_H + BORDER;
+        if (debug_fd >= 0) dprintf(debug_fd, "dwin: window %u at %d %d %dx%d %s\n", w->id, w->x, w->y, w->w, w->h, w->title);
         struct window *before = focused();
         deck_node_init(&w->node);
         deck_push_back(&windows, &w->node);
@@ -2629,7 +2724,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGHUP, on_signal);
-    signal(SIGCHLD, SIG_IGN);                   /* programs we start need no waiting for */
+    signal(SIGCHLD, on_child);                  /* reaped in the loop: reap_children */
 
     if (getenv("DWIN_DEBUG")) debug_fd = open(getenv("DWIN_DEBUG"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
     if (getenv("DWIN_STATS")) stats_fd = open(getenv("DWIN_STATS"), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOCTTY);
@@ -2643,7 +2738,7 @@ int main(int argc, char **argv)
     update_clock();
     damage_add(mkrect(0, 0, W, H));
     flush_screen();
-    for (int i = 0; i < nstart; i++) launch(start[i], NULL, NULL);
+    for (int i = 0; i < nstart; i++) launch(strrchr(start[i], '/') ? strrchr(start[i], '/') + 1 : start[i], start[i], NULL, NULL);
 
     while (running) {
         struct pollfd p[3 + 64];
@@ -2673,6 +2768,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < nc; i++)
                 if (p[3 + i].revents) read_client(cs[i]);
         }
+        reap_children();
         check_settings();
         update_clock();
         update_shape();

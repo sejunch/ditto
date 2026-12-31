@@ -404,6 +404,7 @@ int vfs_mkdir_at(struct dentry *base, const char *path, uint32_t mode);
 int vfs_mknod_at(struct dentry *base, const char *path, uint32_t mode, uint64_t dev);
 int vfs_mknod_exact(const char *path, uint32_t mode, uint64_t dev);
 int vfs_unlink_at(struct dentry *base, const char *path, bool dir);
+int vfs_unlink_exact(const char *path, const struct inode *only);
 int vfs_symlink_at(struct dentry *base, const char *target, const char *path);
 int vfs_link_at(struct dentry *obase, const char *opath, struct dentry *nbase,
                 const char *npath, int flags);
@@ -548,6 +549,7 @@ const char *ramfs_memfd_name(struct inode *ino);  /* NULL unless a memfd */
 uint32_t ramfs_seals(struct inode *ino);           /* 0 unless a sealed memfd */
 int64_t ramfs_seal_fcntl(struct file *f, int cmd, uint64_t arg);
 int devfs_add(const char *name, uint32_t mode, uint64_t rdev);
+int devfs_remove(const char *name, const struct inode *only);
 /* The groups device nodes belong to (Ubuntu's numbers, rootfs/etc/group). */
 #define GID_DISK  6
 #define GID_TTY   5
