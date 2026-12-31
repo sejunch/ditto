@@ -7,8 +7,9 @@
 설치합니다.
 
 이 문서는 첫 조사의 결과와 그다음 진행입니다. 아직 Ditto 커널에 NVIDIA 코드는
-없고, 1단계(리눅스 커널 API 층, linuxkpi)와 2단계(PCI와 인터럽트)가 됐습니다
-([1단계](#1단계-linuxkpi-바탕-됨), [2단계](#2단계-pci와-인터럽트-됨)).
+없고, 1단계(리눅스 커널 API 층, linuxkpi)부터 4단계(장치 파일과 mmap)까지 됐습니다
+([1단계](#1단계-linuxkpi-바탕-됨), [2단계](#2단계-pci와-인터럽트-됨),
+[3단계](#3단계-dma와-메모리-됨), [4단계](#4단계-장치-파일과-mmap-됨)).
 조사한 판은 **621.73.07**(2026년 12월의 최신 태그)입니다.
 
 ## 소스는 두 부분
@@ -119,9 +120,9 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
 | 인터럽트 | INTx 공유와 돌려주기, MSI·MSI-X 프로그래밍(nvme가 MSI-X), linuxkpi `request_threaded_irq`·`disable_irq`(2단계) | CPU 0 말고 다른 CPU로, 인터럽트 재매핑, xhci·virtio의 MSI-X |
 | DMA | 직접 매핑(`phys_to_virt`/`virt_to_phys`), IOMMU를 켜지 않으니 DMA 주소 = 물리 주소 | `dma_map_*`·`dma_alloc_coherent`·scatterlist(같은 주소를 돌려주면 됨), dma-buf |
 | 메모리 | 버디 할당(`alloc_pages(order)`, `struct page`, 참조 수), `kmalloc`, `vmalloc`; linuxkpi: gfp 플래그, `kmem_cache`, `kvmalloc`, 리눅스 순서의 `alloc_pages` | 임의 페이지의 `vmap`, 직접 매핑의 캐시 속성 바꾸기(`set_memory_uc`/`wc`), 사용자 페이지 고정(`pin_user_pages`), NUMA 함수(노드 하나로 답) |
-| mmap | `file_ops.map_page`(폴트마다 한 쪽: 페이지 또는 장치 메모리와 캐시 비트) | `vm_area_struct`와 `vm_operations`(open/close/fault), `remap_pfn_range`·`vmf_insert_pfn`을 map_page에, `unmap_mapping_range`(매핑 거두기: 역매핑이 없음) |
+| mmap | `file_ops.map_page`(폴트마다 한 쪽), 장치 매핑(`VM_DEVICE`: `file_ops.mmap`, 드라이버의 폴트·open·close, `vma_insert_frame`·`vma_zap`); linuxkpi `vm_area_struct`, `remap_pfn_range`, `vmf_insert_pfn`, `unmap_mapping_range`(4단계) | `follow_pfnmap_start`, `vmf_insert_mixed`(pfn_t), 장치 매핑의 mremap |
 | 잠금·스레드·시간 | 스핀락, 뮤텍스, 대기 큐, completion, kthread, ktimer·hrtimer, `msleep`; linuxkpi: rwsem, 세마포어, 워크큐, RCU, `atomic_t`류, `timer_list`, 리눅스식 `hrtimer` | per-CPU 변수(`DEFINE_PER_CPU`), seqlock, tasklet(NVIDIA는 안 씀) |
-| 문자 장치 | `chrdev_register`, `devfs_add`, `file_ops`의 ioctl/poll, `copy_from_user`/`copy_to_user` | `cdev`·`alloc_chrdev_region` 래퍼, `fget`/`fd_install`(fd로 물건 넘기기), `class`/`device_create`(sysfs) |
+| 문자 장치 | `chrdev_register`, `devfs_add`, `file_ops`의 ioctl/poll; linuxkpi `cdev`, `alloc_chrdev_region`, `register_chrdev`, `device_create`(/dev 노드), `fget`/`fd_install`, poll(4단계) | sysfs, `anon_inode_getfile`, 다른 파일의 `fget` |
 | 펌웨어 | 커널 안의 `vfs_open`, `file_read_at` | `request_firmware`(이것들로 `/lib/firmware`를 읽으면 됨) |
 | ACPI | 표 읽기(MADT, FADT, DSDT의 `_S5_` 무늬 찾기) | **AML 해석기가 없음**: `_DSM`(Optimus), `_ROM`(VBIOS), `_PR3`(D3cold), 알림. 처음엔 "없음"으로 답하고 드라이버가 그냥 넘어가게 함 |
 | procfs | procfs와 `/proc/ditto` | `/proc/driver/nvidia/...`(`proc_create_data`, `seq_file`) |
@@ -146,7 +147,7 @@ NVLink, `libspdm_*` 암호 래퍼, Cray)은 빼고 따로 셌습니다(이름 29
 3. **DMA와 메모리** (됨: 아래 "3단계"): `dma_map_*`(물리 주소 그대로), `dma_alloc_coherent`,
    scatterlist, `set_memory_uc`/`wc`(직접 매핑의 PAT 비트 바꾸기와 TLB 비우기),
    `ioremap_wc`/`ioremap_cache`/`iounmap`, `vmap`, `pin_user_pages`.
-4. **장치 파일과 mmap** (약 1,000줄): `/dev/nvidiactl`, `/dev/nvidia0`
+4. **장치 파일과 mmap** (됨: 아래 "4단계"): `/dev/nvidiactl`, `/dev/nvidia0`
    (주 번호 195)를 `chrdev_register`·`devfs_add`로, `file_operations`를 Ditto
    `file_ops`로 옮기는 층, `vm_area_struct` 흉내와 `remap_pfn_range`·
    `vmf_insert_pfn_prot`·`vm_insert_page`를 `map_page`에 잇기, 매핑 거두기
@@ -528,6 +529,145 @@ IOMMU를 켜지 않으므로 DMA 주소는 물리 주소이고, x86의 캐시는
   고정된 개인 쪽도 바꿔 끼움. `_remote` 형태와 `current->mm`은 4단계의
   `mm_struct`와 함께.
 - 다른 CPU의 PAT가 같은지 보는 시험은 없음(AP 시작 코드에서 설정만 함).
+
+## 4단계: 장치 파일과 mmap (됨)
+
+리눅스 드라이버의 문자 장치가 Ditto의 문자 장치가 되고, 그 파일의 mmap이 Ditto의
+VMA가 됩니다. 매핑을 드라이버가 채우고 다시 거둘 수 있게 Ditto 커널의 가상 메모리에
+"장치 매핑"을 더했습니다.
+
+### Ditto 커널 쪽
+
+- **장치 매핑** (`kernel/mm/vm.c`, `kernel/include/kernel/vm.h`): `file_ops.mmap`이
+  있는 파일(linuxkpi의 문자 장치)의 mmap은 `VM_DEVICE` VMA가 되고, 공유든 개인이든
+  늘 공유로 다룹니다. 드라이버가 mmap 때나 폴트 콜백에서 `vma_insert_frame`(쪽은
+  참조를 잡고, 장치 메모리는 `struct page` 없이, 캐시 비트와 읽기 전용 지정)으로 채우고
+  `vma_zap`으로 거둡니다. 콜백(`vma_ops`): `fault`(0이면 끝 또는 다시 시도, `-EIO`는
+  SIGBUS), `open`(나뉜 윗부분, fork의 자식 쪽; 실패하면 나누기·fork가 실패), `close`
+  (munmap, exit, execve; 쪽을 거둔 뒤).
+- **잠금**: 드라이버는 `mm->lock` 아래에서 도는 폴트 콜백에서 제 잠금을 잡고, 같은
+  잠금을 쥔 채 매핑을 거둡니다(`unmap_mapping_range`). 그래서 `vma_insert_frame`과
+  `vma_zap`은 `mm->lock`을 잡지 않습니다. 둘 다 잠들지 않고, 커널 잠금(BKL) 덕에
+  vm.c의 나머지와 겹치지 않습니다(vm.c는 페이지 표 항목을 읽고 바꾸는 사이에 잠들지
+  않음). VMA와 그 페이지 표는 `close`가 불릴 때까지 남습니다.
+- 그 밖: `VM_DONTCOPY`(fork의 자식에는 구멍), `VM_IO`(`get_user_pages`가 -EFAULT),
+  `VM_NOMAYWRITE`(mprotect로 쓰기 가능해지지 않음), 장치 매핑은 mremap으로 옮기거나
+  늘이지 못함(-EINVAL, -EFAULT: 리눅스의 `VM_DONTEXPAND`), mprotect가 장치 매핑의 캐시
+  비트를 지킴, 폴트가 SIGBUS를 내면 `BUS_ADRERR`. 주소 공간이 없어질 때 linuxkpi의
+  `mm_struct`를 먼저 놓습니다(`lkpi_os_mm_gone`). `chrdev_unregister`, 예약한
+  파일 서술자를 바꿔 끼우는 `fd_replace`.
+
+### linuxkpi 쪽
+
+`linux/fs.h`, `cdev.h`, `poll.h`, `file.h`, `fdtable.h`, `pagemap.h`, `notifier.h`,
+`sched/mm.h`, `utsname.h`, `ioctl.h`, `capability.h`, `kdev_t.h`, `fcntl.h`, `stat.h`,
+`mm.h`·`mm_types.h`의 매핑 쪽. 구현은 `fs.c`(장치 번호, 파일, poll, 장치 노드)와
+`vma.c`(주소 공간과 매핑), 알림 사슬은 `lib.c`.
+
+- **장치 번호**: 리눅스의 인코딩(부 번호 20비트)이지만 Ditto의 부 번호가 8비트라서
+  0~255. `register_chrdev_region`·`alloc_chrdev_region`(빈 주 번호를 254에서
+  234로 내려가며)·`unregister_chrdev_region`, `cdev_init`/`cdev_alloc`/`cdev_add`/
+  `cdev_del`(연 파일은 그대로 동작), `register_chrdev`(모든 부 번호에 cdev 하나).
+  주 번호는 그 위의 첫 영역과 함께 Ditto에 등록되고 마지막 영역과 함께 풀립니다.
+- **파일**: 열 때마다 `struct file`(`f_op`, `private_data`, `f_flags`, `f_mode`,
+  `f_pos`, `f_mapping`), Ditto 아이노드마다 `struct inode` 하나(`i_rdev`,
+  `i_private`, `i_mapping`)를 그 파일들이 나눔. Ditto 파일이 주인이라 마지막
+  서술자와 마지막 매핑이 없어질 때 `release`가 불립니다. read/write(사용자 버퍼만),
+  llseek(`default_llseek`, `noop_llseek`; 없으면 -ESPIPE), `unlocked_ioctl`과 i386
+  프로그램의 `compat_ioctl`, poll, mmap. `simple_open`, `nonseekable_open`,
+  `iminor`/`imajor`, `file_inode`.
+- **poll**: 드라이버의 `poll_wait`가 대기 큐마다 파일당 한 항목을 걸고(파일을 풀 때,
+  드라이버의 `release` 전에 뗌), 그 항목이 Ditto의 poll·select·epoll을 깨웁니다.
+- **장치 노드**: `class_create`, `device_create`(udev처럼 `/dev/NAME`, 0600 또는
+  클래스의 `devnode`가 정한 권한), `device_destroy`. sysfs는 없음.
+- **서술자**: `fget`(linuxkpi 장치의 파일만; 다른 파일은 없는 서술자처럼 NULL),
+  `fput`, `get_file`, `get_unused_fd_flags`(자리표 파일로 예약), `fd_install`,
+  `put_unused_fd`, `close_fd`. `current->files`는 있는지만 봄.
+- **주소 공간**: Ditto 주소 공간마다 `mm_struct` 하나(처음 물을 때 만들고, 주소 공간이
+  없어질 때 놓음). `current->mm`은 태스크의 지금 주소 공간을 따라갑니다(execve).
+  `mmgrab`/`mmdrop`은 구조를, `mmget`/`mmget_not_zero`/`mmput`은 주소 공간을
+  붙잡음. `mmap_lock`은 3단계처럼 linuxkpi 것이고, `rss_stat`은 세기만 함.
+- **매핑**: 장치 파일의 mmap이 `vm_area_struct`를 만들어(`vm_start`/`vm_end`/
+  `vm_pgoff`/`vm_flags`/`vm_page_prot`/`vm_file`/`vm_private_data`/`vm_ops`/`vm_mm`)
+  드라이버의 mmap을 부르고, 파일의 `f_mapping`(NVIDIA는 파일마다 제 것)의 `i_mmap`
+  목록에 넣습니다. 그 뒤 나누기·fork는 `vm_ops->open`, munmap·exit는
+  `vm_ops->close`(목록에서 먼저 뺌), 폴트는 `vm_ops->fault`(여러 쪽을 넣고
+  `VM_FAULT_NOPAGE`, 또는 `vmf->page`로 쪽 하나). `vm_flags_set`/`clear`/`mod`/
+  `reset`(6.3의 const `vm_flags`), `remap_pfn_range`·`io_remap_pfn_range`
+  (`VM_IO|VM_PFNMAP|VM_DONTEXPAND|VM_DONTDUMP`), `vmf_insert_pfn`·
+  `vmf_insert_pfn_prot`·`vm_insert_page`·`vmf_insert_page`·`vm_map_pages`. 보호의
+  캐시 비트는 Ditto의 PAT와 같은 뜻이라 그대로 씀(`pgprot_writecombine` = WC,
+  `pgprot_noncached` = UC-; PAT 비트는 UC로). 드라이버가 `VM_WRITE`를 지우면 쪽이
+  읽기 전용이 되고, `VM_MAYWRITE`를 지우면 mprotect로도 쓸 수 없음.
+- **매핑 거두기**: `unmap_mapping_range`/`unmap_mapping_pages`는 그 address_space의
+  `i_mmap`을 돌며 범위에 든 쪽을 모든 프로세스(fork의 자식도)에서 거둡니다.
+  `i_mmap_rwsem`만 잡으므로 드라이버가 제 잠금을 쥔 채 불러도 됩니다. 다음 접근은 다시
+  드라이버의 폴트로 가서 쪽이 돌아오거나 SIGBUS. `zap_vma_ptes`도.
+- `find_vma`/`find_vma_intersection`/`vma_lookup`: 장치 매핑은 진짜
+  `vm_area_struct`, 다른 VMA는 `mm_struct`에 하나 둔 설명(다음 `find_vma`까지
+  유효). 알림 사슬(blocking·atomic·raw, 우선순위 순, `NOTIFY_STOP_MASK`), `clear_page`,
+  `capable`(Ditto의 root), `task_lock`(할 일 없음), `init_utsname`, `pagemap.h`(쪽
+  캐시가 없어 잠금 함수는 빈 것). `mutex_destroy` 순서 문제는 `linux/mmzone.h`가
+  `notifier.h`를, `fs.h`가 `mutex.h`를 부르게 해서 풀림(nv-linux.h는 `mutex.h`를
+  쓴 뒤에 부름).
+- conftest 답(4단계): 있음으로 `vm_flags_set`, `vmf_insert_pfn(_prot)`, `vm_fault_t`,
+  `class_create(name)`, `devnode`의 const 인자, 내보낸 `close_fd`. 없음으로
+  `vmf_insert_mixed`(pfn_t, 7단계), `follow_pte`·`follow_pfn`(6.12에 없음),
+  `follow_pfnmap_start`, eventfd, `PIDTYPE_TGID`(pid는 5단계), 6.12보다 새것.
+
+### 시험
+
+- `kernel/linux/test/test_lkpi_cdev.c`(`make check`): 부 번호 넷인 리눅스식 드라이버를
+  `alloc_chrdev_region`·`cdev_add`·`device_create`로 만들고 Ditto의 VFS로 열기
+  (같은 노드의 파일이 아이노드를 나눔), read·write·llseek·ioctl, 읽기 전용 파일에
+  쓰기 거절, 드라이버의 `copy_to_user` 실패, poll(준비 안 됨, 커널 스레드가 리눅스
+  대기 큐를 깨우면 시간 안에 깨어남, 파일을 닫으면 항목이 떨어짐), `current->mm`과
+  `mmgrab`·`mmget_not_zero`·`find_vma`. 매핑: `remap_pfn_range`(바로 있음, WB, 드라이버의
+  쪽, `VM_IO`라 `get_user_pages` 거절), 가운데 구멍(나누기 둘과 close 하나, 나뉜
+  `vm_area_struct`의 범위와 `vm_pgoff`), 장치보다 긴 mmap 거절, 폴트로
+  `vmf_insert_pfn`(WC 비트, 한 번의 폴트에 모든 쪽), fork(자식 쪽도 드라이버 것),
+  거두기(부모와 자식 모두에서 없어지고 폴트는 -EIO = SIGBUS, 커널의 접근은 -EFAULT),
+  다시 허락하면 돌아옴, 범위 일부만 거두기, 매핑이 남은 동안 파일이 풀리지 않음,
+  `VM_DONTCOPY`(자식에 구멍), 읽기 전용 매핑에 쓰기 폴트, `vm_insert_page`(참조 수),
+  open·close 수가 맞음, `device_destroy` 뒤 노드 없음, 주 번호가 다시 빔;
+  `register_chrdev(0)`(부 번호 200, 메서드 없는 파일의 ioctl·poll·llseek), 알림 사슬.
+- `test_lkpi_pci.c`의 `lkpi_pci_edu_mmap`(`make check-pci`): edu의 BAR 0을
+  `io_remap_pfn_range`로 UC-(PCD)와 WC(PWT)로 매핑해 항목의 비트와 물리 주소, BAR 밖은
+  거절, 결맞는 DMA 메모리를 폴트로 매핑해 "프로세스"가 쓴 것을 DMA 엔진이 edu 버퍼로
+  옮기고 둘째 쪽으로 되돌려 매핑으로 읽기, `VM_DONTCOPY`.
+- 바꾸는 시험으로 확인: `unmap_mapping_range`를 빈 함수로 만들면 거두기 시험 9개가
+  실패함.
+
+### NVIDIA 글루
+
+`make nvidia-glue`: 62개 가운데 15개(그대로). 막히는 첫 헤더가 이제 거의 모두 5단계의
+`linux/kmod.h`(41개)이고, 나머지는 `of.h`·`i2c.h`·`dma-buf.h`·`backlight.h` 하나씩.
+`nvlink_caps.c`는 이제 컴파일되고 `nv-caps.c`의 기호만 기다립니다. 없는 헤더를 빈
+파일로 두고 끝까지 컴파일해 보면 `nv-mmap.c`, `os-mlock.c`, `nv-dma.c`,
+`nv-usermap.c`, `os-usermap.c`, `nv-msi.c`, `os-pci.c`에 남은 오류는 `nv-linux.h`의
+SoC 도움 함수(GPIO·OF, 파일마다 11개)뿐이고, 남은 것은 5단계 이후입니다: `nv.c`
+(`request_firmware`, DMI, `iterate_fd`, `native_cpuid`, `bitmap_clear`), `nv-vm.c`
+(축소기), `nv-pci.c`(`pm_vt_switch_*`, `iommu_group`, `PROBE_FORCE_SYNCHRONOUS`),
+`os-interface.c`(`seq_file`, `sscanf`, `filp_open`, `memory_notify`, cgroup, pid),
+`nv-caps.c`(procfs, `linux/syscalls.h`가 주는 `cdev.h`, `task->fs`/`cred`).
+
+### 4단계에 남은 것
+
+- **사용자 프로그램으로 하는 시험**: 지금 시험은 커널 안의 시험 주소 공간에서
+  `copy_*_user`와 폴트 처리기를 직접 부릅니다. 실제 프로세스에서 SIGBUS를 받는 것,
+  BAR의 레지스터를 4바이트 읽기·쓰기로 만지는 것(커널의 사용자 복사는 바이트 단위라
+  edu가 받지 않음)은 부팅 때 edu 장치 파일을 만들고 `user/tests`의 프로그램을 돌리는
+  시험(`check-pci`에 utest 한 번)으로 해야 합니다.
+- `vm_operations`의 `access`(ptrace·`/proc/PID/mem`으로 장치 매핑 읽기), `may_split`,
+  `mremap`, `pfn_mkwrite`/`page_mkwrite`: 부르지 않음. 장치 매핑은 옮기거나 늘이지 못함.
+- `MAP_PRIVATE` 장치 매핑도 공유로 다룸(리눅스는 쓰기 시 복사).
+- 쓰기 가능한 매핑에 읽기 전용으로 넣은 쪽을 mprotect가 다시 쓰기 가능하게 만듦.
+- `fget`은 linuxkpi 장치의 파일만(eventfd, dma-buf, 다른 드라이버 파일은 7단계 이후).
+  `anon_inode_getfile`, `follow_pfnmap_start`(사용자 메모리가 다른 장치의 PFN 매핑일
+  때), `vmf_insert_mixed`, sysfs.
+- poll 항목은 파일을 닫을 때까지 남음: 드라이버가 파일보다 먼저 대기 큐를 풀면 안 됨.
+- `find_vma`가 장치 매핑이 아닌 VMA에 주는 설명은 `mm_struct`마다 하나라서 둘을 동시에
+  쥘 수 없음. `mmap_lock`은 Ditto의 mmap·munmap을 막지 않음.
 
 ## QEMU에서 시험할 수 있는 것과 노트북이 필요한 것
 
