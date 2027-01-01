@@ -1,21 +1,31 @@
 #!/bin/sh
 # get-fish: fish를 받아 깔고 관리자와 사용자의 로그인 셸로 정합니다. fish 없이 만든 디스크에서
 # /etc/rc가 한 번, 뒤에서 부릅니다 (기록: /var/log/ditto-get-fish.log). 실패하면 다음에
-# 켤 때 다시 해 봅니다. 손으로는: pkg install fish && chsh -s /usr/bin/fish
+# 켤 때 다시 해 봅니다. 손으로는: pkg install fish (그러면 pkg가 get-fish shell을 부릅니다)
+#   get-fish shell   fish가 있으면 로그인 셸로 정하기만 (한 번: 그 뒤로는 chsh가 정합니다)
 N=/var/lib/ditto/notes
+set_shell() {
+    [ -x /usr/bin/fish ] || return 1
+    mkdir -p $N
+    # once: from here on the owner's chsh decides
+    if [ ! -e $N/shell-fish ]; then
+        sed -i -E 's#^([^:]*:[^:]*:(0|1000):[^:]*:[^:]*:[^:]*:).*$#\1/usr/bin/fish#' /etc/passwd
+        : > $N/shell-fish
+        echo "fish를 관리자와 사용자의 로그인 셸로 정했습니다. 터미널을 새로 열면 fish입니다."
+    fi
+}
+if [ "$1" = shell ]; then
+    set_shell
+    exit 0
+fi
 # the network first (DHCP may still be answering)
 n=0
 while [ $n -lt 30 ] && ! grep -q nameserver /etc/resolv.conf 2>/dev/null; do
     sleep 2
     n=$((n + 1))
 done
-pkg install fish || exit 1
-[ -x /usr/bin/fish ] || exit 1
-mkdir -p $N
-# once: from here on the owner's chsh decides
-if [ ! -e $N/shell-fish ]; then
-    sed -i -E 's#^([^:]*:[^:]*:(0|1000):[^:]*:[^:]*:[^:]*:).*$#\1/usr/bin/fish#' /etc/passwd
-    : > $N/shell-fish
-fi
+# apt's fish only (the Arch side is never set up unasked), no questions:
+# this runs with no one at the keyboard
+pkg install --apt -y fish < /dev/null || exit 1
+set_shell || exit 1
 : > $N/fish-1
-echo "fish를 깔고 로그인 셸로 정했습니다. 터미널을 새로 열면 fish입니다."

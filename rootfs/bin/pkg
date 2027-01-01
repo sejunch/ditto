@@ -184,6 +184,11 @@ apt_install() {
         echo "X 프로그램이 창을 열 수 있도록 Xwayland도 깝니다."
         run apt-get -y -q install xwayland
     fi
+    # fish, on a disk made without it: the login shell it was meant to be
+    # (once; rootfs/lib/ditto/get-fish)
+    case " $* " in
+    *" fish "*) [ -x "$R/usr/bin/fish" ] && sh /lib/ditto/get-fish shell ;;
+    esac
 }
 
 # Offer to make the Arch side when a package is not in apt.

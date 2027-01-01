@@ -355,6 +355,21 @@ int main(int argc, char **argv)
     scr.cursor = s_cursor;
     layout();
     prog_argv = prog;
+    /* fish is the login shell Ditto means to give; where it is missing
+     * (a disk made before it, whose one-time `pkg install fish` at boot
+     * has not worked yet) the terminal says so, rather than opening a
+     * bare sh without a word.  Only on a disk with the Linux programs,
+     * where pkg can bring it. */
+    if (login_shell && access("/usr/bin/fish", X_OK) != 0 && access("/usr/bin/apt-get", X_OK) == 0) {
+        const char *b = strrchr(shell, '/');
+        b = b ? b + 1 : shell;
+        if (!strcmp(b, "sh") || !strcmp(b, "dsh") || !strcmp(b, "dash")) {
+            static const char note[] =
+                "\x1b[33mfish가 아직 깔리지 않아 sh로 엽니다. 깔기: pkg install fish "
+                "(켤 때 자동으로 한 기록: /var/log/ditto-get-fish.log)\x1b[0m\r\n";
+            term_write(&term, note, sizeof note - 1);
+        }
+    }
     if (!spawn(prog)) show_failure();
     flush();
 

@@ -1793,6 +1793,9 @@ update-disk: $(UPDATE_IMG) kernel $(DITTO_CPIO)
 # the images, run.sh / run.bat, and with QUAKE_GAME / Q3_GAME a games disk.
 dist: kernel $(DITTO_CPIO) $(DISK_IMG) $(TOOLS_DIR)/mkdisk $(UPDATE_IMG) $(if $(LINUX),$(TOOLS_DIR)/mkrootfs)
 	@$(if $(LINUX),$(MAKE) -s fish-debs)
+	@# fish is the login shell the terminal opens: a disk without it is not one to hand out
+	@$(if $(LINUX),for f in $(FISH_DEBS); do test -s "$$f" || { \
+	    echo "dist: $$f가 없어 fish 없는 디스크가 됩니다. 받을 수 있을 때 다시 하세요 (make fish-debs)"; exit 1; }; done)
 	@TOOLS=$(TOOLS_DIR) sh tools/mkdist.sh dist $(BUILD)/ditto.bin $(DITTO_CPIO) $(DISK_IMG) \
 	    --update $(UPDATE_IMG) \
 	    $(if $(QUAKE_GAME),--quake $(QUAKE_OUT)/glquake.exe $(QUAKE_GAME)) \
