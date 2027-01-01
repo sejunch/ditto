@@ -12,7 +12,10 @@
 # started here when it is not yet running) and an X display, :0, which dwl
 # serves with Xwayland once an X program connects.  --gui starts the
 # program in the background with its output in /tmp/NAME-UID.log, for
-# programs that open windows.
+# programs that open windows.  Started by dwin itself (DWIN_LAUNCH is then
+# this process's own pid, or --front), it stays in front instead: dwin sees
+# the program's exit status, and on a failure the end of its log comes on
+# stderr, which dwin keeps for its "could not start" notice.
 #
 # --arch runs a program of the Arch root, /.arch (rootfs/lib/ditto/pkg-arch:
 # Arch repository and AUR packages), chrooted there with its own /usr/lib;
@@ -26,12 +29,16 @@ me=$(id -u)
 [ "$me" = 0 ] && sh /lib/ditto/linux-enter /
 root=
 gui=
+front=
+[ -n "$DWIN_LAUNCH" ] && [ "$DWIN_LAUNCH" = "$$" ] && front=1
+unset DWIN_LAUNCH
 arch=
 while [ $# -gt 0 ]; do
     case "$1" in
     --root) root=1; shift ;;
     --arch) arch=1; shift ;;
     --gui) gui=1; shift ;;
+    --front) front=1; shift ;;
     *) break ;;
     esac
 done
@@ -105,6 +112,12 @@ if [ -n "$gui" ]; then
     log=$(basename "$1")
     [ "$log" = sh ] && log=app
     log=/tmp/$log-${uid:-0}.log
+    if [ -n "$front" ]; then
+        $RUN /usr/bin/env -i $ENV $WHO $DISP /bin/sh -c 'cd "$0" 2>/dev/null || cd; exec "$@"' "$DIR" "$@" > "$log" 2>&1
+        st=$?
+        [ $st -eq 0 ] || tail -n 40 "$log" >&2
+        exit $st
+    fi
     $RUN /usr/bin/env -i $ENV $WHO $DISP /bin/sh -c 'cd "$0" 2>/dev/null || cd; exec "$@"' "$DIR" "$@" > "$log" 2>&1 &
     exit 0
 fi

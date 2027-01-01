@@ -11,5 +11,12 @@ if [ ! -S /tmp/dwin.sock ]; then
     echo "firefox: 창 시스템이 아직 없습니다. dwin을 먼저 켜세요." >&2
     exit 1
 fi
+# Started by dwin itself (DWIN_LAUNCH is this script's pid): linux-run
+# stays in front, so that dwin sees Firefox end and why (linux-run).
+if [ -n "$DWIN_LAUNCH" ] && [ "$DWIN_LAUNCH" = "$$" ]; then
+    unset DWIN_LAUNCH
+    exec sh /lib/ditto/linux-run --gui --front $FF "$@"
+fi
+unset DWIN_LAUNCH
 sh /lib/ditto/linux-run --gui $FF "$@" || exit 1
 echo "firefox 실행 중"

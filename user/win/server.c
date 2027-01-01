@@ -192,6 +192,8 @@ static void damage_add(rect r)
 struct client {
     struct deck_node node;
     int fd;
+    pid_t pid;                  /* its process (SO_PEERCRED), or 0 */
+    uint64_t since;             /* when it connected (mono_ns) */
 };
 
 struct window {
@@ -820,6 +822,18 @@ static int shown_apps(int *out)
 
 /* The task bar's buttons, one per window, oldest first. */
 #define MAX_TASKS 16
+static int started_pending(void);
+
+/* where the task bar's buttons go: from x0, bw apart, for the windows
+ * and then the programs still starting */
+static void bar_geometry(int nwin, int *x0, int *bw)
+{
+    int tot = nwin + started_pending(), avail = W - 54 - 190;
+    *x0 = 54;
+    *bw = tot ? avail / tot : 0;
+    if (*bw > 200) *bw = 200;
+}
+
 static int task_buttons(struct window **ws, rect *rs)
 {
     int n = 0;
@@ -833,28 +847,50 @@ static int task_buttons(struct window **ws, rect *rs)
         for (int j = i; j > 0 && ws[j - 1]->id > ws[j]->id; j--) {
             struct window *t = ws[j]; ws[j] = ws[j - 1]; ws[j - 1] = t;
         }
-    int x = 54, avail = W - x - 190, bw = n ? avail / n : 0;
-    if (bw > 200) bw = 200;
+    int x, bw;
+    bar_geometry(n, &x, &bw);
     for (int i = 0; i < n; i++) rs[i] = mkrect(x + i * bw, H - BAR_H + 6, bw - 6, 32);
     return n;
 }
 
-/* ---- a program that could not start ----
+/* ---- programs starting ----
  *
- * A program from the launcher that ends at once with a failure (it could
- * not run, or gave up before showing anything) would otherwise just not
- * appear: its error goes to the console behind the desktop.  The task bar
- * says so for a while instead, and the console still gets the line; the
- * tile is there to try again.  dwin itself goes on, whatever its programs
+ * A program started from the launcher (or with -e) gets a tile on the
+ * task bar at once, "이름 · 시작 중…", until its first window shows.  The
+ * window is matched to it by its connection's process (the program or
+ * one it started), else by its title holding the program's name (a
+ * Wayland program's windows come through dwl's connection), else as the
+ * first window of a connection made after the program started.
+ *
+ * Its stderr passes through dwin to dwin's own stderr, as before, and
+ * dwin keeps the last 4 KiB.  A program that ends with a failure before
+ * any window of its own showed - at once or after a long time - is
+ * named on the task bar with the reason (exit status or signal), and
+ * that tail goes to /tmp/dwin-start-NAME.log with the reason, which a
+ * click on the notice opens in the text editor; the console gets the
+ * line too.  One still without a window after 60 s is called slow, and
+ * its tile goes after 120 s.  dwin itself goes on, whatever its programs
  * do. */
 
 static uint64_t mono_ns(void);
 
-#define START_GRACE_NS 5000000000ull    /* "at once": within 5 s of starting */
 #define NOTICE_NS 8000000000ull
+#define SLOW_NS 60000000000ull
+#define GIVE_UP_NS 120000000000ull
+#define TAIL_MAX 4096
 
-static struct started { pid_t pid; uint64_t at; char name[48]; } started[32];
+static struct started {
+    pid_t pid;                  /* 0: a free slot */
+    uint64_t at;
+    char name[48];
+    int err;                    /* the read end of its stderr, or -1 */
+    char tail[TAIL_MAX];        /* the last of what it wrote there */
+    size_t tail_len;
+    bool pending;               /* no window yet: the tile shows */
+    bool slow_said;
+} started[16];
 static char notice[200];
+static char notice_log[160];    /* what a click on the notice opens, or "" */
 static uint64_t notice_until;
 
 /* SIGCHLD only wakes the loop (its poll returns early) */
@@ -874,6 +910,7 @@ static void show_notice(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(notice, sizeof notice, fmt, ap);
     va_end(ap);
+    notice_log[0] = 0;
     notice_until = mono_ns() + NOTICE_NS;
     damage_add(mkrect(0, H - BAR_H, W, BAR_H));
 }
@@ -886,42 +923,208 @@ static void draw_notice(surface *v, int ox, int oy)
     draw_text(v, r.x + 12, r.y + 6, notice, 0xffffff, surface_rect(v));
 }
 
-static void remember_start(pid_t pid, const char *name)
+static int started_pending(void)
+{
+    int n = 0;
+    for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) n += started[i].pid && started[i].pending;
+    return n;
+}
+
+static void remember_start(pid_t pid, const char *name, int err)
 {
     int slot = 0;
     for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) {
         if (!started[i].pid) { slot = i; break; }
         if (started[i].at < started[slot].at) slot = i;     /* else the oldest goes */
     }
-    started[slot].pid = pid;
-    started[slot].at = mono_ns();
-    snprintf(started[slot].name, sizeof started[slot].name, "%s", name);
+    struct started *s = &started[slot];
+    if (s->err >= 0 && s->pid) close(s->err);
+    s->pid = pid;
+    s->at = mono_ns();
+    snprintf(s->name, sizeof s->name, "%s", name);
+    s->err = err;
+    s->tail_len = 0;
+    s->pending = true;
+    s->slow_said = false;
+    if (debug_fd >= 0) dprintf(debug_fd, "dwin: starting %s (pid %d)\n", name, (int)pid);
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+/* what a started program wrote to stderr: on to dwin's, the tail kept */
+static void read_started(struct started *s)
+{
+    char b[2048];
+    for (;;) {
+        ssize_t n = read(s->err, b, sizeof b);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0 || errno != EAGAIN) {
+                close(s->err);
+                s->err = -1;
+            }
+            return;
+        }
+        if (write(2, b, (size_t)n) < 0) { /* the console is gone: the tail is still kept */ }
+        size_t k = (size_t)n;                   /* below TAIL_MAX: b is smaller */
+        if (s->tail_len + k > TAIL_MAX) {
+            size_t drop = s->tail_len + k - TAIL_MAX;
+            memmove(s->tail, s->tail + drop, s->tail_len - drop);
+            s->tail_len -= drop;
+        }
+        memcpy(s->tail + s->tail_len, b, k);
+        s->tail_len += k;
+    }
+}
+
+/* the parent of a process, from /proc (0 if gone) */
+static pid_t parent_of(pid_t p)
+{
+    char path[64], b[512];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)p);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    char *e = strrchr(b, ')');                  /* the name may hold spaces and parentheses */
+    int pp = 0;
+    if (!e || sscanf(e + 1, " %*c %d", &pp) != 1) return 0;
+    return (pid_t)pp;
+}
+
+static bool descends(pid_t p, pid_t from)
+{
+    for (int i = 0; p > 1 && i < 16; i++, p = parent_of(p))
+        if (p == from) return true;
+    return false;
+}
+
+static bool name_in(const char *title, const char *name)
+{
+    char n[48];
+    size_t k = 0;
+    for (; name[k] && k + 1 < sizeof n && name[k] != '.'; k++) n[k] = name[k];     /* "late.sh": late */
+    n[k] = 0;
+    return k >= 3 && strcasestr(title, n) != NULL;
+}
+
+/* a started program is up: its window showed */
+static void mark_up(struct started *s, const struct window *w)
+{
+    s->pending = false;
+    if (debug_fd >= 0)
+        dprintf(debug_fd, "dwin: %s is up: window %u '%s' after %.1f s\n", s->name, w->id, w->title,
+                (double)(mono_ns() - s->at) / 1e9);
+    damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+}
+
+/* A window appeared: every program starting it belongs to is up (by the
+ * connection's process: dwl for a Wayland program; by the title: the
+ * Wayland program itself), else, for a connection of no program dwin
+ * started, the oldest one started before this connection was made. */
+static void started_window(struct client *c, const struct window *w)
+{
+    int n = (int)(sizeof started / sizeof started[0]), hits = 0;
+    for (int i = 0; i < n; i++) {
+        struct started *s = &started[i];
+        if (!s->pid || !s->pending) continue;
+        if ((c->pid > 0 && descends(c->pid, s->pid)) || name_in(w->title, s->name)) mark_up(s, w), hits++;
+    }
+    if (hits) return;
+    /* a connection of a program dwin started (up already, as dwabuse's
+       or dwl's) is that program's, not a newer one's */
+    for (int i = 0; i < n; i++)
+        if (started[i].pid && c->pid > 0 && descends(c->pid, started[i].pid)) return;
+    struct started *old = NULL;
+    for (int i = 0; i < n; i++)
+        if (started[i].pid && started[i].pending && started[i].at <= c->since && (!old || started[i].at < old->at))
+            old = &started[i];
+    if (old) mark_up(old, w);
+}
+
+/* the reason a program ended, in words */
+static void how_it_ended(int st, char *how, size_t n)
+{
+    if (WIFSIGNALED(st))
+        snprintf(how, n, "시그널 %d: %s", WTERMSIG(st), strsignal(WTERMSIG(st)));
+    else if (WEXITSTATUS(st) == 127)
+        snprintf(how, n, "실행할 수 없음");
+    else if (WEXITSTATUS(st) > 128 && WEXITSTATUS(st) < 160)       /* a shell's way of saying a signal */
+        snprintf(how, n, "끝 상태 %d, 시그널 %d: %s", WEXITSTATUS(st), WEXITSTATUS(st) - 128,
+                 strsignal(WEXITSTATUS(st) - 128));
+    else
+        snprintf(how, n, "끝 상태 %d", WEXITSTATUS(st));
+}
+
+/* /tmp/dwin-start-NAME.log: who, how it ended and the tail of its stderr */
+static void write_start_log(const struct started *s, const char *how, char *path, size_t n)
+{
+    char safe[48];
+    size_t k = 0;
+    for (; s->name[k] && k + 1 < sizeof safe; k++) {
+        unsigned char ch = (unsigned char)s->name[k];
+        safe[k] = ch == '/' || ch == ' ' ? '_' : (char)ch;
+    }
+    safe[k] = 0;
+    snprintf(path, n, "/tmp/dwin-start-%s.log", safe);
+    unlink(path);                           /* not through a link someone left there */
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) { path[0] = 0; return; }
+    dprintf(fd, "%s: 창을 띄우기 전에 끝났습니다 (%s), 시작하고 %.1f초 뒤\n\n--- stderr의 마지막 부분 ---\n", s->name, how,
+            (double)(mono_ns() - s->at) / 1e9);
+    if (s->tail_len && write(fd, s->tail, s->tail_len) < 0) { /* what was written is enough */ }
+    if (!s->tail_len) dprintf(fd, "(아무것도 쓰지 않았습니다)\n");
+    close(fd);
 }
 
 /* Children that ended (dwin's own are reaped here, one place); a started
- * program that failed at once gets the notice. */
+ * program that failed before any window gets the notice. */
 static void reap_children(void)
 {
     int st;
     pid_t pid;
     while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
         for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) {
-            if (started[i].pid != pid) continue;
-            started[i].pid = 0;
+            struct started *s = &started[i];
+            if (s->pid != pid) continue;
+            if (s->err >= 0) read_started(s);          /* what is left in the pipe */
+            if (s->err >= 0) { close(s->err); s->err = -1; }
+            bool was_pending = s->pending;
+            s->pid = 0;
+            s->pending = false;
+            damage_add(mkrect(0, H - BAR_H, W, BAR_H));
             bool failed = WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
-            if (!failed || mono_ns() - started[i].at > START_GRACE_NS) break;
-            char how[48];
-            if (WIFSIGNALED(st)) snprintf(how, sizeof how, "시그널 %d", WTERMSIG(st));
-            else if (WEXITSTATUS(st) == 127) snprintf(how, sizeof how, "실행할 수 없음");
-            else snprintf(how, sizeof how, "끝 상태 %d", WEXITSTATUS(st));
-            fprintf(stderr, "dwin: %s: 시작하지 못했습니다 (%s)\n", started[i].name, how);
-            if (debug_fd >= 0) dprintf(debug_fd, "dwin: failed to start %s (%s)\n", started[i].name, how);
-            show_notice("'%s'을(를) 시작하지 못했습니다 (%s) · 다시 누르면 다시 해 봅니다", started[i].name, how);
+            if (!failed || !was_pending) break;
+            char how[96], path[160];
+            how_it_ended(st, how, sizeof how);
+            write_start_log(s, how, path, sizeof path);
+            fprintf(stderr, "dwin: %s: 창을 띄우기 전에 끝났습니다 (%s)%s%s\n", s->name, how, *path ? ", 기록 " : "", path);
+            if (debug_fd >= 0)
+                dprintf(debug_fd, "dwin: failed to start %s (%s): ended before a window, log %s\n", s->name, how, path);
+            show_notice("'%s'이(가) 창을 띄우기 전에 끝났습니다 (%s)%s", s->name, how, *path ? " · 눌러서 기록 보기" : "");
+            if (*path) snprintf(notice_log, sizeof notice_log, "%s", path);
+            notice_until = mono_ns() + 3 * NOTICE_NS;   /* longer: it has something to open */
             break;
         }
     }
-    if (notice[0] && mono_ns() > notice_until) {
+    uint64_t now = mono_ns();
+    for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) {
+        struct started *s = &started[i];
+        if (!s->pid || !s->pending) continue;
+        if (!s->slow_said && now - s->at > SLOW_NS) {
+            s->slow_said = true;
+            if (debug_fd >= 0) dprintf(debug_fd, "dwin: %s has shown no window for 60 s\n", s->name);
+            show_notice("'%s'이(가) 60초가 지나도 창을 띄우지 않았습니다", s->name);
+        }
+        if (now - s->at > GIVE_UP_NS) {
+            s->pending = false;
+            damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+        }
+    }
+    if (notice[0] && now > notice_until) {
         notice[0] = 0;
+        notice_log[0] = 0;
         damage_add(mkrect(0, H - BAR_H, W, BAR_H));
     }
 }
@@ -956,6 +1159,19 @@ static void draw_bar(surface *v, int ox, int oy)
         char t[DW_TITLE_MAX + 4];
         text_fit(ws[i]->title, r.w - 20, t, sizeof t);
         draw_text(v, r.x + 10, r.y + 7, t, ws[i]->minimized ? C_TEXT_DIM : C_BAR_TEXT, all);
+    }
+    /* then the programs starting, their dots counting */
+    int x0, bw, np = 0;
+    bar_geometry(n, &x0, &bw);
+    for (int i = 0; i < (int)(sizeof started / sizeof started[0]); i++) {
+        if (!started[i].pid || !started[i].pending) continue;
+        rect r = shift(mkrect(x0 + (n + np++) * bw, H - BAR_H + 6, bw - 6, 32), ox, oy);
+        fill_round(v, r, 8, th.task_up, CORNERS_ALL);
+        char label[96], t[DW_TITLE_MAX + 4];
+        int dots = 1 + (int)((mono_ns() / 400000000ull) % 3);
+        snprintf(label, sizeof label, "%s · 시작 중%.*s", started[i].name, dots, "...");
+        text_fit(label, r.w - 20, t, sizeof t);
+        draw_text(v, r.x + 10, r.y + 7, t, C_TEXT_DIM, all);
     }
     /* 한/A and the clock on the right. */
     int cw = text_width(clock_text);
@@ -2010,30 +2226,63 @@ static void become_user(void)
     else if (chdir("/") == 0) setenv("PWD", "/", 1);
 }
 
+/* the child's side of starting a program: a session of its own, signals
+ * as a new program has them, the desktop's user */
+static void child_setup(void)
+{
+    setsid();
+    sigset_t none;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    /* dwin's own handlers (on_crash, on_bus) are not the program's */
+    int dfl[] = { SIGPIPE, SIGSEGV, SIGILL, SIGFPE, SIGABRT, SIGBUS, SIGINT, SIGTERM, SIGHUP };
+    for (size_t i = 0; i < sizeof dfl / sizeof *dfl; i++) signal(dfl[i], SIG_DFL);
+    /* An ignored SIGCHLD survives execve, and a program started with
+     * it gets no exit status from its own children (Xvfb then thinks
+     * its keymap compiler failed). */
+    signal(SIGCHLD, SIG_DFL);
+    become_user();
+}
+
+/* Start a program: its stderr comes through a pipe (read_started), and
+ * DWIN_LAUNCH (the program's own pid) tells a wrapper such as linux-run
+ * that it is the one started, to stay in front, so
+ * that its status is the program's. */
 static void launch(const char *name, const char *program, const char *arg1, const char *arg2)
 {
+    int pe[2];
+    if (pipe2(pe, O_CLOEXEC) < 0) pe[0] = pe[1] = -1;
     pid_t p = fork();
     if (p < 0) {
+        if (pe[0] >= 0) close(pe[0]), close(pe[1]);
         show_notice("'%s'을(를) 시작하지 못했습니다 (%s)", name, strerror(errno));
         return;
     }
     if (p == 0) {
-        setsid();
-        sigset_t none;
-        sigemptyset(&none);
-        sigprocmask(SIG_SETMASK, &none, NULL);
-        signal(SIGPIPE, SIG_DFL);
-        /* An ignored SIGCHLD survives execve, and a program started with
-         * it gets no exit status from its own children (Xvfb then thinks
-         * its keymap compiler failed). */
-        signal(SIGCHLD, SIG_DFL);
-        become_user();
+        child_setup();
+        if (pe[1] >= 0) dup2(pe[1], 2);             /* the copy keeps no close-on-exec */
+        char me[16];
+        snprintf(me, sizeof me, "%d", (int)getpid());
+        setenv("DWIN_LAUNCH", me, 1);          /* its own pid: a wrapper knows it was the one started */
         if (arg1 && access(DSH, X_OK) == 0) execl(DSH, "sh", program, arg1, arg2, (char *)NULL);
         if (arg1) execl("/bin/sh", "sh", program, arg1, arg2, (char *)NULL);
         else execl(program, program, (char *)NULL);
         _exit(127);
     }
-    remember_start(p, name);
+    if (pe[1] >= 0) close(pe[1]);
+    if (pe[0] >= 0) fcntl(pe[0], F_SETFL, O_NONBLOCK);
+    remember_start(p, name, pe[0]);
+}
+
+/* a file in the text editor (a click on a notice with a log) */
+static void open_in_editor(const char *path)
+{
+    pid_t p = fork();
+    if (p == 0) {
+        child_setup();
+        execl("/bin/dedit", "dedit", path, (char *)NULL);
+        _exit(127);
+    }
 }
 
 /* Running from the USB stick: init leaves /run/ditto/live-usb when the
@@ -2128,6 +2377,14 @@ static void button_down(uint32_t b)
     if (y >= H - BAR_H) {                       /* the task bar */
         if (b != DW_BUTTON_LEFT) return;
         if (rect_has(start_rect(), x, y)) { toggle_menu(); return; }
+        if (notice[0] && notice_log[0] && rect_has(notice_rect(), x, y)) {
+            if (debug_fd >= 0) dprintf(debug_fd, "dwin: opening %s\n", notice_log);
+            open_in_editor(notice_log);
+            notice[0] = 0;
+            notice_log[0] = 0;
+            damage_add(mkrect(0, H - BAR_H, W, BAR_H));
+            return;
+        }
         struct window *ws[MAX_TASKS];
         rect rs[MAX_TASKS];
         int n = task_buttons(ws, rs);
@@ -2408,6 +2665,7 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
         /* The first window on an empty desk is already on top, so raising it
            sends nothing: tell it that it has the keyboard. */
         if (!before) send_focus(w, true);
+        started_window(c, w);
         break;
     }
     case DW_BUFFER: {
@@ -2644,6 +2902,10 @@ static void accept_client(void)
     struct client *c = calloc(1, sizeof *c);
     if (!c) { close(fd); return; }
     c->fd = fd;
+    struct ucred cr;
+    socklen_t cl = sizeof cr;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0) c->pid = cr.pid;
+    c->since = mono_ns();
     deck_node_init(&c->node);
     deck_push_back(&clients, &c->node);
     struct dw_ev_hello h = { { DW_EV_HELLO, 0 }, (uint32_t)W, (uint32_t)H };
@@ -2903,7 +3165,7 @@ int main(int argc, char **argv)
 
     int poll_errors = 0;
     while (running) {
-        struct pollfd p[3 + 64];
+        struct pollfd p[3 + 64 + 16];
         struct client *cs[64];
         int n = 0;
         p[n++] = (struct pollfd){ tty_fd, POLLIN, 0 };
@@ -2917,7 +3179,15 @@ int main(int argc, char **argv)
             p[n++] = (struct pollfd){ cs[nc]->fd, POLLIN, 0 };
             nc++;
         }
-        int r = poll(p, (nfds_t)n, 1000);
+        struct started *ss[16];
+        int nss = 0, ss0 = n;
+        for (int i = 0; i < (int)(sizeof started / sizeof started[0]) && nss < 16; i++)
+            if (started[i].pid && started[i].err >= 0) {
+                ss[nss++] = &started[i];
+                p[n++] = (struct pollfd){ started[i].err, POLLIN, 0 };
+            }
+        bool starting = started_pending() > 0;
+        int r = poll(p, (nfds_t)n, starting ? 400 : 1000);
         if (r < 0 && errno != EINTR) {
             char l[120];
             snprintf(l, sizeof l, "poll failed: %s", strerror(errno));
@@ -2945,8 +3215,11 @@ int main(int argc, char **argv)
             if (p[2].revents & POLLIN) accept_client();
             for (int i = 0; i < nc; i++)
                 if (p[3 + i].revents) read_client(cs[i]);
+            for (int i = 0; i < nss; i++)
+                if (p[ss0 + i].revents && ss[i]->err >= 0) read_started(ss[i]);
         }
         if (bus_broken) drop_broken();
+        if (starting) damage_add(mkrect(0, H - BAR_H, W, BAR_H));   /* the dots of "시작 중..." */
         reap_children();
         check_settings();
         update_clock();

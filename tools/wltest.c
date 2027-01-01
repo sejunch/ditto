@@ -22,6 +22,10 @@
  * Then dwin under abuse (user/win/dwabuse.c): garbage, clients that leave
  * mid-way or never read, a picture's file cut short; dwin must still
  * answer, and when it ends, say why on the console and in its log.
+ * Meanwhile programs started with it show a tile until their window does
+ * (dclock), and two that end before any window (a crash after 2 s, a
+ * failure after 7 s) are named on the task bar with the signal or the
+ * status; a click on the notice opens the log with their stderr's end.
  *
  * Then, on a Debian or Ubuntu host with GTK 3, the same for a real
  * toolkit: tools/mkrootfs.c builds the Ubuntu disk, GTK's example
@@ -254,6 +258,53 @@ static void clipboard_phase(void)
     free(tmp);
 }
 
+
+/* the notice on the task bar (its red), found on the bar's middle row */
+static bool find_notice(int *x, int *y)
+{
+    pixels();
+    static const struct rgb RED = {0xb3, 0x41, 0x2f};
+    int row = px_img.h - 44 + 22;
+    for (int i = px_img.w - 1; i > px_img.w / 3; i--)
+        if (near(px(i, row), RED, 6)) {
+            *x = i - 8;
+            *y = row;
+            return true;
+        }
+    return false;
+}
+
+/* Programs started from dwin (user/win/server.c, "programs starting"): a
+ * tile while one has no window yet, gone when its window shows; one that
+ * fails before any window, at once or after the old 5 s, is named with
+ * its exit status or signal, and the tail of its stderr is kept in a log
+ * that a click on the notice opens. */
+static void start_checks(void)
+{
+    char *d;
+    bool ok = wait_serial("dwin: starting dclock", "dwin: dclock is up: window", 30, 0.3);
+    check("a_started_program_is_up_when_its_window_shows", ok, d = serial_tail(4, "dclock", NULL));
+    free(d);
+    ok = wait_serial("dwin: failed to start boom.sh (시그널 11", NULL, 30, 0.3);
+    check("a_crash_before_any_window_is_named_with_its_signal", ok, d = serial_tail(4, "boom", NULL));
+    free(d);
+    ok = wait_serial("dwin: failed to start late.sh (끝 상태 3): ended before a window, log /tmp/dwin-start-late.sh.log", NULL, 40, 0.3);
+    check("a_failure_after_a_while_is_named_with_its_status", ok, d = serial_tail(4, "late", NULL));
+    free(d);
+    sleep_s(1);
+    int x = 0, y = 0;
+    ok = find_notice(&x, &y);
+    checkf("the_notice_is_on_the_task_bar", ok, "%d %d", x, y);
+    if (ok) {
+        pointer_click(&m, x, y, 1);
+        ok = wait_serial("dwin: opening /tmp/dwin-start-late.sh.log", NULL, 10, 0.3);
+        check("a_click_on_the_notice_opens_the_log", ok, d = serial_tail(4, "opening", NULL));
+        free(d);
+        ok = wait_serial("텍스트 편집기", NULL, 20, 0.3);
+        check("the_log_shows_in_the_text_editor", ok, d = serial_tail(4, "dwin: window", NULL));
+        free(d);
+    }
+}
 /* dwin outlives programs that break the rules (user/win/dwabuse.c: garbage,
  * clients gone mid-way, one that never reads, a picture's file cut short
  * under dwin), and when it ends it says why on the console and in its log. */
@@ -263,18 +314,32 @@ static void robust_phase(void)
     machine_start(&m, kernel, initrd, tmp, NULL);
     struct lines l = machine_wait_for(&m, glyphs, pred_prefix, PROMPT, 60);
     lines_free(&l);
-    machine_type(&m, "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dwabuse 2>/dev/ttyS0; "
-                     "cat /var/log/dwin.log /tmp/dwin.log > /dev/ttyS0 2>/dev/null\n");
+    static const char *const lines[] = {
+        "echo '#!/bin/sh' > /tmp/late.sh", "echo 'echo late: reading the settings >&2' >> /tmp/late.sh",
+        "echo 'sleep 7; echo late: giving up >&2; exit 3' >> /tmp/late.sh", "echo '#!/bin/sh' > /tmp/boom.sh",
+        "echo 'sleep 2; kill -SEGV $$' >> /tmp/boom.sh", "chmod +x /tmp/late.sh /tmp/boom.sh",
+        "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dwabuse -e /bin/dclock -e /tmp/boom.sh -e /tmp/late.sh "
+        "2>/dev/ttyS0; cat /var/log/dwin.log /tmp/dwin.log /tmp/dwin-start-late.sh.log > /dev/ttyS0 2>/dev/null"};
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        char *t = xasprintf("%s\n", lines[i]);
+        machine_type(&m, t);
+        free(t);
+        sleep_s(0.5);
+    }
     bool ok = wait_serial("dwabuse: dwin still answers", NULL, 120, 0.5);
     char *d = serial_tail(10, "dwabuse", NULL);
     check("dwin_outlives_programs_that_misbehave", ok && !serial_has("dwabuse: FAIL"), d);
     free(d);
+    start_checks();
     machine_press(&m, "ctrl-alt-backspace");
     ok = wait_serial("dwin: 끝났습니다: Ctrl+Alt+Backspace", NULL, 20, 0.3);
     check("dwin_says_on_the_console_why_it_ended", ok, d = serial_tail(4, "dwin", NULL));
     free(d);
     ok = wait_serial("dwin ended: Ctrl+Alt+Backspace", NULL, 10, 0.3);
     check("dwin_logs_why_it_ended", ok, d = serial_tail(4, "dwin", NULL));
+    free(d);
+    ok = wait_serial("late: giving up", "--- stderr", 10, 0.3) && serial_has("late: reading the settings");
+    check("the_log_keeps_the_end_of_its_stderr", ok, d = serial_tail(6, "late", NULL));
     free(d);
     machine_stop(&m);
     remove_tree(tmp);
