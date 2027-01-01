@@ -75,7 +75,7 @@ LKPI_CFLAGS := $(filter-out -Ikernel/include -std=c11,$(KERNEL_CFLAGS)) -std=gnu
 	-nostdinc -isystem $(shell $(CC) -print-resource-dir)/include
 KERNEL_OBJ += $(BUILD)/kernel/linux/bridge.o $(LKPI_OBJ)
 
-.PHONY: nvidia-core nvidia-modeset-core nvidia-glue check-linuxkpi check-pci check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
+.PHONY: nvidia-core nvidia-modeset-core nvidia-glue check-linuxkpi check-pci check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-diag check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
 kernel: $(BUILD)/ditto.bin
@@ -107,7 +107,7 @@ $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := vktest screentest wintest fishtest settingstest dinstalltest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
-TEST_NAMES := gameiotest fusetest boottest pamtest updatetest installtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
+TEST_NAMES := diagtest gameiotest fusetest boottest pamtest updatetest installtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -193,7 +193,7 @@ DSH      := $(BUILD)/user/bin/dsh
 DCMD_SRCS  := $(sort $(wildcard user/cmd/*.c))
 DCMD_OBJS  := $(patsubst user/cmd/%.c,$(BUILD)/user/cmd/%.o,$(DCMD_SRCS))
 DCMD       := $(BUILD)/user/bin/ditto-cmd
-DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9[]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
+DCMD_NAMES := $(shell sed -n 's/^    { "\([a-z0-9[-]*\)", [a-z_]*_main,.*/\1/p' $(DCMD_SRCS))
 
 # ditto-rr (user/rr): record, replay and rewind any program.
 DRR_SRCS := $(sort $(wildcard user/rr/*.c))
@@ -797,6 +797,10 @@ check-nvme: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/nvmete
 # unplugging and plugging in, NEC's controller on q35 (tools/usbtest.c).
 check-usb: kernel $(BUILD)/ditto-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/usbtest
 	@QEMU="$(QEMU)" timeout 900 $(TOOLS_DIR)/usbtest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio $(BUILD)/host
+
+# ditto-diag and the kernel files it reads (tools/diagtest.c).
+check-diag: kernel $(BUILD)/ditto-initramfs.cpio $(TOOLS_DIR)/diagtest
+	@QEMU="$(QEMU)" timeout 600 $(TOOLS_DIR)/diagtest $(BUILD)/ditto.bin $(BUILD)/ditto-initramfs.cpio
 
 # DittoFS on a virtio disk: two boots, then crashes (tools/disktest.c).
 check-disk: kernel $(BUILD)/test-initramfs.cpio $(DFS_HOST) $(TOOLS_DIR)/disktest

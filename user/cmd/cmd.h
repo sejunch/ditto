@@ -98,6 +98,6 @@ int sed_main(int argc, char **argv);
 
 /* The tables, one per file. */
 extern const struct command files_commands[], text_commands[], sys_commands[], util_commands[], net_commands[],
-    sound_commands[], hw_commands[], appimage_commands[];
+    sound_commands[], hw_commands[], appimage_commands[], diag_commands[];
 
 #endif
