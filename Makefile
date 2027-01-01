@@ -1576,6 +1576,43 @@ $(PE_DLGCHECK): $(PE32_DIR)/dlgcheck32.obj $(PE32_DIR)/dlgcheck.res $(PE_DIR)/pe
 	$(call msg,PELD,$@)
 	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:windows /nodefaultlib /out:$@ $^
 
+# rescheck.exe and rescheck32.exe: the program's own resources through
+# kernel32's resource functions (EnumResource*, FindResourceEx, LoadString),
+# and a crash for winrun's crash report, for x64 and 32-bit Windows, from
+# user/w64/test/rescheck.c and res/rescheck.rc (check-pe, check-pe32)
+PE_RESCHECK   := $(PE_DIR)/res/rescheck.exe
+PE_RESCHECK32 := $(PE_DIR)/res/rescheck32.exe
+RES_CFLAGS := -O2 -fno-stack-protector -mno-stack-arg-probe -fno-ms-compatibility -fms-extensions -Iuser/w64/test/inc \
+	-Iuser/w64/test -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers $(WERROR)
+$(PE_DIR)/res/%64.lib: user/w64/test/res/%64.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386:x86-64 -d $< -l $@
+$(PE_DIR)/res/%32.lib: user/w64/test/res/%32.def
+	@mkdir -p $(dir $@)
+	$(call msg,DLLTOOL,$@)
+	$(Q)$(PE_DLLTOOL) -m i386 -k -d $< -l $@
+$(PE_DIR)/res/rescheck.res: user/w64/test/res/rescheck.rc
+	@mkdir -p $(dir $@)
+	$(call msg,RC,$<)
+	$(Q)$(PE_RC) /nologo /fo $@ $<
+$(PE_DIR)/res/rescheck.obj: user/w64/test/rescheck.c user/w64/test/win.h user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=x86_64-pc-windows-msvc $(RES_CFLAGS) -c $< -o $@
+$(PE_DIR)/res/rescheck32.obj: user/w64/test/rescheck.c user/w64/test/win.h user/w64/test/crt32.h
+	@mkdir -p $(dir $@)
+	$(call msg,PECC,$<)
+	$(Q)$(PE_CC) --target=i686-pc-windows-msvc $(RES_CFLAGS) -c $< -o $@
+$(PE_RESCHECK): $(PE_DIR)/res/rescheck.obj $(PE_DIR)/res/rescheck.res $(PE_DIR)/msvcrt.lib $(PE_DIR)/res/kern64.lib \
+	    $(PE_DIR)/res/user64.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+$(PE_RESCHECK32): $(PE_DIR)/res/rescheck32.obj $(PE_DIR)/res/rescheck.res $(PE_DIR)/pe32/vkcrt.lib \
+	    $(PE_DIR)/res/kern32.lib $(PE_DIR)/res/user32.lib
+	$(call msg,PELD,$@)
+	$(Q)$(PE_LINK) /nologo /entry:start /subsystem:console /nodefaultlib /out:$@ $^
+
 # NSIS_SETUP: an NSIS installer (made with the Modern UI, e.g. NSIS's own
 # nsis-3.*-setup.exe) for check-pe32 to install silently and to page
 # through; none is shipped, and without one that part is skipped
@@ -1583,17 +1620,18 @@ NSIS_SETUP ?=
 
 check-pe32: kernel $(DITTO_CPIO) $(TOOLS_DIR)/pe32test
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    dlg=none; if command -v $(PE_RC) >/dev/null; then dlg=$(PE_DLGCHECK); else echo "check-pe32: dlgcheck32.exe skipped (needs llvm-rc)"; fi; \
-	    $(MAKE) --no-print-directory $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) $$([ $$dlg = none ] || echo $$dlg) && \
+	    dlg=none; res=none; if command -v $(PE_RC) >/dev/null; then dlg=$(PE_DLGCHECK); res=$(PE_RESCHECK32); else echo "check-pe32: dlgcheck32.exe skipped (needs llvm-rc)"; fi; \
+	    $(MAKE) --no-print-directory $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) $$([ $$dlg = none ] || echo $$dlg $$res) && \
 	    timeout 900 $(TOOLS_DIR)/pe32test $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_T32API) $(PE_GLCHECK32) $(PE_GLCHECK) \
-	        dlgcheck=$$dlg nsis=$(if $(NSIS_SETUP),$(abspath $(NSIS_SETUP)),none); \
+	        dlgcheck=$$dlg rescheck=$$res nsis=$(if $(NSIS_SETUP),$(abspath $(NSIS_SETUP)),none); \
 	else echo "check-pe32: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 check-pe: kernel $(DITTO_CPIO) $(TOOLS_DIR)/petest
 	@if command -v $(PE_CC) >/dev/null && command -v $(PE_CXX) >/dev/null && command -v $(PE_LINK) >/dev/null && command -v $(PE_DLLTOOL) >/dev/null; then \
-	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) $(PE_XPROCCHECK) && \
+	    res=; if command -v $(PE_RC) >/dev/null; then res=$(PE_RESCHECK); else echo "check-pe: rescheck.exe skipped (needs llvm-rc)"; fi; \
+	    $(MAKE) --no-print-directory $(PE_CHECK) $(PE_CXXCHECK) $(PE_CXXCHECK4) $(PE_DLLTEST) $(PE_GUICHECK) $(PE_GLCHECK) $(PE_NETCHECK) $(PE_XPROCCHECK) $$res && \
 	    timeout 900 $(TOOLS_DIR)/petest $(BUILD)/ditto.bin $(DITTO_CPIO) $(PE_CHECK) $(if $(RG_EXE),$(RG_EXE),none) \
-	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) xproccheck=$(PE_XPROCCHECK) $(HOST_EXES); \
+	        cxxcheck=$(PE_CXXCHECK) cxxcheck4=$(PE_CXXCHECK4) dlltest=$(PE_DLLTEST) guicheck=$(PE_GUICHECK) glcheck=$(PE_GLCHECK) netcheck=$(PE_NETCHECK) xproccheck=$(PE_XPROCCHECK) rescheck=$$res $(HOST_EXES); \
 	else echo "check-pe: skipped (needs clang, lld-link and llvm-dlltool)"; fi
 
 # Use the window system with the keyboard and the mouse through the QEMU

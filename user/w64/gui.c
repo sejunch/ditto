@@ -5074,31 +5074,40 @@ WINAPI HANDLE user32_CreateDialogIndirectParamW(HANDLE inst, const void *tmpl, H
     return gui_create_dialog(inst, tmpl, parent, proc, lp, NULL);
 }
 
-/* by name: from a 64-bit program's resources, which winrun does not read yet */
-#define ERROR_RESOURCE_NAME_NOT_FOUND 1814
+/* by name: a DIALOG resource of the module (RT_DIALOG, 5) */
+WINAPI HANDLE k32_FindResourceW(HMODULE m, const WCHAR *name, const WCHAR *type);
+WINAPI HANDLE k32_FindResourceA(HMODULE m, const char *name, const char *type);
+WINAPI HANDLE k32_LoadResource(HMODULE m, HANDLE res);
+
+static const void *dialog_template(HANDLE inst, const void *name, int wide)
+{
+    HANDLE r = wide ? k32_FindResourceW(inst, name, (const WCHAR *)(uintptr_t)5)
+                    : k32_FindResourceA(inst, name, (const char *)(uintptr_t)5);
+    return r ? k32_LoadResource(inst, r) : NULL;
+}
 
 WINAPI HANDLE user32_CreateDialogParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return NULL;
+    const void *t = dialog_template(inst, tmpl, 0);
+    return t ? gui_create_dialog(inst, t, parent, proc, lp, NULL) : NULL;
 }
 
 WINAPI HANDLE user32_CreateDialogParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return NULL;
+    const void *t = dialog_template(inst, tmpl, 1);
+    return t ? gui_create_dialog(inst, t, parent, proc, lp, NULL) : NULL;
 }
 
 WINAPI intptr_t user32_DialogBoxParamA(HANDLE inst, const char *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return -1;
+    const void *t = dialog_template(inst, tmpl, 0);
+    return t ? gui_dialog_box(inst, t, parent, proc, lp, NULL) : -1;
 }
 
 WINAPI intptr_t user32_DialogBoxParamW(HANDLE inst, const WCHAR *tmpl, HANDLE parent, void *proc, LPARAM lp)
 {
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    return -1;
+    const void *t = dialog_template(inst, tmpl, 1);
+    return t ? gui_dialog_box(inst, t, parent, proc, lp, NULL) : -1;
 }
 
 /* msctls_progress32: a bar from the range's low end to the position */

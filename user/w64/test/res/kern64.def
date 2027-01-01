@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+EnumResourceTypesW
+EnumResourceTypesA
+EnumResourceNamesW
+EnumResourceNamesA
+EnumResourceNamesExW
+EnumResourceLanguagesW
+EnumResourceLanguagesExW
+FindResourceW
+FindResourceExW
+LoadResource
+LockResource
+SizeofResource
+SetLastError
+GetLastError
+GetProcAddress
+GetModuleHandleW
+DittoNotThere

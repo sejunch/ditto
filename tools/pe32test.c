@@ -2,7 +2,7 @@
  * pe32test: 32-bit Windows programs on Ditto (make check-pe32).
  *
  *   pe32test build/ditto.bin build/ditto-initramfs.cpio build/pe/pe32/t32api.exe \
- *       [build/pe/pe32/glcheck32.exe build/pe/glcheck.exe] [dlgcheck=EXE] [nsis=SETUP.EXE]
+ *       [build/pe/pe32/glcheck32.exe build/pe/glcheck.exe] [dlgcheck=EXE] [rescheck=EXE] [nsis=SETUP.EXE]
  *
  * Puts t32api.exe (user/w64/test/pe32/t32api.c) on an ext4 disk without
  * an execute bit, as a downloaded program has none, boots Ditto with the
@@ -26,6 +26,10 @@
  * from the program's resources, laid out as an installer's page, painted
  * and read back (group box, edit, transparent static text, DS_SETFONT
  * dialog units, SS_BITMAP, LoadImage).
+ *
+ * With rescheck=rescheck32.exe (user/w64/test/rescheck.c): the program's
+ * resources listed through the 32-bit EnumResource* functions, whose
+ * callbacks run in 32-bit code, and found by FindResourceEx and LoadString.
  *
  * With nsis=SETUP.EXE (an NSIS installer made with the Modern UI; none is
  * shipped, so make check-pe32 passes NSIS_SETUP=): the installer runs
@@ -253,15 +257,33 @@ static void nsis_test(struct vm *vm, const char *exe_name)
              files > 0 && atoi(reg) > 0, d);
     free(d), free(out), free(lnk), free(reg), free(prev), free(last_title), free(titles), free(pages_log), free(log_path);
 }
+/* rescheck32.exe (user/w64/test/rescheck.c): its own resources listed and
+ * found through the 32-bit kernel32, the callbacks made into 32-bit code */
+static void rescheck32(struct vm *vm)
+{
+    int st = 0;
+    char *out = ditto_run(vm, "/mnt/rescheck32.exe", 300, &st);
+    const char *l = strstr(out, "rescheck32: ");
+    int p = 0, f = -1;
+    bool ok = st == 0 && l && sscanf(l, "rescheck32: %d passed, %d failed", &p, &f) == 2 && f == 0 && p >= 21;
+    if (!ok) print_last_lines("    | ", out, 40);
+    char *name = xasprintf("rescheck32.exe: EnumResourceTypes/Names/Languages (W, A, Ex) calling back into 32-bit code, "
+                           "FindResourceEx, LoadString: %d checks pass", p);
+    vm_check(name, ok, NULL);
+    free(name);
+    free(out);
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "pe32test";
     setvbuf(stdout, NULL, _IOLBF, 0);
     /* KERNEL INITRD T32API.EXE [GLCHECK32.EXE GLCHECK.EXE] [dlgcheck=EXE|none] [nsis=EXE|none] */
-    const char *dlg = NULL, *nsis = NULL, *pos[5] = { NULL };
+    const char *dlg = NULL, *res = NULL, *nsis = NULL, *pos[5] = { NULL };
     int npos = 0;
     for (int i = 1; i < argc; i++) {
         if (!strncmp(argv[i], "dlgcheck=", 9)) dlg = strcmp(argv[i] + 9, "none") ? argv[i] + 9 : NULL;
+        else if (!strncmp(argv[i], "rescheck=", 9)) res = strcmp(argv[i] + 9, "none") ? argv[i] + 9 : NULL;
         else if (!strncmp(argv[i], "nsis=", 5)) nsis = strcmp(argv[i] + 5, "none") ? argv[i] + 5 : NULL;
         else if (npos < 5) pos[npos++] = argv[i];
     }
@@ -294,6 +316,11 @@ int main(int argc, char **argv)
     if (dlg) {
         char *g = xasprintf("%s/dlgcheck32.exe", root);
         copy_file(dlg, g);
+        free(g);
+    }
+    if (res) {
+        char *g = xasprintf("%s/rescheck32.exe", root);
+        copy_file(res, g);
         free(g);
     }
     if (nsis) {
@@ -398,6 +425,7 @@ int main(int argc, char **argv)
         free(name);
         free(out);
     }
+    if (res) rescheck32(&vm);
     if (nsis) nsis_test(&vm, "nsis-setup.exe");
 
     out = ditto_run(&vm, "/mnt/noexec.sh", 60, &st);

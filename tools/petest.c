@@ -52,6 +52,10 @@
  * another process, a named pipe server on a completion port with a client
  * in another process; all its checks must pass.
  *
+ * With rescheck=build/pe/res/rescheck.exe (user/w64/test/rescheck.c), a
+ * program lists and finds its own resources: EnumResourceTypes, -Names and
+ * -Languages (W, A, Ex), FindResourceEx by language, "#N" names, LoadString.
+ *
  * With guicheck=build/pe/guicheck.exe (user/w64/test/guicheck.c), a GUI
  * program checks user32 and gdi32 with no window system running: classes,
  * windows and child buttons, messages and timers, keys and clicks made with
@@ -856,6 +860,27 @@ static void summed(const char *name, int at_least, const char *what)
     free(cmd), free(out), free(re), free(n), free(f);
 }
 
+/* rescheck.exe (user/w64/test/rescheck.c): its own resources listed and
+ * found through kernel32 */
+static void check_rescheck(void)
+{
+    int st;
+    char *out = run("/mnt/rescheck.exe", 300, &st);
+    char *n = re_group("rescheck: ([0-9]+) passed, ([0-9]+) failed", out, 1);
+    char *f = re_group("rescheck: ([0-9]+) passed, ([0-9]+) failed", out, 2);
+    if (st == 0 && n && f && !strcmp(f, "0") && atoi(n) >= 21) {
+        char *m = xasprintf("rescheck.exe: EnumResourceTypes/Names/Languages (W, A, Ex), FindResourceEx, LoadString: "
+                            "%s checks passed", n);
+        ok(m);
+        free(m);
+    } else {
+        char *m = xasprintf("rescheck.exe (status %d)", st);
+        fail(m, out);
+        free(m);
+    }
+    free(out), free(n), free(f);
+}
+
 static void check_gl(void)
 {
     summed("glcheck", 158, "OpenGL 1.1 to 1.5 through opengl32 and glu32, read back with glReadPixels");
@@ -1090,6 +1115,7 @@ static int test(const char *tmp)
         summed("netcheck", 68, "Windows Sockets on the loopback, overlapped sockets, WinHTTP, winmm timers and wave output, console input");
     if (extra("xproccheck"))
         summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
+    if (extra("rescheck")) check_rescheck();
     check_others();
     free(run("umount /mnt", 300, &st));
     ditto_poweroff(&vm, 60);

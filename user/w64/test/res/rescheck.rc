@@ -1,0 +1,21 @@
+// rescheck.exe's resources (user/w64/test/rescheck.c): RCDATA by name
+// and by number, one of them in two languages, a type of its own with
+// a name and a number, and a string table.  Languages are numbers
+// (no Windows SDK headers here): 9, 1 is US English, 0x12, 1 Korean.
+// SPDX-License-Identifier: MIT
+
+LANGUAGE 9, 1
+
+1 RCDATA { "one" }
+ALPHA RCDATA { "first" }
+2 RCDATA { "en" }
+7 MYTYPE { "seven" }
+BETA MYTYPE { "beta" }
+
+STRINGTABLE
+BEGIN
+    5 "hello"
+END
+
+LANGUAGE 0x12, 1
+2 RCDATA { "ko" }

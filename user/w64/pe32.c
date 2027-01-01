@@ -31,6 +31,7 @@
 #include "gui.h"
 #include "shlink.h"
 #include "pe32.h"
+#include "rsrc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -451,6 +452,22 @@ static uint32_t W k32_FindResourceExA(uint64_t m, uint64_t type, uint64_t name, 
 static uint32_t W k32_LoadResource(uint64_t m, uint64_t r);
 static uint32_t W k32_LockResource(uint64_t h);
 static uint32_t W k32_SizeofResource(uint64_t m, uint64_t r);
+static uint32_t W k32_EnumResourceTypesW32(uint64_t m, uint64_t fn, uint64_t lp);
+static uint32_t W k32_EnumResourceTypesA32(uint64_t m, uint64_t fn, uint64_t lp);
+static uint32_t W k32_EnumResourceTypesExW32(uint64_t m, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang);
+static uint32_t W k32_EnumResourceTypesExA32(uint64_t m, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang);
+static uint32_t W k32_EnumResourceNamesW32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp);
+static uint32_t W k32_EnumResourceNamesA32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp);
+static uint32_t W k32_EnumResourceNamesExW32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang);
+static uint32_t W k32_EnumResourceNamesExA32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang);
+static uint32_t W k32_EnumResourceLanguagesW32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp);
+static uint32_t W k32_EnumResourceLanguagesA32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp);
+static uint32_t W k32_EnumResourceLanguagesExW32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp, uint64_t fl,
+                                                 uint64_t lang);
+static uint32_t W k32_EnumResourceLanguagesExA32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp, uint64_t fl,
+                                                 uint64_t lang);
+static int dll32_image(uint32_t base, const uint8_t **img, uint32_t *size);
+static uint32_t dll32_base_at(uint32_t a);
 static uint32_t W u32_LoadStringW(uint64_t m, uint64_t id, uint64_t buf, uint64_t cap);
 static uint32_t W u32_LoadStringA(uint64_t m, uint64_t id, uint64_t buf, uint64_t cap);
 static void command_line(void);
@@ -1193,6 +1210,19 @@ static const struct { const char *name, *sig; void *fn; } sigs[] = {
     { "LoadResource", "mp", (void *)k32_LoadResource },
     { "LockResource", "p", (void *)k32_LockResource },
     { "SizeofResource", "mp", (void *)k32_SizeofResource },
+    { "FreeResource", "p", NULL },
+    { "EnumResourceTypesW", "upp", (void *)k32_EnumResourceTypesW32 },
+    { "EnumResourceTypesA", "upp", (void *)k32_EnumResourceTypesA32 },
+    { "EnumResourceTypesExW", "uppuu", (void *)k32_EnumResourceTypesExW32 },
+    { "EnumResourceTypesExA", "uppuu", (void *)k32_EnumResourceTypesExA32 },
+    { "EnumResourceNamesW", "uppp", (void *)k32_EnumResourceNamesW32 },
+    { "EnumResourceNamesA", "uppp", (void *)k32_EnumResourceNamesA32 },
+    { "EnumResourceNamesExW", "upppuu", (void *)k32_EnumResourceNamesExW32 },
+    { "EnumResourceNamesExA", "upppuu", (void *)k32_EnumResourceNamesExA32 },
+    { "EnumResourceLanguagesW", "upppp", (void *)k32_EnumResourceLanguagesW32 },
+    { "EnumResourceLanguagesA", "upppp", (void *)k32_EnumResourceLanguagesA32 },
+    { "EnumResourceLanguagesExW", "uppppuu", (void *)k32_EnumResourceLanguagesExW32 },
+    { "EnumResourceLanguagesExA", "uppppuu", (void *)k32_EnumResourceLanguagesExA32 },
     { "LoadStringA", "mupi", (void *)u32_LoadStringA },
     { "LoadStringW", "mupi", (void *)u32_LoadStringW },
     { "GetModuleHandleW", "p", (void *)k32_GetModuleHandleW },
@@ -6231,56 +6261,171 @@ static uint32_t rsrc_find(uint32_t dir, uint32_t id, const char *a, const WCHAR 
     return 0;
 }
 
-/* name and type as the program passed them: below 0x10000 a number */
-static uint32_t find_resource(uint32_t m, uint32_t name, uint32_t type, int wide)
+/* A 32-bit module's resources (rsrc.c reads them): 0 or the program's
+ * base is the program, any other value one of its DLLs (dll32s). */
+static int rsrc32(uint32_t m, struct w64_rsrc *r)
 {
-    if ((m && m != image32) || !res_size) {
-        set_error(1812);                                /* ERROR_RESOURCE_DATA_NOT_FOUND */
-        return 0;
+    r->root = NULL;
+    r->size = 0;
+    if (!m || m == image32) {
+        if (!res_size) return 0;
+        r->root = (const uint8_t *)(uintptr_t)(image32 + res_rva);
+        r->size = res_size;
+        return 1;
     }
-#define KEY(v) ((v) < 0x10000 ? (v) : 0), ((v) < 0x10000 || wide ? NULL : (const char *)(uintptr_t)(v)), \
-               ((v) < 0x10000 || !wide ? NULL : (const WCHAR *)(uintptr_t)(v))
-    uint32_t t = rsrc_find(0, KEY(type));
-    if (!(t & 0x80000000u)) { set_error(1813); return 0; }       /* ERROR_RESOURCE_TYPE_NOT_FOUND */
-    uint32_t nm = rsrc_find(t & 0x7fffffffu, KEY(name));
-    if (!(nm & 0x80000000u)) { set_error(1814); return 0; }      /* ERROR_RESOURCE_NAME_NOT_FOUND */
-#undef KEY
-    uint32_t l = rsrc_find(nm & 0x7fffffffu, ~0u, NULL, NULL);    /* the first language */
-    if (!l || (l & 0x80000000u) || l + 16 > res_size) { set_error(1815); return 0; }
-    return image32 + res_rva + l;                                /* the data entry: the HRSRC */
+    const uint8_t *img;
+    uint32_t size;
+    if (!dll32_image(m, &img, &size)) return 0;
+    return w64_rsrc_at(img, size, r);
+}
+
+/* name and type as the program passed them: below 0x10000 a number */
+static uint32_t find_resource(uint32_t m, uint32_t name, uint32_t type, uint32_t lang, int wide)
+{
+    struct w64_rsrc r;
+    rsrc32(m, &r);
+    return (uint32_t)(uintptr_t)w64_rsrc_find(&r, (const void *)(uintptr_t)type, (const void *)(uintptr_t)name,
+                                              (WORD)lang, wide);    /* the data entry: the HRSRC */
 }
 
 static uint32_t W k32_FindResourceA(uint64_t m, uint64_t name, uint64_t type)
 {
-    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, 0);
+    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, 0, 0);
 }
 
 static uint32_t W k32_FindResourceW(uint64_t m, uint64_t name, uint64_t type)
 {
-    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, 1);
+    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, 0, 1);
 }
 
 static uint32_t W k32_FindResourceExA(uint64_t m, uint64_t type, uint64_t name, uint64_t lang)
 {
-    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, 0);
+    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, (uint32_t)lang, 0);
 }
 
 static uint32_t W k32_FindResourceExW(uint64_t m, uint64_t type, uint64_t name, uint64_t lang)
 {
-    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, 1);
+    return find_resource((uint32_t)m, (uint32_t)name, (uint32_t)type, (uint32_t)lang, 1);
 }
 
+/* the data's address: from the base of the module the entry lies in */
 static uint32_t W k32_LoadResource(uint64_t m, uint64_t r)
 {
-    if (!(uint32_t)r) return 0;
-    return image32 + *(const uint32_t *)(uintptr_t)(uint32_t)r;
+    uint32_t e = (uint32_t)r;
+    if (!e) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    uint32_t base = dll32_base_at(e);
+    if (!base) base = image32;
+    return base + *(const uint32_t *)(uintptr_t)e;
 }
 
 static uint32_t W k32_LockResource(uint64_t h) { return (uint32_t)h; }
 
 static uint32_t W k32_SizeofResource(uint64_t m, uint64_t r)
 {
-    return (uint32_t)r ? ((const uint32_t *)(uintptr_t)(uint32_t)r)[1] : 0;
+    if (!(uint32_t)r) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return ((const uint32_t *)(uintptr_t)(uint32_t)r)[1];
+}
+
+/* The enumerations, calling the program's 32-bit function back (stdcall):
+ * a string it is given is a copy below 4 GiB, in UTF-8 for an A one. */
+struct enumres32 {
+    uint32_t m, type, name, fn, lp;
+    int level, wide;
+};
+
+static int visit32(void *ctx, const WCHAR *s, uint32_t id, WORD lang)
+{
+    const struct enumres32 *e = ctx;
+    uint32_t key = id;
+    void *copy = NULL;
+    if (s) {
+        if (e->wide) {
+            size_t n = wlen(s);
+            copy = h32_alloc(2 * n + 2, 0);
+            if (copy) memcpy(copy, s, 2 * n + 2);
+        } else {
+            char *u = w2u(s, -1);
+            size_t n = u ? strlen(u) : 0;
+            copy = u ? h32_alloc(n + 1, 0) : NULL;
+            if (copy) memcpy(copy, u, n + 1);
+            free(u);
+        }
+        if (!copy) return 0;
+        key = (uint32_t)(uintptr_t)copy;
+    }
+    uint32_t args[5] = { e->m, 0, 0, 0, e->lp };
+    int n;
+    if (e->level == 0) args[1] = key, args[2] = e->lp, n = 3;
+    else if (e->level == 1) args[1] = e->type, args[2] = key, args[3] = e->lp, n = 4;
+    else args[1] = e->type, args[2] = e->name, args[3] = lang, n = 5;
+    int go = call32(e->fn, args, n) != 0;
+    if (copy) h32_free(copy);
+    return go;
+}
+
+static uint32_t enumres32(int level, int wide, uint64_t m, uint64_t type, uint64_t name, uint64_t fn, uint64_t lp,
+                          uint64_t flags, uint64_t lang)
+{
+    if (!(uint32_t)fn) {
+        set_error(ERROR_NOACCESS);
+        return 0;
+    }
+    struct w64_rsrc r;
+    rsrc32((uint32_t)m, &r);
+    struct enumres32 e = { (uint32_t)m, (uint32_t)type, (uint32_t)name, (uint32_t)fn, (uint32_t)lp, level, wide };
+    return (uint32_t)w64_rsrc_enum(&r, level, (const void *)(uintptr_t)(uint32_t)type,
+                                   (const void *)(uintptr_t)(uint32_t)name, wide, (DWORD)flags, (WORD)lang, visit32, &e);
+}
+
+static uint32_t W k32_EnumResourceTypesW32(uint64_t m, uint64_t fn, uint64_t lp) { return enumres32(0, 1, m, 0, 0, fn, lp, 0, 0); }
+static uint32_t W k32_EnumResourceTypesA32(uint64_t m, uint64_t fn, uint64_t lp) { return enumres32(0, 0, m, 0, 0, fn, lp, 0, 0); }
+static uint32_t W k32_EnumResourceTypesExW32(uint64_t m, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang)
+{
+    return enumres32(0, 1, m, 0, 0, fn, lp, fl, lang);
+}
+static uint32_t W k32_EnumResourceTypesExA32(uint64_t m, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang)
+{
+    return enumres32(0, 0, m, 0, 0, fn, lp, fl, lang);
+}
+static uint32_t W k32_EnumResourceNamesW32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp)
+{
+    return enumres32(1, 1, m, t, 0, fn, lp, 0, 0);
+}
+static uint32_t W k32_EnumResourceNamesA32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp)
+{
+    return enumres32(1, 0, m, t, 0, fn, lp, 0, 0);
+}
+static uint32_t W k32_EnumResourceNamesExW32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang)
+{
+    return enumres32(1, 1, m, t, 0, fn, lp, fl, lang);
+}
+static uint32_t W k32_EnumResourceNamesExA32(uint64_t m, uint64_t t, uint64_t fn, uint64_t lp, uint64_t fl, uint64_t lang)
+{
+    return enumres32(1, 0, m, t, 0, fn, lp, fl, lang);
+}
+static uint32_t W k32_EnumResourceLanguagesW32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp)
+{
+    return enumres32(2, 1, m, t, n, fn, lp, 0, 0);
+}
+static uint32_t W k32_EnumResourceLanguagesA32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp)
+{
+    return enumres32(2, 0, m, t, n, fn, lp, 0, 0);
+}
+static uint32_t W k32_EnumResourceLanguagesExW32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp,
+                                                 uint64_t fl, uint64_t lang)
+{
+    return enumres32(2, 1, m, t, n, fn, lp, fl, lang);
+}
+static uint32_t W k32_EnumResourceLanguagesExA32(uint64_t m, uint64_t t, uint64_t n, uint64_t fn, uint64_t lp,
+                                                 uint64_t fl, uint64_t lang)
+{
+    return enumres32(2, 0, m, t, n, fn, lp, fl, lang);
 }
 
 /* gui.c's gui_res_bitmap: a BITMAP resource of the program (inst NULL or
@@ -6308,7 +6453,7 @@ static HANDLE res_bitmap32(HANDLE inst, const WCHAR *name, int cx, int cy)
 /* RT_STRING: blocks of 16 strings, each a length and that many WCHARs */
 static const uint16_t *string_res(uint32_t m, uint32_t id, uint32_t *len)
 {
-    uint32_t r = find_resource(m, id / 16 + 1, 6, 1);
+    uint32_t r = find_resource(m, id / 16 + 1, 6, 0, 1);
     if (!r) return NULL;
     const uint16_t *p = (const uint16_t *)(uintptr_t)k32_LoadResource(m, r);
     const uint16_t *end = (const uint16_t *)((const uint8_t *)p + k32_SizeofResource(m, r));
@@ -6485,7 +6630,7 @@ static intptr_t call_dlgproc32(void *proc, HANDLE hwnd, UINT msg, WPARAM wp, LPA
 
 static const void *dialog_template(uint32_t m, uint32_t name, int wide)
 {
-    uint32_t r = find_resource(m, name, 5, wide);       /* RT_DIALOG */
+    uint32_t r = find_resource(m, name, 5, 0, wide);       /* RT_DIALOG */
     return r ? (const void *)(uintptr_t)k32_LoadResource(m, r) : NULL;
 }
 
@@ -7125,6 +7270,23 @@ static struct dll32 *dll32_of(uint32_t base)
     for (int i = 0; i < ndll32; i++)
         if ((uint32_t)(uintptr_t)dll32s[i].img == base) return &dll32s[i];
     return NULL;
+}
+
+static int dll32_image(uint32_t base, const uint8_t **img, uint32_t *size)
+{
+    struct dll32 *d = dll32_of(base);
+    if (!d) return 0;
+    *img = d->img;
+    *size = d->size;
+    return 1;
+}
+
+/* the base of the DLL an address lies in, or 0 */
+static uint32_t dll32_base_at(uint32_t a)
+{
+    for (int i = 0; i < ndll32; i++)
+        if (a - (uint32_t)(uintptr_t)dll32s[i].img < dll32s[i].size) return (uint32_t)(uintptr_t)dll32s[i].img;
+    return 0;
 }
 
 static const char *dll32_path(uint32_t base)
