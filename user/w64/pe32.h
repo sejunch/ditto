@@ -19,6 +19,8 @@ uint32_t *pe32_arg_cell(int which);     /* argc, argv, wargv, environ, wenviron:
 void pe32_widen(const void *fmt, int wide, const uint32_t *ap, uint64_t *out, int max);  /* printf's arguments */
 uint32_t pe32_run32(uint32_t fn, const uint32_t *args, int n);  /* a 32-bit function (up to 6 arguments) from any thread */
 uint32_t pe32_stub(const char *name, const char *sig, void *fn); /* a 32-bit address that calls fn, by sig */
+/* winrun --missing: a 32-bit import 2 callable, 1 without its signature yet, 0 missing (name NULL: ordinal ord) */
+int pe32_import_state(const char *dll, const char *name, uint32_t ord);
 
 /* gameio32.c: game sound and input; its signature (and in *fn its own
  * function, or NULL for winrun's 64-bit one), or NULL */

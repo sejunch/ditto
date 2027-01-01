@@ -2620,6 +2620,17 @@ static int done_here(const char *name)
            !strcmp(name, "_commode") || !strcmp(name, "_initterm_e") || !strcmp(name, "_wcmdln");
 }
 
+
+/* For winrun --missing (missing.c): 2 when a 32-bit program's import can
+ * be called, 1 when winrun has the function but not yet its 32-bit
+ * signature, 0 when winrun lacks it.  name NULL: by ordinal ord. */
+int pe32_import_state(const char *dll, const char *name, uint32_t ord)
+{
+    if (!name) name = by_ordinal(dll, ord);
+    if (!name) return 0;
+    if (!w64_has_export(dll, name) && !done_here(name)) return 0;
+    return sig_of(name) || done_here(name) ? 2 : 1;
+}
 /* The function a 32-bit import calls: this file's own, or winrun's. */
 static void *fn_of(const char *dll, const char *name)
 {

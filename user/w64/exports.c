@@ -560,3 +560,22 @@ int w64_export_near(const void *addr, const char **dll, const char **name, uint6
     *fn = best;
     return 1;
 }
+
+/* Whether winrun provides a function of a DLL, as w64_lookup would find
+ * it (name may be "#N", an ordinal), for winrun --missing (missing.c) */
+int w64_provides(const char *dll, const char *name)
+{
+    name = by_ordinal(dll, name);
+    if (!strncmp(dll, "msvcp", 5) && msvcpio_lookup64(dll, name)) return 1;
+    if (name[0] == '?')
+        for (size_t i = 0; i < sizeof cxx_names / sizeof *cxx_names; i++)
+            if (!strcmp(name, cxx_names[i][0])) {
+                name = cxx_names[i][1];
+                break;
+            }
+    const char *const *g = group(dll);
+    if (!g) return 0;
+    for (int i = 1; i < GROUP_MAX && g[i]; i++)
+        if (find(g[i], name)) return 1;
+    return 0;
+}

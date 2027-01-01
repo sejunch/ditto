@@ -295,6 +295,11 @@ static void crash_report32(struct vm *vm)
     if (!ok) print_last_lines("    | ", *rep ? rep : out, 40);
     vm_check("rescheck32.exe crash: ~/ditto-crash/winrun-rescheck32.exe-*.txt with registers, stack, last calls, modules", ok, NULL);
     free(out), free(path), free(cmd), free(rep);
+    out = ditto_run(vm, "winrun --missing /mnt/rescheck32.exe", 120, &st);
+    ok = st == 0 && has(out, "[rescheck32.exe] 32비트") && has(out, "빠진 것 없음");
+    if (!ok) print_last_lines("    | ", out, 20);
+    vm_check("winrun --missing rescheck32.exe: a 32-bit program winrun can run whole", ok, NULL);
+    free(out);
 }
 
 int main(int argc, char **argv)

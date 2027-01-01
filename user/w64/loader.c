@@ -2,6 +2,7 @@
  * loader.c: winrun, which runs a 64-bit Windows console program.
  *
  *     winrun [--trace] PROGRAM.exe [ARGUMENT...]
+ *     winrun --missing PROGRAM.exe     what it needs that winrun lacks (missing.c)
  *
  * Ditto's kernel starts winrun by itself for a file that begins with
  * "MZ", so `rg.exe pattern` works from the shell like any program.
@@ -126,10 +127,12 @@ static void usage(void)
 {
     if (quiet_ko)
         dprintf(2, "usage: winrun [--trace] PROGRAM.exe [ARGUMENT...]\n"
-                   "Runs a 64-bit Windows console program on Ditto.\n");
+                   "       winrun --missing PROGRAM.exe   what it needs that Ditto lacks, its DLLs too\n"
+                   "Runs a Windows program (64- or 32-bit) on Ditto.\n");
     else
         dprintf(2, "사용법: winrun [--trace] 프로그램.exe [인자...]\n"
-                   "64비트 윈도우 콘솔 프로그램을 Ditto에서 실행합니다.\n");
+                   "       winrun --missing 프로그램.exe   Ditto에 없어서 못 쓰는 것 (프로그램의 DLL까지)\n"
+                   "윈도우 프로그램(64비트, 32비트)을 Ditto에서 실행합니다.\n");
     exit(2);
 }
 
@@ -207,6 +210,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--trace")) w64_trace = 1;
         else if (!strcmp(argv[i], "--info32")) info32 = 1;
         else if (!strcmp(argv[i], "--info32-all")) info32 = 2;      /* also each function with no 32-bit signature */
+        else if (!strcmp(argv[i], "--missing")) return w64_missing_main(argc - i - 1, argv + i + 1);
         else if (!strcmp(argv[i], "--")) { i++; break; }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) usage();
         else break;

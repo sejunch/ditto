@@ -225,6 +225,8 @@ void *h32_realloc(void *p, size_t n);
 size_t h32_size(void *p);
 int h32_owns(const void *p);
 void *w64_export_fn(const char *dll, const char *name);                           /* exports.c */
+int w64_provides(const char *dll, const char *name);                              /* exports.c: as w64_lookup finds */
+int w64_missing_main(int argc, char **argv);                                      /* missing.c: winrun --missing */
 extern const char *w64_self;            /* the winrun program itself */               /* WINRUN_TRACE=1: log every call by name */
 
 extern struct pe_image *w64_modules[W64_MAX_MODULES];   /* [0] is the program */

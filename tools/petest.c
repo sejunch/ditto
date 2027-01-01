@@ -919,6 +919,30 @@ static void check_crash_report(void)
     free(out);
 }
 
+/* winrun --missing: what a program needs that winrun lacks, its own DLLs
+ * followed (user/w64/missing.c) */
+static void check_missing_list(void)
+{
+    int st;
+    char *out = run("winrun --missing /mnt/rescheck.exe", 120, &st);
+    if (st == 1 && has(out, "kernel32.dll: 함수 ") && has(out, "없는 것 1개: DittoNotThere") && has(out, "요약: 없는 함수 1개"))
+        ok("winrun --missing rescheck.exe names the one function winrun lacks");
+    else fail("winrun --missing rescheck.exe", out);
+    free(out);
+    if (extra("dlltest")) {
+        out = run("winrun --missing /mnt/dll/dlltest.exe", 120, &st);
+        if (st == 0 && has(out, "[dlla.dll]") && has(out, "[dllb.dll]") && has(out, "요약: 없는 함수 0개, 없는 DLL 0개"))
+            ok("winrun --missing follows the program's own DLLs (and its delay-loaded one)");
+        else fail("winrun --missing dlltest.exe", out);
+        free(out);
+        out = run("winrun --missing /mnt/dll-missing/dlltest.exe", 120, &st);
+        if (st == 1 && has(out, "dllb.dll") && has(out, "DLL이 없습니다") && has(out, "없는 DLL 1개"))
+            ok("winrun --missing names a DLL that is neither in Ditto nor beside the program");
+        else fail("winrun --missing dll-missing/dlltest.exe", out);
+        free(out);
+    }
+}
+
 static void check_gl(void)
 {
     summed("glcheck", 158, "OpenGL 1.1 to 1.5 through opengl32 and glu32, read back with glReadPixels");
@@ -1153,7 +1177,7 @@ static int test(const char *tmp)
         summed("netcheck", 68, "Windows Sockets on the loopback, overlapped sockets, WinHTTP, winmm timers and wave output, console input");
     if (extra("xproccheck"))
         summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
-    if (extra("rescheck")) check_rescheck(), check_crash_report();
+    if (extra("rescheck")) check_rescheck(), check_crash_report(), check_missing_list();
     check_others();
     free(run("umount /mnt", 300, &st));
     ditto_poweroff(&vm, 60);
