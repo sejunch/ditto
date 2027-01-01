@@ -55,6 +55,7 @@
 #include <kernel/task.h>
 #include <kernel/time.h>
 #include <kernel/timer.h>
+#include <kernel/cpufreq.h>
 #include <kernel/vmm.h>
 #include <lib/string.h>
 
@@ -275,6 +276,7 @@ __noreturn void smp_ap_main(struct cpu *c)
     idt_load();
     cpu_init_bsp();                 /* same control registers as CPU 0 */
     paging_init_pat();              /* and the same PAT (WC is entry 1) */
+    cpufreq_init_cpu();             /* and ask for speed as CPU 0 did */
     fpu_init_cpu();
     lapic_init();
     smp_set_root(kernel_root);

@@ -19,6 +19,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#include <kernel/cpufreq.h>
 #include <kernel/timer.h>
 #include <kernel/printk.h>
 #include <kernel/spinlock.h>
@@ -195,6 +196,7 @@ static bool tick_early(struct trap_frame *frame)
     (void)frame;
     struct cpu *c = this_cpu();
     lapic_eoi();
+    cpudiag_tick(c);
     if (!oneshot) {
         c->ticks++;
         c->tick_due = true;

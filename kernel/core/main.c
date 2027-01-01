@@ -6,6 +6,7 @@
 #include <arch/cpu.h>
 #include <arch/percpu.h>
 #include <arch/trap.h>
+#include <kernel/cpufreq.h>
 #include <kernel/block.h>
 #include <kernel/pci.h>
 #include <kernel/sound.h>
@@ -179,6 +180,7 @@ void kmain(uint32_t magic, paddr_t mbi)
     irq_init();
     timer_init();
     sti();
+    cpufreq_init_cpu();             /* the processor's speed request (CPU 0) */
 
     sched_init();
     smp_init();

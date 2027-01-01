@@ -339,6 +339,15 @@ static int64_t dfs_read(struct file *f, void *buf, uint64_t len, uint64_t *pos, 
         uint64_t blk;
         int r = dfs_bmap(fs, ino, *pos / DFS_BLOCK_SIZE, false, &blk, NULL);
         if (!r && blk) {
+            if (!bcache_has(fs->bd, blk)) {
+                /* Not read yet: read the file's next blocks with it while
+                 * they lie one after another on the disk. */
+                uint64_t idx = *pos / DFS_BLOCK_SIZE, nblk = (ino->size + DFS_BLOCK_SIZE - 1) / DFS_BLOCK_SIZE;
+                uint32_t run = 1;
+                for (uint64_t nb; run < BC_RA_MAX && idx + run < nblk; run++)
+                    if (dfs_bmap(fs, ino, idx + run, false, &nb, NULL) || nb != blk + run) break;
+                bcache_readahead(fs->bd, blk, run);
+            }
             struct buf *b = bread(fs->bd, blk);
             if (IS_ERR(b)) r = -EIO;
             else {

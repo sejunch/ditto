@@ -75,6 +75,11 @@ static inline void wrmsr(uint32_t msr, uint64_t v)
     __asm__ volatile("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
 }
 
+/* The same, for MSRs the CPU may not have: 0, or -1 after a #GP
+ * (uaccess.S; the fault is recovered through the exception table). */
+int rdmsr_safe(uint32_t msr, uint64_t *val);
+int wrmsr_safe(uint32_t msr, uint64_t val);
+
 /* The current FS base, read and written without an MSR access where
  * CR4.FSGSBASE is on (rdmsr and wrmsr are slow, microcoded instructions;
  * rdfsbase and wrfsbase take a few cycles). */

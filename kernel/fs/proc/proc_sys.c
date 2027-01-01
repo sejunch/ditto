@@ -9,6 +9,11 @@
 
 #include <kernel/acpi.h>
 #include <kernel/block.h>
+#include <kernel/cpufreq.h>
+#include <kernel/irq.h>
+#include <kernel/vmm.h>
+#include <arch/paging.h>
+#include <arch/trap.h>
 #include <kernel/fbcon.h>
 #include <kernel/syscall.h>
 #include <kernel/pci.h>
@@ -551,6 +556,115 @@ static int show_fb_modes(struct pctx *c, struct sbuf *s)
     return 0;
 }
 
+
+/* /proc/interrupts: every vector that was taken, per CPU, as Linux shows
+ * it (a storm shows as one number far above the rest). */
+extern uint32_t trap_counts[MAX_CPUS][256];
+
+static int show_interrupts(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    int n = cpu_count < MAX_CPUS ? cpu_count : MAX_CPUS;
+    sb_printf(s, "    ");
+    for (int i = 0; i < n; i++) sb_printf(s, " %10s%d", "CPU", i);
+    sb_printf(s, "\n");
+    for (int v = 32; v < 256; v++) {
+        uint64_t total = 0;
+        for (int i = 0; i < n; i++) total += trap_counts[i][v];
+        const char *name = NULL, *src = "";
+        uint32_t line = 0;
+        bool dev = irq_vector_info(v, &name, &src, &line);
+        if (!total && !dev) continue;
+        sb_printf(s, "%3d:", v);
+        for (int i = 0; i < n; i++) sb_printf(s, " %11u", trap_counts[i][v]);
+        if (dev) sb_printf(s, "  %-7s %3u  %s\n", src, line, name);
+        else sb_printf(s, "  %s\n", v == VEC_APIC_TIMER ? "LOC  local timer" : v == VEC_IPI_RESCHED ? "RES  reschedule IPI"
+                                    : v == VEC_IPI_TLB ? "TLB  TLB shootdown IPI" : v == VEC_IPI_HALT ? "HLT  halt IPI"
+                                    : v == VEC_APIC_ERROR ? "ERR  APIC error" : v == VEC_SPURIOUS ? "SPU  spurious"
+                                    : "?");
+    }
+    return 0;
+}
+
+/* /proc/ditto/cpu: what each CPU's own registers say, sampled on that CPU
+ * (cpufreq.c): the frequency it really ran at over 200 ms (APERF/MPERF),
+ * how busy it was, its frequency request, and the memory type the
+ * framebuffer gets there (the PAT entry its page uses, and the MTRRs).
+ * Reading it takes a quarter of a second. */
+static const char *mtype(int t)
+{
+    switch (t) {
+    case 0: return "UC";
+    case 1: return "WC";
+    case 4: return "WT";
+    case 5: return "WP";
+    case 6: return "WB";
+    case 7: return "UC-";
+    default: return "?";
+    }
+}
+
+static int show_cpudiag(struct pctx *c, struct sbuf *s)
+{
+    (void)c;
+    static struct cpudiag_sample a[MAX_CPUS], b[MAX_CPUS];
+    struct fbcon_info fi;
+    bool have_fb = fbcon_get_info(&fi);
+    uint64_t fb_phys = have_fb ? fi.phys : 0;
+    int pat_idx = -1;
+    pte_t pte = 0;
+    if (have_fb && fi.vram) {
+        int t = kmap_cache_type((vaddr_t)fi.vram, &pte);
+        if (t >= 0) pat_idx = ((pte & PTE_PWT) ? 1 : 0) | ((pte & PTE_PCD) ? 2 : 0);
+    }
+    int online = 0;
+    for (int i = 0; i < cpu_count && i < MAX_CPUS; i++) online += cpus[i].online;
+    int got1 = cpudiag_sample_all(fb_phys, a);
+    msleep(200);
+    int got2 = cpudiag_sample_all(fb_phys, b);
+    const struct cpufreq_state *fs = cpufreq_get();
+    sb_printf(s, "vendor %s family %#x model %#x stepping %u\n", cpu_features.vendor, cpu_features.family,
+              cpu_features.model, cpu_features.stepping);
+    sb_printf(s, "brand %s\n", cpu_features.brand);
+    sb_printf(s, "cpus_started %d online %d madt_enabled %d sampled %d/%d\n", cpu_count, online, acpi.ncpus, got1, got2);
+    sb_printf(s, "tsc_hz %lu invariant_tsc %d\n", tsc_hz(), cpu_features.invariant_tsc);
+    sb_printf(s, "cpufreq %s mode %s ok_cpus %d failed_cpus %d (ditto.cpufreq=off|balanced|performance)\n",
+              cpufreq_method_name(fs->method), cpufreq_mode_name(fs->mode), fs->ok_cpus, fs->failed_cpus);
+    if (have_fb)
+        sb_printf(s, "fb phys %#lx size %lu %ux%u pitch %u bpp %u ram %d kernel_pte %#lx pat_index %d user_pat_index 1\n",
+                  fi.phys, (uint64_t)fi.pitch * fi.height, fi.width, fi.height, fi.pitch, fi.bpp, fi.ram,
+                  (unsigned long)pte, pat_idx);
+    else
+        sb_printf(s, "fb none\n");
+    sb_printf(s, "cpu   mhz  busy%%  pat               fb_pat fb_mtrr fb_eff  mtrr_def  perf_req   perf_cap   en pstate   hwcr\n");
+    for (int i = 0; i < cpu_count && i < MAX_CPUS; i++) {
+        const struct cpudiag_sample *x = &a[i], *y = &b[i];
+        if (!x->seq || !y->seq) { sb_printf(s, "%3d  (no sample)\n", i); continue; }
+        uint64_t dt = y->tsc - x->tsc, da = y->aperf - x->aperf, dm = y->mperf - x->mperf;
+        uint64_t mhz = 0, busy = 0;
+        if ((x->valid & CPUDIAG_APERF) && dm && dt) {
+            mhz = tsc_hz() / 1000000 * da / dm;      /* da is at most ~1e9 here */
+            busy = dm * 100 / dt;
+        }
+        int fpat = (pat_idx >= 0 && (y->valid & CPUDIAG_PAT)) ? (int)((y->pat >> (8 * pat_idx)) & 7) : -1;
+        /* PAT WC wins over any MTRR type; UC- takes WC from an MTRR. */
+        int eff = fpat == 1 ? 1 : fpat == 7 && y->fb_mtrr == 1 ? 1 : fpat == 7 ? 0 : fpat < 0 ? -1
+                : (fpat == 0 || y->fb_mtrr == 0) ? 0 : (fpat == 6 ? y->fb_mtrr : fpat);
+        sb_printf(s, "%3d %5lu %5lu  %016lx  %-6s %-7s %-6s  %08lx  %08lx   %08lx   %lu  %06lx  %08lx\n", i,
+                  mhz, busy, y->pat, fpat < 0 ? "-" : mtype(fpat), y->fb_mtrr < 0 ? "-" : mtype(y->fb_mtrr),
+                  eff < 0 ? "-" : mtype(eff), (unsigned long)y->mtrr_def, (unsigned long)y->perf_req,
+                  (unsigned long)y->perf_cap, (unsigned long)(y->perf_enable & 1), (unsigned long)y->pstate,
+                  (unsigned long)y->hwcr);
+    }
+    if (pat_idx >= 0) {
+        bool all_wc = true;
+        for (int i = 0; i < cpu_count && i < MAX_CPUS; i++)
+            if (b[i].seq && (b[i].valid & CPUDIAG_PAT) && ((b[i].pat >> (8 * pat_idx)) & 7) != 1) all_wc = false;
+        sb_printf(s, "fb_write_combining_all_cpus %s\n", all_wc && pat_idx == 1 ? "yes" : "NO");
+    }
+    return 0;
+}
+
 /* The tree.  Each entry names its directory by index, so keep the order. */
 enum {
     D_ROOT, E_SELF, E_THREAD_SELF, E_MEMINFO, E_UPTIME, E_LOADAVG, E_CPUINFO, E_VERSION,
@@ -562,7 +676,7 @@ enum {
     D_SYS_FS, D_INOTIFY, E_IN_EVENTS, E_IN_WATCHES, E_IN_INSTANCES,
     E_DITTO_POWER_BUTTON, E_DITTO_STRACE, E_DITTO_FB_MODES,
     E_OVERFLOWUID, E_OVERFLOWGID, D_SYS_USER, E_MAX_USERNS, E_MAX_MNTNS, E_MAX_PIDNS, E_MAX_NETNS,
-    E_RT_RUNTIME, E_RT_PERIOD,
+    E_RT_RUNTIME, E_RT_PERIOD, E_INTERRUPTS, E_DITTO_CPU,
     N_FIXED
 };
 
@@ -625,5 +739,7 @@ const struct proc_fixed_entry proc_fixed[N_FIXED] = {
     [E_MAX_NETNS] = { "max_net_namespaces", D_SYS_USER, FK_FILE, 0444, show_ns_limit, NULL, NULL },
     [E_RT_RUNTIME] = { "sched_rt_runtime_us", D_SYS_KERNEL, FK_FILE, 0644, show_rt_runtime, write_rt_runtime, NULL },
     [E_RT_PERIOD] = { "sched_rt_period_us", D_SYS_KERNEL, FK_FILE, 0644, show_rt_period, write_rt_period, NULL },
+    [E_INTERRUPTS] = { "interrupts", D_ROOT, FK_FILE, 0444, show_interrupts, NULL, NULL },
+    [E_DITTO_CPU] = { "cpu", D_DITTO, FK_FILE, 0444, show_cpudiag, NULL, NULL },
 };
 const int proc_fixed_count = N_FIXED;

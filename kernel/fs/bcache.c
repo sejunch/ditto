@@ -274,3 +274,49 @@ void bcache_forget_dev(struct blkdev *bd)
     }
     mutex_unlock(&bc_lock);
 }
+
+bool bcache_has(struct blkdev *bd, uint64_t blockno)
+{
+    if (!ready) return false;
+    mutex_lock(&bc_lock);
+    struct buf *b = find(bd, blockno);
+    bool have = b && (b->flags & (B_VALID | B_DIRTY));
+    mutex_unlock(&bc_lock);
+    return have;
+}
+
+/* One command for the run instead of one per block: on a USB stick every
+ * command costs about what 64 KiB of data does, so reading a file block by
+ * block ran at a few MB/s. */
+void bcache_readahead(struct blkdev *bd, uint64_t first, uint32_t n)
+{
+    if (n > BC_RA_MAX) n = BC_RA_MAX;
+    if (n < 2) return;
+    mutex_lock(&bc_lock);
+    if (!ready) bc_init();
+    uint32_t k = 0;
+    while (k < n && !find(bd, first + k) && avail(bd, first + k) == BC_SECTORS) k++;
+    mutex_unlock(&bc_lock);
+    if (k < 2) return;
+    int order = 0;
+    while ((BC_SIZE << order) < k * BC_SIZE) order++;
+    struct page *p = alloc_pages(order, 0);
+    if (!p) return;
+    uint8_t *data = page_address(p);
+    if (blk_rw(bd, first * BC_SECTORS, k * BC_SECTORS, data, false) == 0) {
+        /* Only buffers made here and now, under the lock: one that someone
+         * else made meanwhile (a reader, or a writer about to fill it) is
+         * theirs. */
+        mutex_lock(&bc_lock);
+        for (uint32_t i = 0; i < k; i++) {
+            if (find(bd, first + i)) continue;
+            struct buf *b = lookup_or_make(bd, first + i);
+            if (!b) break;
+            memcpy(b->data, data + (uint64_t)i * BC_SIZE, BC_SIZE);
+            b->flags |= B_VALID;
+            if (--b->refs == 0) deck_push_back(&lru, &b->lru);
+        }
+        mutex_unlock(&bc_lock);
+    }
+    free_pages(p, order);
+}

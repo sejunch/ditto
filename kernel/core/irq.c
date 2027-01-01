@@ -208,3 +208,15 @@ size_t irq_describe(char *buf, size_t len)
     }
     return n < len ? n : len;
 }
+
+/* A device vector's name and source for /proc/interrupts; false if the
+ * vector has no device. */
+bool irq_vector_info(int v, const char **name, const char **src, uint32_t *line)
+{
+    if (v < 0 || v > 255 || descs[v].src == SRC_NONE) return false;
+    static const char *const srcs[] = { "", "PIC", "IO-APIC", "MSI" };
+    *name = descs[v].name ? descs[v].name : "?";
+    *src = srcs[descs[v].src];
+    *line = descs[v].line;
+    return true;
+}

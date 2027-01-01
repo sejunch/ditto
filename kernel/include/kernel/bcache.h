@@ -52,6 +52,13 @@ void brelse(struct buf *b);
 struct buf *bhold(struct buf *b);   /* one more reference */
 /* The cached buffer for the block, with a reference, or NULL if none. */
 struct buf *bpeek(struct blkdev *bd, uint64_t blockno);
+/* Read-ahead: blocks [first, first + n) that are not cached yet, read with
+ * as few commands as the run allows (up to BC_RA_MAX blocks) and cached
+ * clean.  Only for blocks that are never written around the cache (file
+ * data); a failure is ignored (bread reads the block again). */
+#define BC_RA_MAX 32u
+void bcache_readahead(struct blkdev *bd, uint64_t first, uint32_t n);
+bool bcache_has(struct blkdev *bd, uint64_t blockno);
 void bdirty(struct buf *b);         /* the data changed (also marks it valid) */
 /* Only bytes [off, off+len) changed: bwrite writes just the sectors that
  * hold them (so a FAT update does not rewrite the boot sector beside it). */

@@ -86,3 +86,37 @@ __strncpy_from_user:
     ret
     EXTABLE 1b, 2b
     .size __strncpy_from_user, . - __strncpy_from_user
+
+/* int rdmsr_safe(uint32_t msr, uint64_t *val): 0, or -1 when the CPU
+ * does not have the MSR (the #GP lands on the fixup, as a user fault does). */
+    .globl rdmsr_safe
+    .type rdmsr_safe, @function
+rdmsr_safe:
+    movl %edi, %ecx
+1:  rdmsr
+    shlq $32, %rdx
+    movl %eax, %eax
+    orq %rdx, %rax
+    movq %rax, (%rsi)
+    xorl %eax, %eax
+    ret
+2:  movl $-1, %eax
+    ret
+    EXTABLE 1b, 2b
+    .size rdmsr_safe, . - rdmsr_safe
+
+/* int wrmsr_safe(uint32_t msr, uint64_t val): 0, or -1 on #GP. */
+    .globl wrmsr_safe
+    .type wrmsr_safe, @function
+wrmsr_safe:
+    movl %edi, %ecx
+    movl %esi, %eax
+    movq %rsi, %rdx
+    shrq $32, %rdx
+1:  wrmsr
+    xorl %eax, %eax
+    ret
+2:  movl $-1, %eax
+    ret
+    EXTABLE 1b, 2b
+    .size wrmsr_safe, . - wrmsr_safe

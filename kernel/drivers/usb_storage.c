@@ -33,8 +33,17 @@
 
 #define CBW_SIG 0x43425355
 #define CSW_SIG 0x53425355
-#define BUF_ORDER 4
-#define BUF_SIZE (4096u << BUF_ORDER)   /* 64 KiB, aligned to itself */
+/* One command moves up to 1 MiB on a SuperSpeed unit and 120 KiB (240
+ * sectors) on a slower one, as Linux's usb-storage does: a memory stick
+ * spends most of a small read on the command and status around it, so
+ * 64 KiB commands held a fast stick to a fraction of its speed.  The
+ * data stage goes out as several bulk transfers of at most 64 KiB each
+ * (one TRB each), which the device cannot tell from one. */
+#define BUF_ORDER 8
+#define BUF_SIZE (4096u << BUF_ORDER)   /* 1 MiB, physically contiguous */
+#define SMALL_ORDER 4                   /* 64 KiB, when 1 MiB cannot be had */
+#define SLOW_MAX_BYTES (240u * 512)
+#define XFER_MAX 65536u
 #define MAX_LUNS 4
 #define IO_TIMEOUT_MS 20000
 
@@ -70,6 +79,7 @@ struct msd {
     uint8_t *cmd;                   /* one page: CBW and CSW */
     paddr_t cmd_pa;
     uint32_t max_bytes;
+    int buf_order;
     int nluns;
     struct lun *luns[MAX_LUNS];
     bool gone;
@@ -111,7 +121,14 @@ static int scsi(struct msd *m, uint8_t lun, const uint8_t *cb, int cblen, uint32
     }
     uint32_t moved = 0;
     if (len) {
-        r = usb_bulk(m->d, in ? m->ep_in : m->ep_out, m->buf_pa, len, &moved, IO_TIMEOUT_MS);
+        /* A short transfer ends the stage: the device had no more. */
+        for (uint32_t off = 0; off < len && !r;) {
+            uint32_t k = len - off < XFER_MAX ? len - off : XFER_MAX, got1 = 0;
+            r = usb_bulk(m->d, in ? m->ep_in : m->ep_out, m->buf_pa + off, k, &got1, IO_TIMEOUT_MS);
+            moved += got1;
+            off += k;
+            if (got1 < k) break;
+        }
         if (r == -ENODEV) return r;
         if (r && r != -EPIPE) {
             reset_recovery(m);
@@ -379,12 +396,16 @@ bool usb_storage_probe(struct usb_dev *d, const struct usb_iface *intf)
     m->iface = id->bInterfaceNumber;
     m->ep_in = in->bEndpointAddress;
     m->ep_out = out->bEndpointAddress;
-    m->max_bytes = BUF_SIZE;
     mutex_init(&m->lock);
-    struct page *b = alloc_pages(BUF_ORDER, GFP_DMA32);
+    int order = BUF_ORDER;
+    struct page *b = alloc_pages(order, GFP_DMA32);
+    if (!b) b = alloc_pages(order = SMALL_ORDER, GFP_DMA32);
+    m->buf_order = order;
+    m->max_bytes = 4096u << order;
+    if (usb_speed(d) < USB_SPEED_SUPER && m->max_bytes > SLOW_MAX_BYTES) m->max_bytes = SLOW_MAX_BYTES;
     struct page *c = alloc_pages(0, GFP_ZERO | GFP_DMA32);
     if (!b || !c || usb_open_endpoint(d, in, in_comp) || usb_open_endpoint(d, out, out_comp)) {
-        if (b) free_pages(b, BUF_ORDER);
+        if (b) free_pages(b, order);
         if (c) free_pages(c, 0);
         kfree(m);
         return false;

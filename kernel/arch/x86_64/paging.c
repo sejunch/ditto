@@ -119,9 +119,10 @@ paddr_t pt_translate(paddr_t root, vaddr_t va)
  */
 void paging_init_pat(void)
 {
-    uint64_t pat = rdmsr(MSR_PAT);
-    pat &= ~(0xFFULL << 8);
-    pat |= 0x01ULL << 8;    /* WC */
-    wrmsr(MSR_PAT, pat);
+    /* All eight entries, not just entry 1: firmware may leave its own
+     * layout behind (it need not be the power-on one), and every CPU must
+     * read the PTE bits the same way.  WB WC UC- UC, then the power-on
+     * WB WT UC- UC for the PAT-bit half. */
+    wrmsr(MSR_PAT, 0x0007040600070106ULL);
     tlb_flush_all();
 }

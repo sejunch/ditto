@@ -31,5 +31,6 @@ void irq_mask_isa(uint8_t irq, bool masked);
 
 /* Text like /proc/interrupts into buf; returns the length. */
 size_t irq_describe(char *buf, size_t len);
+bool irq_vector_info(int v, const char **name, const char **src, uint32_t *line);
 
 #endif

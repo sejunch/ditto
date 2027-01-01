@@ -15,6 +15,7 @@
 #include <arch/smp.h>
 #include <arch/apic.h>
 #include <kernel/printk.h>
+#include <kernel/uaccess.h>
 #include <lib/string.h>
 
 struct idt_entry {
@@ -129,6 +130,10 @@ static __noreturn void kernel_exception(struct trap_frame *f)
 
 extern volatile bool smp_halting;
 
+/* Interrupts taken, by CPU and vector (/proc/interrupts): counted before
+ * anything else, lock-free, one CPU writing each row. */
+uint32_t trap_counts[MAX_CPUS][256];
+
 void trap_dispatch(struct trap_frame *f)
 {
     uint64_t v = f->vector;
@@ -143,6 +148,10 @@ void trap_dispatch(struct trap_frame *f)
         printk("NMI received on APIC %u (rip %#lx)\n", lapic_id(), f->rip);
         return;
     }
+    if (v >= 32 && v != VEC_IA32) trap_counts[this_cpu()->id][v]++;
+    /* rdmsr_safe/wrmsr_safe: an MSR this CPU lacks.  Before the lock, since
+     * the timer tick samples MSRs without it. */
+    if (v == VEC_GP && !trap_from_user(f) && uaccess_fixup(f)) return;
     /* An i386 program's system call (int $0x80). */
     if (v == VEC_IA32 && trap_from_user(f)) {
         ia32_syscall(f);
