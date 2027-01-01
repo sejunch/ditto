@@ -22,6 +22,7 @@
 #include "msvcp.h"
 #include "w64.h"
 #include "exports.inc"
+#include "crash.h"
 
 #define NEXPORTS (sizeof w64_exports / sizeof *w64_exports)
 
@@ -226,27 +227,36 @@ static uint8_t *emit_imm64(uint8_t *p, const uint8_t op[2], uint64_t v)
 
 static const uint8_t MOV_RDI[2] = {0x48, 0xbf}, MOV_RAX[2] = {0x48, 0xb8}, MOV_R11[2] = {0x49, 0xbb};
 
-static _Noreturn void missing_called(const char *what)
+/* A function the program imports that winrun lacks: called, it fails as
+ * a Windows function does, returning 0 (FALSE, NULL) with the error
+ * ERROR_CALL_NOT_IMPLEMENTED, and says so once.  The program may check
+ * and go on; a crash after it is in the crash report, with this call in
+ * the list of missing ones it made. */
+static WINAPI uint64_t missing_called(const char *what)
 {
-    void w64_console_restore(void);
-    w64_console_restore();
-    const char *l = getenv("LANG");
-    if (l && !strncmp(l, "en", 2))
-        fprintf(stderr, "winrun: the program called %s, which Ditto doesn't provide yet\n", what);
-    else
-        fprintf(stderr, "winrun: 프로그램이 부른 %s는 Ditto에 아직 없습니다\n", what);
-    _exit(127);
+    if (w64_note_called_missing(what)) {
+        const char *l = getenv("LANG");
+        if (l && !strncmp(l, "en", 2))
+            dprintf(2, "winrun: the program called %s, which Ditto doesn't provide yet (it fails)\n", what);
+        else
+            dprintf(2, "winrun: 프로그램이 부른 %s는 Ditto에 아직 없습니다 (실패로 돌려줍니다)\n", what);
+    }
+    w64_ring_note(what);
+    set_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
 }
 
+/* mov $what,%rcx; mov $missing_called,%rax; jmp *%rax: the program's
+ * arguments and stack are left alone, missing_called returns for it */
 void *w64_missing_stub(const char *dll, const char *name)
 {
     char *what;
     if (asprintf(&what, "%s.dll!%s", dll, name) < 0) w64_die("메모리가 부족합니다", "out of memory");
     uint8_t *code = code_alloc(32), *p = code;
-    p = emit_imm64(p, MOV_RDI, (uint64_t)what);
-    p = emit(p, "\x48\x83\xe4\xf0", 4);     /* and $-16,%rsp */
+    static const uint8_t MOV_RCX[2] = {0x48, 0xb9};
+    p = emit_imm64(p, MOV_RCX, (uint64_t)what);
     p = emit_imm64(p, MOV_RAX, (uint64_t)missing_called);
-    p = emit(p, "\xff\xd0", 2);             /* call *%rax */
+    p = emit(p, "\xff\xe0", 2);             /* jmp *%rax */
     return code;
 }
 
@@ -429,8 +439,9 @@ void *w64_lookup(const char *dll, const char *name)
         where = g[i];
     }
     if (!e) return NULL;
-    if (w64_trace && !e->data) return trace_stub(where, name, e->fn);
-    return e->fn;
+    if (e->data) return e->fn;
+    if (w64_trace) return trace_stub(where, name, e->fn);
+    return w64_ring_stub(where, e->name, e->fn);         /* noted for the crash report (crash.c) */
 }
 
 /* Whether winrun has a function of that name for that DLL (its group of
@@ -528,4 +539,24 @@ void w64_dll_exports(const char *dll, void (*cb)(void *ctx, const char *name, vo
         const struct w64_export *e = find("crt", ntdll_crt[i]);
         if (e && !e->data) cb(ctx, ntdll_crt[i], e->fn);
     }
+}
+
+/* For the crash report: winrun's function for a Windows DLL at or below
+ * addr, the nearest one (crash.c says it is only near) */
+int w64_export_near(const void *addr, const char **dll, const char **name, uint64_t *fn)
+{
+    uint64_t a = (uint64_t)(uintptr_t)addr, best = 0;
+    const struct w64_export *b = NULL;
+    for (size_t i = 0; i < NEXPORTS + w64_nmore_exports; i++) {
+        const struct w64_export *e = i < NEXPORTS ? &w64_exports[i] : &w64_more_exports[i - NEXPORTS];
+        uint64_t f = (uint64_t)(uintptr_t)e->fn;
+        if (e->data || f > a || f < best) continue;
+        best = f;
+        b = e;
+    }
+    if (!b) return 0;
+    *dll = b->dll;
+    *name = b->name;
+    *fn = best;
+    return 1;
 }

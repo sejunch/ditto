@@ -36,6 +36,7 @@
 #include "pe.h"
 
 #include "seh.h"
+#include "crash.h"
 
 /* ---- registers, in and out of CONTEXT ---- */
 
@@ -864,6 +865,52 @@ const char *w64_cxx_demangle(const char *mangled, char *buf, size_t n);
 WINAPI void (*crt__get_terminate(void))(void);
 WINAPI _Noreturn void crt_terminate(void);
 
+
+/* The crash report file (crash.c): registers, the stack's return
+ * addresses and the rest, for the user to send */
+static void crash_file(struct exception_record *rec, struct context *c, const char *msg)
+{
+    char path[1200], a[300];
+    FILE *f = w64_crash_open(w64_image.path, path, sizeof path);
+    if (!f) return;
+    fprintf(f, "%s", msg);
+    w64_addr_name(a, sizeof a, c->rip);
+    fprintf(f, "\nexception 0x%08X at %s (64-bit)\n", rec->code, a);
+    for (DWORD i = 0; i < rec->nparams && i < 4; i++) fprintf(f, "  parameter %u: 0x%lx\n", i, (unsigned long)rec->info[i]);
+    fprintf(f, "\nregisters:\n"
+               "  rax=%016lx rbx=%016lx rcx=%016lx rdx=%016lx\n"
+               "  rsi=%016lx rdi=%016lx rbp=%016lx rsp=%016lx\n"
+               "  r8 =%016lx r9 =%016lx r10=%016lx r11=%016lx\n"
+               "  r12=%016lx r13=%016lx r14=%016lx r15=%016lx\n"
+               "  rip=%016lx eflags=%08x\n",
+            c->rax, c->rbx, c->rcx, c->rdx, c->rsi, c->rdi, c->rbp, c->rsp, c->r8, c->r9, c->r10, c->r11, c->r12,
+            c->r13, c->r14, c->r15, c->rip, c->eflags);
+    struct teb *t = w64_teb();
+    uint64_t lo = c->rsp, hi = t ? (uint64_t)(uintptr_t)t->stack_base : 0;
+    uint64_t lim = t ? (uint64_t)(uintptr_t)t->stack_limit : 0;
+    if (!hi || lo < lim || lo >= hi || (lo & 7)) {
+        fprintf(f, "\nstack: rsp is outside the thread's stack (%lx-%lx)\n", (unsigned long)lim, (unsigned long)hi);
+    } else {
+        if (hi - lo > 256 * 1024) hi = lo + 256 * 1024;
+        fprintf(f, "\nstack at rsp:\n");
+        for (int i = 0; i < 16 && lo + 8 * (uint64_t)(i + 1) <= hi; i++)
+            fprintf(f, "  rsp+%02x: %016lx\n", 8 * i, (unsigned long)((const uint64_t *)(uintptr_t)lo)[i]);
+        fprintf(f, "\nreturn addresses on the stack (innermost first):\n");
+        int n = 0;
+        for (uint64_t p = lo; p + 8 <= hi && n < 48; p += 8) {
+            uint64_t v = *(const uint64_t *)(uintptr_t)p;
+            struct pe_image *im = w64_module_at((const void *)(uintptr_t)v);
+            if (!im || v - (uint64_t)(uintptr_t)im->base < 0x1000) continue;
+            if (!w64_after_call((const uint8_t *)(uintptr_t)v)) continue;
+            w64_addr_name(a, sizeof a, v);
+            fprintf(f, "  rsp+%05lx: %s\n", (unsigned long)(p - lo), a);
+            n++;
+        }
+        if (!n) fprintf(f, "  (none found)\n");
+    }
+    w64_crash_tail(f);
+    w64_crash_done(f, path);
+}
 static _Noreturn void report(struct exception_record *rec, struct context *c)
 {
     char msg[512], at[300];
@@ -910,6 +957,7 @@ static _Noreturn void report(struct exception_record *rec, struct context *c)
                  rec->code, exception_name(rec->code), at);
     }
     out(msg);
+    crash_file(rec, c, msg);
     if (getenv("WINRUN_VERBOSE")) {
         snprintf(msg, sizeof msg,
                  "  rax=%lx rbx=%lx rcx=%lx rdx=%lx\n  rsi=%lx rdi=%lx rbp=%lx rsp=%lx\n"

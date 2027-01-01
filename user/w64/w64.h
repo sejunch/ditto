@@ -7,8 +7,9 @@
  * No Windows code is used: every DLL function a program imports is
  * looked up in a table of functions in this directory (exports.c) when
  * the program is loaded.  A program that imports something missing
- * still loads; calling the missing function stops it with a message
- * that names it.
+ * still loads; calling the missing function fails as a Windows function
+ * does (0, ERROR_CALL_NOT_IMPLEMENTED) and names it once.  A crash nobody
+ * handles leaves a report in ~/ditto-crash (crash.c).
  *
  * The functions use Windows' calling convention (ms_abi).  Windows code
  * reaches its thread's TEB through GS; Ditto's C library uses FS, so the

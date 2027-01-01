@@ -180,6 +180,8 @@ void start(void)
     int si = 0;
     __getmainargs(&argc, &argv, &envp, 0, &si);
     if (argc > 1 && !strcmp(argv[1], "crash")) {
+        SetLastError(0);                    /* for the report's list of last calls */
+        GetModuleHandleW(NULL);
         printf("%s: reading 0x480\n", NAME);
         fflush(stdout);
         exit(crash(argc - 2));

@@ -337,6 +337,8 @@ static int bind_imports(struct pe_image *im);
 static int missing_count;
 static char missing_list[2048];
 
+const char *w64_missing_imports(void) { return missing_list; }
+
 /* WINRUN_VERBOSE=2: each missing import on a line of its own, also for
  * the DLLs loaded later with LoadLibrary */
 static void note_missing(const char *key, const char *name, const struct pe_image *for_im)

@@ -881,6 +881,44 @@ static void check_rescheck(void)
     free(out), free(n), free(f);
 }
 
+/* The path winrun printed for its crash report ("오류 보고서를 PATH에
+ * 저장했습니다"), or NULL */
+static char *crash_path(const char *out)
+{
+    static const char before[] = "오류 보고서를 ", after[] = "에 저장했습니다";
+    const char *p = strstr(out, before);
+    if (!p) return NULL;
+    p += strlen(before);
+    const char *e = strstr(p, after);
+    return e ? xstrndup(p, (size_t)(e - p)) : NULL;
+}
+
+/* rescheck.exe crash: an access violation two calls deep; winrun's crash
+ * report names the place, the registers, the stack's return addresses,
+ * the last calls and the missing import.  rescheck.exe missing: a call to
+ * a function winrun lacks fails with ERROR_CALL_NOT_IMPLEMENTED. */
+static void check_crash_report(void)
+{
+    int st;
+    free(run("rm -rf /root/ditto-crash", 60, &st));
+    char *out = run("/mnt/rescheck.exe crash", 300, &st);
+    char *path = crash_path(out);
+    char *cmd = path ? xasprintf("cat %s", path) : NULL;
+    char *rep = cmd ? run(cmd, 60, &st) : xstrdup("");
+    bool good = path && has(out, "0x480") && has(out, "rescheck.exe+0x") && !strncmp(path, "/root/ditto-crash/winrun-rescheck.exe-", 38) &&
+              has(rep, "winrun crash report") && has(rep, "exception 0xC0000005 at rescheck.exe+0x") && has(rep, "rip=") &&
+              has(rep, "return addresses on the stack") && count(rep, ": rescheck.exe+0x") >= 2 && has(rep, "GetModuleHandleW") &&
+              has(rep, "SetLastError") && has(rep, "rescheck.exe\n") && has(rep, "kernel32!DittoNotThere");
+    if (good) ok("an unhandled access violation writes ~/ditto-crash/winrun-rescheck.exe-*.txt: place, registers, stack, last calls, modules");
+    else fail("rescheck.exe crash: the crash report", rep && *rep ? rep : out);
+    free(out), free(path), free(cmd), free(rep);
+    out = run("/mnt/rescheck.exe missing", 300, &st);
+    if (st == 0 && has(out, "DittoNotThere returned 0, error 120") && has(out, "kernel32.dll!DittoNotThere"))
+        ok("a call to a function winrun lacks fails (0, ERROR_CALL_NOT_IMPLEMENTED) and is named once");
+    else fail("rescheck.exe missing", out);
+    free(out);
+}
+
 static void check_gl(void)
 {
     summed("glcheck", 158, "OpenGL 1.1 to 1.5 through opengl32 and glu32, read back with glReadPixels");
@@ -1115,7 +1153,7 @@ static int test(const char *tmp)
         summed("netcheck", 68, "Windows Sockets on the loopback, overlapped sockets, WinHTTP, winmm timers and wave output, console input");
     if (extra("xproccheck"))
         summed("xproccheck", 34, "inheritance, names, DuplicateHandle and named pipes between processes");
-    if (extra("rescheck")) check_rescheck();
+    if (extra("rescheck")) check_rescheck(), check_crash_report();
     check_others();
     free(run("umount /mnt", 300, &st));
     ditto_poweroff(&vm, 60);

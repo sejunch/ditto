@@ -9,9 +9,11 @@
  * compatibility mode and back (the kernel's side: user/tests/compat32.c).
  * This file does all three.  The call layer converts a function's
  * arguments by its signature in the table below; a function without one
- * (or one winrun lacks) stops the program with a message when it is
- * called.  Functions whose arguments are structures with pointer-sized
- * fields need their own conversions, added as programs need them.
+ * stops the program with a message when it is called (its stdcall
+ * arguments can't be popped without it), one winrun lacks but whose
+ * signature is known fails (0, ERROR_CALL_NOT_IMPLEMENTED).  Functions
+ * whose arguments are structures with pointer-sized fields need their own
+ * conversions, added as programs need them.
  *
  *   winrun setup.exe              run it
  *   winrun --info32 setup.exe     the whole report, a line per DLL
@@ -32,6 +34,7 @@
 #include "shlink.h"
 #include "pe32.h"
 #include "rsrc.h"
+#include "crash.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2715,6 +2718,16 @@ static void abandoned_callbacks(uint8_t *vars, uint32_t esp32)
     }
 }
 
+/* a function winrun lacks whose arguments are known: it fails (see exports.c) */
+static uint64_t W missing32(void)
+{
+    set_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
+}
+
+struct rec32;
+static void crash_file32(const char *msg, struct rec32 *rec, uint8_t *ctx);
+
 void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
 {
     uint32_t *teb = (uint32_t *)(vars - TB_VARS);
@@ -2729,6 +2742,7 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
     const uint32_t *st = (const uint32_t *)(uintptr_t)esp32;
     if (idx >= (uint32_t)__atomic_load_n(&nimports, __ATOMIC_ACQUIRE)) w64_die("32비트 호출 번호가 잘못됐습니다", "a bad 32-bit call number");
     struct import32 *im = &imports[idx];
+    w64_ring_note(im->name);                            /* for the crash report (crash.c) */
     ring_flush(vars);                                  /* the calls kept for later first, in order */
     if (batch[idx] && !*(uint32_t *)(vars + V_RING)) ring_new(vars);   /* this thread's next ones wait */
     if (im->sig && im->sig[0] == 'L') {                /* a DLL beside the program: load it now, then into it */
@@ -2740,9 +2754,21 @@ void pe32_dispatch(uint32_t idx, uint64_t esp32, uint8_t *vars)
         *(uint32_t *)(vars + V_BACK) = to;
         return;
     }
+    if (!im->fn && im->sig) {                          /* winrun lacks it, but its arguments are known */
+        char what[200];
+        snprintf(what, sizeof what, "%s!%s", im->dll, im->name);
+        if (w64_note_called_missing(what))
+            fprintf(stderr, "winrun: 프로그램이 부른 %s는 Ditto에 아직 없습니다 (실패로 돌려줍니다)\n", what);
+        im->fn = (void *)missing32;
+    }
     if (!im->fn || !im->sig) {
-        fprintf(stderr, "winrun: 32비트 프로그램이 %s!%s를 불렀는데, %s\n", im->dll, im->name,
-                im->fn ? "32비트로 넘기는 법을 아직 모릅니다" : "winrun에 없는 함수입니다");
+        /* Without its signature the stack can't be put right after the
+         * call (stdcall pops its own arguments): it can't fail quietly. */
+        char msg[400];
+        snprintf(msg, sizeof msg, "winrun: 32비트 프로그램이 %s!%s를 불렀는데, %s\n", im->dll, im->name,
+                 im->fn ? "32비트로 넘기는 법을 아직 모릅니다" : "winrun에 없는 함수입니다");
+        fputs(msg, stderr);
+        crash_file32(msg, NULL, NULL);
         exit(127);
     }
     uint64_t a[14] = { 0 };
@@ -3664,11 +3690,15 @@ static void unhandled32(struct rec32 *rec, uint8_t *ctx)
                  rec->address - image32);
     else
         snprintf(at, sizeof at, "0x%08x", rec->address);
+    char msg[300];
     if (rec->code == 0xC0000005 && rec->nparams >= 2)
-        fprintf(stderr, "winrun: 처리되지 않은 예외 0x%08X (%s: 0x%x %s) 위치 %s\n", rec->code,
-                exception_name32(rec->code), rec->info[1], rec->info[0] == 1 ? "쓰기" : rec->info[0] == 8 ? "실행" : "읽기", at);
+        snprintf(msg, sizeof msg, "winrun: 처리되지 않은 예외 0x%08X (%s: 0x%x %s) 위치 %s\n", rec->code,
+                 exception_name32(rec->code), rec->info[1], rec->info[0] == 1 ? "쓰기" : rec->info[0] == 8 ? "실행" : "읽기", at);
     else
-        fprintf(stderr, "winrun: 처리되지 않은 예외 0x%08X (%s) 위치 %s\n", rec->code, exception_name32(rec->code), at);
+        snprintf(msg, sizeof msg, "winrun: 처리되지 않은 예외 0x%08X (%s) 위치 %s\n", rec->code, exception_name32(rec->code), at);
+    fputs(msg, stderr);
+    fflush(stderr);
+    crash_file32(msg, rec, ctx);
     if (getenv("WINRUN_VERBOSE"))
         fprintf(stderr, "  eax=%x ebx=%x ecx=%x edx=%x esi=%x edi=%x ebp=%x esp=%x eip=%x\n", ctx32_get(ctx, C32_EAX),
                 ctx32_get(ctx, C32_EBX), ctx32_get(ctx, C32_ECX), ctx32_get(ctx, C32_EDX), ctx32_get(ctx, C32_ESI),
@@ -7293,6 +7323,106 @@ static const char *dll32_path(uint32_t base)
 {
     struct dll32 *d = base ? dll32_of(base) : NULL;
     return d ? d->path : NULL;
+}
+
+/* ---- the crash report (crash.c) for a 32-bit program ---- */
+
+/* the 32-bit module an address lies in: its image, size and name */
+static const uint8_t *mod32_at(uint32_t a, uint32_t *size, const char **name)
+{
+    if (image32 && a - image32 < 0x10000000u) {
+        const uint8_t *pe = (const uint8_t *)(uintptr_t)(image32 + *(const uint32_t *)(uintptr_t)(image32 + 0x3c));
+        uint32_t sz = ((const struct pe32_opt *)(pe + 24))->size_of_image;
+        if (a - image32 < sz) {
+            *size = sz;
+            *name = strrchr(exe_path, '/') ? strrchr(exe_path, '/') + 1 : exe_path;
+            return (const uint8_t *)(uintptr_t)image32;
+        }
+    }
+    uint32_t b = dll32_base_at(a);
+    struct dll32 *d = b ? dll32_of(b) : NULL;
+    if (!d) return NULL;
+    *size = d->size;
+    *name = strrchr(d->path, '\\') ? strrchr(d->path, '\\') + 1 : d->path;
+    return d->img;
+}
+
+/* a 32-bit address as module+offset (export+offset) */
+static void addr32_name(char *buf, size_t n, uint32_t a)
+{
+    uint32_t size = 0;
+    const char *name = NULL;
+    const uint8_t *img = mod32_at(a, &size, &name);
+    if (!img) {
+        if (low && a - (uint32_t)(uintptr_t)low < LOW_SIZE) snprintf(buf, n, "0x%08x (winrun's 32-bit call layer)", a);
+        else snprintf(buf, n, "0x%08x", a);
+        return;
+    }
+    uint32_t off = 0, rva = a - (uint32_t)(uintptr_t)img;
+    const char *ex = w64_export_before(img, size, rva, &off);
+    if (ex) snprintf(buf, n, "%s+0x%x (%s+0x%x)", name, rva, ex, off);
+    else snprintf(buf, n, "%s+0x%x", name, rva);
+}
+
+static void crash_more32(FILE *f)
+{
+    fprintf(f, "\n32-bit modules:\n");
+    if (image32) fprintf(f, "  %08x  %s\n", image32, exe_path);
+    for (int i = 0; i < ndll32; i++) fprintf(f, "  %08x  %s\n", (uint32_t)(uintptr_t)dll32s[i].img, dll32s[i].path);
+    fprintf(f, "\n32-bit imports winrun doesn't have or can't pass: ");
+    int any = 0, n = __atomic_load_n(&nimports, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if ((!imports[i].sig || imports[i].fn == (void *)missing32) && !(imports[i].sig && imports[i].sig[0] == 'L')) {
+            fprintf(f, "%s%s!%s", any ? ", " : "", imports[i].dll, imports[i].name);
+            any = 1;
+        }
+    fprintf(f, "%s\n", any ? "" : "(none)");
+}
+
+/* rec and ctx may be NULL (a call winrun can't make: no exception) */
+static void crash_file32(const char *msg, struct rec32 *rec, uint8_t *ctx)
+{
+    char path[1200], a[300];
+    w64_crash_more = crash_more32;
+    FILE *f = w64_crash_open(exe_path, path, sizeof path);
+    if (!f) return;
+    fprintf(f, "%s", msg);
+    uint32_t eip = ctx ? ctx32_get(ctx, C32_EIP) : 0;
+    if (rec) {
+        addr32_name(a, sizeof a, rec->address);
+        fprintf(f, "\nexception 0x%08X at %s (32-bit)\n", rec->code, a);
+        for (uint32_t i = 0; i < rec->nparams && i < 4; i++) fprintf(f, "  parameter %u: 0x%x\n", i, rec->info[i]);
+    }
+    uint32_t *teb = cur_vars ? (uint32_t *)(cur_vars - TB_VARS) : NULL;
+    uint32_t lo = ctx ? ctx32_get(ctx, C32_ESP) : cur_vars ? *(uint32_t *)(cur_vars + V_CUR) : 0;
+    if (ctx)
+        fprintf(f, "\nregisters:\n  eax=%08x ebx=%08x ecx=%08x edx=%08x\n  esi=%08x edi=%08x ebp=%08x esp=%08x\n  eip=%08x\n",
+                ctx32_get(ctx, C32_EAX), ctx32_get(ctx, C32_EBX), ctx32_get(ctx, C32_ECX), ctx32_get(ctx, C32_EDX),
+                ctx32_get(ctx, C32_ESI), ctx32_get(ctx, C32_EDI), ctx32_get(ctx, C32_EBP), lo, eip);
+    uint32_t hi = teb ? teb[1] : 0, lim = teb ? teb[2] : 0;
+    if (!hi || lo < lim || lo >= hi || (lo & 3)) {
+        fprintf(f, "\nstack: esp is outside the thread's stack (%08x-%08x)\n", lim, hi);
+    } else {
+        if (hi - lo > 256 * 1024) hi = lo + 256 * 1024;
+        fprintf(f, "\nstack at esp:\n");
+        for (int i = 0; i < 16 && lo + 4u * (uint32_t)(i + 1) <= hi; i++)
+            fprintf(f, "  esp+%02x: %08x\n", 4 * i, ((const uint32_t *)(uintptr_t)lo)[i]);
+        fprintf(f, "\nreturn addresses on the stack (innermost first):\n");
+        int n = 0;
+        for (uint32_t p = lo; p + 4 <= hi && n < 48; p += 4) {
+            uint32_t v = *(const uint32_t *)(uintptr_t)p, size;
+            const char *name;
+            const uint8_t *img = mod32_at(v, &size, &name);
+            if (!img || v - (uint32_t)(uintptr_t)img < 0x1000) continue;
+            if (!w64_after_call((const uint8_t *)(uintptr_t)v)) continue;
+            addr32_name(a, sizeof a, v);
+            fprintf(f, "  esp+%05x: %s\n", p - lo, a);
+            n++;
+        }
+        if (!n) fprintf(f, "  (none found)\n");
+    }
+    w64_crash_tail(f);
+    w64_crash_done(f, path);
 }
 
 static uint32_t dll32_find(const char *name)

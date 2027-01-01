@@ -274,6 +274,29 @@ static void rescheck32(struct vm *vm)
     free(out);
 }
 
+/* rescheck32.exe crash: winrun's crash report for a 32-bit program, with
+ * its registers, the return addresses on its 32-bit stack and the last
+ * calls through the call layer */
+static void crash_report32(struct vm *vm)
+{
+    int st = 0;
+    free(ditto_run(vm, "rm -rf /root/ditto-crash", 60, &st));
+    char *out = ditto_run(vm, "/mnt/rescheck32.exe crash", 300, &st);
+    static const char before[] = "오류 보고서를 ", after[] = "에 저장했습니다";
+    const char *p = strstr(out, before), *e = p ? strstr(p, after) : NULL;
+    char *path = e ? xstrndup(p + strlen(before), (size_t)(e - p - strlen(before))) : NULL;
+    char *cmd = path ? xasprintf("cat %s", path) : NULL;
+    char *rep = cmd ? ditto_run(vm, cmd, 60, &st) : xstrdup("");
+    int n = 0;
+    for (const char *q = rep; (q = strstr(q, ": rescheck32.exe+0x")); q++) n++;
+    bool ok = path && has(out, "rescheck32.exe+0x") && !strncmp(path, "/root/ditto-crash/winrun-rescheck32.exe-", 40) &&
+              has(rep, "exception 0xC0000005 at rescheck32.exe+0x") && has(rep, "eip=") && n >= 2 &&
+              has(rep, "GetModuleHandleW") && has(rep, "32-bit modules");
+    if (!ok) print_last_lines("    | ", *rep ? rep : out, 40);
+    vm_check("rescheck32.exe crash: ~/ditto-crash/winrun-rescheck32.exe-*.txt with registers, stack, last calls, modules", ok, NULL);
+    free(out), free(path), free(cmd), free(rep);
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "pe32test";
@@ -425,7 +448,7 @@ int main(int argc, char **argv)
         free(name);
         free(out);
     }
-    if (res) rescheck32(&vm);
+    if (res) rescheck32(&vm), crash_report32(&vm);
     if (nsis) nsis_test(&vm, "nsis-setup.exe");
 
     out = ditto_run(&vm, "/mnt/noexec.sh", 60, &st);
