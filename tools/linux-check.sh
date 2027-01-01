@@ -93,4 +93,7 @@ mj() { rm -rf mj && mkdir mj && cd mj || return 1
   make -s -j4 && ./prog; local rc=$?; cd ..; return $rc; }
 t "make -j4" mj
 t "tar xz" sh -c 'tar cJf py.tar.xz -C /usr/lib/python3.12 json && tar tJf py.tar.xz | wc -l'
+# quotactl as Firefox's cache asks it: no quotas is ESRCH (as Linux with
+# quotas off), a character device ENOTBLK, no such path ENOENT, Q_SYNC of all 0
+t "quotactl" perl -e 'my $b = "\0" x 72; my @r; for my $p ("/dev/vda", "/dev/null", "/nonexistent") { my $q = $p; $! = 0; my $r = syscall(179, 0x80000700, $q, 0, $b); push @r, "$r:" . ($! + 0) } push @r, syscall(179, 0x80000100, 0, 0, 0); print "@r\n"; exit("@r" eq "-1:3 -1:15 -1:2 0" ? 0 : 1)'
 echo "check.sh: $pass passed, $fail failed"

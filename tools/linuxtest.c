@@ -119,6 +119,9 @@ int main(int argc, char **argv)
         int passed = atoi(out + m[1].rm_so), nfailed = atoi(out + m[2].rm_so);
         if (nfailed || passed < MIN_TESTS) fail("%d passed, %d failed", passed, nfailed);
     }
+    /* quotactl is answered, not left to the "not implemented" line */
+    if (has(out, "(179) is not implemented")) fail("quotactl (179) is still not implemented");
+    else printf("  quotactl: answered without a \"not implemented\" line\n");
     free(out);
     static const char *const umounts[] = {"/mnt/tmp", "/mnt/proc", "/mnt/dev", "/mnt"};
     for (int i = 0; i < 4; i++) {

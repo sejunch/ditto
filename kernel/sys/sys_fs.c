@@ -1418,3 +1418,52 @@ int64_t sys_sync_file_range(int fd, int64_t off, int64_t len, uint32_t flags)
     file_put(f);
     return r;
 }
+
+/* Disk quotas: Ditto's file systems keep none.  Linux answers a question
+ * about quotas on a file system that has them off with ESRCH, and that
+ * is what programs expect (Firefox's cache asks for the user's quota on
+ * its disk and goes by statfs when there is none).  The device is looked
+ * up first, as Linux does: a path that isn't there is ENOENT, one that
+ * isn't a block device ENOTBLK.  Turning quotas on or setting one takes
+ * CAP_SYS_ADMIN, then fails as on a file system without quota support. */
+#define Q_SYNC 0x800001
+#define Q_QUOTAON 0x800002
+#define Q_QUOTAOFF 0x800003
+#define Q_SETINFO 0x800006
+#define Q_SETQUOTA 0x800008
+
+static int64_t quota_answer(int sub)
+{
+    switch (sub) {
+    case Q_SYNC: return 0;
+    case Q_QUOTAON: case Q_QUOTAOFF: case Q_SETINFO: case Q_SETQUOTA:
+        if (!capable_cap(CAP_SYS_ADMIN)) return -EPERM;
+        return -EINVAL;
+    default: return -ESRCH;
+    }
+}
+
+int64_t sys_quotactl(uint32_t cmd, const char *special, int32_t id, void *addr)
+{
+    int sub = (int)(cmd >> 8);
+    if (sub == Q_SYNC && !special) return 0;        /* every file system: nothing to write */
+    if (!special) return -EINVAL;
+    struct inode *ino;
+    struct dentry *d;
+    int how = lookup_for_stat(AT_FDCWD, special, 0, &ino, &d);
+    if (how < 0) return how;
+    struct linux_stat st;
+    int gr = vfs_getattr(ino, &st);
+    stat_release(d, ino, how);
+    if (gr) return gr;
+    if ((st.st_mode & S_IFMT) != S_IFBLK) return -ENOTBLK;
+    return quota_answer(sub);
+}
+
+int64_t sys_quotactl_fd(int fd, uint32_t cmd, int32_t id, void *addr)
+{
+    struct file *f = fd_get(fd);
+    if (!f) return -EBADF;
+    file_put(f);
+    return quota_answer((int)(cmd >> 8));
+}
