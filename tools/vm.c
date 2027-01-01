@@ -676,13 +676,15 @@ static void *http_accept(void *arg)
     }
 }
 
-int http_serve_dir(const char *dir, bool all_addresses)
+int http_serve_dir(const char *dir, bool all_addresses) { return http_serve_dir_port(dir, all_addresses, 0); }
+
+int http_serve_dir_port(const char *dir, bool all_addresses, int port)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) die_errno("socket");
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = 0};
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     a.sin_addr.s_addr = htonl(all_addresses ? INADDR_ANY : INADDR_LOOPBACK);
     if (bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, 64)) die_errno("bind");
     socklen_t al = sizeof a;

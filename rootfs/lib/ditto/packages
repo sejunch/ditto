@@ -1,0 +1,6 @@
+# Ditto's own Linux packages: what every Ditto disk with apt should have.
+# A disk made before one of them was added gets it from the network at the
+# first boot of a new image (/lib/ditto/refresh, run by /etc/rc), so that
+# `ditto update`, which replaces only the kernel and the image, brings them
+# too.  One apt package name a line.
+fish

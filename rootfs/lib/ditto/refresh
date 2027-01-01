@@ -1,0 +1,50 @@
+#!/bin/sh
+# refresh: Ditto's own Linux packages (/lib/ditto/packages) on a disk made
+# without them. /etc/rc runs it in the background at boot (기록:
+# /var/log/ditto-refresh.log); once everything is there it is marked done
+# for this image (the commit in /lib/ditto/build), so the next image looks
+# again and a failure tries again at the next boot. Packages already there
+# are never touched. 손으로는: sh /lib/ditto/refresh now
+N=/var/lib/ditto/notes
+id=$(sed -n 's/^commit=//p' /lib/ditto/build 2>/dev/null)
+[ -n "$id" ] || id=unknown
+if [ "$1" != now ] && [ -e "$N/refresh-$id" ]; then
+    exit 0
+fi
+[ -x /usr/bin/apt-get ] || exit 0
+missing=""
+for p in $(sed -e 's/#.*//' /lib/ditto/packages); do
+    if ! dpkg-query -W -f='${Status}\n' "$p" 2>/dev/null | grep -q 'install ok installed'; then
+        missing="$missing $p"
+    fi
+done
+if [ -z "$missing" ]; then
+    mkdir -p $N
+    : > "$N/refresh-$id"
+    echo "Ditto 꾸러미가 모두 있습니다"
+    exit 0
+fi
+echo "디스크에 없는 Ditto 꾸러미:$missing"
+# the network first (DHCP may still be answering)
+n=0
+while [ $n -lt 30 ] && ! grep -q nameserver /etc/resolv.conf 2>/dev/null; do
+    sleep 2
+    n=$((n + 1))
+done
+ok=1
+for p in $missing; do
+    if [ "$p" = fish ]; then
+        # fish is also the login shell (once)
+        sh /lib/ditto/get-fish || ok=0
+    else
+        pkg install --apt -y "$p" < /dev/null || ok=0
+    fi
+done
+if [ $ok = 1 ]; then
+    mkdir -p $N
+    : > "$N/refresh-$id"
+    echo "깔았습니다:$missing"
+else
+    echo "다 깔지 못했습니다. 다음에 켤 때 다시 해 봅니다"
+    exit 1
+fi

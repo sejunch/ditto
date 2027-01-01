@@ -686,7 +686,7 @@ static void check_update(const char *nvme, const char *vars)
             vm_check("update.list-gpt", st == 0 && has(r, "GPT 디스크: Ditto 부트 파티션 /dev/nvme0n1p") && has(r, "1. ") &&
                                             !has(r, "2. "), r);
         }
-        char *cmd = xasprintf("DITTO_UPDATE_STOP=%s ditto update\n", sp);
+        char *cmd = xasprintf("DITTO_UPDATE_STOP=%s ditto update --later\n", sp);
         vm_puts(&vm, cmd);
         char *pat = xasprintf("ditto-update: stopped after %s|ditto update: [^\r\n]*", sp);
         struct vm_match m;
@@ -721,7 +721,7 @@ static void check_update(const char *nvme, const char *vars)
 
     /* 2. the update, whole */
     if (!boot_installed(nvme, vars, upd, 0)) { boot_failed("update.boots-installed-again"); return; }
-    r = run("ditto update", &st);
+    r = run("ditto update --later", &st);
     vm_check("update.runs", st == 0 && has(r, "Ditto v3") && has(r, "부트 파티션의 첫 섹터") &&
                                 has(r, "dittox64.efi") && has(r, "끝났습니다"), r);
     /* the firmware entry for the loader before (written at the cut above): still there, right after "Ditto" */
@@ -740,7 +740,7 @@ static void check_update(const char *nvme, const char *vars)
         after_main = mn > 6 && has_ucs2(ev, mn, "Ditto") && !has_ucs2(ev, mn, "Ditto (") && has_ucs2(ev, mn, "\\EFI\\Ditto\\dittox64.efi");
     }
     vm_check("update.old-entry-second-in-boot-order", after_main, "");
-    r = run("ditto update", &st);
+    r = run("ditto update --later", &st);
     vm_check("update.second-time-nothing-to-do", st == 0 && has(r, "바꿀 것이 없습니다") && has(r, "이미 새 것") && !has(r, "이전"), r);
     uint8_t bo2[256];
     int bon2 = efivar_in_vm("BootOrder", bo2, sizeof bo2);
@@ -817,7 +817,7 @@ static void check_update(const char *nvme, const char *vars)
         vm_check("update.old-loader-runs-the-menu-default", !strcmp(r, "6.6.0-dv3x0"), r);
         run("mkdir -p /mnt/esp && mount -t vfat /dev/nvme0n1p1 /mnt/esp && rm /mnt/esp/EFI/Ditto/dittox64.old.efi && umount /mnt/esp", &st);
         vm_check("update.old-loader-removed-by-hand", st == 0, "");
-        r = run("ditto update", &st);
+        r = run("ditto update --later", &st);
         regmatch_t gm[2];
         bool gone_msg = re_find("dittox64.old.efi가 없어 펌웨어 항목 (Boot[0-9A-F]{4}) \"Ditto \\(이전\\)\"를 지웠습니다", r, gm, 2) &&
                         (int)strtol(r + gm[1].rm_so + 4, NULL, 16) == old_no;

@@ -130,6 +130,8 @@ char *dir_of(const char *path);
 /* A small HTTP server for the files in a folder (GET and HEAD, one
    thread a connection), on 127.0.0.1 or all addresses; returns its port. */
 int http_serve_dir(const char *dir, bool all_addresses);
+/* The same on a given port (0: any free one). */
+int http_serve_dir_port(const char *dir, bool all_addresses, int port);
 /* The SHA-256 of bytes, as 64 hex digits (sha256sum does the work). */
 char *sha256_hex(const void *data, size_t len);
 /* The last line of s that is not blank, stripped (empty when none). */

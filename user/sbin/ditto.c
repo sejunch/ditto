@@ -18,7 +18,8 @@
  *     as a build output (build/) has them.  A SHA256SUMS file there, as
  *     sha256sum writes it, is checked too.
  *
- * Without SOURCE, the disks are searched for an update file.
+ * Without SOURCE, a new Ditto is looked for: an update file attached as a
+ * disk, a signed bundle on a USB stick or at an update server (bundle.h).
  *
  * The disk is the one the root is on (/run/ditto/root), laid out as
  * boot/bootfmt.h says: two copies of the BIOS loader in the gap before
@@ -77,6 +78,8 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../boot/bootfmt.h"
@@ -102,14 +105,18 @@ static void say(const char *fmt, ...)
     fflush(stdout);
 }
 
+static void status_fail(const char *msg);     /* bundle.h */
+
 static __attribute__((noreturn, format(printf, 1, 2))) void fail(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "%s: ", prog);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    char msg[2048];
+    vsnprintf(msg, sizeof msg, fmt, ap);
     va_end(ap);
+    fflush(stdout);
+    fprintf(stderr, "%s: %s\n", prog, msg);
+    status_fail(msg);
     exit(1);
 }
 
@@ -334,6 +341,35 @@ static bool whole_disk(const char *name)
     return false;
 }
 
+static void check_source(struct source *s);
+
+/* An update file attached as a whole disk (not skip_disk): QEMU's
+   -drive file=ditto-update.img.  Checked whole when found. */
+static bool attached_update(const char *skip_disk, struct source *s)
+{
+    memset(s, 0, sizeof *s);
+    DIR *d = opendir("/dev");
+    struct dirent *e;
+    bool found = false;
+    char names[64][32];
+    int nn = 0;
+    while (d && (e = readdir(d)) && nn < 64)
+        if (whole_disk(e->d_name) && strlen(e->d_name) < 32) memcpy(names[nn++], e->d_name, strlen(e->d_name) + 1);
+    if (d) closedir(d);
+    for (int i = 0; i < nn && !found; i++) {
+        char p[64];
+        snprintf(p, sizeof p, "/dev/%.31s", names[i]);
+        if (skip_disk && !strcmp(p, skip_disk)) continue;
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        snprintf(s->where, sizeof s->where, "%s", p);
+        found = read_update_file(fd, s, true);
+        close(fd);
+    }
+    if (found) check_source(s);
+    return found;
+}
+
 static void load_source(const char *arg, const char *skip_disk, struct source *s)
 {
     memset(s, 0, sizeof *s);
@@ -353,31 +389,18 @@ static void load_source(const char *arg, const char *skip_disk, struct source *s
             close(fd);
         }
     } else {
-        /* the disks, for an update file */
-        DIR *d = opendir("/dev");
-        struct dirent *e;
-        bool found = false;
-        char names[64][32];
-        int nn = 0;
-        while (d && (e = readdir(d)) && nn < 64)
-            if (whole_disk(e->d_name) && strlen(e->d_name) < 32) memcpy(names[nn++], e->d_name, strlen(e->d_name) + 1);
-        if (d) closedir(d);
-        for (int i = 0; i < nn && !found; i++) {
-            char p[64];
-            snprintf(p, sizeof p, "/dev/%.31s", names[i]);
-            if (skip_disk && !strcmp(p, skip_disk)) continue;
-            int fd = open(p, O_RDONLY | O_CLOEXEC);
-            if (fd < 0) continue;
-            snprintf(s->where, sizeof s->where, "%s", p);
-            found = read_update_file(fd, s, true);
-            close(fd);
-        }
-        if (!found)
-            fail("%s", TR("업데이트 파일을 찾지 못했습니다. 파일이나 폴더를 알려 주세요: ditto update 경로\n"
+        if (attached_update(skip_disk, s)) return;
+        fail("%s", TR("업데이트 파일을 찾지 못했습니다. 파일이나 폴더를 알려 주세요: ditto update 경로\n"
                           "  (QEMU라면 run.sh 옆에 ditto-update.img를 두고 sh run.sh update)",
                           "no update file found; name a file or folder: ditto update PATH\n"
                           "  (in QEMU, put ditto-update.img beside run.sh and run sh run.sh update)"));
     }
+    check_source(s);
+}
+
+/* The parts make sense: a Multiboot kernel, a cpio, loaders of this layout. */
+static void check_source(struct source *s)
+{
     struct kernel_info ki;
     if (!multiboot(s->it[IT_KERNEL].data, s->it[IT_KERNEL].size, &ki))
         fail(TR("%s: 커널에 Multiboot 머리가 없습니다", "%s: the kernel has no Multiboot header"), s->where);
@@ -935,7 +958,7 @@ static int update(struct disk *d, const struct source *s)
                "%s: already boots this Ditto (%s); nothing to do\n"),
             d->dev, def->name);
         update_efi(d, &s->it[IT_EFI]);
-        return 0;
+        return 3;
     }
     if (!d->v2 && !s->it[IT_MBR].data)
         fail("%s", TR("이 디스크는 옛 형식이라 새 MBR 코드(mbr.bin)가 있는 업데이트가 필요합니다",
@@ -1087,13 +1110,18 @@ static int update(struct disk *d, const struct source *s)
 }
 
 #include "install.h"
+#include "bundle.h"
 
 static void usage(void)
 {
-    fprintf(stderr, "%s", TR("쓰는 법: ditto update [--disk 장치] [파일|폴더]\n"
+    fprintf(stderr, "%s", TR("쓰는 법: sudo ditto update [--later|--reboot] [--force]   새 판을 찾아(USB, 업데이트 서버) 넣기\n"
+                             "         ditto update --find                  찾아서 확인만\n"
+                             "         ditto update [--disk 장치] [파일|폴더]\n"
                              "         ditto update --list [--disk 장치]\n"
                              "         ditto update --check 파일|폴더\n",
-                             "usage: ditto update [--disk DEV] [FILE|FOLDER]\n"
+                             "usage: sudo ditto update [--later|--reboot] [--force]   find a new Ditto (USB, update server) and install it\n"
+                             "       ditto update --find                  find and check only\n"
+                             "       ditto update [--disk DEV] [FILE|FOLDER]\n"
                              "       ditto update --list [--disk DEV]\n"
                              "       ditto update --check FILE|FOLDER\n"));
     exit(2);
@@ -1109,9 +1137,14 @@ int main(int argc, char **argv)
         return 2;
     }
     const char *dev = NULL, *src = NULL;
-    bool do_list = false, check = false;
+    bool do_list = false, check = false, find = false, force = false;
+    int then = ASK;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--disk") && i + 1 < argc) dev = argv[++i];
+        else if (!strcmp(argv[i], "--find")) find = true;
+        else if (!strcmp(argv[i], "--force")) force = true;
+        else if (!strcmp(argv[i], "--later")) then = LATER;
+        else if (!strcmp(argv[i], "--reboot")) then = REBOOT;
         else if (!strcmp(argv[i], "--list")) do_list = true;
         else if (!strcmp(argv[i], "--check")) check = true;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) usage();
@@ -1133,6 +1166,8 @@ int main(int argc, char **argv)
             }
         return 0;
     }
+    /* finding one: what goes wrong from here on is kept for Settings too */
+    if (!src && !do_list && geteuid() == 0) st.on = true;
     if (dev) snprintf(disk, sizeof disk, "%s", dev);
     else root_disk(disk, sizeof disk);
     struct disk d;
@@ -1141,10 +1176,15 @@ int main(int argc, char **argv)
         list(&d);
         return 0;
     }
+    if (!src) {
+        if (geteuid() != 0) fail("%s", TR("관리자만 할 수 있습니다: sudo ditto update", "must be root: sudo ditto update"));
+        return update_find(disk, find, force, then);
+    }
     if (geteuid() != 0) fail("%s", TR("관리자만 할 수 있습니다: sudo ditto update", "must be root: sudo ditto update"));
     struct source s;
     load_source(src, disk, &s);
     say(TR("%s: %s (SHA-256 모두 맞음)\n", "%s: %s (every SHA-256 matches)\n"), s.where, s.label);
     open_disk(&d, disk, true);
-    return update(&d, &s);
+    update(&d, &s);
+    return 0;
 }

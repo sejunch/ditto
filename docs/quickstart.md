@@ -77,6 +77,10 @@ sh run.sh update
 `ditto-update.img`로 같은 일을 합니다. 실제 PC(USB나 디스크에 쓴 Ditto)도 같습니다.
 자세한 것은 [booting.md](booting.md).
 
+켜 둔 채로 하려면 빌드하는 컴퓨터에서 `make update-serve`를 켜 두고, QEMU의 Ditto에서
+`sudo ditto update`(또는 설정 > 업데이트 > 찾아서 넣기)를 합니다. 서명을 확인하고 넣은
+뒤 지금 다시 시작할지 묻고, 열린 창은 그대로 둡니다([update.md](update.md)).
+
 ## 3. 먼저 해 볼 것
 
 **한글.** 한/영 키, 오른쪽 Alt, 또는 Shift+Space로 바꿉니다. 명령과 오류 메시지,

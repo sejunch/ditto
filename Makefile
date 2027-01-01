@@ -75,6 +75,7 @@ LKPI_CFLAGS := $(filter-out -Ikernel/include -std=c11,$(KERNEL_CFLAGS)) -std=gnu
 	-nostdinc -isystem $(shell $(CC) -print-resource-dir)/include
 KERNEL_OBJ += $(BUILD)/kernel/linux/bridge.o $(LKPI_OBJ)
 
+.PHONY: update-bundle update-serve update-usb
 .PHONY: nvidia-core nvidia-modeset-core nvidia-glue check-linuxkpi check-pci check-dinstall check-gameio vulkan-debs check-vulkan check-dxvk check-root check-pam check-sandbox bwrap-deb check-update check-install update-image update-disk check-settings check-fish fish-debs fuse-debs check-fuse appimage-files check-appimage dist winrun check-claude check-aur check-xwayland check-wayland bench-firefox check-virtio-gpu check-drm check-glsl check-pe check-3d check-quake check-q3 disk run-disk check-boot-disk check-boot-uefi efi check-net check-das check-dld check-hanlang all kernel user win image run run-serial check check-boot check-screen check-sound check-win check-fs check-disk check-ahci check-nvme check-usb check-diag check-crypto check-tls check-ext4 check-fat check-exfat check-ntfs check-iso check-linux check-apt host-tools test clean
 all: kernel user
 
@@ -91,7 +92,7 @@ endif
 
 # Build tools (tools/*.c): C programs for the build machine, in build/host.
 # HOST_CC and HOST_CFLAGS are set with the other host programs below.
-TOOL_NAMES := vkgen vkgen32 mkbmp gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs glibcver
+TOOL_NAMES := vkgen vkgen32 mkbmp gen_syscall_list gen_syscall_names gen_kallsyms w64exports mkfont mkcpio mkdisk mkupdate fat32test mkrootfs fh4conv mkiso fatcheck mkexfat exfatcheck mkntfs ntfsls mkimports glsltest mkcabundle fontsubset glheaders mksqfs glibcver mkbundle
 TOOLS_DIR  := $(BUILD)/host
 # for the test programs that run them
 export DITTO_TOOLS := $(abspath $(TOOLS_DIR))
@@ -102,12 +103,13 @@ $(addprefix $(TOOLS_DIR)/,$(TOOL_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/tool.c
 	$(Q)$(HOST_CC) $(HOST_CFLAGS) $(filter %.c,$^) -o $@ -lm $(if $(filter glsltest,$(notdir $@)),-ldl)
 $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/fat32test: tools/fat32.c tools/fat32.h boot/bootfmt.h
 $(TOOLS_DIR)/mkupdate: user/tls/sha2.c user/tls/crypto.h boot/bootfmt.h
+$(TOOLS_DIR)/mkbundle: user/tls/sha2.c user/tls/ed25519.c user/tls/crypto.h boot/bootfmt.h tools/fat32.c tools/fat32.h
 $(TOOLS_DIR)/mkexfat $(TOOLS_DIR)/exfatcheck: tools/exfat.c tools/exfat.h
 $(TOOLS_DIR)/mkntfs $(TOOLS_DIR)/ntfsls: tools/ntfs.c tools/ntfs.h
 # The test programs (tools/*test.c) drive Ditto in QEMU through tools/vm.c.
 # Those that read its screen use tools/screen.c too.
 SCREEN_NAMES := vktest screentest wintest fishtest settingstest dinstalltest vgputest drmtest wltest firefoxtest g3dtest quaketest q3test winshot dwinbench appimagetest
-TEST_NAMES := diagtest gameiotest fusetest boottest pamtest updatetest installtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
+TEST_NAMES := diagtest updserve gameiotest fusetest boottest pamtest updatetest installtest linuxtest roottest claudetest apttest aurtest xwltest nettest dfstest disktest nvmetest isotest ahcitest ext4test soundtest fattest dastest petest usbtest exfattest ntfstest $(SCREEN_NAMES) pe32test ffbench sbxtest
 $(addprefix $(TOOLS_DIR)/,$(TEST_NAMES)): $(TOOLS_DIR)/%: tools/%.c tools/vm.c tools/vm.h tools/tool.c tools/tool.h
 	@mkdir -p $(dir $@)
 	$(call msg,HOSTCC,$@)
@@ -418,7 +420,7 @@ $(SETTINGS_BIN): $(BUILD)/user/settings/cli.o $(SET_OBJS)
 $(SETTINGS): $(SETTINGS_BIN)
 	$(call msg,SUID,$@)
 	$(Q)cp $< $@ && chmod 4755 $@
-$(DITTO_CPIO) $(BUILD)/test-initramfs.cpio: $(SETTINGS)
+$(DITTO_CPIO) $(BUILD)/test-initramfs.cpio: $(SETTINGS) $(DITTO_BUILD) $(UPDATE_PUB)
 $(BUILD)/user/settings/login: $(BUILD)/user/settings/login.o $(SET_OBJS)
 $(BUILD)/user/win/dsettings: $(BUILD)/user/win/dsettings.o $(BUILD)/user/win/ui.o $(BUILD)/user/win/image.o \
 	$(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o $(SET_OBJS)
@@ -441,7 +443,25 @@ DITTO_RELEASE := $(BUILD)/ditto-release
 DITTO_RELEASE_TEXT := $(shell git -c safe.directory='*' log -1 --format='커밋 %h (%cd)' --date=short 2>/dev/null)
 $(shell mkdir -p $(BUILD); [ "$$(cat $(DITTO_RELEASE) 2>/dev/null)" = "$(DITTO_RELEASE_TEXT)" ] || \
 	echo "$(DITTO_RELEASE_TEXT)" > $(DITTO_RELEASE))
-SETTINGS_CPIO := bin/settings=$(SETTINGS) bin/login=$(BUILD)/user/settings/login etc/ditto-release=$(DITTO_RELEASE) $(ZONE_DIRS) \
+# The same for ditto update (user/sbin/ditto.c): the whole commit (with
+# -dirty when the tree had changes) and its time, as lib/ditto/build.
+DITTO_BUILD := $(BUILD)/ditto-build
+DITTO_BUILD_TEXT := $(shell c=$$(git -c safe.directory='*' log -1 --format=%H 2>/dev/null); t=$$(git -c safe.directory='*' log -1 --format=%ct 2>/dev/null); \
+	[ -n "$$(git -c safe.directory='*' status --porcelain --untracked-files=no 2>/dev/null)" ] && c="$$c-dirty"; echo "commit=$${c:-unknown} time=$${t:-0}")
+$(shell [ "$$(cat $(DITTO_BUILD) 2>/dev/null | tr '\n' ' ' | sed 's/ $$//')" = "$(DITTO_BUILD_TEXT)" ] || \
+	printf '%s\n' $(DITTO_BUILD_TEXT) > $(DITTO_BUILD))
+
+# The key update bundles are signed with (tools/mkbundle.c): made at the
+# first build, kept in build/update-key (make clean leaves it; never in
+# git), its public half in the image as lib/ditto/update-key.pub.
+UPDATE_KEY_DIR := $(BUILD)/update-key
+UPDATE_KEY     := $(UPDATE_KEY_DIR)/ed25519.key
+UPDATE_PUB     := $(UPDATE_KEY_DIR)/ed25519.pub
+$(UPDATE_PUB): | $(TOOLS_DIR)/mkbundle
+	@mkdir -p $(UPDATE_KEY_DIR) && chmod 700 $(UPDATE_KEY_DIR)
+	$(Q)$(TOOLS_DIR)/mkbundle --genkey $(UPDATE_KEY) $@
+
+SETTINGS_CPIO := bin/settings=$(SETTINGS) bin/login=$(BUILD)/user/settings/login etc/ditto-release=$(DITTO_RELEASE) lib/ditto/build=$(DITTO_BUILD) lib/ditto/update-key.pub=$(UPDATE_PUB) $(ZONE_DIRS) \
 	$(foreach f,$(ZONE_FILES),usr/share/zoneinfo/$(patsubst $(ZONEINFO_HOST)/%,%,$(f))=$(f))
 
 # 3D drawn by the CPU (user/3d): the renderer r3d, its test, and the game
@@ -588,12 +608,12 @@ $(BUILD)/user/sbin/%: user/sbin/%.c
 	$(call msg,UCC,$<)
 	$(Q)$(USER_CC) $(USER_CFLAGS) $< -o $@
 
-# ditto (ditto update, ditto install): SHA-256 from the TLS code, the disk layout
+# ditto (ditto update, ditto install): SHA-256 and Ed25519 from the TLS code, the disk layout
 # from boot/, the GPT from user/sbin/gpt.h.
-$(BUILD)/user/sbin/ditto: user/sbin/ditto.c user/sbin/install.h user/sbin/gpt.h boot/bootfmt.h $(BUILD)/user/tls/sha2.o $(USER_LIB_H)
+$(BUILD)/user/sbin/ditto: user/sbin/ditto.c user/sbin/install.h user/sbin/bundle.h user/sbin/gpt.h boot/bootfmt.h $(BUILD)/user/tls/sha2.o $(BUILD)/user/tls/ed25519.o $(USER_LIB_H)
 	@mkdir -p $(dir $@)
 	$(call msg,UCC,$<)
-	$(Q)$(USER_CC) $(USER_CFLAGS) $< $(BUILD)/user/tls/sha2.o -o $@
+	$(Q)$(USER_CC) $(USER_CFLAGS) $< $(BUILD)/user/tls/sha2.o $(BUILD)/user/tls/ed25519.o -o $@
 
 # sudo is set-user-id root in the image (mkcpio keeps the mode; every
 # entry is root's): user/sbin/sudo.c.
@@ -1703,8 +1723,10 @@ test: kernel $(BUILD)/test-initramfs.cpio
 	    sed -n '/^utest:/,$$p' $(BUILD)/utest.log; \
 	    test $$st -eq 1
 
+# The update signing key (build/update-key) outlives make clean: a new key
+# would make every Ditto already installed refuse the next update.
 clean:
-	rm -rf $(BUILD)
+	@if [ -d $(BUILD) ]; then find $(BUILD) -mindepth 1 -maxdepth 1 ! -name update-key -exec rm -rf {} +; fi
 
 -include $(KERNEL_OBJ:.o=.d)
 
@@ -1779,6 +1801,25 @@ $(UPDATE_IMG): $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOO
 	@$(TOOLS_DIR)/mkupdate --kernel $(BUILD)/ditto.bin --initrd $(DITTO_CPIO) --mbr $(BOOT_MBR) \
 	    --loader $(BOOT_LOADER) $(if $(HAVE_EFI),--efi $(BOOT_EFI)) --label "$(UPDATE_LABEL)" -o $@
 
+# A signed update bundle (tools/mkbundle.c, docs/update.md): the update file,
+# its MANIFEST and MANIFEST.SIG, in build/update-bundle; update-serve gives
+# it to Ditto in QEMU (127.0.0.1:8790 here, 10.0.2.2:8790 there) and
+# update-usb copies it onto a stick: make update-usb USB=/media/나/STICK.
+UPDATE_BUNDLE := $(BUILD)/update-bundle
+UPDATE_PORT   ?= 8790
+update-bundle: $(UPDATE_BUNDLE)/MANIFEST
+$(UPDATE_BUNDLE)/MANIFEST: $(UPDATE_IMG) $(TOOLS_DIR)/mkbundle $(UPDATE_PUB) $(DITTO_BUILD) rootfs/lib/ditto/packages
+	@$(TOOLS_DIR)/mkbundle --selftest > /dev/null || { $(TOOLS_DIR)/mkbundle --selftest; exit 1; }
+	@$(TOOLS_DIR)/mkbundle --key $(UPDATE_KEY) --update $(UPDATE_IMG) \
+	    --commit "$$(sed -n 's/^commit=//p' $(DITTO_BUILD))" --time "$$(sed -n 's/^time=//p' $(DITTO_BUILD))" \
+	    --refresh rootfs/lib/ditto/packages -o $(UPDATE_BUNDLE)
+update-serve: $(UPDATE_BUNDLE)/MANIFEST $(TOOLS_DIR)/updserve
+	@$(TOOLS_DIR)/updserve $(UPDATE_BUNDLE) $(UPDATE_PORT)
+update-usb: $(UPDATE_BUNDLE)/MANIFEST
+	@test -n "$(USB)" && test -d "$(USB)" || { echo "make update-usb USB=USB메모리를-붙인-폴더"; exit 2; }
+	@mkdir -p "$(USB)/ditto-update" && cp $(UPDATE_BUNDLE)/MANIFEST $(UPDATE_BUNDLE)/MANIFEST.SIG $(UPDATE_BUNDLE)/UPDATE.IMG "$(USB)/ditto-update/" && sync
+	@echo "$(USB)/ditto-update 에 넣었습니다. Ditto에서: sudo ditto update"
+
 # Update a Ditto disk in place with this build, so that it boots the new
 # kernel from its own boot menu (no KERNEL=1): make update-disk
 # DISK=dist/ditto.qcow2.  QEMU starts the new kernel once with the update
@@ -1831,9 +1872,10 @@ $(V1_DIR)/.built:
 	    /out:$(V1_DIR)/BOOTX64.EFI $(V1_DIR)/efi.obj $(BUILD)/boot/efitramp.obj; fi
 	@touch $@
 
-check-update: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/updatetest
+check-update: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkupdate $(TOOLS_DIR)/updatetest $(TOOLS_DIR)/mkbundle $(UPDATE_PUB)
 	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI) $(BUILD)/boot/efitramp.obj) $(V1_DIR)/.built > /dev/null
-	@OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/updatetest $(BUILD)/ditto.bin \
+	@$(TOOLS_DIR)/mkbundle --selftest
+	@UPDATE_KEY=$(UPDATE_KEY) OVMF_CODE=$(OVMF_CODE) OVMF_VARS=$(OVMF_VARS) QEMU="$(QEMU)" timeout 3600 $(TOOLS_DIR)/updatetest $(BUILD)/ditto.bin \
 	    $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(if $(HAVE_EFI),$(BOOT_EFI),-) $(V1_DIR)
 
 # ditto install (tools/installtest.c): an emulated NVMe disk with an ESP, Windows

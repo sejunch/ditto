@@ -131,6 +131,12 @@ bool rsa_verify_pkcs1(const uint8_t *n, size_t nlen, const uint8_t *e, size_t el
 bool rsa_verify_pss(const uint8_t *n, size_t nlen, const uint8_t *e, size_t elen, const hash_alg *h,
                     const uint8_t *digest, const uint8_t *sig, size_t slen);
 
+/* Ed25519 (RFC 8032): the public key of a 32-byte secret seed, a
+ * signature of a message, and checking one (ed25519.c). */
+void ed25519_public(uint8_t pub[32], const uint8_t seed[32]);
+void ed25519_sign(uint8_t sig[64], const void *msg, size_t n, const uint8_t seed[32]);
+bool ed25519_verify(const uint8_t sig[64], const void *msg, size_t n, const uint8_t pub[32]);
+
 /* random bytes from the kernel */
 void random_bytes(void *p, size_t n);
 /* constant time */

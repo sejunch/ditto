@@ -167,13 +167,15 @@ BIOS 로더의 헤더와 EFI 파티션의 `DITTO.CFG`에 똑같이 들어갑니�
 
 ## 업데이트 (`ditto update`)
 
+켜 둔 채로 새 판을 찾아 받는 것(업데이트 서버, USB, 설정 앱)은 [update.md](update.md)에 있습니다.
+
 설치한 디스크(QEMU의 `ditto.qcow2`, USB나 PC 디스크에 쓴 Ditto)에 새 커널과
 initramfs를 넣는 명령입니다. pkg 훅이 아니라 따로 둔 명령인 것은, 리눅스 꾸러미와
 상관없이 부팅 이미지(커널 + initramfs, 곧 `/usr/lib/ditto`)를 바꾸는 일이기
 때문입니다.
 
 ```sh
-sudo ditto update                      # 붙어 있는 디스크에서 업데이트 파일을 찾아서
+sudo ditto update                      # 새 판을 찾아서: 붙인 디스크, USB, 업데이트 서버 (update.md)
 sudo ditto update ~/다운로드/ditto-update.img
 sudo ditto update /mnt/usb/build       # ditto.bin, ditto-initramfs.cpio, boot/*.bin이 든 폴더
 ditto update --list                    # 부트 메뉴: 기본과 지금 켠 것

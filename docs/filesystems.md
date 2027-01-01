@@ -141,8 +141,8 @@ Ditto의 시스템은 디스크에 복사되지 않으므로 새 커널과 이�
 - 사용자 홈의 폴더와 `~/.config/user-dirs.dirs`를 만들고, fish가 있으면 관리자와 사용자의
   로그인 셸로 정합니다(그 뒤로는 `chsh`가 정합니다). fish가 없는 디스크(fish를 넣기 전에 만든 것:
   `ditto update`는 커널과 initramfs만 바꾸고 디스크의 리눅스 파일은 그대로 둡니다)는 네트워크가 되면
-  `pkg install --apt -y fish`를 뒤에서 하고(`/var/log/ditto-get-fish.log`), 안 되면 켤 때마다 다시
-  합니다. 손으로 `pkg install fish`를 해도 같은 한 번의 셸 바꾸기를 합니다. 그 사이 터미널은 sh로 열리고
+  `pkg install --apt -y fish`를 뒤에서 하고(`/lib/ditto/refresh`가 `/lib/ditto/packages`의 꾸러미마다,
+  기록은 `/var/log/ditto-refresh.log`), 안 되면 켤 때마다 다시 합니다([update.md](update.md)). 손으로 `pkg install fish`를 해도 같은 한 번의 셸 바꾸기를 합니다. 그 사이 터미널은 sh로 열리고
   맨 윗줄에 fish가 아직 없다고 적습니다. `make dist LINUX=1`은 fish 꾸러미를 받지 못하면 디스크를 만들지
   않습니다.
 - 마지막에 `/var/lib/ditto/root`를 씁니다. 그 전에 멈추면 다음에 켤 때 다시 합니다. 지우는

@@ -426,6 +426,32 @@ int main(int argc, char **argv)
     machine_press(&m, "esc");
     sleep_s(0.5);
 
+    /* the update page: what ditto update's status file says (the rc left
+       it half way through a download), a button refused while nothing
+       waits, and "새 판 찾기" running the command, which fails here (the
+       root is in memory) and says why */
+    ok = click("cat:update");
+    f = last_frame();
+    check("update_page_shows_the_version_and_the_download",
+          ok && has(f, "value update.current 커밋") && has(f, "value update.state 받는 중 42% (Ditto test)") &&
+              has(f, "value update.source http://10.0.2.2:8790/") && has(f, "at update.install ") &&
+              has(f, "at update.reboot "),
+          f);
+    free(f);
+    ok = click("update.later");
+    check("update_later_with_nothing_waiting", ok && has(status_text(), "기다리는 새 판이 없습니다"), status_text());
+    ok = click("update.find");
+    bool failed = false;
+    for (int i = 0; ok && i < 40 && !failed; i++) {
+        f = last_frame();
+        failed = has(f, "value update.state 실패했습니다") && has(f, "value update.error Ditto가 디스크에서 켜지지 않았습니다");
+        free(f);
+        if (!failed) sleep_s(0.5);
+    }
+    f = last_frame();
+    check("update_find_runs_ditto_update_and_shows_its_error", ok && failed, f);
+    free(f);
+
     /* the resolution, last: the screen becomes 1280 x 800 */
     ok = click("cat:display") && choose("display.resolution", "1280x800");
     check("resolution_1280x800", ok && wait_size(1280, 800, 10), xasprintf("%dx%d", shot.w, shot.h));

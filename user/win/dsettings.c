@@ -983,8 +983,9 @@ static void draw_pwdlg(surface *s)
 }
 
 /* DSETTINGS_DEBUG=file: where each control is after every redraw ("at KEY
- * x y w h", in the window), so a test driving the mouse (tools/settingstest.c)
- * can aim at a setting without knowing the layout. */
+ * x y w h", in the window) and what the information rows say ("value KEY
+ * text"), so a test driving the mouse (tools/settingstest.c) can aim at a
+ * setting without knowing the layout. */
 static int debug_fd = -1;
 
 static void debug_hits(void)
@@ -1018,6 +1019,10 @@ static void debug_hits(void)
         }
         n += snprintf(buf + n, sizeof buf - (size_t)n, "dsettings: at %s %d %d %d %d\n", name, h->r.x, h->r.y, h->r.w, h->r.h);
     }
+    /* and what the page's information rows say (the update page's state) */
+    for (int i = 0; i < st_count && n < (int)sizeof buf - 800; i++)
+        if (st_table[i].type == ST_INFO && row_shown(i, search.s))
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "dsettings: value %s %.600s\n", st_table[i].key, vals[i]);
     n += snprintf(buf + n, sizeof buf - (size_t)n, "dsettings: drawn %s\n", status);
     if (write(debug_fd, buf, (size_t)n) < 0) debug_fd = -1;
 }

@@ -13,10 +13,11 @@ done
 # desktop's user and the disk's one-time fixes (rootfs/lib/ditto/linux-enter).
 if sh /lib/ditto/linux-disk > /dev/null 2>&1; then
     sh /lib/ditto/linux-enter / > /dev/null 2>&1
-    # fish is the login shell; a disk from before it gets it from the
-    # network, once, in the background (rootfs/lib/ditto/get-fish)
-    if [ ! -x /usr/bin/fish ] && [ -x /usr/bin/apt-get ] && [ ! -e /var/lib/ditto/notes/fish-1 ]; then
-        sh /lib/ditto/get-fish > /var/log/ditto-get-fish.log 2>&1 &
+    # Ditto's own Linux packages (fish, the login shell, among them) on a
+    # disk made without them, from the network, in the background, once an
+    # image (rootfs/lib/ditto/refresh, rootfs/lib/ditto/packages)
+    if [ -x /usr/bin/apt-get ]; then
+        sh /lib/ditto/refresh > /var/log/ditto-refresh.log 2>&1 &
     fi
 fi
 # What Settings keeps (/etc/ditto/settings.conf and the files it writes)

@@ -590,7 +590,8 @@ static void run_update(void)
     if (pid == 0) {
         child_reset();
         take_console();
-        const char *argv[] = { "ditto", "update", strcmp(src, "auto") ? src : NULL, NULL };
+        /* --later: nobody is asked whether to restart; ditto.update.then decides */
+        const char *argv[] = { "ditto", "update", "--later", strcmp(src, "auto") ? src : NULL, NULL };
         execv("/usr/lib/ditto/bin/ditto", (char **)argv);
         _exit(127);
     }

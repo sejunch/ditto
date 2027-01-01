@@ -51,6 +51,7 @@ const struct st_cat st_cats[] = {
     { "packages", "패키지", "패", 0xea580c, "pkg 저장소 업데이트 packages" },
     { "rr", "녹화·재생", "녹", 0xdb2777, "녹화 재생 되감기 record replay rr" },
     { "developer", "개발자", "개", 0x475569, "기록 로그 strace 디버그 developer logs" },
+    { "update", "업데이트", "업", 0x2563eb, "업데이트 새 판 버전 다시 시작 update upgrade" },
     { "system", "시스템 정보", "정", 0x059669, "정보 사양 버전 about system" },
 };
 const int st_ncats = (int)(sizeof st_cats / sizeof st_cats[0]);
@@ -1091,6 +1092,141 @@ static bool do_pkg_update(const char *v, char *err, size_t errlen)
 }
 
 /* ================================================================ */
+/* update: what `ditto update` (user/sbin/bundle.h) is doing, read from  */
+/* the status file it keeps; the buttons run that same command          */
+
+#define UPD_STATUS "/run/ditto/update/status"
+
+/* One key of the status file ("" when there is none). */
+static void upd_get(const char *key, char *out, size_t len)
+{
+    char p[512], line[700];
+    out[0] = 0;
+    FILE *f = fopen(st_path(UPD_STATUS, p, sizeof p), "re");
+    if (!f) return;
+    size_t kl = strlen(key);
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, key, kl) && line[kl] == '=') {
+            snprintf(out, len, "%s", line + kl + 1);
+            trim(out);
+            break;
+        }
+    fclose(f);
+}
+
+/* A ditto update still at work: a state part way, written by a process
+   that is still there (one that was stopped half way does not hold the
+   buttons back). */
+static bool upd_dead(void)
+{
+    char pid[16];
+    upd_get("pid", pid, sizeof pid);
+    return pid[0] && kill((pid_t)atoi(pid), 0) < 0 && errno == ESRCH;
+}
+
+static bool upd_busy(void)
+{
+    char s[32];
+    upd_get("state", s, sizeof s);
+    bool part_way = !strcmp(s, "checking") || !strcmp(s, "downloading") || !strcmp(s, "verifying") || !strcmp(s, "installing");
+    char pid[16];
+    upd_get("pid", pid, sizeof pid);
+    return part_way && pid[0] && !upd_dead();
+}
+
+static bool info_upd_current(char *out, size_t len)
+{
+    char rel[256] = "", commit[96] = "", p[512], line[90];
+    st_read_line("/etc/ditto-release", rel, sizeof rel);
+    FILE *f = fopen(st_path("/usr/lib/ditto/build", p, sizeof p), "re");
+    if (!f) f = fopen(st_path("/lib/ditto/build", p, sizeof p), "re");
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, "commit=", 7)) { snprintf(commit, sizeof commit, "%s", line + 7); trim(commit); }
+    if (f) fclose(f);
+    if (rel[0]) snprintf(out, len, "%s%s", rel, strstr(commit, "-dirty") ? ", 고친 채로 빌드" : "");
+    else snprintf(out, len, "%s", commit[0] ? commit : "알 수 없음");
+    return true;
+}
+
+static bool info_upd_state(char *out, size_t len)
+{
+    char s[32], label[96], pc[16];
+    upd_get("state", s, sizeof s);
+    upd_get("label", label, sizeof label);
+    upd_get("progress", pc, sizeof pc);
+    bool part_way = !strcmp(s, "checking") || !strcmp(s, "downloading") || !strcmp(s, "verifying") || !strcmp(s, "installing");
+    if (!s[0]) snprintf(out, len, "아직 찾아보지 않았습니다");
+    else if (part_way && upd_dead()) snprintf(out, len, "중간에 멈췄습니다. 다시 찾아 보세요 (디스크는 그대로입니다)");
+    else if (!strcmp(s, "checking")) snprintf(out, len, "찾는 중...");
+    else if (!strcmp(s, "downloading")) snprintf(out, len, "받는 중 %s%% (%s)", pc[0] ? pc : "0", label);
+    else if (!strcmp(s, "verifying")) snprintf(out, len, "확인하는 중 (서명, SHA-256)");
+    else if (!strcmp(s, "installing")) snprintf(out, len, "디스크에 넣는 중 (%s)", label);
+    else if (!strcmp(s, "ready")) snprintf(out, len, "%s를 넣었습니다. 다시 시작하면 켜집니다", label);
+    else if (!strcmp(s, "latest")) snprintf(out, len, "최신입니다 (%s)", label);
+    else if (!strcmp(s, "found")) snprintf(out, len, "새 판이 있습니다: %s", label);
+    else if (!strcmp(s, "error")) snprintf(out, len, "실패했습니다 (아래 마지막 오류)");
+    else snprintf(out, len, "%s", s);
+    return true;
+}
+
+static bool info_upd_source(char *out, size_t len)
+{
+    upd_get("source", out, len);
+    if (!out[0]) snprintf(out, len, "-");
+    return true;
+}
+
+static bool info_upd_error(char *out, size_t len)
+{
+    upd_get("error", out, len);
+    if (!out[0]) snprintf(out, len, "없음");
+    return true;
+}
+
+/* `ditto update ARG`, away from the app (its state shows in the rows). */
+static bool upd_run(const char *arg, char *err, size_t errlen)
+{
+    if (in_test()) return true;
+    if (upd_busy()) {
+        say("업데이트를 이미 하고 있습니다");
+        return false;
+    }
+    /* the state at once, so the page does not show the last run's */
+    mkdir("/run/ditto/update", 0755);
+    FILE *f = fopen(UPD_STATUS, "we");
+    if (f) { fprintf(f, "state=checking\n"); fclose(f); }
+    const char *a[] = { "/usr/lib/ditto/bin/ditto", "update", arg, NULL };
+    if (access(a[0], X_OK)) a[0] = "/bin/ditto";
+    if (!st_spawn(a)) { say("ditto update를 켜지 못했습니다"); return false; }
+    return true;
+}
+
+static bool do_upd_find(const char *v, char *err, size_t errlen) { (void)v; return upd_run("--find", err, errlen); }
+static bool do_upd_install(const char *v, char *err, size_t errlen) { (void)v; return upd_run("--later", err, errlen); }
+
+static bool do_upd_reboot(const char *v, char *err, size_t errlen)
+{
+    (void)v;
+    char s[32];
+    upd_get("state", s, sizeof s);
+    if (strcmp(s, "ready")) { say("다시 시작해서 켤 새 판이 아직 없습니다"); return false; }
+    if (in_test()) return true;
+    const char *a[] = { "reboot", NULL };
+    if (!st_spawn(a)) { say("다시 시작하지 못했습니다"); return false; }
+    return true;
+}
+
+static bool do_upd_later(const char *v, char *err, size_t errlen)
+{
+    (void)v;
+    char s[32];
+    upd_get("state", s, sizeof s);
+    if (strcmp(s, "ready")) { say("기다리는 새 판이 없습니다"); return false; }
+    say("나중에: 다음에 켤 때 새 판으로 켜집니다. 열린 창은 그대로입니다");
+    return true;
+}
+
+/* ================================================================ */
 /* developer                                                         */
 
 static const char *const strace_choices[] = {
@@ -1416,6 +1552,20 @@ const struct setting st_table[] = {
     { "dev.strace_programs", "developer", "기록할 프로그램", "이름을 쉼표로 (예: firefox,dwl)", "strace 프로그램",
       .type = ST_TEXT, .def = "", .flags = ST_ADMIN, .when = ST_NOW, .needs = "dev.strace=some",
       .apply = apply_strace },
+
+    /* ---- 업데이트 (ditto update, user/sbin/bundle.h) ---- */
+    { "update.current", "update", "지금 판", NULL, "버전 커밋 version", .type = ST_INFO, .get = info_upd_current },
+    { "update.state", "update", "상태", NULL, "업데이트 상태 진행", .type = ST_INFO, .get = info_upd_state },
+    { "update.source", "update", "찾은 곳", "USB 메모리나 업데이트 서버 (/etc/ditto/update.conf의 url=)", "서버 USB 주소",
+      .type = ST_INFO, .get = info_upd_source },
+    { "update.error", "update", "마지막 오류", NULL, "오류 실패 error", .type = ST_INFO, .get = info_upd_error },
+    { "update.find", "update", "새 판 찾기", "찾아서 서명만 확인합니다 (넣지 않음)", "찾기 확인 check",
+      .type = ST_ACTION, .flags = ST_ADMIN, .apply = do_upd_find },
+    { "update.install", "update", "찾아서 넣기", "받고 확인한 뒤 디스크에 넣습니다. 쓰던 창은 그대로입니다", "설치 install",
+      .type = ST_ACTION, .flags = ST_ADMIN, .apply = do_upd_install },
+    { "update.reboot", "update", "지금 다시 시작", "넣은 새 판으로 켭니다", "재부팅 reboot",
+      .type = ST_ACTION, .flags = ST_ADMIN, .apply = do_upd_reboot },
+    { "update.later", "update", "나중에", "다음에 켤 때 새 판으로 켜집니다", "나중 later", .type = ST_ACTION, .apply = do_upd_later },
 
     /* ---- 시스템 정보 ---- */
     { "sys.ditto", "system", "Ditto", NULL, "버전 커밋 version", .type = ST_INFO, .get = info_ditto },

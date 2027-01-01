@@ -20,6 +20,13 @@
  *   4. an update to -v3x cut off after writing the kernel, and again
  *      after writing the loader's other copy: the disk boots -dev each
  *      time; then the update done whole boots -v3x, with -dev second
+ *   5. while it runs, with a network card: no server (a clear message,
+ *      Settings shows it), bundles refused with the menu unchanged (signed
+ *      by another key, a damaged UPDATE.IMG, older than the running
+ *      Ditto), --find, then a signed bundle from a server on 127.0.0.1
+ *      (10.0.2.2 to the guest) downloaded, checked and installed with a
+ *      program still running; the next boot starts it, 2 the one before;
+ *      then a bundle on a FAT stick, with no server
  *
  * SPDX-License-Identifier: MIT
  */
@@ -30,6 +37,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static struct vm vm;
@@ -55,8 +63,21 @@ static char *kernel_variant(const char *kernel, const char *ver)
     return out;
 }
 
+static bool net_on;                     /* boot_disk with a network card */
+static const char *extra_drive;         /* and a second disk */
+
 static void spawn(struct argv *a)
 {
+    if (net_on) {
+        argv_add(a, "-netdev");
+        argv_add(a, "user,id=n0");
+        argv_add(a, "-device");
+        argv_add(a, "virtio-net-pci,netdev=n0");
+    }
+    if (extra_drive) {
+        argv_add(a, "-drive");
+        argv_addf(a, "file=%s,format=raw,if=virtio,readonly=on", extra_drive);
+    }
     const char *tail[] = {"-display", "none", "-serial", "stdio", "-monitor", "none", "-m", "1024M", "-no-reboot"};
     for (int i = 0; i < 9; i++) argv_add(a, tail[i]);
     vm_spawn(&vm, argv_get(a));
@@ -136,6 +157,48 @@ static char *running(void)
     return r;
 }
 
+static void run_tool(const char **args)
+{
+    struct argv a = {0};
+    for (int i = 0; args[i]; i++) argv_add(&a, args[i]);
+    struct buf o = {0};
+    if (run_prog(argv_get(&a), &o, ERR_MERGE)) die("%s failed: %s", args[0], o.data ? (char *)o.data : "");
+    buf_free(&o);
+}
+
+/* An update file for kernel, labelled label. */
+static char *make_update(const char *mkupdate, const char *kernel, const char *initrd, const char *mbr,
+                         const char *loader, const char *efi, const char *label)
+{
+    char *out = xasprintf("%s/%s.img", tmp, label + 6);
+    const char *a[] = { mkupdate, "--kernel", kernel, "--initrd", initrd, "--mbr", mbr, "--loader", loader,
+                        "--label", label, "-o", out, efi ? "--efi" : NULL, efi, NULL };
+    run_tool(a);
+    return out;
+}
+
+/* A signed bundle (tools/mkbundle.c) of upd, in tmp/bundle-NAME. */
+static char *make_bundle(const char *mkbundle, const char *key, const char *upd, const char *name, const char *when,
+                         const char *fat)
+{
+    char *out = xasprintf("%s/bundle-%s", tmp, name);
+    const char *a[] = { mkbundle, "--key", key, "--update", upd, "--commit", "test", "--time", when, "-o", out,
+                        fat ? "--fat" : NULL, fat, NULL };
+    run_tool(a);
+    return out;
+}
+
+/* What the test server gives: the bundle in dir. */
+static void serve(const char *srv, const char *dir)
+{
+    static const char *const f[] = { "MANIFEST", "MANIFEST.SIG", "UPDATE.IMG" };
+    for (int i = 0; i < 3; i++) {
+        char *a = xasprintf("%s/%s", dir, f[i]), *b = xasprintf("%s/%s", srv, f[i]);
+        copy_file(a, b);
+        free(a), free(b);
+    }
+}
+
 int main(int argc, char **argv)
 {
     tool_name = "updatetest";
@@ -157,6 +220,7 @@ int main(int argc, char **argv)
     tmp = make_temp_dir("updatetest-");
     char *k_old = kernel_variant(kernel, "dold0"), *k_v3 = kernel_variant(kernel, "dv3x0");
     char *mkupdate = xasprintf("%s/mkupdate", tools);
+    char *mkbundle = xasprintf("%s/mkbundle", tools);
     char *upd = xasprintf("%s/ditto-update.img", tmp), *upd3 = xasprintf("%s/ditto-update-v3.img", tmp);
     for (int i = 0; i < 2; i++) {
         struct argv a = {0};
@@ -262,7 +326,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 2; i++) {
         char *what = xasprintf("power cut after the %s step", steps[i]);
         vm_check(what, boot_kernel(kernel, initrd, disk, upd3), "");
-        char *cmd = xasprintf("DITTO_UPDATE_STOP=%s ditto update\n", steps[i]);
+        char *cmd = xasprintf("DITTO_UPDATE_STOP=%s ditto update --later\n", steps[i]);
         vm_puts(&vm, cmd);
         char *stop = xasprintf("ditto-update: stopped after %s", steps[i]);
         char *pat = xasprintf("%s|ditto update: [^\r\n]*", stop);
@@ -281,10 +345,10 @@ int main(int argc, char **argv)
         }
     }
     vm_check("the update again, whole", boot_kernel(kernel, initrd, disk, upd3), "");
-    r = run("ditto update --check /dev/vdb && ditto update", &st);
+    r = run("ditto update --check /dev/vdb && ditto update --later", &st);
     vm_check("ditto update finds the update disk, checks it and installs it",
              st == 0 && has(r, "Ditto v3") && has(r, "SHA-256") && has(r, "끝났습니다"), r);
-    r = run("ditto update", &st);
+    r = run("ditto update --later", &st);
     vm_check("a second time there is nothing to do", st == 0 && has(r, "바꿀 것이 없습니다"), r);
     off();
     vm_check("the disk boots -v3x", boot_disk(disk, 0, false) && !strcmp(running(), "6.6.0-dv3x0"), "");
@@ -294,6 +358,94 @@ int main(int argc, char **argv)
     off();
     vm_check("2 boots -dev", boot_disk(disk, '2', false) && !strcmp(running(), "6.6.0-ditto"), "");
     off();
+
+    /* ---- 5. while Ditto runs: a signed bundle from a server, a stick ---- */
+    const char *key = getenv("UPDATE_KEY");
+    if (!key || access(key, R_OK)) {
+        printf("updatetest: the signed bundles skipped (no UPDATE_KEY: make check-update sets it)\n");
+    } else {
+        char *k_v4 = kernel_variant(kernel, "dv4x0"), *k_v5 = kernel_variant(kernel, "dv5x0");
+        char *upd4 = make_update(mkupdate, k_v4, initrd, mbr, loader, efi, "Ditto v4");
+        char *upd5 = make_update(mkupdate, k_v5, initrd, mbr, loader, efi, "Ditto v5");
+        char *other = xasprintf("%s/other.key", tmp), *other_pub = xasprintf("%s/other.pub", tmp);
+        run_tool((const char *[]){ mkbundle, "--genkey", other, other_pub, NULL });
+        long long now = (long long)time(NULL);
+        char *when = xasprintf("%lld", now), *fat = xasprintf("%s/stick.img", tmp);
+        char *b_good = make_bundle(mkbundle, key, upd4, "good", when, NULL);
+        char *b_bad = make_bundle(mkbundle, other, upd4, "badsig", when, NULL);
+        char *b_old = make_bundle(mkbundle, key, upd4, "old", "1", NULL);
+        free(make_bundle(mkbundle, key, upd5, "usb", when, fat));
+        /* a copy of the good one, one byte of UPDATE.IMG changed */
+        char *b_bad_img = xasprintf("%s/bundle-corrupt", tmp);
+        tree_copy(b_good, b_bad_img);
+        {
+            char *p = xasprintf("%s/UPDATE.IMG", b_bad_img);
+            size_t n;
+            uint8_t *d = read_file(p, &n);
+            d[n / 2] ^= 0x40;
+            write_file(p, d, n);
+            free(d);
+        }
+        char *srv = xasprintf("%s/srv", tmp);
+        dirs_make(srv);
+        int port = http_serve_dir_port(srv, false, 0);
+
+        net_on = true;
+        vm_check("the disk boots -v3x with a network card", boot_disk(disk, 0, false) && !strcmp(running(), "6.6.0-dv3x0"), "");
+        r = run("ditto update --later; echo rc=$?", &st);
+        vm_check("no server at the default address: a clear message, nothing changed",
+                 has(r, "rc=1") && has(r, "새 판을 찾지 못했습니다") && has(r, "10.0.2.2:8790") && has(r, "닿지 않습니다"), r);
+        r = run("settings get update.state; settings get update.error", &st);
+        vm_check("... and Settings shows it failed, with the reason", has(r, "실패했습니다") && has(r, "닿지 않습니다"), r);
+        char *conf = xasprintf("mkdir -p /etc/ditto && echo 'url = http://10.0.2.2:%d/' > /etc/ditto/update.conf", port);
+        run(conf, NULL);
+        struct { const char *dir, *what, *want; } bad[] = {
+            { b_bad, "a bundle signed by another key is refused", "서명이 맞지 않습니다" },
+            { b_bad_img, "a damaged UPDATE.IMG (its SHA-256) is refused", "SHA-256이 MANIFEST와 다릅니다" },
+            { b_old, "a bundle older than the running Ditto is refused", "오래된 판" },
+        };
+        for (int i = 0; i < 3; i++) {
+            serve(srv, bad[i].dir);
+            r = run("ditto update --later; echo rc=$?; ditto update --list", &st);
+            vm_check(bad[i].what, has(r, "rc=1") && has(r, bad[i].want), r);
+            vm_check("... and the boot menu is as it was", has(r, "1. Ditto v3") && !re_find("[0-9]\\. Ditto v4", r, NULL, 0), r);
+        }
+        r = run("settings get update.error", &st);
+        vm_check("Settings shows the last error", has(r, "오래된 판"), r);
+        serve(srv, b_good);
+        r = run("ditto update --find; echo rc=$?; settings get update.state; settings get update.source", &st);
+        vm_check("ditto update --find finds the new one at the server, without installing it",
+                 has(r, "rc=0") && has(r, "새 판이 있습니다") && has(r, "Ditto v4") && has(r, "10.0.2.2"), r);
+        r = run("sleep 900 & p=$!; ditto update --later; echo rc=$?; kill -0 $p && echo still-running; kill $p; "
+                "settings get update.state; ditto update --list", &st);
+        vm_check("the bundle is downloaded, checked and installed while Ditto runs",
+                 has(r, "rc=0") && has(r, "받는 중") && has(r, "서명과 SHA-256 모두 맞음") && has(r, "끝났습니다"), r);
+        vm_check("... a program running before it is still running after it", has(r, "still-running"), r);
+        vm_check("... Settings says it is in place for the next boot", has(r, "Ditto v4를 넣었습니다"), r);
+        vm_check("... the menu: v4 first, the running v3 second", has(r, "1. Ditto v4") && has(r, "2. Ditto v3"), r);
+        r = run("ditto update --later; echo rc=$?", &st);
+        vm_check("asking again: already on the disk, no download", has(r, "rc=0") && has(r, "이미 디스크에 넣었습니다") && !has(r, "받는 중"), r);
+        off();
+        vm_check("the next boot starts v4", boot_disk(disk, 0, false) && !strcmp(running(), "6.6.0-dv4x0"), "");
+        r = run("ditto update --later; echo rc=$?", &st);
+        vm_check("v4 asks the server: already up to date", has(r, "rc=0") && has(r, "이미 최신입니다"), r);
+        off();
+        vm_check("2 in the menu still boots v3", boot_disk(disk, '2', false) && !strcmp(running(), "6.6.0-dv3x0"), "");
+        off();
+
+        /* a USB stick: the bundle on a FAT file system, no server */
+        net_on = false;
+        extra_drive = fat;
+        vm_check("v4 boots with a stick attached", boot_disk(disk, 0, false) && !strcmp(running(), "6.6.0-dv4x0"), "");
+        r = run("ditto update --later; echo rc=$?; ditto update --list; grep -c update/usb /proc/mounts", &st);
+        vm_check("ditto update finds the bundle on the stick (mounted read-only for the time) and installs it",
+                 has(r, "rc=0") && has(r, "/dev/vdb") && has(r, "끝났습니다") && has(r, "1. Ditto v5") && has(r, "2. Ditto v4"), r);
+        vm_check("... and lets go of the stick afterwards", re_find("(^|\n)0\r?($|\n)", r, NULL, 0), r);
+        off();
+        extra_drive = NULL;
+        vm_check("the next boot starts v5", boot_disk(disk, 0, false) && !strcmp(running(), "6.6.0-dv5x0"), "");
+        off();
+    }
 
     remove_tree(tmp);
     printf("updatetest: %d개 중 %d개 통과, %d개 실패\n", checks_passed + checks_failed, checks_passed, checks_failed);

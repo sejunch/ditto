@@ -1,6 +1,6 @@
 #!/bin/sh
 # get-fish: fish를 받아 깔고 관리자와 사용자의 로그인 셸로 정합니다. fish 없이 만든 디스크에서
-# /etc/rc가 한 번, 뒤에서 부릅니다 (기록: /var/log/ditto-get-fish.log). 실패하면 다음에
+# /lib/ditto/refresh(/etc/rc가 뒤에서 부름, 기록: /var/log/ditto-refresh.log)가 부릅니다. 실패하면 다음에
 # 켤 때 다시 해 봅니다. 손으로는: pkg install fish (그러면 pkg가 get-fish shell을 부릅니다)
 #   get-fish shell   fish가 있으면 로그인 셸로 정하기만 (한 번: 그 뒤로는 chsh가 정합니다)
 N=/var/lib/ditto/notes
