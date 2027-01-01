@@ -2,23 +2,16 @@
 # claude [인자...]: Claude Code를 실행합니다.
 # Claude Code는 Ditto에 들어 있지 않고(Anthropic의 프로그램입니다), 처음 부를 때 묻고 나서
 # Anthropic의 공식 설치 스크립트(https://claude.ai/install.sh)로 부르는 사람의 ~/.local/bin에
-# 받아 깝니다. 그다음부터는 그것을 지금 폴더에서 바로 돌립니다.
+# 받아 깝니다(/lib/ditto/claude-install, pkg install claude도 같은 길). 그다음부터는 그것을
+# 지금 폴더에서 바로 돌립니다.
 if ! sh /lib/ditto/linux-disk > /dev/null; then
     echo "claude: 리눅스 프로그램 파일이 없습니다. 리눅스 프로그램이 든 Ditto 디스크(ditto.qcow2)로 켜세요." >&2
     exit 1
 fi
 [ -n "$HOME" ] || HOME=$(grep "^$(id -un):" /etc/passwd | cut -d: -f6)
+export HOME
 BIN=$HOME/.local/bin/claude
 if [ ! -x "$BIN" ]; then
-    printf "Claude Code가 아직 없습니다. Anthropic의 공식 설치 스크립트로 받아 깔까요? [Y/n] "
-    read a
-    case "$a" in n*|N*|아*) exit 1 ;; esac
-    if ! command -v curl >/dev/null 2>&1; then
-        pkg install curl ca-certificates || exit 1
-    fi
-    /usr/bin/env HOME="$HOME" PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || {
-        echo "claude: 설치하지 못했습니다. 인터넷 연결을 확인하세요." >&2
-        exit 1
-    }
+    sh /lib/ditto/claude-install || exit 1
 fi
 PATH=$HOME/.local/bin:$PATH TERM=${TERM:-xterm-256color} exec "$BIN" "$@"

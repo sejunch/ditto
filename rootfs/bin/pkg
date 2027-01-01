@@ -13,6 +13,8 @@
 #   pkg remove 이름|앱.AppImage 시작 메뉴에서 빼고 ~/Applications의 파일 지우기
 # AUR 꾸러미는 빌드 스크립트(PKGBUILD)를 보여 주고 물어본 뒤에 빌드합니다. -y는 묻지 않습니다.
 # 깐 프로그램은 Ditto 디스크에 들어가고, `linux 이름`으로 실행합니다.
+# pkg install claude (claude-code): Claude Code를 Anthropic의 공식 설치 스크립트로 깝니다
+# (claude 명령과 같은 길, 부르는 사람의 ~/.local/bin에).
 
 # AppImages are the user's own: the file goes to ~/Applications and its
 # entry and icon to ~/.local/share (user/cmd/appimage.c), so pkg handles
@@ -33,6 +35,28 @@ ai() {
     "$AI" "$@"
 }
 is_appimage() { [ -f "$1" ] && "$AI" is "$1" 2> /dev/null; }
+
+# Claude Code is not a Debian or Arch package: Anthropic ships it through
+# its own installer, which puts it in the calling user's ~/.local/bin
+# (rootfs/lib/ditto/claude-install, the same path as the claude command).
+# So pkg hands these names over before it becomes root.
+is_claude() {
+    case "$1" in claude | claude-code | claude-code-cli | @anthropic-ai/claude-code) return 0 ;; esac
+    return 1
+}
+claude_search() {
+    for w in "$@"; do
+        case "$w" in
+        -*) ;;
+        *)
+            case "$(printf '%s' "$w" | tr A-Z a-z)" in
+            *claude* | anthropic*)
+                echo "ditto claude - Claude Code (Anthropic의 공식 설치 스크립트로 깝니다: pkg install claude)"
+                return ;;
+            esac ;;
+        esac
+    done
+}
 ai_install() {
     f=$(readlink -f "$1")
     u=
@@ -59,7 +83,10 @@ install)
         case "$a" in
         -*) rest="$rest $a" ;;
         *)
-            if is_appimage "$a"; then
+            if is_claude "$a"; then
+                found=1
+                sh /lib/ditto/claude-install $ayes || st=1
+            elif is_appimage "$a"; then
                 found=1
                 ai_install "$a" $ayes || st=1
             else
@@ -82,6 +109,13 @@ remove)
     done
     [ $# -gt 0 ] && [ -z "$rest" ] && exit 0
     set -- remove $rest ;;
+show)
+    if is_claude "$2"; then
+        echo "Claude Code: Anthropic의 코딩 도우미 (터미널에서 claude)"
+        echo "  꾸러미가 아니라 Anthropic의 공식 설치 스크립트(https://claude.ai/install.sh)로"
+        echo "  부르는 사람의 ~/.local/bin에 깝니다: pkg install claude, 또는 그냥 claude"
+        exit 0
+    fi ;;
 esac
 
 # apt needs root: the desktop's user gets there through sudo
@@ -226,6 +260,7 @@ remove)
     exit 0 ;;
 search)
     [ $# -gt 0 ] || { echo "쓰는 법: pkg search 낱말..." >&2; exit 2; }
+    claude_search "$@"
     if apt_ensure_lists; then
         run apt-cache search "$@" | sed 's/^/apt   /'
     else

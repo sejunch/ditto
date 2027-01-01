@@ -1,0 +1,99 @@
+#!/bin/sh
+# claude-install [-y]: Claude Code를 Anthropic의 공식 설치 스크립트(https://claude.ai/install.sh)로
+# 부르는 사람의 ~/.local/bin에 받아 깝니다. claude 명령이 처음 불릴 때, 그리고
+# pkg install claude가 이것을 씁니다. -y는 묻지 않습니다.
+#
+# Claude Code is Anthropic's program, not part of Ditto and not a Debian
+# or Arch package; its installer is a bash script that checks the system
+# (uname -s must say Linux, uname -m x86_64 or aarch64), downloads the
+# program and puts it in ~/.local/bin.  The script's output stays on the
+# screen as it runs; when it fails, the common causes (no network or DNS,
+# a proxy, no curl, a system the script refuses, a full disk) are named
+# in Korean, and otherwise the script's last line is.
+#
+# DITTO_CLAUDE_INSTALLER, for the tests only (tools/claudetest.c): the
+# address of a stand-in for the script.
+URL=${DITTO_CLAUDE_INSTALLER:-https://claude.ai/install.sh}
+yes=
+[ "$1" = -y ] && yes=1
+[ -n "$HOME" ] || HOME=$(grep "^$(id -un):" /etc/passwd | cut -d: -f6)
+BIN=$HOME/.local/bin/claude
+fail() { echo "claude: $*" >&2; exit 1; }
+
+if [ -x "$BIN" ]; then
+    echo "Claude Code는 이미 깔려 있습니다 ($BIN). 새 판으로는: claude update"
+    exit 0
+fi
+if [ -z "$yes" ]; then
+    printf "Claude Code가 아직 없습니다. Anthropic의 공식 설치 스크립트로 받아 깔까요? [Y/n] "
+    a=
+    read a || { echo; exit 1; }
+    case "$a" in n* | N* | 아*) exit 1 ;; esac
+fi
+if ! command -v curl > /dev/null 2>&1; then
+    echo "설치 스크립트를 받을 curl이 없어 먼저 깝니다."
+    pkg install curl ca-certificates
+    command -v curl > /dev/null 2>&1 || fail "curl이 없고 깔지도 못했습니다 (위의 pkg 메시지를 보세요)."
+fi
+command -v bash > /dev/null 2>&1 || fail "설치 스크립트를 돌릴 bash가 없습니다: pkg install bash"
+
+T=${TMPDIR:-/tmp}/claude-install.$$
+mkdir -p "$T" || fail "임시 폴더 $T를 만들지 못했습니다."
+trap 'rm -rf "$T"' EXIT INT TERM
+PATHS="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+# 1. the script itself: curl's exit code says what went wrong
+echo "설치 스크립트를 받습니다: $URL"
+/usr/bin/env PATH="$PATHS" curl -fsSL -o "$T/install.sh" "$URL" 2> "$T/curl.err"
+c=$?
+if [ $c != 0 ]; then
+    cat "$T/curl.err" >&2
+    case $c in
+    5) fail "프록시 주소를 찾지 못했습니다. 프록시 설정(https_proxy)을 확인하세요." ;;
+    6) fail "claude.ai의 주소를 찾지 못했습니다 (DNS). 인터넷 연결을 확인하세요." ;;
+    7) fail "서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요." ;;
+    28) fail "서버가 제시간에 답하지 않았습니다. 인터넷 연결을 확인하세요." ;;
+    35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 82 | 83 | 90 | 91)
+        fail "서버의 인증서를 확인하지 못했습니다 (TLS). 시계가 맞는지(date), 인증서 묶음이 있는지 확인하세요: pkg install ca-certificates" ;;
+    22) code=$(sed -n 's/.*error: \([0-9][0-9]*\).*/\1/p' "$T/curl.err" | head -n 1)
+        fail "서버가 설치 스크립트를 주지 않았습니다 (HTTP ${code:-오류})." ;;
+    23) fail "받은 것을 쓰지 못했습니다. 디스크 자리를 확인하세요 (df -h $HOME)." ;;
+    56 | 52 | 55) fail "받는 중에 연결이 끊겼습니다. 인터넷 연결(또는 프록시)을 확인하세요." ;;
+    *) fail "설치 스크립트를 받지 못했습니다 (curl 오류 $c)." ;;
+    esac
+fi
+
+# 2. run it, its output on the screen and kept to read the cause from
+echo "설치 스크립트를 돌립니다..."
+{ /usr/bin/env HOME="$HOME" PATH="$PATHS" bash "$T/install.sh" 2>&1; echo $? > "$T/status"; } | tee "$T/out"
+s=$(cat "$T/status" 2> /dev/null)
+if [ "$s" = 0 ] && [ -x "$BIN" ]; then
+    echo "Claude Code를 깔았습니다: $BIN"
+    exit 0
+fi
+out=$(cat "$T/out")
+last=$(grep -v '^[ 	]*$' "$T/out" | tail -n 1)
+case "$out" in
+*"nsupported operating system"* | *"nsupported OS"* | *"is not supported"* | *"not supported on"*)
+    why="설치 스크립트가 이 운영체제를 지원하지 않는다고 했습니다 (uname -s: $(uname -s), uname -m: $(uname -m))."
+    [ "$(uname -s)" = Linux ] || why="$why 리눅스 프로그램에게 Linux라고 답하는 새 Ditto 커널이 필요합니다: ditto update"
+    fail "$why" ;;
+*"nsupported architecture"* | *"nsupported arch"*)
+    fail "설치 스크립트가 이 CPU 종류($(uname -m))를 지원하지 않는다고 했습니다." ;;
+*"No space left"* | *"Disk quota"*)
+    fail "디스크 자리가 모자랍니다. 자리를 비우고 다시 하세요 (df -h $HOME)." ;;
+*"curl or wget"* | *"curl: not found"* | *"curl: command not found"*)
+    fail "설치 스크립트가 curl을 찾지 못했습니다: pkg install curl" ;;
+*"resolve host"* | *"Could not resolve"* | *"Temporary failure in name resolution"*)
+    fail "설치 스크립트가 받을 곳의 주소를 찾지 못했습니다 (DNS). 인터넷 연결을 확인하세요." ;;
+*"Failed to connect"* | *"Connection refused"* | *"timed out"* | *"Network is unreachable"*)
+    fail "설치 스크립트가 서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요." ;;
+*"certificate"* | *"SSL"*)
+    fail "설치 스크립트가 서버의 인증서를 확인하지 못했습니다. 시계(date)와 인증서 묶음(pkg install ca-certificates)을 확인하세요." ;;
+*"Permission denied"*)
+    fail "설치 스크립트가 파일을 쓰지 못했습니다 (권한). $HOME/.local이 내 것인지 확인하세요." ;;
+esac
+if [ "$s" = 0 ]; then
+    fail "설치 스크립트는 끝났지만 $BIN이 없습니다.${last:+ 끝 줄: $last}"
+fi
+fail "설치 스크립트가 실패했습니다 (종료 코드 ${s:-?}).${last:+ 끝 줄: $last}"

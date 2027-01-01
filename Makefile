@@ -1597,8 +1597,9 @@ bench-firefox: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/ffbench
 	timeout 3600 $(TOOLS_DIR)/ffbench $(BUILD)/ditto.bin $(DITTO_CPIO) "$$img" $(FFBENCH_ARGS)
 
 # Node.js and Claude Code (copied from this machine, for the test only) on the Linux programs' disk.
-check-claude: kernel $(DITTO_CPIO) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/claudetest
-	@timeout 1800 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO)
+check-claude: kernel $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER) $(TOOLS_DIR)/mkrootfs $(TOOLS_DIR)/mkdisk $(TOOLS_DIR)/claudetest
+	@$(MAKE) --no-print-directory $(BOOT_MBR) $(BOOT_LOADER) > /dev/null
+	@timeout 2400 $(TOOLS_DIR)/claudetest $(BUILD)/ditto.bin $(DITTO_CPIO) $(BOOT_MBR) $(BOOT_LOADER)
 
 check-win: kernel $(DITTO_CPIO) $(TOOLS_DIR)/wintest $(TOOLS_DIR)/glibcver
 	@$(TOOLS_DIR)/glibcver check-cpio $(DITTO_ROOT_GLIBC) $(DITTO_CPIO)

@@ -178,6 +178,12 @@ FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 
 `.desktop` 파일이 있는 것(창 프로그램 대부분)은 시작 메뉴에 타일로 뜨고, 누르면
 창이나 터미널로 실행됩니다. `dwin --apps`가 시작 메뉴의 목록을 글로 보여 줍니다.
 
+**Claude Code.** `claude`를 치면 처음 한 번 묻고 Anthropic의 공식 설치 스크립트
+(`https://claude.ai/install.sh`)로 부르는 사람의 `~/.local/bin`에 깝니다. `pkg install claude`(또는
+`claude-code`)도 apt나 아치가 아니라 같은 길로 가고, `pkg search claude`, `pkg show claude`가 그것을 알려
+줍니다. 설치가 안 되면 스크립트가 찍은 것을 그대로 보여 주고, 흔한 까닭(인터넷·DNS, 프록시, curl 없음,
+스크립트가 거절한 운영체제·CPU, 디스크 자리)은 한국어로, 그 밖에는 스크립트의 끝 줄을 알려 줍니다.
+
 **리눅스라고 답합니다.** 리눅스 프로그램에게 `uname -s`는 `Linux`입니다(`/proc/sys/kernel/ostype`,
 `/proc/version`의 첫 낱말도). 설치 스크립트 대부분이 그것을 보고 리눅스용을 고르기 때문입니다. Ditto는
 `uname -v`(그래서 `uname -a`)의 `#1 Ditto 0.1`, `/proc/ditto/version`, `/etc/os-release`의 `NAME=Ditto`,
