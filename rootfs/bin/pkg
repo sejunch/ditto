@@ -95,12 +95,7 @@ sh /lib/ditto/linux-enter "$R"
 ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=dumb DEBIAN_FRONTEND=noninteractive"
 run() {
     # 저장소 주소와 배포판 이름은 걸러 내고 보여 줍니다.
-    chroot "$R" /usr/bin/env -i $ENV "$@" 2>&1 | sed -E \
-        -e 's#(Get|Hit|Ign|Err):[0-9]+ [a-z]+://[^ ]+ #\1 #' \
-        -e 's#[a-z]+://[^ ]*##g' \
-        -e 's#mirror\+file:[^ ]*##g' \
-        -e 's#/var/lib/apt/lists/[^ ]*#(목록 파일)#g' \
-        -e 's#[Uu]buntu##g'
+    chroot "$R" /usr/bin/env -i $ENV "$@" 2>&1 | apt_filter
 }
 # The second and third sources (rootfs/lib/ditto/pkg-arch).
 arch() {
@@ -110,9 +105,28 @@ arch() {
 }
 arch_ready() { arch ready; }
 
+# apt's lists (rootfs/lib/ditto/apt-lists): fetched when there are none;
+# a failure to fetch them is said, with apt's reason, and pkg stops.
+. /lib/ditto/apt-lists
 apt_lists() {
-    if [ ! -s "$R/var/lib/apt/lists/lock" ] && [ -z "$(ls $R/var/lib/apt/lists 2>/dev/null | grep -v -e lock -e partial)" ]; then
-        run apt-get -q update
+    apt_ensure_lists && return 0
+    apt_say_failed
+    exit 1
+}
+
+# apt_missing 이름...: MISS, the names apt cannot install.  Before a name is
+# called missing the lists are fetched once more (they may be old, or
+# from before the network came up); when that fails, pkg says so and
+# stops rather than calling the package missing.
+apt_missing() {
+    MISS=
+    for n in "$@"; do apt_has "$n" || MISS="$MISS $n"; done
+    if [ -n "$MISS" ] && [ -z "$APT_UPDATED" ]; then
+        echo "기본 저장소에서 찾지 못해 꾸러미 목록을 새로 받습니다:$MISS"
+        apt_update || { apt_say_failed; exit 1; }
+        again=
+        for n in $MISS; do apt_has "$n" || again="$again $n"; done
+        MISS=$again
     fi
 }
 
@@ -173,16 +187,18 @@ install)
     case "$src" in
     apt)
         apt_lists
+        apt_missing "$@"
         apt_install "$@" ;;
     arch | aur)
         need_arch "$@" || exit 1
         arch install $yes --$src "$@" ;;
     *)
         apt_lists
+        apt_missing "$@"
         fromapt=
-        rest=
+        rest=$MISS
         for n in "$@"; do
-            if apt_has "$n"; then fromapt="$fromapt $n"; else rest="$rest $n"; fi
+            case " $MISS " in *" $n "*) ;; *) fromapt="$fromapt $n" ;; esac
         done
         st=0
         if [ -n "$fromapt" ]; then
@@ -210,8 +226,11 @@ remove)
     exit 0 ;;
 search)
     [ $# -gt 0 ] || { echo "쓰는 법: pkg search 낱말..." >&2; exit 2; }
-    apt_lists
-    run apt-cache search "$@" | sed 's/^/apt   /'
+    if apt_ensure_lists; then
+        run apt-cache search "$@" | sed 's/^/apt   /'
+    else
+        apt_say_failed
+    fi
     if arch_ready; then
         arch search "$@"
     else
@@ -219,7 +238,9 @@ search)
     fi ;;
 show)
     [ $# -gt 0 ] || { echo "쓰는 법: pkg show 이름" >&2; exit 2; }
-    if apt_has "$1"; then
+    apt_lists
+    apt_missing "$1"
+    if [ -z "$MISS" ]; then
         run apt-cache show "$1"
     elif arch_ready; then
         arch show "$1" || { echo "pkg: $1을(를) 찾지 못했습니다" >&2; exit 1; }
@@ -228,14 +249,16 @@ show)
         exit 1
     fi ;;
 update)
-    run apt-get -q update
+    st=0
+    apt_update || { apt_say_failed; st=1; }
     if arch_ready; then
         # Arch has no partial upgrades: new lists come with new packages.
-        arch upgrade
-    fi ;;
+        arch upgrade || st=1
+    fi
+    exit $st ;;
 upgrade)
     opts "$@"
-    run apt-get -q update
+    apt_update || { apt_say_failed; exit 1; }
     run apt-get -y -q upgrade
     arch_ready && arch upgrade $yes ;;
 list)

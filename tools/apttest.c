@@ -63,6 +63,48 @@ static void put(const char *dir, const char *name, const char *text, int mode)
     free(p);
 }
 
+/* The archive's index: Packages, and the Release that gives its hash
+   (apt checks it even for a trusted source). */
+static void write_index(const char *repo, const char *packages)
+{
+    put(repo, "Packages", packages, 0);
+    char *psum = sha256_hex(packages, strlen(packages));
+    char *release = xasprintf("Origin: ditto-test\nLabel: ditto-test\nSuite: stable\nCodename: stable\n"
+                              "Architectures: amd64 all\nDate: Tue, 22 Dec 2026 00:00:00 UTC\n"
+                              "SHA256:\n %s %zu Packages\n",
+                              psum, strlen(packages));
+    put(repo, "Release", release, 0);
+    free(psum);
+    free(release);
+}
+
+/* The index's stanza for the package that appears in the archive only
+   after Ditto fetched its lists: ditto-later, a program. */
+static char *make_later(const char *tmp, const char *repo)
+{
+    char *root = xasprintf("%s/later", tmp), *d;
+    d = xasprintf("%s/DEBIAN", root), mkdirs(d), free(d);
+    d = xasprintf("%s/usr/bin", root), mkdirs(d), free(d);
+    put(root, "DEBIAN/control",
+        "Package: ditto-later\nVersion: 1.0\nArchitecture: all\nMaintainer: Ditto <noreply@example.invalid>\n"
+        "Description: a package added to the archive later\n", 0);
+    put(root, "usr/bin/ditto-later", "#!/bin/sh\necho later package here\n", 0755);
+    char *deb = xasprintf("%s/ditto-later_1.0_all.deb", repo);
+    char *argv[] = {"dpkg-deb", "--root-owner-group", "-Zxz", "--build", root, deb, NULL};
+    struct buf out = {0};
+    if (run_prog(argv, &out, true)) die("dpkg-deb failed: %s", out.data);
+    size_t dlen;
+    uint8_t *data = read_file(deb, &dlen);
+    char *dsum = sha256_hex(data, dlen);
+    return xasprintf("Package: ditto-later\nVersion: 1.0\nArchitecture: all\n"
+                     "Maintainer: Ditto <noreply@example.invalid>\n"
+                     "Filename: ./ditto-later_1.0_all.deb\nSize: %zu\nSHA256: %s\n"
+                     "Description: a package added to the archive later\n\n",
+                     dlen, dsum);
+}
+
+static char *packages1;
+
 static char *make_deb(const char *tmp)
 {
     char *root = xasprintf("%s/pkg", tmp), *d;
@@ -91,13 +133,8 @@ static char *make_deb(const char *tmp)
                                "Depends: bash\nFilename: ./ditto-hello_1.0_all.deb\nSize: %zu\nSHA256: %s\n"
                                "Description: a test package for Ditto's pkg\n\n",
                                dlen, dsum);
-    put(repo, "Packages", packages, 0);
-    char *psum = sha256_hex(packages, strlen(packages));
-    char *release = xasprintf("Origin: ditto-test\nLabel: ditto-test\nSuite: stable\nCodename: stable\n"
-                              "Architectures: amd64 all\nDate: Tue, 22 Dec 2026 00:00:00 UTC\n"
-                              "SHA256:\n %s %zu Packages\n",
-                              psum, strlen(packages));
-    put(repo, "Release", release, 0);
+    write_index(repo, packages);
+    packages1 = packages;
     return repo;
 }
 
@@ -233,6 +270,46 @@ int main(int argc, char **argv)
     apt_check("and it is gone", !has(r, "hello from a package"), r);
     r = run("dwin --apps", &st);
     apt_check("from the start menu too", !has(r, "안녕 프로그램") && has(r, "터미널\t"), r);
+
+    /* apt's lists.  An update that could not reach the archive leaves
+       only apt's own auxfiles/ and partial/ behind; that is no lists. */
+    run("rm -rf /var/lib/apt/lists; mkdir -p /var/lib/apt/lists/auxfiles /var/lib/apt/lists/partial", NULL);
+    r = run("pkg install ditto-hello; echo st=$?; ls /var/lib/apt/lists | grep -c '_Packages$'", &st);
+    apt_check("lists holding only apt's own folders are no lists: pkg fetches them, then installs",
+              has(r, "Setting up ditto-hello") && has(r, "st=0") && strcmp(last_line(r), "0") &&
+                  !has(r, "기본 저장소에 없는 것"), r);
+    /* a package the archive gained after the lists were fetched */
+    char *later = make_later(tmp, repo), *both = xasprintf("%s%s", packages1, later);
+    write_index(repo, both);
+    r = run("pkg install ditto-later; echo st=$?; linux ditto-later", &st);
+    {
+        int n = 0;
+        for (const char *p = r; (p = strstr(p, "꾸러미 목록을 새로 받습니다")); p++) n++;
+        apt_check("a package the lists lack: the lists fetched once more, then it installs",
+                  n == 1 && has(r, "Setting up ditto-later") && has(r, "st=0") && has(r, "later package here") &&
+                      !has(r, "기본 저장소에 없는 것"), r);
+    }
+    r = run("echo n | pkg install ditto-nothing; echo st=$?", &st);
+    {
+        int n = 0;
+        for (const char *p = r; (p = strstr(p, "꾸러미 목록을 새로 받습니다")); p++) n++;
+        apt_check("a package the archive does not have: one more fetch, then said missing (the Arch side offered)",
+                  n == 1 && has(r, "기본 저장소에 없는 것: ditto-nothing") && has(r, "st=1"), r);
+    }
+    /* no lists, and the archive cannot be reached */
+    run("mv /etc/apt/sources.list.d/test.list /root/test.list.off; "
+        "echo 'deb [trusted=yes] http://10.0.2.2:1 ./' > /etc/apt/sources.list.d/dead.list; "
+        "rm -rf /var/lib/apt/lists; mkdir -p /var/lib/apt/lists/auxfiles /var/lib/apt/lists/partial", NULL);
+    r = run("pkg install ditto-hello < /dev/null; echo st=$?", &st);
+    apt_check("no lists and no archive: pkg says the lists could not be fetched, and why",
+              has(r, "꾸러미 목록을 받지 못했습니다: 저장소 서버에 연결하지 못했습니다") && has(r, "(apt: Could not connect") &&
+                  has(r, "st=1") && !has(r, "기본 저장소에 없는 것") && !has(r, "깔까요") && !has(r, "10.0.2.2"), r);
+    r = run("pkg update; echo st=$?", &st);
+    apt_check("pkg update says so too", has(r, "꾸러미 목록을 받지 못했습니다") && has(r, "st=1"), r);
+    run("rm -f /etc/apt/sources.list.d/dead.list; mv /root/test.list.off /etc/apt/sources.list.d/test.list", NULL);
+    r = run("pkg update && pkg remove ditto-hello ditto-later; echo st=$?", &st);
+    apt_check("and with the archive back, all is well again", has(r, "Removing ditto-later") && has(r, "st=0"), r);
+
     struct buf leak = {0};
     buf_reserve(&leak, 0);
     for (size_t i = 3; i < nsaid; i++) {

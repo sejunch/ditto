@@ -84,7 +84,8 @@ ask() {
     [ -n "$YES" ] && return 0
     printf '%s ' "$1"
     a=
-    read a || a=
+    # no answer at all (no terminal, end of input) is no
+    read a || { echo; return 1; }
     case "$a" in
     [yY]* | 예* | 네* | 응* | ㅇ*) return 0 ;;
     "") [ "$2" = y ] ;;
@@ -158,8 +159,11 @@ setup() {
     fi
     if [ -n "$need" ]; then
         say "필요한 도구를 기본 저장소에서 깝니다:$need"
-        if [ -z "$(ls "$R/var/lib/apt/lists" 2> /dev/null | grep -v -e lock -e partial)" ]; then
-            ur apt-get -q update
+        # apt's lists: fetched when there are none (rootfs/lib/ditto/apt-lists)
+        . /lib/ditto/apt-lists
+        if ! apt_ensure_lists; then
+            apt_say_failed
+            return 1
         fi
         ur apt-get -y -q install $need
         [ -s "$R$ARCH_KEYRING" ] || { err "아치 서명 열쇠 묶음을 깔지 못했습니다"; return 1; }

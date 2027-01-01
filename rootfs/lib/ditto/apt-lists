@@ -1,0 +1,86 @@
+# apt-lists: apt's package lists, for pkg (rootfs/bin/pkg) and pkg-arch.
+# Sourced, with R set to the Linux programs' root ("/" on a one-tree disk).
+#
+# apt has lists when /var/lib/apt/lists holds a Packages index: a file
+# named SITE_..._Packages, or SITE_..._Packages.lz4 and the like where apt
+# keeps them compressed.  Nothing else in that folder says so: apt makes
+# auxfiles/, partial/ and the lock whenever it runs, and an update that
+# could not reach the archive (no network yet, no DNS, a proxy in the way)
+# leaves just those behind and still exits 0, with only a warning.  So
+# whether an update worked is read from its output too.
+
+APT_ENV="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C.UTF-8 TERM=dumb DEBIAN_FRONTEND=noninteractive"
+APT_UPDATED=
+APT_WHY=
+APT_ERR=
+
+# apt's output as pkg shows it: without archive addresses or the
+# distribution's name.
+apt_filter() {
+    sed -E \
+        -e 's#(Get|Hit|Ign|Err):[0-9]+ [a-z]+://[^ ]+ #\1 #' \
+        -e 's#[a-z]+://[^ ]*##g' \
+        -e 's#mirror\+file:[^ ]*##g' \
+        -e 's#/var/lib/apt/lists/[^ ]*#(목록 파일)#g' \
+        -e 's#(connect|Connection failed|to connect) to [^ ]+ \([^)]*\)#\1#g' \
+        -e "s#(resolving|resolve) '[^']*'#\\1#g" \
+        -e 's#[Uu]buntu##g'
+}
+
+apt_have_lists() {
+    for f in "$R"/var/lib/apt/lists/*_Packages "$R"/var/lib/apt/lists/*_Packages.*; do
+        [ -s "$f" ] && return 0
+    done
+    return 1
+}
+
+# apt_update: apt-get update, shown as it goes.  0 when every source
+# answered and apt has lists.  Otherwise APT_WHY says why, in Korean, and
+# APT_ERR is apt's own reason, without addresses.
+apt_update() {
+    APT_UPDATED=1
+    APT_WHY=
+    APT_ERR=
+    log=/tmp/.pkg-apt-update.$$
+    { chroot "$R" /usr/bin/env -i $APT_ENV apt-get -q update 2>&1; echo "pkg-apt-exit $?"; } |
+        tee "$log" | grep -v '^pkg-apt-exit ' | apt_filter
+    st=$(sed -n 's/^pkg-apt-exit //p' "$log")
+    # the first source that failed: "W: Failed to fetch ADDRESS  REASON"
+    # (apt 2 calls that a warning), else apt's first error
+    err=$(sed -n -E 's/^[WE]: Failed to fetch [^ ]+ +//p' "$log" | head -n 1)
+    [ -n "$err" ] || err=$(sed -n -E '/^Err:/{n;s/^ +//p;}' "$log" | head -n 1)
+    [ -n "$err" ] || err=$(sed -n 's/^E: //p' "$log" | head -n 1)
+    rm -f "$log"
+    if [ "$st" = 0 ] && [ -z "$err" ] && apt_have_lists; then
+        return 0
+    fi
+    APT_ERR=$(printf '%s\n' "$err" | apt_filter | sed -E 's/  +/ /g')
+    case "$err" in
+    *[Pp]roxy* | *" 407 "* | *"HTTP code 407"*) APT_WHY="프록시가 연결을 막았습니다" ;;
+    *"Temporary failure resolving"* | *"Could not resolve"* | *"not known"* | *"No address associated"*)
+        APT_WHY="저장소 주소를 찾지 못했습니다 (DNS). 인터넷 연결을 확인하세요" ;;
+    *"Could not connect"* | *"Connection refused"* | *"nreachable"* | *"No route"* | *"timed out"* | *"Connection failed"*)
+        APT_WHY="저장소 서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요" ;;
+    *" 403 "* | *Forbidden*) APT_WHY="저장소 서버가 거절했습니다 (403)" ;;
+    *" 404 "* | *"Not Found"*) APT_WHY="저장소에 목록이 없습니다 (404). 저장소 설정을 확인하세요 (설정 > 패키지)" ;;
+    *[Cc]ertificate* | *TLS* | *SSL*) APT_WHY="저장소의 인증서를 확인하지 못했습니다" ;;
+    *"No space"*) APT_WHY="디스크 자리가 모자랍니다" ;;
+    "") if [ "$st" != 0 ]; then APT_WHY="apt-get update가 실패했습니다 (종료 코드 $st)"
+        else APT_WHY="apt가 꾸러미 목록을 하나도 받지 못했습니다. 저장소 설정을 확인하세요 (설정 > 패키지)"; fi ;;
+    *) APT_WHY="apt가 꾸러미 목록을 받지 못했습니다" ;;
+    esac
+    return 1
+}
+
+# apt_say_failed: what the last apt_update could not do, on stderr.
+apt_say_failed() {
+    echo "pkg: 꾸러미 목록을 받지 못했습니다: $APT_WHY" >&2
+    [ -n "$APT_ERR" ] && echo "     (apt: $APT_ERR)" >&2
+    return 0
+}
+
+# apt_ensure_lists: fetch the lists when apt has none.  1 when that failed.
+apt_ensure_lists() {
+    apt_have_lists && return 0
+    apt_update
+}
