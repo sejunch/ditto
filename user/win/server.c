@@ -21,6 +21,10 @@
  *         한/영, Right Alt, Shift+Space: Hangul (2-set) on/off
  *         Windows key    app launcher         Ctrl+Alt+Backspace  quit
  *
+ * No one program can take the desktop down with it (see "when dwin
+ * ends"); when dwin itself ends, the reason is on the console and in
+ * /var/log/dwin.log (or /tmp/dwin.log).
+ *
  * usage: dwin [-e PROGRAM]...      PROGRAM is started once the screen is up
  *
  * SPDX-License-Identifier: MIT
@@ -59,6 +63,8 @@
 #include <time.h>
 #include <strings.h>
 #include <unistd.h>
+
+static void end_because(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---- looks ---- */
 
@@ -191,6 +197,7 @@ struct client {
 struct window {
     struct deck_node node;      /* in `windows`: front is on top */
     struct client *c;
+    bool broken;                /* its picture's file shrank under it (on_bus): dropped soon */
     uint32_t id;
     int x, y, w, h;             /* the picture, on the screen */
     surface pic;
@@ -1794,6 +1801,7 @@ static void key(uint8_t byte)
     if ((m & DW_MOD_ALT) && code == KEY_TAB) { commit_preedit(); focus_next(); return; }
     if ((m & DW_MOD_ALT) && code == KEY_F4) { if (focused()) close_request(focused()); return; }
     if ((m & (DW_MOD_CTRL | DW_MOD_ALT)) == (DW_MOD_CTRL | DW_MOD_ALT) && code == KEY_BACKSPACE) {
+        end_because("Ctrl+Alt+Backspace");
         running = false;
         return;
     }
@@ -2111,7 +2119,7 @@ static void button_down(uint32_t b)
     if (debug_fd >= 0) dprintf(debug_fd, "dwin: button %u down at %d %d\n", b, x, y);
     if (menu_open && !rect_has(start_rect(), x, y)) {
         if (b != DW_BUTTON_LEFT) return;
-        if (rect_has(power_rect(), x, y)) { running = false; return; }
+        if (rect_has(power_rect(), x, y)) { end_because("시작 메뉴의 '창 시스템 끝내기'"); running = false; return; }
         int k = tile_at(x, y);
         if (k >= 0) launch_shown(k);
         else if (!rect_has(launcher_rect(), x, y)) toggle_menu();   /* a click outside closes it */
@@ -2352,6 +2360,9 @@ static struct window *find_window(struct client *c, uint32_t id)
     return NULL;
 }
 
+/* a coordinate from a program, kept where adding it to another can't overflow */
+#define SANE(v) ((v) < -65536 ? -65536 : (v) > 65536 ? 65536 : (int)(v))
+
 static void request(struct client *c, const void *buf, size_t n, int fd)
 {
     const struct dw_head *h = buf;
@@ -2408,7 +2419,7 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
     case DW_DAMAGE: {
         const struct dw_damage *m = buf;
         if (n < sizeof *m || !w || w->minimized) break;
-        rect r = rect_and(mkrect(m->x, m->y, m->w, m->h), mkrect(0, 0, w->w, w->h));
+        rect r = rect_and(mkrect(SANE(m->x), SANE(m->y), SANE(m->w), SANE(m->h)), mkrect(0, 0, w->w, w->h));
         r.x += w->x;
         r.y += w->y;
         damage_add(r);
@@ -2430,14 +2441,14 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
         const struct dw_pointer *m = buf;
         if (n < sizeof *m || !w) break;
         w->ptr_mode = m->mode;
-        w->confine = mkrect(m->x, m->y, m->w, m->h);
+        w->confine = mkrect(SANE(m->x), SANE(m->y), SANE(m->w), SANE(m->h));
         damage_add(pointer_rect());
         break;
     }
     case DW_WARP: {
         const struct dw_warp *m = buf;
         if (n < sizeof *m || !w || w != focused()) break;
-        move_pointer(w->x + m->x, w->y + m->y);
+        move_pointer(w->x + SANE(m->x), w->y + SANE(m->y));
         break;
     }
     case DW_CURSOR: {
@@ -2458,6 +2469,142 @@ static void request(struct client *c, const void *buf, size_t n, int fd)
     if (fd >= 0) close(fd);                     /* mapped (or refused): the file is not needed */
 }
 
+
+/* ---- when dwin ends, and when a program breaks the rules ----
+ *
+ * dwin must outlive any one program: a client that sends garbage, goes
+ * away in the middle, never reads, or cuts its picture's file short
+ * under dwin (reading it then faults with SIGBUS: the picture is
+ * replaced by zeros and the program is dropped).  When dwin itself ends,
+ * it says why on the console and in its log (/var/log/dwin.log, or
+ * /tmp/dwin.log where /var/log can't be written): the menu, the keys, a
+ * signal and who sent it, or a crash and where. */
+static char end_reason[256];
+static volatile sig_atomic_t end_signal, end_sender;
+static volatile sig_atomic_t bus_broken;   /* a client's picture shrank under it */
+
+static const char *log_path(void) { return access("/var/log", W_OK) == 0 ? "/var/log/dwin.log" : "/tmp/dwin.log"; }
+
+/* a line in the log, with the time: safe in a signal handler but for the time's formatting */
+static void log_line(const char *s)
+{
+    int fd = open(log_path(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOCTTY, 0644);
+    if (fd < 0) return;
+    char b[512];
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    size_t n = strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S ", &tm);
+    int k = snprintf(b + n, sizeof b - n, "[%d] %s\n", (int)getpid(), s);
+    if (k > 0) n += (size_t)k < sizeof b - n ? (size_t)k : sizeof b - n - 1;
+    if (write(fd, b, n) < 0) { /* nowhere left to say it */ }
+    close(fd);
+}
+
+static void end_because(const char *fmt, ...)
+{
+    if (end_reason[0]) return;              /* the first reason is the one */
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(end_reason, sizeof end_reason, fmt, ap);
+    va_end(ap);
+}
+
+/* the last word, after restore(): the console can show text again */
+static void say_end(void)
+{
+    if (!end_reason[0] && end_signal) {
+        char who[64] = "";
+        char path[64];
+        snprintf(path, sizeof path, "/proc/%d/comm", (int)end_sender);
+        FILE *f = end_sender > 0 ? fopen(path, "r") : NULL;
+        if (f) {
+            if (fgets(who, sizeof who, f)) who[strcspn(who, "\n")] = 0;
+            fclose(f);
+        }
+        end_because("시그널 %d(%s)을 받음, 보낸 프로세스 %d%s%s%s", (int)end_signal, strsignal((int)end_signal),
+                    (int)end_sender, *who ? " (" : "", who, *who ? ")" : "");
+    }
+    if (!end_reason[0]) end_because("끝냄");
+    fprintf(stderr, "dwin: 끝났습니다: %s (기록: %s)\n", end_reason, log_path());
+    char l[300];
+    snprintf(l, sizeof l, "dwin ended: %s", end_reason);
+    log_line(l);
+}
+
+/* A fault in dwin itself: where, on the console and in the log; the
+ * screen goes back to text; then the signal's own end (a core, if any). */
+static void restore(void);
+static void on_crash(int sig, siginfo_t *si, void *uc)
+{
+    (void)uc;
+    char b[200];
+    int n = snprintf(b, sizeof b, "dwin: 멈췄습니다: 시그널 %d(%s), 주소 %p\n", sig, strsignal(sig), si ? si->si_addr : NULL);
+    restore();
+    if (n > 0 && write(2, b, (size_t)n) < 0) { /* nothing to be done */ }
+    snprintf(b, sizeof b, "dwin crashed: signal %d (%s), address %p", sig, strsignal(sig), si ? si->si_addr : NULL);
+    log_line(b);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* SIGBUS reading a picture whose file a program made shorter than the
+ * picture: zeros in its place, the program dropped in the main loop */
+static void on_bus(int sig, siginfo_t *si, void *uc)
+{
+    uintptr_t a = (uintptr_t)si->si_addr;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {
+        struct window *w = deck_entry(pos, struct window, node);
+        if (w->map && a >= (uintptr_t)w->map && a - (uintptr_t)w->map < w->map_len) {
+            if (mmap(w->map, w->map_len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) break;
+            w->broken = true;
+            bus_broken = 1;
+            return;
+        }
+    }
+    on_crash(sig, si, uc);
+}
+
+static void drop_broken(void)
+{
+    bus_broken = 0;
+    struct deck_node *pos, *tmp;
+    deck_for_each(pos, tmp, &windows) {
+        struct window *w = deck_entry(pos, struct window, node);
+        if (!w->broken) continue;
+        char l[200];
+        snprintf(l, sizeof l, "dropped a program: the file of its window '%s' became shorter than its picture", w->title);
+        log_line(l);
+        if (debug_fd >= 0) dprintf(debug_fd, "dwin: %s\n", l);
+        struct client *c = w->c;
+        if (grab && grab->c == c) grab = NULL;
+        if (hover && hover->c == c) hover = NULL;
+        if (drag_mode != NONE && drag_win && drag_win->c == c) drag_mode = NONE;
+        drop_client(c);
+        drop_broken();                      /* the list changed under us: start again */
+        return;
+    }
+}
+
+static void catch_signals(void)
+{
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = on_crash;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    int fatal[] = { SIGSEGV, SIGILL, SIGFPE, SIGABRT };
+    for (size_t i = 0; i < sizeof fatal / sizeof *fatal; i++) sigaction(fatal[i], &sa, NULL);
+    sa.sa_sigaction = on_bus;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGBUS, &sa, NULL);
+    /* the kernel's last resort for memory picks dwin last, where it can */
+    int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        if (write(fd, "-1000", 5) < 0) { /* not everywhere */ }
+        close(fd);
+    }
+}
 static void read_client(struct client *c)
 {
     for (int k = 0; k < 64; k++) {
@@ -2552,12 +2699,19 @@ static void restore(void)
     if (listen_fd >= 0) unlink(getenv("DWIN_SOCKET"));
 }
 
-static void on_signal(int sig) { (void)sig; running = false; }
+static void on_quit(int sig, siginfo_t *si, void *uc)
+{
+    (void)uc;
+    end_signal = sig;
+    end_sender = si ? si->si_pid : 0;
+    running = false;
+}
 
 static void die(const char *what)
 {
-    fprintf(stderr, "dwin: %s: %s\n", what, strerror(errno));
+    end_because("%s: %s", what, strerror(errno));
     restore();
+    say_end();
     exit(1);
 }
 
@@ -2721,9 +2875,16 @@ int main(int argc, char **argv)
     }
     open_input();
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    signal(SIGHUP, on_signal);
+    {
+        struct sigaction sa = { 0 };
+        sa.sa_sigaction = on_quit;
+        sa.sa_flags = SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+    }
+    catch_signals();
     signal(SIGCHLD, on_child);                  /* reaped in the loop: reap_children */
 
     if (getenv("DWIN_DEBUG")) debug_fd = open(getenv("DWIN_DEBUG"), O_WRONLY | O_CLOEXEC | O_NOCTTY);
@@ -2740,6 +2901,7 @@ int main(int argc, char **argv)
     flush_screen();
     for (int i = 0; i < nstart; i++) launch(strrchr(start[i], '/') ? strrchr(start[i], '/') + 1 : start[i], start[i], NULL, NULL);
 
+    int poll_errors = 0;
     while (running) {
         struct pollfd p[3 + 64];
         struct client *cs[64];
@@ -2756,7 +2918,23 @@ int main(int argc, char **argv)
             nc++;
         }
         int r = poll(p, (nfds_t)n, 1000);
-        if (r < 0 && errno != EINTR) break;
+        if (r < 0 && errno != EINTR) {
+            char l[120];
+            snprintf(l, sizeof l, "poll failed: %s", strerror(errno));
+            if (++poll_errors == 1 || poll_errors % 100 == 0) log_line(l);
+            if (poll_errors >= 600) {               /* a minute of nothing but failures */
+                end_because("poll이 계속 실패함: %s", strerror(errno));
+                break;
+            }
+            usleep(100000);
+            continue;
+        }
+        poll_errors = 0;
+        if (p[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            log_line("the mouse went away; keyboard only");
+            close(mouse_fd);
+            mouse_fd = -1;
+        }
         if (r > 0) {
             if (p[0].revents & POLLIN) {
                 uint8_t b[64];
@@ -2768,6 +2946,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < nc; i++)
                 if (p[3 + i].revents) read_client(cs[i]);
         }
+        if (bus_broken) drop_broken();
         reap_children();
         check_settings();
         update_clock();
@@ -2777,6 +2956,7 @@ int main(int argc, char **argv)
         if (report_asked) { report_asked = 0; stats_dump(); }
     }
     restore();
+    say_end();
     /* Tell the programs: their connection ends with us. */
     return 0;
 }

@@ -362,7 +362,7 @@ $(USER_TESTS) $(USER_SBIN) $(DFS_SBIN) $(DSH) $(DCMD) $(DRR) $(DAS) $(DLD) $(DLI
 # The graphical window system (user/win): the display server dwin and its
 # programs.  The terminal reuses the console's emulator and the Hangul
 # input method from the kernel's sources, compiled again for user space.
-WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dsettings dinstall dwbench dwl wltest wlbench kmstest
+WIN_PROGS  := dwin dterm dclock dmon dpaint dxview dedit dfiles dsettings dinstall dwbench dwl wltest wlbench kmstest dwabuse
 WIN_BINS   := $(addprefix $(BUILD)/user/win/,$(WIN_PROGS))
 WIN_H      := $(wildcard user/win/*.h) $(USER_LIB_H) $(wildcard user/settings/*.h)
 WIN_KSRC   := kernel/core/term.c kernel/lib/utf8.c kernel/lib/hangul.c
@@ -395,6 +395,7 @@ $(BUILD)/user/win/dterm: $(BUILD)/user/win/dterm.o $(BUILD)/user/win/dwin.o $(BU
 $(BUILD)/user/win/dclock: $(BUILD)/user/win/dclock.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/dwl: $(BUILD)/user/win/dwl.o $(BUILD)/user/win/xwm.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o
 $(BUILD)/user/win/wltest: $(BUILD)/user/win/wltest.o
+$(BUILD)/user/win/dwabuse: $(BUILD)/user/win/dwabuse.o
 $(BUILD)/user/win/wlbench: $(BUILD)/user/win/wlbench.o
 $(BUILD)/user/win/kmstest: $(BUILD)/user/win/kmstest.o
 $(BUILD)/user/win/dwbench: $(BUILD)/user/win/dwbench.o $(BUILD)/user/win/dwin.o $(BUILD)/user/win/gfx.o

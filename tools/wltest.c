@@ -19,6 +19,10 @@
  *
  * Then the clipboard: one wltest copies a text, a second pastes it.
  *
+ * Then dwin under abuse (user/win/dwabuse.c): garbage, clients that leave
+ * mid-way or never read, a picture's file cut short; dwin must still
+ * answer, and when it ends, say why on the console and in its log.
+ *
  * Then, on a Debian or Ubuntu host with GTK 3, the same for a real
  * toolkit: tools/mkrootfs.c builds the Ubuntu disk, GTK's example
  * (tools/x11/gtkhello.c) runs in a chroot with GDK_BACKEND=wayland and no
@@ -245,6 +249,33 @@ static void clipboard_phase(void)
     check("clipboard_offer_ids_as_libwayland_wants", has(s, "wltest: server id 0xff000000 in order") && !has(s, "wltest: bad server id"), d);
     free(d), free(copy), free(s);
     lines_free(&w);
+    machine_stop(&m);
+    remove_tree(tmp);
+    free(tmp);
+}
+
+/* dwin outlives programs that break the rules (user/win/dwabuse.c: garbage,
+ * clients gone mid-way, one that never reads, a picture's file cut short
+ * under dwin), and when it ends it says why on the console and in its log. */
+static void robust_phase(void)
+{
+    char *tmp = make_temp_dir("wltest-robust.");
+    machine_start(&m, kernel, initrd, tmp, NULL);
+    struct lines l = machine_wait_for(&m, glyphs, pred_prefix, PROMPT, 60);
+    lines_free(&l);
+    machine_type(&m, "DWIN_USER=root DWIN_DEBUG=/dev/ttyS0 dwin -e /bin/dwabuse 2>/dev/ttyS0; "
+                     "cat /var/log/dwin.log /tmp/dwin.log > /dev/ttyS0 2>/dev/null\n");
+    bool ok = wait_serial("dwabuse: dwin still answers", NULL, 120, 0.5);
+    char *d = serial_tail(10, "dwabuse", NULL);
+    check("dwin_outlives_programs_that_misbehave", ok && !serial_has("dwabuse: FAIL"), d);
+    free(d);
+    machine_press(&m, "ctrl-alt-backspace");
+    ok = wait_serial("dwin: 끝났습니다: Ctrl+Alt+Backspace", NULL, 20, 0.3);
+    check("dwin_says_on_the_console_why_it_ended", ok, d = serial_tail(4, "dwin", NULL));
+    free(d);
+    ok = wait_serial("dwin ended: Ctrl+Alt+Backspace", NULL, 10, 0.3);
+    check("dwin_logs_why_it_ended", ok, d = serial_tail(4, "dwin", NULL));
+    free(d);
     machine_stop(&m);
     remove_tree(tmp);
     free(tmp);
@@ -498,6 +529,7 @@ int main(int argc, char **argv)
     glyphs = load_tree_glyphs();
     main_phase();
     clipboard_phase();
+    robust_phase();
     gtk_phase();
     struct stat st;
     if (argc > 3 && stat(argv[3], &st) == 0 && S_ISREG(st.st_mode)) firefox_phase(argv[3]);
