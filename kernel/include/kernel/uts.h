@@ -5,7 +5,14 @@
 #include <kernel/types.h>
 
 #define UTS_LEN 64
-#define UTS_SYSNAME "Ditto"
+/* The kernel's name as uname(2), /proc/sys/kernel/ostype and the first
+ * word of /proc/version give it: "Linux".  Every program on Ditto runs
+ * the Linux system call ABI, and install scripts (Claude Code's,
+ * rustup's, Node's and most others) refuse to go on unless `uname -s`
+ * says Linux.  Ditto names itself where nothing parses it: the version
+ * string below (uname -v, uname -a), /proc/ditto/version, /etc/os-release
+ * (NAME=Ditto), the host name and the boot banner. */
+#define UTS_SYSNAME "Linux"
 /* Programs compare the release with Linux versions to pick features; it
  * names the Linux ABI level the system calls follow. */
 #define UTS_RELEASE "6.6.0-ditto"

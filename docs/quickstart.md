@@ -178,6 +178,12 @@ FIREFOX=firefox-*.tar.xz`로 만든 꾸러미) 런처의 "Firefox" 타일이나 
 `.desktop` 파일이 있는 것(창 프로그램 대부분)은 시작 메뉴에 타일로 뜨고, 누르면
 창이나 터미널로 실행됩니다. `dwin --apps`가 시작 메뉴의 목록을 글로 보여 줍니다.
 
+**리눅스라고 답합니다.** 리눅스 프로그램에게 `uname -s`는 `Linux`입니다(`/proc/sys/kernel/ostype`,
+`/proc/version`의 첫 낱말도). 설치 스크립트 대부분이 그것을 보고 리눅스용을 고르기 때문입니다. Ditto는
+`uname -v`(그래서 `uname -a`)의 `#1 Ditto 0.1`, `/proc/ditto/version`, `/etc/os-release`의 `NAME=Ditto`,
+호스트 이름 `ditto`, 부팅 화면에서 자기 이름을 댑니다. `uname -r`은 리눅스 판 번호 꼴(`6.6.0-ditto`)이고
+`uname -m`은 `x86_64`입니다.
+
 **AppImage.** 파일 하나가 앱인 리눅스 프로그램(`앱.AppImage`)은 받은 그대로
 `chmod +x 앱.AppImage; ./앱.AppImage`로 돌아갑니다(1형·2형, 예전 런타임과 새 런타임 모두,
 FUSE로 붙여서). 실행 권한이 없어도 `appimage run 앱.AppImage`가 붙여 주고 돌립니다. 시작 메뉴에

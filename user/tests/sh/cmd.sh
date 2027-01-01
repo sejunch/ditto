@@ -205,7 +205,11 @@ check rev_hangul "요세하녕안" "$(echo 안녕하세요 | rev)"
 check more_pipe "$(cat fruit.txt)" "$(more fruit.txt)"
 
 # ---- system ----
-check uname_s "Ditto" "$(uname)"
+check uname_s "Linux" "$(uname)"
+check uname_v_names_ditto 1 "$(uname -v | grep -c Ditto)"
+check uname_a "Linux ditto-test" "$(hostname ditto-test; uname -a | cut -d' ' -f1,2)"
+# the test an install script makes (Claude Code's install.sh, rustup's)
+check uname_as_installers_see_it "linux-x64" "$(case "$(uname -s)" in Linux) os=linux ;; *) os=unsupported ;; esac; case "$(uname -m)" in x86_64 | amd64) arch=x64 ;; *) arch=other ;; esac; echo $os-$arch)"
 check uname_o "Ditto" "$(uname -o)"
 check uname_m "x86_64" "$(uname -m)"
 check hostname_set ditto-test "$(hostname ditto-test; hostname)"

@@ -476,6 +476,8 @@ T(system_files)
     CHECK(field(buf, "\nbtime ") > 1600000000);
     CHECK(field(buf, "\nprocesses ") > 1);
     CHECK(slurp("/proc/version", buf, sizeof buf) > 0);
+    CHECK(strncmp(buf, "Linux version ", 14) == 0);
+    CHECK(strstr(buf, "Ditto") != NULL);
     struct utsname u;
     uname(&u);
     CHECK(strstr(buf, u.release) != NULL);
@@ -509,7 +511,7 @@ T(sys_kernel)
     old[strcspn(old, "\n")] = 0;
     sethostname(old, strlen(old));
     CHECK(slurp("/proc/sys/kernel/ostype", buf, sizeof buf) > 0);
-    CHECK_EQ(strcmp(buf, "Ditto\n"), 0);
+    CHECK_EQ(strcmp(buf, "Linux\n"), 0);
     CHECK(slurp("/proc/sys/kernel/pid_max", buf, sizeof buf) > 0);
     CHECK_EQ(atoi(buf), 32768);
     char id1[64], id2[64], u1[64], u2[64];

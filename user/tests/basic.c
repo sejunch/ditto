@@ -29,7 +29,7 @@ T(uname)
 {
     struct utsname u;
     CHECK_EQ(uname(&u), 0);
-    CHECK_EQ(strcmp(u.sysname, "Ditto"), 0);
+    CHECK_EQ(strcmp(u.sysname, "Linux"), 0);
     CHECK_EQ(strcmp(u.machine, "x86_64"), 0);
     CHECK(strstr(u.version, "Ditto") != NULL);
 }

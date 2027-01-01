@@ -143,7 +143,12 @@ int main(int argc, char **argv)
     vm_check("prompt", prompt(60), NULL);
 
     ask("arith", "echo $((6*7))", "42", 30);
-    ask("uname", "uname -s", "Ditto", 30);
+    /* Linux programs see Linux (install scripts test uname -s); Ditto
+       names itself in the version string */
+    ask("uname", "uname -s", "Linux", 30);
+    ask("uname_a", "uname -a", "Linux ditto 6\\.[0-9.]+-ditto #1 Ditto .*x86_64.*", 30);
+    ask("uname_installer", "case $(uname -s)-$(uname -m) in Linux-x86_64) echo supported;; *) echo unsupported;; esac", "supported", 30);
+    ask("ostype", "cat /proc/sys/kernel/ostype", "Linux", 30);
     ask("hostname", "hostname", "ditto", 30);
     ask("home", "pwd", "/root", 30);
     ask("login_profile", "echo $LANG $TZ", "ko_KR\\.UTF-8 KST-9", 30);
